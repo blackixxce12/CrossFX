@@ -212,6 +212,32 @@ fn main() -> eframe::Result<()> {
     if crossfx_app::guard::uninstalling(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(crossfx_app::win::guard::run_uninstalling());
     }
+    // The assistant bridge (`--mcp`, 1.2.0): a JSON-RPC stdio process with no window, no console
+    // of its own, no single-instance lock, no settings and no engine. It talks to the running
+    // CrossFX over the existing control channel. `--help`/`--version` fall through to the ordinary
+    // parse, which prints them and exits; every other combination is clap's error, code 2.
+    {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let has_mcp = args
+            .iter()
+            .skip(1)
+            .any(|arg| arg.as_os_str() == std::ffi::OsStr::new("--mcp"));
+        let wants_help_or_version = args
+            .iter()
+            .skip(1)
+            .any(|arg| matches!(arg.to_str(), Some("--help" | "-h" | "--version" | "-V")));
+        if has_mcp && !wants_help_or_version {
+            match Cli::try_parse_from(&args) {
+                Ok(cli) if cli.mcp => std::process::exit(crossfx_app::mcp::bridge::run()),
+                Ok(_) => {}
+                Err(err) => {
+                    let code = if err.use_stderr() { 2 } else { 0 };
+                    let _ = err.print();
+                    std::process::exit(code);
+                }
+            }
+        }
+    }
     // Before anything reads it: Windows says the desktop's language where Linux's session does.
     crossfx_app::platform::adopt_desktop_language();
     // Before anything prints: a GUI build started from a terminal prints there.
@@ -722,12 +748,31 @@ impl Runtime {
             }
             request.quit = true;
         }
-        // Commands forwarded by a second invocation — the compositor keybind path — after those
-        // still waiting for the device list, which the poll above may just have brought.
+        // Assistant calls (protocol v2, `--mcp`) are answered here, on the GUI thread, before
+        // ordinary forwarded lines and without waiting for the device list: the assistant gets
+        // either its structured result or a clear "not ready yet" when the list has not arrived.
+        // Each call goes through the controller's normal actions, so the window, tray, watch
+        // stream, settings save and audio all stay in step.
         let now = Instant::now();
-        let arrived = self
+        let (mcp_lines, regular): (Vec<_>, Vec<_>) = self
             .server
             .drain()
+            .into_iter()
+            .partition(|forwarded| forwarded.mcp_op().is_some());
+        for forwarded in mcp_lines {
+            if forwarded.is_abandoned() {
+                log::info!("not running an assistant request whose caller stopped waiting for it");
+                continue;
+            }
+            let Some(op) = forwarded.mcp_op().cloned() else {
+                continue;
+            };
+            let result = self.app.mcp_call(op);
+            forwarded.respond_mcp(result);
+        }
+        // Commands forwarded by a second invocation — the compositor keybind path — after those
+        // still waiting for the device list, which the poll above may just have brought.
+        let arrived = regular
             .into_iter()
             .map(|forwarded| (forwarded, now + commands::DEVICE_LIST_WAIT));
         let lines: Vec<_> = std::mem::take(&mut self.waiting_for_devices)
@@ -2288,6 +2333,9 @@ impl<'a> Shell<'a> {
         if let Some(left) = state.browser_message_remaining(Instant::now()) {
             ctx.request_repaint_after(left);
         }
+        if let Some(left) = state.mcp_copied_remaining(Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
         let response = SettingsDialog::new(&state).show(
             ui,
             outer,
@@ -2318,6 +2366,10 @@ impl<'a> Shell<'a> {
         // clipboard through egui (design §5.2, item 7).
         if let Some(link) = state.browser_clipboard.take() {
             ctx.copy_text(link);
+        }
+        // Settings ▸ Assistant (MCP) ▸ «Скопировать настройку».
+        if let Some(snippet) = state.mcp_clipboard.take() {
+            ctx.copy_text(snippet);
         }
         if !(escaped || closed) {
             self.settings = Some(state);

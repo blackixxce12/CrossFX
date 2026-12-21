@@ -772,6 +772,16 @@ pub struct Settings {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub driver_offer_done: bool,
+    /// Settings ▸ Assistant (MCP) (`mcp_enabled`, 1.2.0): allow an AI assistant's `crossfx --mcp`
+    /// bridge to control the output lane over the control channel. Off by default; written only
+    /// when on. Absent in older files, where it reads as off; a value that cannot be read costs
+    /// that key and never the file.
+    #[serde(
+        default,
+        deserialize_with = "lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mcp_enabled: bool,
 
     /// What CrossFX already told of a device, or the user chose to keep, and does not say again:
     /// `<id>:<device label>`, at most [`crate::device_notices::MOST`], the oldest dropped. That a
@@ -887,6 +897,7 @@ impl Default for Settings {
             update_check: None,
             seen_external_fxsound: false,
             driver_offer_done: false,
+            mcp_enabled: false,
             device_notices: Vec::new(),
             quiet_devices: Vec::new(),
             output_calibrations: Vec::new(),
@@ -3652,6 +3663,42 @@ noise_floor_db = -48.0
         assert!(read.seen_external_fxsound);
         assert!(read.driver_offer_done);
         assert!(read.extra.is_empty());
+    }
+
+    #[test]
+    fn the_assistant_switch_is_off_by_default_absent_when_off_and_lenient_in_old_or_bad_files() {
+        let defaults = Settings::default();
+        assert!(!defaults.mcp_enabled);
+        let text = toml::to_string(&defaults).expect("serialise");
+        assert!(!text.contains("mcp_enabled"), "{text}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let enabled = Settings {
+            mcp_enabled: true,
+            ..Settings::default()
+        };
+        enabled.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("mcp_enabled = true"), "{text}");
+        assert!(Settings::load_from(&path).mcp_enabled);
+
+        // A file from before 1.2 has no key and reads as off.
+        std::fs::write(&path, "power = false\noutput_preset = \"Rock\"\n").expect("write");
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.mcp_enabled);
+        assert_eq!(loaded.output_preset, "Rock");
+
+        // A corrupt value costs that one key and never the rest of the file.
+        std::fs::write(
+            &path,
+            "mcp_enabled = \"yes\"\npower = false\noutput_preset = \"Jazz\"\n",
+        )
+        .expect("write");
+        let loaded = Settings::load_from(&path);
+        assert!(!loaded.mcp_enabled);
+        assert!(!loaded.power);
+        assert_eq!(loaded.output_preset, "Jazz");
     }
 
     #[test]

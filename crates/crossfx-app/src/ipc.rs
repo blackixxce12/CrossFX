@@ -55,12 +55,23 @@
 //! # Security
 //!
 //! `$XDG_RUNTIME_DIR` is created by the session manager mode `0700` and owned by the user, and the
-//! `crossfx/` subdirectory is created `0700` as well, so the directory permissions are the access
-//! control. `SO_PEERCRED`, which `docs/spec/07-startup-tray.md` §3.3 asks for, guards an *abstract*
-//! socket — those live in the network namespace and are reachable by every uid on the machine.
-//! This implementation deliberately does not use an abstract socket, and `UnixStream::peer_cred`
-//! is still unstable (`peer_credentials_unix_socket`, rust-lang/rust#42839), so the check is left
-//! to the filesystem.
+//! `crossfx/` subdirectory is created `0700` as well, owned by the user and checked not to be a
+//! symlink, so the directory permissions are the access control. The socket itself is made `0600`
+//! and checked to be a socket owned by the same user. `SO_PEERCRED`, which
+//! `docs/spec/07-startup-tray.md` §3.3 asks for, guards an *abstract* socket — those live in the
+//! network namespace and are reachable by every uid on the machine. This implementation
+//! deliberately does not use an abstract socket, and `UnixStream::peer_cred` is still unstable
+//! (`peer_credentials_unix_socket`, rust-lang/rust#42839), so the check is left to the filesystem.
+//! Another process of the same user can connect by construction, as it can read the settings file.
+//! The `/tmp` fallback's parent is world-writable, and `std` has no `openat`/`O_NOFOLLOW` handle
+//! operations to close the small window between the ownership and type check and `bind`/`connect`;
+//! the directory is still created with mode `0700` and verified through an opened handle.
+//!
+//! On Windows the pipe's security descriptor names the user's SID alone at medium integrity and
+//! above (the client checks both owner and integrity label). The pipe name is per user, not per
+//! desktop session: another logon session of the same account running at medium integrity or
+//! above uses the same control channel, as it could drive CrossFX's own window; low-integrity
+//! processes of the same user are refused.
 //!
 //! # One thread per caller
 //!
@@ -111,7 +122,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 // The transport, by the names of the socket's types: a Unix socket, or on Windows the control
 // pipe, whose types have the same methods (see "On Windows" above).
 #[cfg(unix)]
@@ -131,6 +142,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{Cli, Command};
 use crate::events::{AppEvent, EventSink};
+use crate::mcp::{McpError, McpErrorCode, McpOp, McpResult};
 use crate::wake::{Waker, WakingSender};
 
 /// Frame version. Bump when the shape of [`Request`] or [`Response`] changes incompatibly; a
@@ -195,7 +207,11 @@ pub const METER_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_BACKLOG: usize = 256;
 
 /// A request frame: one line of JSON, one per connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Protocol v1 carries `argv` and `cwd`; protocol v2 carries an assistant operation in `mcp`,
+/// with `argv` empty. The version is bumped for this additive shape because a primary older than
+/// 1.2.0 rejects v2 by its version check rather than reading the field it does not know.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// [`PROTOCOL_VERSION`].
     pub v: u32,
@@ -214,7 +230,14 @@ pub struct Request {
     /// With `watch`: stream the microphone's meters too (`--meters`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub meters: bool,
+    /// Protocol v2: one assistant tool call, answered by the GUI thread through
+    /// `App::mcp_call`. Absent on every v1 command-line frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpOp>,
 }
+
+/// The protocol version of a frame that carries an assistant operation ([`Request::mcp`]).
+pub const MCP_PROTOCOL_VERSION: u32 = 2;
 
 /// `skip_serializing_if` hands the field over by reference.
 const fn is_false(value: &bool) -> bool {
@@ -222,16 +245,24 @@ const fn is_false(value: &bool) -> bool {
 }
 
 /// A reply frame: one line of JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A v1 reply carries `ok`/`stdout`/`stderr`; a v2 reply to an assistant operation carries the
+/// structured [`McpResult`] in `mcp`, with `ok` matching its success.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
-    /// [`PROTOCOL_VERSION`].
+    /// [`PROTOCOL_VERSION`] for a command-line reply, [`MCP_PROTOCOL_VERSION`] for an
+    /// assistant operation.
     pub v: u32,
-    /// `false` when the command line did not parse or the primary refused it.
+    /// `false` when the command line did not parse, the primary refused it, or the assistant
+    /// operation failed.
     pub ok: bool,
     /// What the forwarding process should print on stdout — the `--status` JSON, normally empty.
     pub stdout: String,
     /// What it should print on stderr, normally empty.
     pub stderr: String,
+    /// Protocol v2: the assistant operation's structured result. Absent on v1 replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpResult>,
 }
 
 impl Response {
@@ -243,6 +274,7 @@ impl Response {
             ok: true,
             stdout: String::new(),
             stderr: String::new(),
+            mcp: None,
         }
     }
 
@@ -263,7 +295,26 @@ impl Response {
             ok: false,
             stdout: String::new(),
             stderr: stderr.into(),
+            mcp: None,
         }
+    }
+
+    /// A protocol v2 reply carrying an assistant operation's result.
+    #[must_use]
+    pub fn mcp_result(result: McpResult) -> Self {
+        Self {
+            v: MCP_PROTOCOL_VERSION,
+            ok: result.ok,
+            stdout: String::new(),
+            stderr: String::new(),
+            mcp: Some(result),
+        }
+    }
+
+    /// A protocol v2 reply refusing an assistant operation with a structured error.
+    #[must_use]
+    pub fn mcp_error(error: McpError) -> Self {
+        Self::mcp_result(McpResult::err(error))
     }
 
     /// What a caller hears when the GUI thread took its command and did not answer within
@@ -376,6 +427,7 @@ impl Instance {
                     Err(e) => return Err(e),
                 }
                 let listener = Acceptor::bind(&socket)?;
+                fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
                 record_pid(&lock);
                 Ok(Self::Primary(Listener {
                     listener,
@@ -554,6 +606,51 @@ fn hand_over(
     )
 }
 
+/// Hand an assistant operation to the GUI thread and wait up to [`HANDLER_TIMEOUT`] for its
+/// structured answer. A timeout marks the operation abandoned, so the GUI thread never applies
+/// it later, and answers with the timeout error rather than a bare acknowledgement.
+fn hand_over_mcp(tx: &WakingSender<Forwarded>, closing: &Closing, op: McpOp) -> Response {
+    hand_over_mcp_within(tx, closing, op, HANDLER_TIMEOUT)
+}
+
+/// [`hand_over_mcp`], waiting `timeout` for the answer; tests use a short deadline.
+fn hand_over_mcp_within(
+    tx: &WakingSender<Forwarded>,
+    closing: &Closing,
+    op: McpOp,
+    timeout: Duration,
+) -> Response {
+    if closing.is_set() {
+        return Response::mcp_error(McpError::new(McpErrorCode::Internal, SHUTTING_DOWN));
+    }
+    let (reply_tx, reply_rx) = bounded(1);
+    let forwarded = Forwarded::mcp(op, move |response| {
+        let _ = reply_tx.send(response);
+    })
+    .closing_with(closing.clone());
+    let abandoned = Arc::clone(&forwarded.abandoned);
+    if tx.try_send(forwarded).is_err() {
+        return Response::mcp_error(McpError::new(McpErrorCode::Internal, SHUTTING_DOWN));
+    }
+    if closing.is_set() {
+        return reply_rx.try_recv().unwrap_or_else(|_| {
+            Response::mcp_error(McpError::new(McpErrorCode::Internal, SHUTTING_DOWN))
+        });
+    }
+    match reply_rx.recv_timeout(timeout) {
+        Ok(response) => response,
+        Err(RecvTimeoutError::Timeout) => {
+            abandoned.store(true, Ordering::SeqCst);
+            Response::mcp_error(McpError::timeout(
+                "CrossFX did not answer in time; the change may or may not have been applied",
+            ))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            Response::mcp_error(McpError::new(McpErrorCode::Internal, SHUTTING_DOWN))
+        }
+    }
+}
+
 /// [`hand_over`], waiting `timeout` for the answer.
 fn hand_over_within(
     tx: &WakingSender<Forwarded>,
@@ -649,7 +746,14 @@ impl Server {
     pub fn refuse_pending(&self) {
         self.shared.closing.set();
         for forwarded in self.rx.try_iter() {
-            forwarded.reply(Response::failed(SHUTTING_DOWN));
+            if forwarded.mcp.is_some() {
+                forwarded.reply(Response::mcp_error(McpError::new(
+                    McpErrorCode::Internal,
+                    SHUTTING_DOWN,
+                )));
+            } else {
+                forwarded.reply(Response::failed(SHUTTING_DOWN));
+            }
         }
     }
 
@@ -762,6 +866,9 @@ pub struct Forwarded {
     /// ([`crate::cli::Cli::raises_like_windows`]): a second `crossfx` on the socket says, D-Bus
     /// never does.
     raises_like_windows: bool,
+    /// Protocol v2: the assistant operation to carry out on the GUI thread, answered with a v2
+    /// [`Response`] carrying an [`McpResult`]. `commands` is empty for such a frame.
+    mcp: Option<McpOp>,
 }
 
 /// Where a [`Forwarded`]'s answer goes: a channel back to a connection thread, or a D-Bus call's
@@ -788,7 +895,34 @@ impl Forwarded {
             abandoned: Arc::new(AtomicBool::new(false)),
             closing: None,
             raises_like_windows: false,
+            mcp: None,
         }
+    }
+
+    /// An assistant operation to hand to the GUI thread, answered through `reply` with a
+    /// protocol v2 [`Response`].
+    #[must_use]
+    pub fn mcp(op: McpOp, reply: impl FnOnce(Response) + Send + 'static) -> Self {
+        Self {
+            commands: Vec::new(),
+            cwd: PathBuf::from("/"),
+            reply: Some(Box::new(reply)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            closing: None,
+            raises_like_windows: false,
+            mcp: Some(op),
+        }
+    }
+
+    /// The assistant operation this frame carries, if any.
+    #[must_use]
+    pub fn mcp_op(&self) -> Option<&McpOp> {
+        self.mcp.as_ref()
+    }
+
+    /// Answer an assistant operation with its structured result, as a protocol v2 frame.
+    pub fn respond_mcp(self, result: McpResult) {
+        self.reply(Response::mcp_result(result));
     }
 
     /// Mark the line as one the original raises its window for, as
@@ -852,6 +986,7 @@ impl Forwarded {
             ok: !failed,
             stdout,
             stderr,
+            mcp: None,
         });
     }
 
@@ -870,11 +1005,21 @@ impl Forwarded {
 impl Drop for Forwarded {
     fn drop(&mut self) {
         let closing = self.closing.as_ref().is_some_and(Closing::is_set);
-        self.send(if closing {
+        let response = if self.mcp.is_some() {
+            Response::mcp_error(McpError::new(
+                McpErrorCode::Internal,
+                if closing {
+                    SHUTTING_DOWN
+                } else {
+                    "CrossFX did not answer the assistant request"
+                },
+            ))
+        } else if closing {
             Response::failed(SHUTTING_DOWN)
         } else {
             Response::ok()
-        });
+        };
+        self.send(response);
     }
 }
 
@@ -1161,6 +1306,7 @@ pub fn watch_to(
         cwd: cwd.to_string_lossy().into_owned(),
         watch: true,
         meters,
+        mcp: None,
     };
     let mut unsent = match stream
         .set_write_timeout(Some(REPLY_TIMEOUT))
@@ -1295,6 +1441,81 @@ pub fn forward_to(
     serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Send one assistant operation to the running CrossFX over its control channel and wait for
+/// the protocol v2 reply, up to `timeout`.
+///
+/// One connection, one request frame, one reply frame. The connection is the same checked
+/// transport [`forward_to`] uses (on Windows a pipe opened only for this user at at least medium
+/// integrity; on Linux the user-private socket), but the bridge does not ask for the foreground:
+/// an assistant call never raises a window. Nothing is sent again after the request is written,
+/// so a timeout cannot apply a change twice.
+///
+/// # Errors
+///
+/// If the channel cannot be reached or refuses the caller (`PermissionDenied` for another
+/// account or a low-integrity process), if the request is too large, or if no reply arrives
+/// before `timeout`. The caller classifies the error kind; raw system text stays local.
+pub fn mcp_call(socket: &Path, op: &McpOp, timeout: Duration) -> io::Result<Response> {
+    let request = Request {
+        v: MCP_PROTOCOL_VERSION,
+        argv: Vec::new(),
+        cwd: String::new(),
+        watch: false,
+        meters: false,
+        mcp: Some(op.clone()),
+    };
+    let encoded =
+        serde_json::to_vec(&request).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if encoded.len() > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the assistant request is too large for the control channel",
+        ));
+    }
+    #[cfg(unix)]
+    validate_control_socket(socket)?;
+    let stream = Stream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let unsent = match write_frame(&stream, &request) {
+        Ok(()) => None,
+        Err(e) if hung_up(&e) => Some(e),
+        Err(e) => return Err(e),
+    };
+    let mut line = String::new();
+    if let Err(e) = BufReader::new(&stream).read_line(&mut line) {
+        return Err(unsent.unwrap_or(e));
+    }
+    if line.trim().is_empty() {
+        return Err(unsent.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the running instance closed the control channel without answering",
+            )
+        }));
+    }
+    serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Where the running instance's control channel is, without acquiring the single-instance lock:
+/// the user's control pipe on Windows (`\\.\pipe\crossfx-<SID>`) or the private socket under
+/// `$XDG_RUNTIME_DIR/crossfx` on Linux. Used by the stdio bridge, which must not become an
+/// instance and must not create the directory or the pipe.
+///
+/// # Errors
+///
+/// Windows only: if the current user's SID cannot be read to form the pipe name.
+#[cfg(windows)]
+pub fn default_control_path() -> io::Result<PathBuf> {
+    crate::win::pipe::default_path()
+}
+
+/// The Linux control socket's path, without touching the runtime directory.
+#[cfg(unix)]
+pub fn default_control_path() -> io::Result<PathBuf> {
+    Ok(socket_path())
+}
+
 /// Whether a request that could not be written may still have been answered: the instance
 /// refuses a caller past [`MAX_CONNECTIONS`], or a request past [`MAX_REQUEST_BYTES`], without
 /// reading the rest of it, and hangs up. Its reason is already waiting to be read.
@@ -1343,23 +1564,117 @@ pub fn current_uid() -> u32 {
     fs::metadata("/proc/self").map_or(0, |m| m.uid())
 }
 
-/// Create the directory `0700` and refuse to use it if it is a symlink.
+/// Create the directory `0700`, owned by this user, not a symlink, and verify it through an
+/// opened handle.
 ///
 /// The spec asks for `O_NOFOLLOW` here (§4.7) to stop another user from aiming our `/tmp` fallback
-/// somewhere else. `std` cannot open a directory with that flag, so we check afterwards with
-/// `symlink_metadata`, which is a race in theory and adequate in practice: the parent
-/// `$XDG_RUNTIME_DIR` is already `0700` and only the `/tmp` fallback is world-writable.
+/// somewhere else. `std` cannot open a directory with that flag, so we reject an existing symlink
+/// before any write, create a missing directory with mode `0700`, open it and check the opened
+/// handle's type, owner and mode. This leaves a small name-lookup race in theory, adequate in
+/// practice: the parent `$XDG_RUNTIME_DIR` is already `0700` and only the `/tmp` fallback is
+/// world-writable.
 #[cfg(unix)]
 fn prepare_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is not a directory or is a symlink; refusing to use it",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let uid = current_uid();
+    let before = fs::symlink_metadata(dir)?;
+    if before.file_type().is_symlink() || !before.file_type().is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{} is a symlink; refusing to use it", dir.display()),
+            format!(
+                "{} is not a directory or is a symlink; refusing to use it",
+                dir.display()
+            ),
         ));
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    if before.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} belongs to another user; refusing to use it",
+                dir.display()
+            ),
+        ));
+    }
+    let handle = File::open(dir)?;
+    handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let opened = handle.metadata()?;
+    if !opened.file_type().is_dir()
+        || opened.uid() != uid
+        || opened.dev() != before.dev()
+        || opened.ino() != before.ino()
+        || opened.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory of this user; refusing to use it",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a control socket a client is about to connect to: its directory is a real `0700`
+/// directory owned by this user with no group or other bits, and the socket itself is a socket
+/// (not a symlink or regular file) owned by this user. Never creates anything.
+#[cfg(unix)]
+fn validate_control_socket(socket: &Path) -> io::Result<()> {
+    let dir = socket.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the control socket has no directory",
+        )
+    })?;
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink()
+        || !dir_meta.file_type().is_dir()
+        || dir_meta.uid() != current_uid()
+        || dir_meta.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory of this user; refusing to use it",
+                dir.display()
+            ),
+        ));
+    }
+    let meta = fs::symlink_metadata(socket)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != current_uid()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a control socket of this user; refusing to use it",
+                socket.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Write our pid into the lock file, the way `$XDG_RUNTIME_DIR/…/instance.lock` is described in
@@ -1508,7 +1823,14 @@ fn handle_connection(stream: Stream, shared: &Shared) {
         }
     };
     if shared.closing.is_set() {
-        refuse(&stream, SHUTTING_DOWN);
+        if request.mcp.is_some() {
+            answer(
+                &stream,
+                &Response::mcp_error(McpError::new(McpErrorCode::Internal, SHUTTING_DOWN)),
+            );
+        } else {
+            refuse(&stream, SHUTTING_DOWN);
+        }
         return;
     }
     if request.watch {
@@ -1562,11 +1884,29 @@ fn read_request(stream: &Stream, within: Duration) -> Result<Request, String> {
     }
     let request: Request =
         serde_json::from_slice(&line).map_err(|e| format!("malformed request: {e}"))?;
-    if request.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "CrossFX speaks control protocol v{PROTOCOL_VERSION}, the caller speaks v{}",
-            request.v
-        ));
+    match request.v {
+        PROTOCOL_VERSION => {
+            if request.mcp.is_some() {
+                return Err(format!(
+                    "CrossFX speaks control protocol v{PROTOCOL_VERSION}, the caller speaks v2: an \
+                     mcp operation needs protocol v{MCP_PROTOCOL_VERSION}"
+                ));
+            }
+        }
+        MCP_PROTOCOL_VERSION => {
+            if request.mcp.is_none() || request.watch || request.meters || !request.argv.is_empty()
+            {
+                return Err(format!(
+                    "CrossFX speaks control protocol v{PROTOCOL_VERSION}, the caller speaks v2: a \
+                     v2 request needs an mcp operation and no argv, watch or meters"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "CrossFX speaks control protocol v{PROTOCOL_VERSION}, the caller speaks v{other}"
+            ));
+        }
     }
     Ok(request)
 }
@@ -1592,6 +1932,7 @@ impl Read for Deadline<'_> {
 /// A watch request's `--json` and `--meters`, from the same parser every other request goes
 /// through. The argv has to be a `--watch` line and nothing else: with `--status` on it too, the
 /// caller asked a question that is answered once.
+#[allow(clippy::result_large_err)] // a refusal is a whole Response frame, like every old caller's
 fn watch_flags(request: &Request) -> Result<(bool, bool), Response> {
     let cli =
         Cli::try_parse_from(&request.argv).map_err(|e| Response::failed(e.render().to_string()))?;
@@ -1609,6 +1950,21 @@ fn watch_flags(request: &Request) -> Result<(bool, bool), Response> {
 /// it would have got had it parsed the line itself — which is the whole reason the frame carries
 /// argv rather than a pre-parsed command list.
 fn dispatch(request: Request, tx: &WakingSender<Forwarded>, closing: &Closing) -> Response {
+    if request.v == MCP_PROTOCOL_VERSION {
+        return match request.mcp {
+            Some(op) => hand_over_mcp(tx, closing, op),
+            None => Response::failed(
+                "CrossFX speaks control protocol v2 for an mcp operation and got none",
+            ),
+        };
+    }
+    if request.mcp.is_some() {
+        return Response::failed(format!(
+            "CrossFX speaks control protocol v{PROTOCOL_VERSION}, the caller speaks v{} with an \
+             mcp operation; mcp operations need protocol v{MCP_PROTOCOL_VERSION}",
+            request.v
+        ));
+    }
     let cli = match Cli::try_parse_from(&request.argv) {
         Ok(cli) => cli,
         Err(e) => return Response::failed(e.render().to_string()),
@@ -2555,6 +2911,7 @@ mod tests {
                 cwd: "/".to_owned(),
                 watch: true,
                 meters: false,
+                mcp: None,
             },
         )
         .expect("write");
@@ -2802,6 +3159,7 @@ mod tests {
                 cwd: "/".to_owned(),
                 watch: true,
                 meters: true,
+                mcp: None,
             },
         )
         .expect("write");
@@ -3448,6 +3806,362 @@ mod tests {
         instance.join().expect("the instance");
         assert_eq!(code, 0, "{err}");
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_v2_mcp_frame_reaches_the_gui_thread_and_answers_with_a_structured_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        let socket = server.path().to_path_buf();
+        let client = thread::spawn(move || {
+            mcp_call(&socket, &McpOp::SetMasterGain { db: -3.0 }, REPLY_TIMEOUT).expect("answered")
+        });
+        let forwarded = wait_for(&server);
+        assert_eq!(forwarded.mcp_op(), Some(&McpOp::SetMasterGain { db: -3.0 }));
+        assert!(
+            forwarded.commands().is_empty(),
+            "an assistant frame carries no argv"
+        );
+        assert!(
+            !forwarded.raises_like_windows(),
+            "an assistant call never raises the window"
+        );
+        forwarded.respond_mcp(McpResult::ok(json!({"applied": -3.0})));
+        let response = client.join().expect("client thread");
+        assert_eq!(response.v, MCP_PROTOCOL_VERSION);
+        assert!(response.ok);
+        let result = response.mcp.expect("structured result");
+        assert!(result.ok);
+        assert_eq!(result.value, Some(json!({"applied": -3.0})));
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn malformed_v2_frames_are_refused_and_do_not_reach_the_gui_thread() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        for request in [
+            Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                ..Request::default()
+            },
+            Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: argv(&["--status"]),
+                cwd: String::new(),
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+            Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                watch: true,
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+            Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                meters: true,
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+        ] {
+            let stream = Stream::connect(server.path()).expect("connect");
+            stream
+                .set_read_timeout(Some(REPLY_TIMEOUT))
+                .expect("timeout");
+            write_frame(&stream, &request).expect("write");
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).expect("read");
+            let response: Response = serde_json::from_str(&line).expect("parse");
+            assert!(!response.ok, "{response:?}");
+            assert!(
+                response
+                    .stderr
+                    .contains("a v2 request needs an mcp operation"),
+                "{request:?}: {response:?}"
+            );
+        }
+        assert!(
+            server.try_recv().is_none(),
+            "no malformed frame reached the GUI thread"
+        );
+    }
+
+    #[test]
+    fn a_v1_frame_carrying_an_mcp_operation_is_refused_and_never_dispatched() {
+        // The reader refuses it...
+        let (ours, mut theirs) = Stream::pair().expect("pair");
+        write_frame(
+            &theirs,
+            &Request {
+                v: PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+        )
+        .expect("write");
+        theirs.flush().expect("flush");
+        let error = read_request(&ours, Duration::from_secs(1)).expect_err("v1 + mcp refused");
+        assert!(error.contains("mcp operation needs protocol v2"), "{error}");
+
+        // ...and dispatch refuses it too if it were ever handed over directly.
+        let (tx, rx) = unbounded();
+        let tx = WakingSender::new(tx, Waker::new());
+        let closing = Closing::default();
+        let response = dispatch(
+            Request {
+                v: PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+            &tx,
+            &closing,
+        );
+        assert!(!response.ok);
+        assert!(response.stderr.contains("mcp operation"), "{response:?}");
+        assert!(rx.try_recv().is_err(), "nothing reached the GUI thread");
+        let response = dispatch(
+            Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                mcp: None,
+                ..Request::default()
+            },
+            &tx,
+            &closing,
+        );
+        assert!(!response.ok);
+        assert!(rx.try_recv().is_err());
+
+        // Over a real connection the caller gets a plain v1 refusal frame.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        let stream = Stream::connect(server.path()).expect("connect");
+        stream
+            .set_read_timeout(Some(REPLY_TIMEOUT))
+            .expect("timeout");
+        write_frame(
+            &stream,
+            &Request {
+                v: PROTOCOL_VERSION,
+                argv: argv(&["--status"]),
+                cwd: "/".to_owned(),
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+        )
+        .expect("write");
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).expect("read");
+        let response: Response = serde_json::from_str(&line).expect("parse");
+        assert!(!response.ok, "{response:?}");
+        assert!(response.mcp.is_none());
+        assert!(response.stderr.contains("mcp operation"), "{response:?}");
+        assert!(server.try_recv().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_control_socket_is_private_and_only_accepts_a_user_owned_socket() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let socket = listener.path().to_path_buf();
+        let dir_mode = fs::metadata(dir.path())
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            dir_mode & 0o777,
+            0o700,
+            "directory mode {:o}",
+            dir_mode & 0o777
+        );
+        let socket_mode = fs::symlink_metadata(&socket)
+            .expect("socket metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            socket_mode & 0o777,
+            0o600,
+            "socket mode {:o}",
+            socket_mode & 0o777
+        );
+        validate_control_socket(&socket).expect("private socket accepted");
+
+        // A regular file squatting on the socket path is refused without connecting.
+        let fake_dir = tempfile::tempdir().expect("temp dir");
+        prepare_dir(fake_dir.path()).expect("prepare");
+        let fake = fake_dir.path().join(SOCKET_NAME);
+        fs::write(&fake, b"not a socket").expect("write fake");
+        let error = validate_control_socket(&fake).expect_err("regular file refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = mcp_call(&fake, &McpOp::GetStatus, REPLY_TIMEOUT).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        // A directory that other users can reach is refused.
+        let loose_dir = tempfile::tempdir().expect("temp dir");
+        prepare_dir(loose_dir.path()).expect("prepare");
+        fs::set_permissions(loose_dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let loose = Acceptor::bind(loose_dir.path().join(SOCKET_NAME)).expect("bind");
+        drop(loose);
+        let error =
+            validate_control_socket(&loose_dir.path().join(SOCKET_NAME)).expect_err("loose dir");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        // A symlink in place of the directory is refused by both prepare and validation.
+        let link = fake_dir.path().join("linked");
+        symlink(fake_dir.path(), &link).expect("symlink");
+        let error = prepare_dir(&link).expect_err("symlink refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = validate_control_socket(&link.join(SOCKET_NAME)).expect_err("symlink refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_v2_frame_parses_with_an_op_and_v1_still_parses_as_before() {
+        let (ours, mut theirs) = Stream::pair().expect("pair");
+        write_frame(
+            &theirs,
+            &Request {
+                v: MCP_PROTOCOL_VERSION,
+                argv: Vec::new(),
+                cwd: String::new(),
+                mcp: Some(McpOp::GetStatus),
+                ..Request::default()
+            },
+        )
+        .expect("write");
+        theirs.flush().expect("flush");
+        let request = read_request(&ours, Duration::from_secs(1)).expect("v2 read");
+        assert_eq!(request.v, MCP_PROTOCOL_VERSION);
+        assert_eq!(request.mcp, Some(McpOp::GetStatus));
+
+        let (ours, mut theirs) = Stream::pair().expect("pair");
+        write_frame(
+            &theirs,
+            &Request {
+                v: PROTOCOL_VERSION,
+                argv: argv(&["--next-preset"]),
+                ..Request::default()
+            },
+        )
+        .expect("write");
+        theirs.flush().expect("flush");
+        let request = read_request(&ours, Duration::from_secs(1)).expect("v1 read");
+        assert_eq!(request.v, PROTOCOL_VERSION);
+        assert!(request.mcp.is_none());
+        // An old primary's Request shape has no mcp field; serde ignores the new field when it
+        // is absent, and the version check refuses v2 by its number.
+        let old: Request =
+            serde_json::from_str("{\"v\":1,\"argv\":[],\"cwd\":\"/\"}").expect("old shape");
+        assert_eq!(old.v, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn a_closing_instance_refuses_mcp_with_a_structured_internal_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        let socket = server.path().to_path_buf();
+        server.refuse_pending();
+        let response = mcp_call(&socket, &McpOp::GetStatus, REPLY_TIMEOUT).expect("refusal frame");
+        assert_eq!(response.v, MCP_PROTOCOL_VERSION);
+        assert!(!response.ok);
+        let error = response
+            .mcp
+            .expect("structured result")
+            .error
+            .expect("error");
+        assert_eq!(error.code, McpErrorCode::Internal);
+        assert_eq!(error.message, SHUTTING_DOWN);
+        assert!(server.try_recv().is_none());
+
+        // A queued assistant frame dropped after the way out began says the same thing, never
+        // a bare acknowledgement.
+        let closing = Closing::default();
+        let (reply_tx, reply_rx) = bounded(1);
+        let forwarded = Forwarded::mcp(McpOp::GetStatus, move |response| {
+            let _ = reply_tx.send(response);
+        })
+        .closing_with(closing.clone());
+        closing.set();
+        drop(forwarded);
+        let response = reply_rx.recv().expect("drop reply");
+        let result = response.mcp.expect("structured refusal");
+        assert!(!result.ok);
+        assert_eq!(result.error.expect("error").code, McpErrorCode::Internal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_assistant_call_refuses_a_pipe_squatted_by_a_low_integrity_process() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = socket_in(dir.path());
+        let _squatter = crate::win::pipe::squat(&socket).expect("the squatter's pipe");
+        let error = mcp_call(&socket, &McpOp::GetStatus, REPLY_TIMEOUT)
+            .expect_err("not CrossFX's own pipe");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
+    #[test]
+    fn an_unanswered_assistant_call_times_out_abandoned_and_is_never_retried() {
+        let (tx, rx) = unbounded();
+        let tx = WakingSender::new(tx, Waker::new());
+        let closing = Closing::default();
+        let started = Instant::now();
+        let response = hand_over_mcp_within(
+            &tx,
+            &closing,
+            McpOp::SetBass { db: 1.0 },
+            Duration::from_millis(80),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(response.v, MCP_PROTOCOL_VERSION);
+        let error = response.mcp.expect("result").error.expect("error");
+        assert_eq!(error.code, McpErrorCode::Timeout);
+        assert!(
+            error.message.contains("did not answer in time"),
+            "{}",
+            error.message
+        );
+        let forwarded = rx.try_recv().expect("one frame queued exactly once");
+        assert!(forwarded.is_abandoned());
+        assert_eq!(forwarded.mcp_op(), Some(&McpOp::SetBass { db: 1.0 }));
+        assert!(rx.try_recv().is_err(), "no second send after the timeout");
+        drop(forwarded);
+
+        // An instance already closing gives the internal refusal at once.
+        closing.set();
+        let response =
+            hand_over_mcp_within(&tx, &closing, McpOp::GetStatus, Duration::from_millis(80));
+        let error = response.mcp.expect("result").error.expect("error");
+        assert_eq!(error.code, McpErrorCode::Internal);
     }
 
     #[test]

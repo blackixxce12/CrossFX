@@ -630,7 +630,8 @@ fn the_architecture_doc_names_the_generated_notices_of_the_crates_and_how_they_a
 }
 
 /// The root `NOTICE`, which every package carries, names each notice the packages install beside
-/// `LICENSE`: a new part under a licence of its own has to be in it too.
+/// `LICENSE`: a new part under a licence of its own has to be in it too. Its artwork paragraph
+/// also names every image CrossFX drew in `assets/images` and no image of the original's.
 #[test]
 fn the_notice_file_names_the_notice_of_every_component() {
     let notice = text("NOTICE");
@@ -640,6 +641,29 @@ fn the_notice_file_names_the_notice_of_every_component() {
         assert!(
             notice.contains(name.as_str()),
             "NOTICE does not name {name}"
+        );
+    }
+    let flat = flowing(&notice);
+    assert!(
+        flat.contains("apart from the six images CrossFX drew"),
+        "NOTICE does not count the six CrossFX-drawn images: {notice}"
+    );
+    for original in ORIGINAL_IMAGES {
+        assert!(
+            !flat.contains(&format!("`{original}`")),
+            "NOTICE names the original's {original} among CrossFX's images"
+        );
+    }
+    let images: Vec<String> = artwork()
+        .iter()
+        .filter_map(|path| path.strip_prefix("assets/images/"))
+        .map(str::to_owned)
+        .filter(|image| !ORIGINAL_IMAGES.contains(&image.as_str()))
+        .collect();
+    for image in images {
+        assert!(
+            flat.contains(&format!("`{image}`")) || notice.contains(&image),
+            "NOTICE does not name the CrossFX-drawn image {image}"
         );
     }
 }

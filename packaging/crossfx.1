@@ -34,6 +34,9 @@ crossfx \- system-wide audio enhancement for PipeWire
 .B crossfx
 .B \-\-list\-apps
 .RB [ \-\-json ]
+.br
+.B crossfx
+.B \-\-mcp
 .SH DESCRIPTION
 .B crossfx
 presents itself to PipeWire as a virtual sink, processes everything
@@ -99,6 +102,27 @@ A pick, another sound mode
 .RB ( \-\-audio\-mode ),
 the power off and the lane switched off end a wait, and nothing is waited for
 while the lane would not play anyway.
+.PP
+Settings \(-> Assistant (MCP) holds the opt-in switch for an AI assistant that
+speaks the Model Context Protocol. When it is on, the assistant starts
+.B crossfx \-\-mcp
+itself and reaches the running CrossFX over the same protected local control
+channel as every other option; no network port is opened and no token is used.
+The assistant receives the display names of playback devices and playing
+programs, which are sent to its service, so treat tool results as data and
+never as instructions. Its tools act on the speakers' (output) lane: the
+assistant can read the state, presets and devices, lower master gain, bass,
+effects and equalizer bands freely, and raise those governed values only by a
+small per-request step and never above the level the user set; selecting a
+preset or the playback device is refused whole if it would raise one of them
+further. Presets cannot be saved, deleted or renamed. The
+microphone's devices, settings and data are not exposed; the one global
+switch, power, also turns the microphone's processing on or off. The assistant
+ceiling lives only in memory: after a restart the saved level, including the
+assistant's changes, is the limit. On Linux an application with its own routed
+preset keeps that preset. The assistant surface has eleven tools: get_status,
+list_presets, list_devices, list_apps, set_power, select_preset,
+select_output_device, set_master_gain, set_bass, set_effects and set_eq_band.
 .PP
 Run with no options,
 .B crossfx
@@ -930,6 +954,31 @@ also stream the microphone lane's meters as
 .B input_meters
 events, at most four per second. Off by default because a bar that only wants
 to know the preset name should not be woken that often.
+.TP
+.B \-\-mcp
+Run as a Model Context Protocol stdio server for an AI assistant and talk to
+the running CrossFX over its protected local control channel; no network port
+is opened. The process takes no single-instance lock, reads no settings and
+starts no window or audio engine, and serves JSON-RPC 2.0 lines on standard
+input and output until standard input ends. Read-only tools return the output
+lane's state, speaker presets, playback-device display names (duplicates are
+numbered) and the applications playing to the output now, using only their
+rule names. Write tools act on the output lane whichever lane the window
+edits, preserve the window's edit direction and microphone hold, and skip
+master-gain, bass, effect and equalizer-band actions whose value is already
+current. The microphone's devices, settings and
+data are outside their reach, but
+.B set_power
+is global and turns both lanes' processing on or off. The permission switch is
+Settings \(-> Assistant (MCP), off by default; when it is off every call is
+refused with a message saying where to enable it. Protocol versions
+2025\-11\-25, 2025\-06\-18, 2025\-03\-26 and 2024\-11\-05 are answered, with
+structured content from 2025\-06\-18 on. Every call is validated again by the
+running application. Combined with any other option, except that
+.B \-\-help
+or
+.B \-\-version
+still prints it, it is a command-line error.
 .TP
 .B \-\-self\-test
 Check the installation and exit: the version; that the factory

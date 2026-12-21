@@ -7,6 +7,17 @@ changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 
 ## CrossFX 1.2
 
+### Assistant (MCP)
+
+CrossFX 1.2 includes an opt-in bridge for AI assistants that speak the Model Context Protocol:
+`crossfx --mcp` is a local stdio server that reaches the running CrossFX over its protected
+control channel, with no network port or token. It is off by default under Settings > Assistant
+(MCP). Its eleven tools read and adjust the output lane (speakers) and can lower freely; raises
+are capped per call and never above the level the user set in CrossFX, with the ceiling kept only
+in memory. The microphone's devices, settings and data are not exposed, while the power switch is
+global and also turns microphone processing on or off. Device and program names shown to the
+assistant are sent to its service, which the pane warns about directly.
+
 ### APO: the effect right on your speakers (Windows 11)
 
 Today CrossFX takes the sound from a virtual device, processes it and plays it to your speakers. In

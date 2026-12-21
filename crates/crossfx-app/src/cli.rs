@@ -648,6 +648,12 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub after_crash: bool,
 
+    /// Run as a Model Context Protocol stdio server for an AI assistant; talks to the running
+    /// CrossFX over its control channel; no network port. Enable in Settings > Assistant (MCP)
+    /// first.
+    #[arg(long = "mcp", exclusive = true)]
+    pub mcp: bool,
+
     /// Start CrossFX when you log in (1, or no value), or no longer (0), and exit: the switch
     /// "Launch on system startup" in Settings, for the user who runs this.
     ///

@@ -239,6 +239,27 @@ remove the script, delete "CrossFX speed modes" in the manager: uninstalling Cro
 it (players then play at normal speed). The script's key, browser.toml in %LOCALAPPDATA%\CrossFX,
 stays behind on purpose, like the settings.
 
+ASSISTANT (MCP)
+
+An AI assistant that supports the Model Context Protocol (for example Claude Desktop, Cursor or
+VS Code) can control CrossFX if you allow it under Settings > Assistant (MCP). The switch is off
+by default; the pane warns that the assistant receives the names of playback devices and of the
+programs playing now, and that those names go to the assistant's service. Copy the configuration
+snippet from the pane into the assistant (VS Code uses "servers" with "type": "stdio"), restart
+the assistant, and keep CrossFX running. The assistant starts crossfx --mcp itself; there is no
+network port and no token, and the bridge talks to the running CrossFX over its protected local
+control channel. Its eleven tools act on the speakers' lane: they read the status, presets,
+playback-device names and applications playing, switch the power, choose a preset or playback
+device, and set master gain, bass, effects and equalizer bands. Lowering those governed values is
+unrestricted; a raise is limited to a small step per call and never goes above the level you set
+yourself in CrossFX, and selecting a preset or device is refused whole if it would raise one of
+them further. Presets cannot be saved, deleted or renamed. The microphone's devices, settings and
+data are not exposed, but the power switch is global: turning CrossFX off with the assistant also
+stops the microphone's processing. The assistant's ceiling is kept only in memory; after a
+restart the saved level, including assistant changes, is the limit. Another program of the same Windows
+account running at medium integrity or above in another logon session can reach the same control
+pipe, as it can drive the CrossFX window; low-integrity programs are refused.
+
 KEYBOARD SHORTCUTS
 
 Settings > General > Keyboard shortcuts runs six commands from anywhere: the power, the window, the
@@ -695,6 +716,30 @@ ScriptCat пользовательские скрипты: about:addons > Script
 английском — «CrossFX speed modes»): удаление CrossFX его не убирает (плееры тогда играют с обычной
 скоростью). Ключ скрипта, файл browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и
 настройки.
+
+ПОМОЩНИК (MCP)
+
+ИИ-помощник, поддерживающий протокол Model Context Protocol (например, Claude Desktop, Cursor
+или VS Code), может управлять CrossFX, если вы разрешите это в разделе «Настройки > Помощник
+(MCP)». Переключатель по умолчанию выключен; панель прямо предупреждает, что помощник получает
+названия устройств воспроизведения и запущенных сейчас программ и что эти названия передаются в
+сервис помощника. Скопируйте настройку подключения из панели в помощника (в VS Code используется
+раздел «servers» со значением «"type": "stdio"»), перезапустите помощника и оставьте CrossFX
+запущенным. Помощник сам запускает crossfx --mcp; сетевого порта и токена нет, а мост говорит с
+запущенным CrossFX по его защищённому локальному каналу управления. Его одиннадцать инструментов
+действуют на тракт динамиков: читают состояние, шаблоны, названия устройств воспроизведения и
+играющие приложения, включают и выключают питание, выбирают шаблон или устройство
+воспроизведения, задают общую громкость, бас, эффекты и полосы эквалайзера. Убавлять эти
+управляемые значения можно без ограничений; прибавка ограничена небольшим шагом за запрос и
+никогда не поднимается выше уровня, который вы выставили сами в CrossFX, а выбор шаблона или
+устройства отклоняется целиком, если он поднял бы какое-то из них ещё выше. Шаблоны нельзя
+сохранять, удалять или переименовывать.
+Устройства, настройки и данные микрофона помощнику недоступны, но переключатель питания общий:
+выключение CrossFX из помощника останавливает и обработку микрофона. Предел помощника хранится
+только в памяти; после перезапуска сохранённый уровень, включая изменения помощника, становится
+ограничением. Другая программа той же учётной записи Windows, работающая с обычным уровнем
+целостности или выше в другом сеансе входа, может обратиться к тому же каналу управления, как и
+к окну CrossFX; программы с низким уровнем целостности получают отказ.
 
 ГОРЯЧИЕ КЛАВИШИ
 

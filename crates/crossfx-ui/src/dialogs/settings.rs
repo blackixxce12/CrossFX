@@ -1,7 +1,7 @@
-//! The Settings window: a side nav and six panes.
+//! The Settings window: a side nav and nine panes.
 //!
 //! Port of `FxSettingsDialog` (`GUI/FxSettingsDialog.{h,cpp}`) and of the device-priority list it
-//! owns (`GUI/FxOutputPreference.{h,cpp}`). 610 × 597 outside, 600 × 510 of content, six tab
+//! owns (`GUI/FxOutputPreference.{h,cpp}`). 610 × 597 outside, 600 × 510 of content, nine tab
 //! buttons down the left and one pane to the right of a vertical rule
 //! (`docs/spec/06-dialogs.md` §1). The original has three; the other three are CrossFX's, each
 //! in the row the next button would have had in the original's own grid:
@@ -99,10 +99,11 @@ use std::collections::HashMap;
 /// `SettingsComponent::WIDTH` × `HEIGHT` (`FxSettingsDialog.h:190-191`).
 use crossfx_core::i18n::{self, tr};
 
-/// `SettingsComponent`'s content size.
-pub const CONTENT_SIZE: Vec2 = vec2(600.0, 510.0);
+/// `SettingsComponent`'s content size. The nine tab buttons need the extra sixty points below
+/// the original's 510: Experimental sits at `(20, 530, 150, 40)`, ending at 570.
+pub const CONTENT_SIZE: Vec2 = vec2(600.0, 570.0);
 /// Outer window size, from the shared formula.
-pub const WINDOW_SIZE: Vec2 = vec2(610.0, 597.0);
+pub const WINDOW_SIZE: Vec2 = vec2(610.0, 657.0);
 /// `SettingsComponent::BUTTON_X` (`FxSettingsDialog.h:201`).
 pub const BUTTON_X: f32 = 20.0;
 /// `SettingsComponent::BUTTON_Y` — where the first tab button starts (`FxSettingsDialog.h:202`).
@@ -160,10 +161,10 @@ pub fn divider_x(content: Rect) -> f32 {
     pane_rect(content).left() - 1.0
 }
 
-/// One of the eight tab buttons: `(20, 50, 150, 40)`, `(20, 110, …)`, `(20, 170, …)`
-/// (`FxSettingsDialog.cpp:121-123`), and CrossFX's five next rows of the same grid — Microphone
+/// One of the nine tab buttons: `(20, 50, 150, 40)`, `(20, 110, …)`, `(20, 170, …)`
+/// (`FxSettingsDialog.cpp:121-123`), and CrossFX's six next rows of the same grid — Microphone
 /// at `(20, 230, …)`, Applications at `(20, 290, …)`, Browser at `(20, 350, …)`, Appearance at
-/// `(20, 410, …)` and Experimental at `(20, 470, …)`.
+/// `(20, 410, …)`, Assistant at `(20, 470, …)` and Experimental at `(20, 530, …)`.
 #[must_use]
 pub fn nav_button_rect(content: Rect, index: usize) -> Rect {
     Rect::from_min_size(
@@ -398,14 +399,18 @@ pub enum SettingsTab {
     /// LLC» = Interface and Interface and sound the pane is one line disabling the themes plus
     /// the less-motion switch, and it is hidden at Everything.
     Appearance,
-    /// CrossFX's eighth, and always the last: «Как в оригинальном FxSound LLC» / "Like the
+    /// CrossFX's eighth: «Помощник (MCP)» / "Assistant (MCP)" (`mcp/design.md`, 1.2.0): the
+    /// switch that lets an AI assistant's `crossfx --mcp` bridge control the output lane, the
+    /// data warning and the ready-made assistant configuration snippet. Hidden at Everything.
+    Assistant,
+    /// CrossFX's ninth, and always the last: «Как в оригинальном FxSound LLC» / "Like the
     /// original FxSound LLC" (`docs/0.5.0-windows-parity.md`).
     Experimental,
 }
 
 impl SettingsTab {
     /// In nav order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Audio,
         Self::General,
         Self::Help,
@@ -413,6 +418,7 @@ impl SettingsTab {
         Self::Applications,
         Self::Browser,
         Self::Appearance,
+        Self::Assistant,
         Self::Experimental,
     ];
 
@@ -428,6 +434,7 @@ impl SettingsTab {
             Self::Applications => "Applications",
             Self::Browser => "Browser",
             Self::Appearance => "Appearance",
+            Self::Assistant => "Assistant",
             Self::Experimental => "Experimental",
         }
     }
@@ -444,6 +451,7 @@ impl SettingsTab {
             Self::Applications => "Applications",
             Self::Browser => "Browser",
             Self::Appearance => "Appearance",
+            Self::Assistant => "Assistant (MCP)",
             Self::Experimental => "Experimental",
         }
     }
@@ -459,6 +467,7 @@ impl SettingsTab {
             Self::Applications => NavIcon::Applications,
             Self::Browser => NavIcon::Browser,
             Self::Appearance => NavIcon::Appearance,
+            Self::Assistant => NavIcon::Assistant,
             Self::Experimental => NavIcon::Experimental,
         }
     }
@@ -473,7 +482,8 @@ impl SettingsTab {
             Self::Applications => 4,
             Self::Browser => 5,
             Self::Appearance => 6,
-            Self::Experimental => 7,
+            Self::Assistant => 7,
+            Self::Experimental => 8,
         }
     }
 
@@ -495,6 +505,7 @@ impl SettingsTab {
             | Self::Microphone
             | Self::Browser
             | Self::Appearance
+            | Self::Assistant
             | Self::Experimental => true,
         }
     }
@@ -511,6 +522,7 @@ impl SettingsTab {
             && !(self == Self::Microphone && settings.microphone_hidden(platform))
             && !(self == Self::Browser && settings.windows_parity.speed_modes_hidden())
             && !(self == Self::Appearance && settings.windows_parity.offered_or_below().full())
+            && !(self == Self::Assistant && settings.windows_parity.offered_or_below().full())
     }
 
     /// The row of the nav the tab's button takes on `platform` with `settings`: its place among
@@ -536,25 +548,27 @@ impl SettingsTab {
     pub const fn parity_class(self) -> ParityClass {
         match self {
             Self::Audio | Self::General | Self::Help | Self::Experimental => ParityClass::Never,
-            Self::Microphone | Self::Applications | Self::Browser | Self::Appearance => {
-                ParityClass::Full
-            }
+            Self::Microphone
+            | Self::Applications
+            | Self::Browser
+            | Self::Appearance
+            | Self::Assistant => ParityClass::Full,
         }
     }
 }
 
 // =============================================================================================
-// The eight nav icons
+// The nine nav icons
 // =============================================================================================
 
 /// The side-nav artwork.
 ///
 /// The original's three are the only images in the app that `FxTheme`'s table does not hold: the
 /// dialog loads them straight from `BinaryData` (`FxSettingsDialog.cpp:92-105`), and they have no
-/// per-theme variant - they are drawn in the same neutral grey in both palettes. The other five,
-/// `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg` and
-/// `customization.svg`, are CrossFX's own, drawn to match: a 24-point grid, one `#7E7E7E` fill
-/// and 1.5-point strokes, like `speaker.svg`.
+/// per-theme variant - they are drawn in the same neutral grey in both palettes. The other six,
+/// `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg`,
+/// `customization.svg` and `assistant.svg`, are CrossFX's own, drawn to match: a 24-point grid,
+/// one `#7E7E7E` fill and 1.5-point strokes, like `speaker.svg`.
 /// [`crate::AssetCache`] is keyed by [`FxImage`] and has nowhere to put them, so [`NavIcons`] is
 /// the same rasterise-once-and-keep-the-texture cache with its own key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -575,9 +589,11 @@ pub enum NavIcon {
     Browser,
     /// `customization.svg`: a painter's palette, for the appearance tab.
     Appearance,
+    /// `assistant.svg`: a speech bubble with a spark, for the assistant (MCP) tab.
+    Assistant,
 }
 
-const NAV_SVGS: [&[u8]; 8] = [
+const NAV_SVGS: [&[u8]; 9] = [
     include_bytes!("../../../../assets/images/speaker.svg"),
     include_bytes!("../../../../assets/images/settings.svg"),
     include_bytes!("../../../../assets/images/question.svg"),
@@ -586,6 +602,7 @@ const NAV_SVGS: [&[u8]; 8] = [
     include_bytes!("../../../../assets/images/experimental.svg"),
     include_bytes!("../../../../assets/images/browser.svg"),
     include_bytes!("../../../../assets/images/customization.svg"),
+    include_bytes!("../../../../assets/images/assistant.svg"),
 ];
 
 impl NavIcon {
@@ -596,7 +613,7 @@ impl NavIcon {
     }
 }
 
-/// Textures for the eight nav icons, one per physical size.
+/// Textures for the nine nav icons, one per physical size.
 ///
 /// Held by the application next to its [`crate::AssetCache`]; `load_texture` must never run per
 /// frame.
@@ -1049,6 +1066,16 @@ pub struct SettingsState {
     /// A link «Скопировать ссылку» made, for the window layer to put on the clipboard (it has
     /// the egui context; the app layer does not). Taken by the window as soon as it is set.
     pub browser_clipboard: Option<String>,
+    /// Settings ▸ Assistant (MCP): the ready-made assistant configuration snippet for this
+    /// executable (`{"mcpServers":{"crossfx":{"command":"…","args":["--mcp"]}}}`), built by the app
+    /// from `std::env::current_exe()`.
+    pub mcp_snippet: String,
+    /// A snippet «Скопировать настройку» made, for the window layer to put on the clipboard;
+    /// taken as soon as it is set.
+    pub mcp_clipboard: Option<String>,
+    /// When the last «Скопировать настройку» happened: "Configuration copied" stays up for
+    /// [`MCP_COPIED_LIFETIME`].
+    pub mcp_copied_at: Option<std::time::Instant>,
     /// Settings ▸ Experimental ▸ «Режим звука» (item 3.5; Windows, [`Platform::audio_modes`]):
     /// which entry runs, why the others cannot, what stops it. Live state: the app layer fills it
     /// in from the engine's resolution while the window is open; the choice itself is
@@ -1216,6 +1243,9 @@ impl SettingsState {
             browser_message: None,
             browser_message_at: None,
             browser_clipboard: None,
+            mcp_snippet: String::new(),
+            mcp_clipboard: None,
+            mcp_copied_at: None,
             modes: ModesPane::default(),
             mode_details: None,
             device_effects: DeviceEffectsPane::default(),
@@ -1231,6 +1261,26 @@ impl SettingsState {
     pub fn set_browser_message(&mut self, message: Option<String>, now: std::time::Instant) {
         self.browser_message_at = message.is_some().then_some(now);
         self.browser_message = message;
+    }
+
+    /// Note that the assistant configuration was just copied, starting the two-second
+    /// "Configuration copied" line's clock.
+    pub fn set_mcp_copied(&mut self, now: std::time::Instant) {
+        self.mcp_copied_at = Some(now);
+    }
+
+    /// How long "Configuration copied" has left at `now`, while it is up.
+    #[must_use]
+    pub fn mcp_copied_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let at = self.mcp_copied_at?;
+        Some(MCP_COPIED_LIFETIME.saturating_sub(now.saturating_duration_since(at)))
+    }
+
+    /// Take "Configuration copied" down once its [`MCP_COPIED_LIFETIME`] is over at `now`.
+    pub fn refresh_mcp_copied(&mut self, now: std::time::Instant) {
+        if self.mcp_copied_remaining(now) == Some(std::time::Duration::ZERO) {
+            self.mcp_copied_at = None;
+        }
     }
 
     /// Take the line under Settings ▸ Browser's buttons down once it has been up for
@@ -1602,6 +1652,14 @@ pub enum SettingsAction {
     /// «Скопировать ссылку»: a `link` link put on the clipboard, nothing opened.
     CopyBrowserLink,
 
+    // ---- assistant pane (MCP, 1.2.0) ----------------------------------------------------------
+    /// «Разрешить помощнику управлять CrossFX»: the consent switch (`Settings::mcp_enabled`).
+    /// Takes effect at once; an assistant call is refused while it is off.
+    SetMcpEnabled(bool),
+    /// «Скопировать настройку»: the assistant configuration snippet goes to the clipboard,
+    /// nothing is opened.
+    CopyMcpConfig,
+
     /// Close the window — the ✕ or Escape (`FxSettingsDialog.cpp:78-88`). The caller then runs
     /// the equivalent of `FxController::refreshOutputList()` (`FxMainWindow.cpp:454`).
     Close,
@@ -1800,6 +1858,7 @@ impl<'a> SettingsDialog<'a> {
             SettingsTab::Appearance => {
                 appearance_pane(ui, pane, self.state, palette, id, response);
             }
+            SettingsTab::Assistant => assistant_pane(ui, pane, self.state, palette, id, response),
             SettingsTab::Experimental => {
                 experimental_pane(ui, pane, self.state, palette, assets, id, response);
             }
@@ -6432,6 +6491,266 @@ fn browser_item(
     }
 }
 
+// =============================================================================================
+// Assistant pane (MCP, 1.2.0)
+// =============================================================================================
+
+/// Settings ▸ Assistant (MCP): the consent switch, the direct data warning, the connection
+/// snippet and the limits the assistant works under.
+pub const ASSISTANT_INTRO: &str = "CrossFX can be asked to control the sound of your speakers \
+                                     from an AI assistant that supports MCP (Claude Desktop, \
+                                     Cursor, VS Code and others). There is no network port: the \
+                                     assistant starts crossfx --mcp itself, and it talks to the \
+                                     running CrossFX over its protected local control channel.";
+/// The consent switch.
+pub const ASSISTANT_ALLOW: &str = "Allow the assistant to control CrossFX";
+/// The line under the switch while it is off.
+pub const ASSISTANT_OFF_NOTE: &str = "The assistant will be refused while this switch is off.";
+/// The direct data warning: names of devices and playing programs reach the assistant.
+pub const ASSISTANT_DATA_WARNING: &str = "Warning: the assistant receives the names of your \
+                                           playback devices and of the programs playing now, and \
+                                           those names are sent to the assistant's service. \
+                                           CrossFX does not open a network port and does not send \
+                                           files, the microphone or passwords to the assistant.";
+/// The heading over the configuration snippet.
+pub const ASSISTANT_CONNECTION: &str = "Connection";
+/// What to do with the snippet.
+pub const ASSISTANT_CONNECTION_NOTE: &str = "Paste this setting into the MCP section of your \
+                                              assistant and restart the assistant. CrossFX must \
+                                              be running for the assistant to reach it. No \
+                                              network port is opened.";
+/// The copy button.
+pub const ASSISTANT_COPY_CONFIG: &str = "Copy configuration";
+/// The two-second line after copying.
+pub const ASSISTANT_COPIED: &str = "Configuration copied";
+/// The limits and behaviour paragraph.
+pub const ASSISTANT_LIMITS_NOTE: &str = "The assistant can lower the master gain and bass \
+                                         without limit, and can raise them by no more than 3 dB \
+                                         per request and never above the level you set yourself. \
+                                         Equalizer and effects are not raised above your values \
+                                         either. It cannot save, delete or rename presets, and it \
+                                         has no access to the microphone's devices or settings. \
+                                         The power switch is global: turning the sound off also \
+                                         stops the microphone's processing. The assistant's \
+                                         ceiling is kept in memory only; after a restart the saved \
+                                         level, including assistant changes, is the limit. Its \
+                                         changes are visible in the window and are undone like \
+                                         ordinary edits.";
+/// The line saying the switch is immediate.
+pub const ASSISTANT_TAKES_EFFECT_NOTE: &str = "This setting takes effect at once; an already \
+                                               running bridge is refused at its next request.";
+/// How long "Configuration copied" stays up.
+pub const MCP_COPIED_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+/// The gap between items of the assistant column.
+const ASSISTANT_GAP: f32 = 6.0;
+/// The gap between groups of the assistant column.
+const ASSISTANT_GROUP_GAP: f32 = 16.0;
+/// The switch row's height.
+const ASSISTANT_SWITCH_HEIGHT: f32 = 24.0;
+/// The copy button's height.
+const ASSISTANT_BUTTON_HEIGHT: f32 = 30.0;
+
+/// How a text of the assistant pane is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantTone {
+    /// A group's caption, normal font, highlighted.
+    Heading,
+    /// The direct data warning: normal font, the text colour, not a footnote.
+    Warning,
+    /// A status line, small font, text colour.
+    Status,
+    /// A note, small font, hint colour.
+    Note,
+    /// The configuration snippet, small font, text colour.
+    Code,
+}
+
+/// One item of the assistant pane, top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantItem {
+    /// «Allow the assistant to control CrossFX».
+    Switch,
+    /// Wrapped text.
+    Text { text: String, tone: AssistantTone },
+    /// «Copy configuration».
+    CopyButton,
+    /// The gap between groups.
+    Gap,
+}
+
+/// The assistant pane's items in the translation `tr`.
+#[must_use]
+pub fn assistant_items(tr: Translate<'_>, state: &SettingsState) -> Vec<AssistantItem> {
+    let text = |text: String, tone| AssistantItem::Text { text, tone };
+    let mut items = vec![
+        text(tr(ASSISTANT_INTRO), AssistantTone::Note),
+        AssistantItem::Gap,
+        AssistantItem::Switch,
+    ];
+    if !state.settings.mcp_enabled {
+        items.push(text(tr(ASSISTANT_OFF_NOTE), AssistantTone::Note));
+    }
+    items.push(text(tr(ASSISTANT_DATA_WARNING), AssistantTone::Warning));
+    items.push(AssistantItem::Gap);
+    items.push(text(tr(ASSISTANT_CONNECTION), AssistantTone::Heading));
+    items.push(text(tr(ASSISTANT_CONNECTION_NOTE), AssistantTone::Note));
+    if !state.mcp_snippet.is_empty() {
+        items.push(text(state.mcp_snippet.clone(), AssistantTone::Code));
+    }
+    items.push(AssistantItem::CopyButton);
+    if state.mcp_copied_at.is_some() {
+        items.push(text(tr(ASSISTANT_COPIED), AssistantTone::Status));
+    }
+    items.push(AssistantItem::Gap);
+    items.push(text(tr(ASSISTANT_LIMITS_NOTE), AssistantTone::Note));
+    items.push(text(tr(ASSISTANT_TAKES_EFFECT_NOTE), AssistantTone::Note));
+    items
+}
+
+fn assistant_text_style(tone: AssistantTone, palette: Palette) -> (egui::FontId, Color32) {
+    match tone {
+        AssistantTone::Heading => (normal_font(), palette.color(FxColor::HighlightedText)),
+        AssistantTone::Warning => (normal_font(), palette.color(FxColor::DefaultText)),
+        AssistantTone::Status | AssistantTone::Code => {
+            (small_font(), palette.color(FxColor::DefaultText))
+        }
+        AssistantTone::Note => (small_font(), palette.color(FxColor::HintText)),
+    }
+}
+
+/// The assistant pane's items with their rectangles and the column's whole height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssistantLayout {
+    pub items: Vec<(AssistantItem, Rect)>,
+    pub height: f32,
+}
+
+/// Lay the assistant pane's items out from `origin` down, `width` wide, wrapped to that width.
+#[must_use]
+pub fn assistant_layout(
+    ctx: &Context,
+    _tr: Translate<'_>,
+    items: Vec<AssistantItem>,
+    origin: egui::Pos2,
+    width: f32,
+) -> AssistantLayout {
+    let palette = Palette::new(crossfx_core::ThemeMode::Dark);
+    let mut placed = Vec::with_capacity(items.len());
+    let mut y = origin.y;
+    let mut after_item = false;
+    for item in items {
+        if item == AssistantItem::Gap {
+            y += ASSISTANT_GROUP_GAP;
+            after_item = false;
+            continue;
+        }
+        if after_item {
+            y += ASSISTANT_GAP;
+        }
+        let height = match &item {
+            AssistantItem::Switch => ASSISTANT_SWITCH_HEIGHT,
+            AssistantItem::CopyButton => ASSISTANT_BUTTON_HEIGHT,
+            AssistantItem::Text { text, tone } => {
+                let (font, colour) = assistant_text_style(*tone, palette);
+                ctx.fonts_mut(|fonts| fonts.layout(text.clone(), font, colour, width))
+                    .size()
+                    .y
+            }
+            AssistantItem::Gap => 0.0,
+        };
+        placed.push((
+            item,
+            Rect::from_min_size(pos2(origin.x, y), vec2(width, height)),
+        ));
+        y += height;
+        after_item = true;
+    }
+    AssistantLayout {
+        items: placed,
+        height: y - origin.y,
+    }
+}
+
+/// Settings ▸ Assistant (MCP).
+fn assistant_pane(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let body = browser_body_rect(pane);
+    let width = browser_column_width(body);
+    let items = assistant_items(&tr, state);
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(body)
+            .id_salt(id.with("assistant")),
+        |ui| {
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::thin();
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("assistant-scroll"))
+                .auto_shrink([false, false])
+                .max_height(body.height())
+                .show(ui, |ui| {
+                    let origin = ui.cursor().min;
+                    let layout = assistant_layout(ui.ctx(), &tr, items, origin, width);
+                    ui.allocate_rect(
+                        Rect::from_min_size(origin, vec2(width, layout.height)),
+                        Sense::hover(),
+                    );
+                    for (item, rect) in &layout.items {
+                        assistant_item(ui, item, *rect, state, palette, id, response);
+                    }
+                });
+        },
+    );
+}
+
+fn assistant_item(
+    ui: &mut Ui,
+    item: &AssistantItem,
+    rect: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    match item {
+        AssistantItem::Switch => {
+            let on = state.settings.mcp_enabled;
+            if toggle(
+                ui,
+                rect,
+                &tr(ASSISTANT_ALLOW),
+                on,
+                true,
+                palette,
+                id.with("mcp-enabled"),
+            ) {
+                response.push(SettingsAction::SetMcpEnabled(!on));
+            }
+        }
+        AssistantItem::Text { text, tone } => {
+            let (font, colour) = assistant_text_style(*tone, palette);
+            draw_wrapped(ui.painter(), text, font, colour, rect);
+        }
+        AssistantItem::CopyButton => {
+            let label = tr(ASSISTANT_COPY_CONFIG);
+            let width = browser_button_width(ui.ctx(), &label, rect.width());
+            let button = Rect::from_min_size(rect.min, vec2(width, ASSISTANT_BUTTON_HEIGHT));
+            if TextButton::new(&label)
+                .show(ui, button, palette, id.with("mcp-copy"))
+                .clicked()
+            {
+                response.push(SettingsAction::CopyMcpConfig);
+            }
+        }
+        AssistantItem::Gap => {}
+    }
+}
+
 /// A caption at the left of `rect` and its value at the right, the caption set smaller before
 /// it is cut where the two do not fit.
 fn browser_value_line(ui: &Ui, rect: Rect, caption: &str, value: &str, palette: Palette) {
@@ -7524,16 +7843,17 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_six_hundred_and_ten_by_five_hundred_and_ninety_seven() {
+    fn the_window_is_six_hundred_and_ten_by_six_hundred_and_fifty_seven() {
         assert!((super::super::outer_size(CONTENT_SIZE) - WINDOW_SIZE).length() < 1e-4);
     }
 
     #[test]
-    fn the_original_three_tab_buttons_keep_their_rows_and_crossfx_four_take_the_next() {
+    fn the_original_three_tab_buttons_keep_their_rows_and_crossfx_six_take_the_next() {
         // FxSettingsDialog.cpp:121-123, in content-local coordinates, and CrossFX's fourth to
-        // eighth on the same sixty-point pitch: Browser at (20, 350, 150, 40), Appearance at
-        // (20, 410, 150, 40), Experimental at (20, 470, 150, 40). The pitch stays the original's
-        // at every Windows-parity level, so the original's own three buttons never move.
+        // ninth on the same sixty-point pitch: Browser at (20, 350, 150, 40), Appearance at
+        // (20, 410, 150, 40), Assistant at (20, 470, 150, 40), Experimental at (20, 530, 150, 40).
+        // The pitch stays the original's at every Windows-parity level, so the original's own
+        // three buttons never move.
         let content = content();
         for (index, top) in [
             (0, 50.0),
@@ -7544,6 +7864,7 @@ mod tests {
             (5, 350.0),
             (6, 410.0),
             (7, 470.0),
+            (8, 530.0),
         ] {
             let button = local(content, nav_button_rect(content, index));
             assert!((button.min - pos2(20.0, top)).length() < 1e-4, "{button:?}");
@@ -7551,7 +7872,7 @@ mod tests {
         }
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::index),
-            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
             "the nav order is the index order"
         );
         assert_eq!(SettingsTab::ALL[3], SettingsTab::Microphone);
@@ -7568,18 +7889,30 @@ mod tests {
         assert_eq!(SettingsTab::Appearance.icon(), NavIcon::Appearance);
         assert_eq!(SettingsTab::Appearance.nav_label(), "Appearance");
         assert_eq!(SettingsTab::Appearance.pane_title(), "Appearance");
-        assert_eq!(SettingsTab::ALL[7], SettingsTab::Experimental);
+        assert_eq!(SettingsTab::ALL[7], SettingsTab::Assistant);
+        assert_eq!(SettingsTab::Assistant.icon(), NavIcon::Assistant);
+        assert_eq!(SettingsTab::Assistant.nav_label(), "Assistant");
+        assert_eq!(SettingsTab::Assistant.pane_title(), "Assistant (MCP)");
+        assert_eq!(SettingsTab::ALL[8], SettingsTab::Experimental);
         assert_eq!(SettingsTab::Experimental.icon(), NavIcon::Experimental);
         assert_eq!(SettingsTab::Experimental.nav_label(), "Experimental");
         assert_eq!(SettingsTab::Experimental.pane_title(), "Experimental");
-        // The eighth button, Experimental, ends at 510 of the content's 510, in the same column:
+        // The ninth button, Experimental, ends at 570 of the content's 570, in the same column:
         // the original pitch and size still fit, with no change to the original's rows.
-        let last = nav_button_rect(content, 7);
-        assert!((local(content, last).bottom() - 510.0).abs() < 1e-4);
+        let last = nav_button_rect(content, 8);
+        assert!((local(content, last).bottom() - 570.0).abs() < 1e-4);
         assert!(last.bottom() <= content.bottom() + 1e-4);
         assert!((last.left() - nav_button_rect(content, 0).left()).abs() < 1e-4);
         assert_eq!(BUTTON_Y, 50.0);
         assert_eq!(BUTTON_GAP, 20.0);
+        // The assistant tab is offered on both platforms and belongs to the Everything class,
+        // hidden when that level is offered; the Experimental tab stays last.
+        assert!(SettingsTab::Assistant.offered_on(Platform::LINUX));
+        assert!(SettingsTab::Assistant.offered_on(Platform::WINDOWS));
+        assert_eq!(SettingsTab::Assistant.parity_class(), ParityClass::Full);
+        assert!(SettingsTab::Assistant.shown(Platform::LINUX, &Settings::default()));
+        assert!(SettingsTab::Assistant.shown(Platform::WINDOWS, &Settings::default()));
+        assert_eq!(SettingsTab::ALL.last(), Some(&SettingsTab::Experimental));
     }
 
     #[test]
@@ -7592,7 +7925,7 @@ mod tests {
         // stops exactly at the content's edge.
         assert!((pane.width() - 447.0).abs() < 1e-4, "{pane:?}");
         assert!((pane.right() - content.right()).abs() < 1e-4);
-        assert!((pane.height() - 509.0).abs() < 1e-4);
+        assert!((pane.height() - 569.0).abs() < 1e-4);
         // The rule sits at the pane's edge, not five points to its left as in the original.
         assert!((divider_x(content) - (pane.left() - 1.0)).abs() < 1e-4);
     }
@@ -8468,12 +8801,12 @@ mod tests {
                 });
             }
         }
-        // The eight nav icons were rasterised exactly once each per size.
+        // The nine nav icons were rasterised exactly once each per size.
         assert!(!icons.is_empty());
         let cached = icons.len();
         icons.clear();
         assert!(icons.is_empty());
-        assert_eq!(cached, 8);
+        assert_eq!(cached, 9);
     }
 
     #[test]
@@ -8496,7 +8829,7 @@ mod tests {
     }
 
     #[test]
-    fn the_eight_nav_icons_rasterise() {
+    fn the_nine_nav_icons_rasterise() {
         for icon in [
             NavIcon::Speaker,
             NavIcon::Settings,
@@ -8506,6 +8839,7 @@ mod tests {
             NavIcon::Experimental,
             NavIcon::Browser,
             NavIcon::Appearance,
+            NavIcon::Assistant,
         ] {
             let raster = rasterise(icon.svg_bytes(), 20, 20)
                 .unwrap_or_else(|| panic!("{icon:?} failed to render"));
@@ -8527,6 +8861,7 @@ mod tests {
             NavIcon::Experimental,
             NavIcon::Browser,
             NavIcon::Appearance,
+            NavIcon::Assistant,
         ] {
             let raster = rasterise(icon.svg_bytes(), 48, 48).expect("renders");
             let mut inked = 0;
@@ -10700,7 +11035,7 @@ mod tests {
             let row = nav_button_rect(content, tab.index()).center().y;
             assert!(app_list_rect(pane).y_range().contains(row), "{tab:?}");
             // The Audio pane's list starts below the first row and ends above the sixth, Browser;
-            // Appearance and Experimental sit below it too.
+            // Appearance, Assistant and Experimental sit below it too.
             assert_eq!(
                 output_list_rect(pane).y_range().contains(row),
                 !matches!(
@@ -10708,6 +11043,7 @@ mod tests {
                     SettingsTab::Audio
                         | SettingsTab::Browser
                         | SettingsTab::Appearance
+                        | SettingsTab::Assistant
                         | SettingsTab::Experimental
                 ),
                 "{tab:?}"
@@ -11068,7 +11404,8 @@ mod tests {
             (SettingsTab::Audio, 0usize),
             (SettingsTab::General, 1),
             (SettingsTab::Help, 2),
-            (SettingsTab::Experimental, 7),
+            (SettingsTab::Assistant, 7),
+            (SettingsTab::Experimental, 8),
         ] {
             let expected = nav_button_rect(content, tab.row(Platform::LINUX, &state.settings));
             assert_eq!(expected, nav_button_rect(content, index), "{tab:?}");
@@ -11100,11 +11437,13 @@ mod tests {
     fn the_experimental_tab_button_selects_the_experimental_pane() {
         let outer = Rect::from_min_size(pos2(0.0, 0.0), WINDOW_SIZE);
         let content = super::super::content_rect(outer);
-        let actions = click_settings(&populated(), nav_button_rect(content, 7).center());
+        let actions = click_settings(&populated(), nav_button_rect(content, 8).center());
         assert_eq!(
             actions,
             [SettingsAction::SelectTab(SettingsTab::Experimental)]
         );
+        let actions = click_settings(&populated(), nav_button_rect(content, 7).center());
+        assert_eq!(actions, [SettingsAction::SelectTab(SettingsTab::Assistant)]);
         let actions = click_settings(&populated(), nav_button_rect(content, 6).center());
         assert_eq!(
             actions,
@@ -11127,7 +11466,8 @@ mod tests {
                 SettingsTab::Microphone
                 | SettingsTab::Applications
                 | SettingsTab::Browser
-                | SettingsTab::Appearance => ParityClass::Full,
+                | SettingsTab::Appearance
+                | SettingsTab::Assistant => ParityClass::Full,
             };
             assert_eq!(tab.parity_class(), expected, "{tab:?}");
         }
@@ -12247,9 +12587,10 @@ mod tests {
             (list.size() - vec2(397.0, 4.0 * 30.0 + 10.0)).length() < 1e-4,
             "{list:?}"
         );
-        // Five points to spare above the bottom margin.
+        // At least eight points to spare above the bottom margin (the taller nine-tab window
+        // leaves the pane more room below the same top-anchored grid).
         assert!(
-            (pane.height() - microphone::BOTTOM_MARGIN - list.bottom() - 5.0).abs() < 1e-3,
+            pane.height() - microphone::BOTTOM_MARGIN - list.bottom() >= 8.0 - 1e-3,
             "{list:?} in {pane:?}"
         );
     }
@@ -12873,13 +13214,18 @@ mod tests {
             assert!(SettingsTab::Browser.shown(platform, &settings));
             assert_eq!(
                 SettingsTab::Experimental.row(platform, &settings),
-                SettingsTab::Appearance.row(platform, &settings) + 1,
+                SettingsTab::Assistant.row(platform, &settings) + 1,
                 "Experimental stays last"
+            );
+            assert_eq!(
+                SettingsTab::Assistant.row(platform, &settings),
+                SettingsTab::Appearance.row(platform, &settings) + 1,
+                "Assistant sits between Appearance and Experimental"
             );
             assert_eq!(
                 SettingsTab::Appearance.row(platform, &settings),
                 SettingsTab::Browser.row(platform, &settings) + 1,
-                "Appearance sits between Browser and Experimental"
+                "Appearance sits between Browser and Assistant"
             );
             // Hidden exactly where «Like the original FxSound LLC» hides the speed modes.
             for level in WindowsParity::ALL {
@@ -13795,5 +14141,94 @@ mod tests {
         }
         let (actions, _) = window.frame(&state, Vec::new());
         assert!(actions.is_empty(), "scrolling asked for {actions:?}");
+    }
+
+    #[test]
+    // ---- the assistant (MCP) pane -------------------------------------------------------------
+
+    #[test]
+    fn the_assistant_pane_paints_its_warning_snippet_and_controls_and_returns_their_actions() {
+        let mut state = SettingsState {
+            tab: SettingsTab::Assistant,
+            ..SettingsState::default()
+        };
+        state.mcp_snippet = r#"{"mcpServers":{"crossfx":{"command":"C:\\Program Files\\CrossFX\\crossfx.exe","args":["--mcp"]}}}"#.to_owned();
+        let items_texts = |items: Vec<AssistantItem>| -> Vec<String> {
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    AssistantItem::Text { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        let off_texts = items_texts(assistant_items(&english, &state));
+        assert!(off_texts.iter().any(|text| text == ASSISTANT_OFF_NOTE));
+        assert!(off_texts.iter().any(|text| text == ASSISTANT_DATA_WARNING));
+        assert!(off_texts.iter().any(|text| text == &state.mcp_snippet));
+        assert!(off_texts.iter().any(|text| text == ASSISTANT_INTRO));
+        assert!(off_texts.iter().any(|text| text == ASSISTANT_LIMITS_NOTE));
+
+        state.settings.mcp_enabled = true;
+        let on_texts = items_texts(assistant_items(&english, &state));
+        assert!(!on_texts.iter().any(|text| text == ASSISTANT_OFF_NOTE));
+
+        // The direct data warning is translated in Russian and still names CrossFX.
+        let ru = every_translation(ASSISTANT_DATA_WARNING)
+            .into_iter()
+            .find(|(code, _)| *code == "ru")
+            .expect("Russian warning")
+            .1;
+        assert!(ru.contains("CrossFX"));
+        assert_ne!(ru, ASSISTANT_DATA_WARNING);
+
+        let mut window = Window::new(ThemeMode::Dark);
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let painted: Vec<String> = crate::views::testing::texts(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(painted.iter().any(|text| text == &tr(ASSISTANT_ALLOW)));
+        assert!(painted.iter().any(|text| text == &tr(ASSISTANT_CONNECTION)));
+        assert!(painted.iter().any(|text| text == &state.mcp_snippet));
+        assert!(
+            painted
+                .iter()
+                .any(|text| text == &tr(ASSISTANT_COPY_CONFIG))
+        );
+
+        let body = browser_body_rect(shown_pane());
+        let ctx = test_context();
+        let mut layout = None;
+        frame(&ctx, |ui| {
+            layout = Some(assistant_layout(
+                ui.ctx(),
+                &english,
+                assistant_items(&english, &state),
+                body.min,
+                browser_column_width(body),
+            ));
+        });
+        let layout = layout.expect("assistant layout");
+        let rect_of = |wanted: &AssistantItem| {
+            layout
+                .items
+                .iter()
+                .find(|(item, _)| item == wanted)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("no {wanted:?}"))
+        };
+        assert_eq!(
+            Window::new(ThemeMode::Dark).click(&state, rect_of(&AssistantItem::Switch).center()),
+            [SettingsAction::SetMcpEnabled(false)]
+        );
+        let copy_slot = rect_of(&AssistantItem::CopyButton);
+        let copy_width = browser_button_width(&ctx, &tr(ASSISTANT_COPY_CONFIG), copy_slot.width());
+        let copy_button =
+            Rect::from_min_size(copy_slot.min, vec2(copy_width, ASSISTANT_BUTTON_HEIGHT));
+        assert_eq!(
+            Window::new(ThemeMode::Dark).click(&state, copy_button.center()),
+            [SettingsAction::CopyMcpConfig]
+        );
     }
 }
