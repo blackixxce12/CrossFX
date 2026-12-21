@@ -837,7 +837,11 @@ mod tests {
         }
         header[0x40] = b'X';
         assert_eq!(crossfx_core::apo::pe_machine_from_bytes(&header), None);
-        assert!(!crossfx_core::apo::dll_is_native_x64(compiled));
+        // Do not use `compiled` here: on a machine where 1.2 is installed the real DLL exists,
+        // and an installed build is native x64. Test the missing-file case with a dead path.
+        assert!(!crossfx_core::apo::dll_is_native_x64(Path::new(
+            r"C:\Program Files\CrossFX\crossfx_apo_missing_for_test.dll"
+        )));
     }
 
     #[test]
