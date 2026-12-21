@@ -485,11 +485,27 @@ pub struct Cli {
     pub app_preset: Vec<AppRuleArg>,
 
     /// The same for what an application records: a voice preset of its own, or `default`.
+    ///
+    /// On Windows presets for applications that record are not available: the option is refused
+    /// with "presets for applications that record are not available on Windows". An input rule
+    /// already in `apps.toml` is kept and never used there.
     #[arg(
         long = "app-input-preset",
         alias = "app_input_preset",
         value_name = "APP=PRESET",
         value_parser = parse_app_rule
+    )]
+    #[cfg_attr(
+        windows,
+        arg(
+            long_help = "Give an application a recording preset of its own, `APP=PRESET`, or \n\
+                         `APP=default` to have it follow the input lane's preset again. May be \n\
+                         given more than once.\n\n\
+                         Not available on Windows: presets for applications that record are \n\
+                         refused there with \"presets for applications that record are not \n\
+                         available on Windows\". An input rule already in `apps.toml` is kept \n\
+                         and never used on Windows."
+        )
     )]
     pub app_input_preset: Vec<AppRuleArg>,
 
@@ -3350,6 +3366,20 @@ mod tests {
         assert!(
             !long.contains("--activated"),
             "the bus's own option is not offered"
+        );
+        let flat = long.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "Not available on Windows: presets for applications that record are refused \
+                 there with \"presets for applications that record are not available on Windows\""
+            ),
+            "the --app-input-preset long help carries the Windows refusal note:\n{long}"
+        );
+        assert!(
+            flat.contains(
+                "An input rule already in `apps.toml` is kept and never used on Windows."
+            ),
+            "{long}"
         );
     }
 }

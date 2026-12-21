@@ -11,7 +11,9 @@ use crossfx_core::audio_mode::{Edition, Entry, ModeFacts, Reason, Resolution, Un
 use crossfx_core::i18n::{tr, tr_args};
 
 use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
-use crate::state::{NoticeLink, VB_CABLE_EXPLAINED};
+use crate::state::{
+    NoticeLink, RULE_BY_APP_HEADING, RULE_BY_APP_LONG, RULE_BY_APP_SHORT, VB_CABLE_EXPLAINED,
+};
 
 /// Notice N7 (the selector design §7.9): the explicit choice cannot run, so CrossFX runs another
 /// entry. The third `%s` is the reason's label as a sentence of its own, last, never in quotation
@@ -327,9 +329,9 @@ pub const DETAILS: &str = "Details…";
 pub const DETAILS_TITLE: &str = "Audio mode details";
 
 // The seven captions of the panel (§7.3); the microphone's is the Microphone tab's own word.
+// "Preset by application" is W0, the feature's name on Windows (item 3.6, design S §6).
 const CAPTION_NEEDS: &str = "Needs";
 const CAPTION_WINDOWS_10: &str = "Windows 10";
-const CAPTION_APP_PRESETS: &str = "App presets";
 const CAPTION_UNPROCESSED: &str = "Plays unprocessed";
 const CAPTION_DEFAULT_DEVICE: &str = "Default device";
 const CAPTION_ORIGINAL: &str = "The original FxSound";
@@ -357,7 +359,7 @@ pub const APO_DETAILS: &str = "CrossFX's own effect in Windows' audio engine (AP
                                applications that play in the ordinary mode without a separate \
                                driver or a virtual cable. It needs CrossFX's setup.exe or .msi; \
                                Smart App Control may block it. Application presets are not \
-                               available in this version.";
+                               available in APO mode; they work in the other sound modes.";
 const APO_DETAILS_SWITCHING: &str = "While it runs, Windows applies CrossFX to the chosen \
                                      playback device for applications that play in the ordinary \
                                      mode and the device stays your default. Calls on devices with \
@@ -586,10 +588,6 @@ const CABLE_MICROPHONE_THERE_LONG: &str =
 const CABLE_ORIGINAL: &str = "CrossFX steps aside";
 const CABLE_ORIGINAL_LONG: &str = "CrossFX steps aside while it runs";
 
-/// The App presets line of entries 2 to 4: item 3.6 (presets for applications on Windows) is
-/// 1.2.0's, so none of them has presets in this version (K20).
-const NOT_IN_THIS_VERSION: &str = "Not in this version";
-
 // Entries 3 and 4, the two FxSound-driver lanes (the driver design §4.1): short values, at most 35
 // characters in English and one line in every language, and long forms for the Details dialog.
 // Windows 10, App presets and Plays unprocessed are the cable's strings: the lane modes treat the
@@ -782,7 +780,7 @@ impl Line {
         match self {
             Self::Needs => tr(CAPTION_NEEDS),
             Self::Windows10 => tr(CAPTION_WINDOWS_10),
-            Self::AppPresets => tr(CAPTION_APP_PRESETS),
+            Self::AppPresets => tr(RULE_BY_APP_HEADING),
             Self::Unprocessed => tr(CAPTION_UNPROCESSED),
             Self::DefaultDevice => tr(CAPTION_DEFAULT_DEVICE),
             Self::Microphone => tr("Microphone"),
@@ -821,9 +819,10 @@ pub fn value(entry: Entry, line: Line, cables: u8) -> String {
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => tr(DRIVER_MICROPHONE),
         (Entry::FxsoundCrossfx, Line::Original) => tr(DRIVER_ORIGINAL),
         (Entry::FxsoundOther, Line::Original) => tr(DRIVER_OTHER_ORIGINAL),
-        // What the lane modes treat alike: the cable's.
+        // What the lane modes treat alike: the cable's. Since 1.2 the application presets work
+        // on these lanes too, one preset at a time (item 3.6, W7/W8).
         (_, Line::Windows10) => tr("Yes"),
-        (_, Line::AppPresets) => tr(NOT_IN_THIS_VERSION),
+        (_, Line::AppPresets) => tr(RULE_BY_APP_SHORT),
         (_, Line::Unprocessed) => tr(CABLE_UNPROCESSED),
     }
 }
@@ -836,6 +835,9 @@ pub fn value(entry: Entry, line: Line, cables: u8) -> String {
 pub fn long_form(entry: Entry, line: Line, cables: u8) -> Option<String> {
     match (entry, line) {
         (Entry::Cable, Line::Needs) => Some(tr(CABLE_NEEDS_LONG)),
+        (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::AppPresets) => {
+            Some(tr(RULE_BY_APP_LONG))
+        }
         (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Unprocessed) => {
             Some(tr(CABLE_UNPROCESSED_LONG))
         }
@@ -1764,15 +1766,16 @@ mod tests {
                 .filter(|&line| long_form(entry, line, 0).is_some())
                 .collect::<Vec<_>>()
         };
-        let five = [
+        let six = [
             Line::Needs,
+            Line::AppPresets,
             Line::Unprocessed,
             Line::DefaultDevice,
             Line::Microphone,
             Line::Original,
         ];
         for entry in [Entry::Cable, Entry::FxsoundCrossfx, Entry::FxsoundOther] {
-            assert_eq!(long_forms(entry), five, "{entry}");
+            assert_eq!(long_forms(entry), six, "{entry}");
         }
         assert!(long_forms(Entry::Apo).is_empty());
         // Entry 1's values in 1.2.0 (rev 4 R4-D42), word for word.
@@ -1784,10 +1787,10 @@ mod tests {
         assert_eq!(apo(Line::DefaultDevice), "Stays your device");
         assert_eq!(apo(Line::Microphone), "Via a cable, echo cancelled");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
-        // Entry 2's: the cable has presets for applications in no version yet (item 3.6 is 1.2.0).
+        // Entry 2's: the cable has presets for applications, one at a time (item 3.6, W7/W8).
         let cable = |line| value(Entry::Cable, line, 0);
         assert_eq!(cable(Line::Windows10), "Yes");
-        assert_eq!(cable(Line::AppPresets), "Not in this version");
+        assert_eq!(cable(Line::AppPresets), "One at a time");
         assert_eq!(cable(Line::Microphone), "Needs a second cable");
         assert_eq!(Line::Microphone.caption(), "Microphone");
     }
@@ -1859,7 +1862,7 @@ mod tests {
         // this version (item 3.6 is 1.2.0's), the same streams played unprocessed.
         for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
             assert_eq!(value(entry, Line::Windows10, 0), "Yes");
-            assert_eq!(value(entry, Line::AppPresets, 0), "Not in this version");
+            assert_eq!(value(entry, Line::AppPresets, 0), "One at a time");
             assert_eq!(
                 value(entry, Line::Unprocessed, 0),
                 value(Entry::Cable, Line::Unprocessed, 0)
@@ -1921,6 +1924,16 @@ mod tests {
         assert!(apo.blocks[0].text.contains("Windows 11 x64"));
         assert!(!apo.blocks[0].text.contains("in development"));
         assert!(!apo.blocks[0].text.contains("CrossFX 1.2"));
+        // 1.2: Preset by application exists, so APO's Details no longer say presets are absent
+        // from this version; they are not available in APO mode and work in the other modes.
+        assert!(
+            apo.blocks[0]
+                .text
+                .contains("not available in APO mode; they work in the other sound modes"),
+            "{}",
+            apo.blocks[0].text
+        );
+        assert!(!apo.blocks[0].text.contains("not available in this version"));
         // A15: no absolute "every app"/"for all apps" claim; ordinary mode and the detailed
         // pass-through cases (separate communications mode, RAW/unknown modes, exclusive,
         // protected) are named.
@@ -1944,7 +1957,7 @@ mod tests {
         assert!(apo.blocks[2].text.contains("RAW") && apo.blocks[2].text.contains("unknown"));
         assert_eq!(apo.blocks[3].text, APO_DETAILS_MICROPHONE_NO_CABLE);
         assert!(!apo.remove_apo, "nothing is registered yet");
-        // Entry 2: the five long forms and where spatial sound goes, each under its caption.
+        // Entry 2: the six long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);
         let captions: Vec<_> = cable
             .blocks
@@ -1955,6 +1968,7 @@ mod tests {
             captions,
             [
                 "Needs",
+                "Preset by application",
                 "Plays unprocessed",
                 "Default device",
                 "Microphone",
@@ -1962,11 +1976,11 @@ mod tests {
                 "Device effects"
             ]
         );
-        assert_eq!(cable.blocks[5].text, SPATIAL_ONCE);
+        assert_eq!(cable.blocks[6].text, SPATIAL_ONCE);
         // With none installed, it opens with what VB-CABLE is and that CrossFX installs none.
         let without = pane(&auto, &pc(false, false), None);
         let cable = details(Entry::Cable, &without);
-        assert_eq!(cable.blocks.len(), 7);
+        assert_eq!(cable.blocks.len(), 8);
         assert_eq!(
             cable.blocks[0].caption.as_deref(),
             Some("No virtual cable installed")
@@ -2052,7 +2066,7 @@ mod tests {
             "{}",
             blocks[4].1
         );
-        // The five long forms under their captions, where spatial sound goes, then the reason's
+        // The six long forms under their captions, where spatial sound goes, then the reason's
         // label with its remedy.
         let captions: Vec<_> = blocks[5..]
             .iter()
@@ -2062,6 +2076,7 @@ mod tests {
             captions,
             [
                 "Needs",
+                "Preset by application",
                 "Plays unprocessed",
                 "Default device",
                 "Microphone",

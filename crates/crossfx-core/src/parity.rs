@@ -486,8 +486,8 @@ pub const FULL_NOT_YET: &str = "\"Like the original FxSound LLC\" = Everything a
 pub const FULL_REFUSAL: &str = full_refusal(crate::PLATFORM);
 
 /// [`FULL_REFUSAL`] on `platform`: what Everything would switch off there, and how to say "go
-/// ahead" there. Windows has neither the applications' presets nor D-Bus
-/// ([`crate::Platform::WINDOWS`]), so its refusal names neither.
+/// ahead" there. Windows has no routes for applications' presets and no D-Bus, so its refusal
+/// names neither ([`crate::Platform::WINDOWS`]).
 #[must_use]
 pub const fn full_refusal(platform: crate::Platform) -> &'static str {
     if platform.app_presets && platform.dbus {

@@ -239,6 +239,8 @@
 
 #[allow(unsafe_code)]
 mod apo;
+mod app_names;
+mod apps;
 mod browsers;
 mod coexist;
 #[allow(unsafe_code)]
@@ -301,7 +303,9 @@ use crate::{
 };
 
 pub use apo::disengage_apo_all_registered;
-pub use probe::{ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe};
+pub use probe::{
+    ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe, session_meters,
+};
 
 use deadline::Waited;
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
@@ -724,6 +728,54 @@ fn run(config: Config) {
 // What the engine asks of Windows
 // ---------------------------------------------------------------------------------------------
 
+/// The amplitude of −60 dBFS: a session whose level (after its own volume and mute) is at or
+/// below this is not heard (item 3.6, design S §2.2).
+pub(crate) const HEARD_FLOOR: f32 = 0.001;
+
+/// One session's meter and volumes, read only while some rule names an output preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SessionMeter {
+    /// `IAudioMeterInformation::GetPeakValue`: the peak before the session's own volume.
+    pub(crate) peak: f32,
+    /// The session's own mute (`ISimpleAudioVolume::GetMute`); a muted session is not heard.
+    pub(crate) muted: bool,
+    /// The session's own master volume (`ISimpleAudioVolume::GetMasterVolume`).
+    pub(crate) master: f32,
+    /// The loudest of the session's channel volumes (`IChannelAudioVolume`), 1.0 when it has none.
+    pub(crate) channel_max: f32,
+}
+
+/// One session of another process on the lane's virtual playback endpoint, at one observation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SessionSound {
+    /// The process that created the session.
+    pub(crate) pid: u32,
+    /// Its audio session state is `Active` (streams playing, not stopped or paused).
+    pub(crate) active: bool,
+    /// Meter and volumes; `None` when inactive, or when meters were not asked for, or when the
+    /// meter interface cannot be read (no meter: active counts as heard).
+    pub(crate) meter: Option<SessionMeter>,
+}
+
+/// Whether a session is heard this tick (design S §2.2): active, not muted, and
+/// `peak × master × loudest channel` above [`HEARD_FLOOR`]. Without a meter, active counts as
+/// heard.
+pub(crate) fn session_heard(session: &SessionSound) -> bool {
+    if !session.active {
+        return false;
+    }
+    match session.meter {
+        None => true,
+        Some(meter) => {
+            if meter.muted {
+                return false;
+            }
+            let level = meter.peak.max(0.0) * meter.master.max(0.0) * meter.channel_max.max(0.0);
+            level > HEARD_FLOOR
+        }
+    }
+}
+
 /// What the control thread asks of Windows. A trait so that [`Engine`]'s rules are tested
 /// against a system the tests describe (`tests`), and never against this machine's defaults.
 pub(crate) trait System {
@@ -806,6 +858,20 @@ pub(crate) trait System {
     /// The processes, other than CrossFX, that play to the playback endpoint `id` now, each with the
     /// peak of its session's own meter, `0.0..=1.0`.
     fn session_peaks(&mut self, id: &str) -> Vec<(u32, f32)>;
+    /// Watch the playback endpoint `id` for who plays (item 3.6, design S §2.2): every session
+    /// another process holds there, and every one opened, started, stopped or gone, is an
+    /// [`Event::Session`] of `id`; `None` watches none.
+    fn watch_app_sessions(&mut self, id: Option<&str>);
+    /// The sessions of other processes on the playback endpoint `id` now: active or inactive
+    /// (expired, this process's own, the system sounds' and processes of another Windows session
+    /// left out). `None` when the sessions cannot be listed. With `meters`, each active session
+    /// carries its meter and volumes; without it no meter is read.
+    fn playback_sessions(&mut self, id: &str, meters: bool) -> Option<Vec<SessionSound>>;
+    /// The process of the window in front, `None` when there is none or it cannot be read. An
+    /// ApplicationFrameHost window answers the PID of its child window.
+    fn front(&mut self) -> Option<u32>;
+    /// Reader of executable descriptions on its own thread, `None` when none can be started.
+    fn name_reader(&mut self) -> Option<Box<dyn app_names::NameReader>>;
     /// When Windows last used `endpoint` as a default, as a number that only orders ([`likely`]).
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64>;
     /// How long ago the user last touched the keyboard or the mouse. None when that cannot be told.
@@ -1010,6 +1076,8 @@ struct Windows {
     sessions: HashMap<String, com::SessionWatch>,
     /// The recording endpoint whose recorders are watched ([`System::watch_recorders`]).
     recorders: Option<(String, com::SessionWatch)>,
+    /// The playback endpoint whose sessions are watched for who plays ([`System::watch_app_sessions`]).
+    app_watch: Option<(String, com::SessionWatch)>,
     /// A probe of a far device's loopback that did not come back in time
     /// ([`System::probe_far_end`]): none other is started while it is under way.
     far_probe: Option<deadline::Deadlined<Result<(), FarRefused>>>,
@@ -1049,6 +1117,7 @@ impl Windows {
             original: None,
             sessions: HashMap::new(),
             recorders: None,
+            app_watch: None,
             far_probe: None,
             effects_read: None,
             _console: console,
@@ -1133,6 +1202,7 @@ impl System for Windows {
         self.policy = com::PolicyConfig::new().ok();
         // The sessions watched were the old service's: watched again on the new one.
         self.sessions.clear();
+        self.app_watch = None;
         self.recorders = None;
         self.list()
             .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))
@@ -1365,6 +1435,62 @@ impl System for Windows {
             .unwrap_or_default()
     }
 
+    fn watch_app_sessions(&mut self, id: Option<&str>) {
+        // Dropped here, on the control thread: never from inside a callback.
+        self.app_watch = None;
+        let Some(id) = id else {
+            return;
+        };
+        match self
+            .enumerator
+            .device(id)
+            .and_then(|device| device.watch_playback(self.events.clone(), id))
+        {
+            Ok(watch) => self.app_watch = Some((id.to_owned(), watch)),
+            Err(error) => {
+                log::info!("{id}: its sessions cannot be watched for who plays ({error})")
+            }
+        }
+    }
+
+    fn playback_sessions(&mut self, id: &str, meters: bool) -> Option<Vec<SessionSound>> {
+        if self
+            .app_watch
+            .as_ref()
+            .is_none_or(|(watched, _)| watched != id)
+        {
+            match self
+                .enumerator
+                .device(id)
+                .and_then(|device| device.watch_playback(self.events.clone(), id))
+            {
+                Ok(watch) => self.app_watch = Some((id.to_owned(), watch)),
+                Err(error) => {
+                    log::debug!("{id}: its sessions cannot be watched for who plays ({error})");
+                    return None;
+                }
+            }
+        }
+        let (_, watch) = self.app_watch.as_mut()?;
+        match watch.playback(meters) {
+            Ok(sessions) => Some(sessions),
+            Err(error) => {
+                log::debug!("{id}: its sessions cannot be listed ({error})");
+                // Watches made before the audio service went are stale: made again next time.
+                self.app_watch = None;
+                None
+            }
+        }
+    }
+
+    fn front(&mut self) -> Option<u32> {
+        com::foreground_pid()
+    }
+
+    fn name_reader(&mut self) -> Option<Box<dyn app_names::NameReader>> {
+        app_names::Reader::spawn().map(|reader| Box::new(reader) as Box<dyn app_names::NameReader>)
+    }
+
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
         com::install::last_default(&endpoint.id, endpoint.direction)
     }
@@ -1438,10 +1564,16 @@ impl System for Windows {
     }
 
     fn process_name(&mut self, pid: u32) -> Option<String> {
-        let image = com::process_image(pid)?;
-        std::path::Path::new(&image)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+        if let Some(image) = com::process_image(pid)
+            && let Some(name) = std::path::Path::new(&image).file_name()
+        {
+            return Some(name.to_string_lossy().into_owned());
+        }
+        // A protected process or one that refuses the query: the process list still names it.
+        com::processes()
+            .into_iter()
+            .find(|process| process.pid == pid)
+            .map(|process| process.exe)
     }
 
     fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
@@ -2090,6 +2222,9 @@ pub(crate) struct Engine<S: System> {
     apo_suspended: bool,
     /// The current clock, for helpers called without `now`.
     last_now: Instant,
+    /// Presets by application on Windows (item 3.6, design S): the chooser, the rules the app
+    /// sent, the names cache and the last words told to the GUI.
+    app_presets: apps::AppPresets,
 }
 
 impl<S: System> Engine<S> {
@@ -2124,6 +2259,7 @@ impl<S: System> Engine<S> {
             }
         }
         let users_cables = system.users_cables();
+        let app_presets = apps::AppPresets::with_reader(system.name_reader());
         let mut engine = Self {
             system,
             notify,
@@ -2240,6 +2376,7 @@ impl<S: System> Engine<S> {
             apo_disengage_pending: None,
             apo_suspended: false,
             last_now: Instant::now(),
+            app_presets,
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -2977,10 +3114,9 @@ impl<S: System> Engine<S> {
                 self.recorders.set(awake, recording, now);
                 self.follow_recorders(now);
             }
-            // Per-application routes move one application's stream onto a node of its own, which
-            // PipeWire lets a client do and Windows does not: an application's endpoint is its
-            // own, or the default.
-            UiToAudio::SetAppRoutes(_) => {}
+            // Windows does not move a stream onto a route of its own: the output-lane entries
+            // naming a preset are the rules of the chooser (item 3.6, design S), applied at once.
+            UiToAudio::SetAppRoutes(routes) => self.set_app_routes(routes, now),
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
             UiToAudio::ProcessAgain => self.process_again(),
@@ -4175,6 +4311,9 @@ impl<S: System> Engine<S> {
         log::info!("detaching the {} lane", direction.key());
         if direction == DeviceDirection::Output {
             self.disengage_apo(self.last_now, "the output lane is detached");
+            // Detaching ends the output lane at once: nobody in force, no streams, no watch. The
+            // next tick sees the lane disabled and leaves this state as it is.
+            self.silence_app_presets();
         }
         self.stop_lane(direction, Stop::HandBack);
         let asleep = self.asleep_since.is_some();
@@ -4422,6 +4561,11 @@ impl<S: System> Engine<S> {
                 }
                 // Another process opened a session on the levelled device CrossFX has raised.
                 self.session_opened_on(&endpoint, now);
+                // A session of the virtual device whose applications have rules: the chooser
+                // hears of it at once, not only on the next 200 ms tick.
+                if self.app_presets.watched_endpoint.as_deref() == Some(endpoint.as_str()) {
+                    self.update_app_presets(now);
+                }
             }
             Event::StreamEnded {
                 direction,
@@ -5338,6 +5482,7 @@ impl<S: System> Engine<S> {
         self.tend_probe(now);
         self.tend_levelled(now);
         self.read_effects(now);
+        self.update_app_presets(now);
         self.settle(now);
         for direction in DeviceDirection::ALL {
             self.publish_lane(direction, now);

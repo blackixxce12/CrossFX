@@ -102,6 +102,28 @@ pub const INSTALL_DRIVER_NOTE: &str = "Installs the FxSound driver that CrossFX'
 
 /// The button that opens a device's own page in Windows' settings.
 pub const OPEN_WINDOWS_SETTINGS: &str = "Open Windows settings";
+/// Presets by application on Windows (item 3.6, design S §6, strings W0–W8).
+pub const RULE_BY_APP_HEADING: &str = "Preset by application";
+/// W1: what one at a time means for everything CrossFX processes.
+pub const RULE_BY_APP_ONE_PRESET: &str = "On Windows one preset works at a time: while an application with its own preset is in charge, that preset applies to everything CrossFX processes.";
+/// W2: when another application's window may switch the preset.
+pub const RULE_BY_APP_FRONT: &str = "While something else is playing, only the application whose window is in front can switch the preset.";
+/// W3: the preset box's tooltip while a rule is in force.
+pub const RULE_BY_APP_TOOLTIP: &str =
+    "Chosen for %s in Settings > Applications. Changes you make now go into this preset.";
+/// W4: a hand pick while a rule is in force.
+pub const RULE_BY_APP_OVERRIDE_NOTICE: &str =
+    "This preset plays until %s stops. To change it for good, open Settings > Applications.";
+/// W5: the empty Applications list on Windows.
+pub const RULE_BY_APP_NO_APPS: &str = "No application has played through CrossFX yet";
+/// W6: --undo and --overwrite refused just after an automatic switch.
+pub const RULE_BY_APP_JUST_CHANGED: &str =
+    "The preset has just changed to %s. Nothing was saved or undone.";
+/// W7: the sound mode selector's short App presets line on Windows.
+pub const RULE_BY_APP_SHORT: &str = "One at a time";
+/// W8: its long form in the Details dialog.
+pub const RULE_BY_APP_LONG: &str = "The application's preset applies to all the sound";
+
 /// The button that opens the dialog of [`crate::dialogs::device_effects`].
 pub const DEVICE_EFFECTS_BUTTON: &str = "Device effects…";
 
@@ -752,6 +774,11 @@ pub struct UiState {
     /// Every application the engine has moved onto a route of its own, both lanes, in the order
     /// it reported them. The preset list's tooltip lists the edit direction's.
     pub routed_apps: Vec<RoutedApp>,
+    /// On Windows, the application whose own preset is in force in the output lane while the
+    /// preset heard is the rule's own (not a hand pick): shown after the preset's name
+    /// (`Gaming · Battlefield 6`, item 3.6, design S §6). `None` on Linux, on the microphone lane
+    /// and while a hand pick overrides the rule.
+    pub rule_app: Option<String>,
 
     // ---- speed modes (item 3.10) -------------------------------------------------------------
     /// The selected speed mode (design §3): the selector's segment, the menus' checked row.
@@ -838,6 +865,7 @@ impl Default for UiState {
             microphone_hidden: false,
             microphone_needs_cable: false,
             routed_apps: Vec::new(),
+            rule_app: None,
             speed_mode: SpeedMode::Original,
             speed_effective: SpeedMode::Original,
             speed_rates: SpeedRates::default(),
@@ -965,14 +993,32 @@ impl UiState {
         self.selected_preset.and_then(|i| self.presets.get(i))
     }
 
-    /// The name to show in the combo box, with the modified marker the original appends.
+    /// The preset name with the modified marker the original appends, and no Windows application
+    /// suffix: what `--status` reports and what the window's list shows.
     #[must_use]
-    pub fn preset_label(&self) -> String {
+    pub fn preset_label_plain(&self) -> String {
         match self.preset() {
             Some(preset) if preset.modified => format!("{}*", preset.name),
             Some(preset) => preset.name.clone(),
             None => String::new(),
         }
+    }
+
+    /// The name to show in the combo box, with the modified marker the original appends and, on
+    /// Windows while a rule is in force, the application's name after a middle dot.
+    #[must_use]
+    pub fn preset_label(&self) -> String {
+        let mut label = self.preset_label_plain();
+        if label.is_empty() {
+            return label;
+        }
+        if let Some(app) = &self.rule_app
+            && !self.windows_parity.interface()
+        {
+            label.push_str(" · ");
+            label.push_str(app);
+        }
+        label
     }
 
     /// One lane's device, as an index into `devices`; `None` while that lane is detached.
@@ -1217,6 +1263,12 @@ pub enum UiAction {
     SavePresetAs(String),
     /// Discard unsaved changes and reload the selected preset.
     UndoPresetChanges,
+    /// Undo Preset Changes bound to the lane and preset the button was offered for (item 3.6,
+    /// design S §4.1): ignored when another preset or lane is selected by the time it is clicked.
+    UndoPresetChangesFor {
+        direction: DeviceDirection,
+        name: String,
+    },
     /// Delete the selected preset.
     DeletePreset,
 

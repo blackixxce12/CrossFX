@@ -305,6 +305,7 @@ fn settings_state(platform: Platform, tab: SettingsTab, parity: WindowsParity) -
         },
         name: name.to_owned(),
         running: true,
+        in_force: false,
         lanes: lanes
             .iter()
             .map(|&(direction, preset)| AppLane {

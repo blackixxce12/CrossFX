@@ -9,9 +9,10 @@ whose entries keep the names of their time. The format follows
 
 CrossFX 1.2.0 adds the **APO mode** on Windows 11: CrossFX's own audio effect now runs inside
 Windows' audio engine on the chosen speakers or headphones, with no virtual device and no cable
-needed for the sound output. It reads the settings and files of 1.0 and every 1.1 as they are; the
-new APO state lives in separate keys and values, and a 1.1 file with `audio_mode = "apo"` comes
-back when the APO can run again.
+needed for the sound output. Windows also gets **Preset by application**: one output preset at a
+time follows the application in charge (design S). It reads the settings and files of 1.0 and every
+1.1 as they are; the new APO state lives in separate keys and values, and a 1.1 file with
+`audio_mode = "apo"` comes back when the APO can run again.
 
 ### Added
 - **APO mode on Windows 11 (render output effect).** The four entries of Settings > Experimental >
@@ -25,8 +26,9 @@ back when the APO can run again.
   effect, its limits, and the microphone stays on its ordinary path with a virtual cable. The
   effect processes 16-192 kHz and 2-8 channels; exclusive-mode streams, calls on devices with a
   separate communications mode where Windows bypasses the effect, RAW streams, unknown modes and
-  unsupported formats play unprocessed. It has no application presets; speaker calibration, the
-  channel check and the soft stop are not applied in APO mode in this version.
+  unsupported formats play unprocessed. Application presets are not available in APO mode (they
+  work in the virtual-device modes); speaker calibration, the channel check and the soft stop are
+  not applied in APO mode in this version.
 - **APO controls in Settings > Experimental > Audio mode.** Entry 1 shows its state (not set up,
   waiting for a restart, Windows did not load the effect, why the device cannot run it). **Set
   up...** registers the effect after confirmation, asking for administrator rights; Windows may
@@ -71,13 +73,58 @@ back when the APO can run again.
   control channel checks the user's private directory and owned socket on Linux and the user SID
   at medium integrity on Windows; the bridge is covered by network-free, isolation and
   end-to-end tests.
+- **Preset by application on Windows (design S).** Settings > Applications now exists on Windows:
+  one output preset works at a time and follows the application in charge, applying to everything
+  CrossFX processes (W1). The pane opens with the heading **Preset by application** (W0), the two
+  lines W1 and W2, and one output preset combo per application, with a filled dot for the
+  application in force. While an application with a rule is alone it takes over when heard; while
+  something else plays, only its window in front for 3 seconds and sounding lets it take over; an
+  application is established after 5 seconds of hearing (counted in 200 ms slots), holds the
+  preset through 30-second gaps, and gives way after 0.5 s, 10 s or 30 s by its state; an
+  application released twice in 60 s for other sound is left out for 60 s. A waiting lane (sleep,
+  a vanished device, reconnecting), a held control, an open preset dialog or menu and the tuning
+  wait freeze automatic switches; power off and detaching the output lane end the rule and
+  override at once. An automatic switch while sound plays glides for 1 second in 20 steps, going
+  flat through the midpoint when the equalizer layout changes; an edit or pick ends it at the
+  target. A hand pick while a rule is in force plays as an override until the application gives
+  way, with notice W4, and picking the rule's own preset ends it; `save as new` plays as an
+  override and records nothing. Rule edits and Forget act at once, bypassing the waits, and end
+  an override. The user's own output preset and device preferences are never changed by a rule,
+  an automatic switch or a pick. Programs sharing one executable are one application; input
+  presets stay Linux-only (an input rule already in `apps.toml` is kept and never used); APO mode
+  has no application presets.
+- **Windows interface, command line and status for Preset by application.** The Pro and Lite
+  preset box shows `Gaming · Battlefield 6` while a rule is in force (plain name for a hand pick),
+  with tooltip W3; the tray's tooltip adds `preset · application`. The sound mode selector's
+  caption is **Preset by application** (W0), its short value is **One at a time** (W7) and its
+  Details long form is **The application's preset applies to all the sound** (W8); APO's Details
+  now say application presets are not available in APO mode. `--app-preset APP=PRESET` and
+  `--list-apps` work on Windows, and `--app-input-preset` is refused there with "presets for
+  applications that record are not available on Windows". `--preset` while a rule is in force
+  plays the pick as an override and says until when; `--undo` and `--overwrite` are refused for
+  3 seconds after an automatic switch with notice W6, and their reply always names the preset
+  they acted on. `--status` keeps the top-level `preset` the plain preset name (with `*` for
+  unsaved changes) and adds `output.app_rule` (`app`, `binary`, `preset`, `own_preset`), with the
+  text line `app rule: Gaming, for Battlefield 6 (own preset: Music)`; `apps[].routed.output` on
+  Windows is the rule's own preset while it is in force, even during a hand pick (stream routes
+  stay `null`). `--watch` keeps its `preset` and `app_routed` events, the latter meaning the
+  application's preset is in force. `--self-test` adds `session_meters`, whether the playback
+  sessions' meters can be read. Names come from the executable's `FileDescription`; the
+  provisional program name is replaced when the description arrives and never shadows a rule
+  written for the description.
 
 ### Changed
 - **Settings > Experimental > Audio mode entry 1 is no longer "in development"** and no longer
   says "CrossFX 1.2"; its texts and the new confirmation and status texts are in all 29 languages.
   The sound-mode selector's default precedence (driver, APO, cable) and the saved `audio_mode`
   key are unchanged; unavailable choices still fall back with the reason and come back when the
-  entry can run.
+  entry can run. The selector's application-presets line is now **Preset by application** (W0)
+  with **One at a time** (W7) and **The application's preset applies to all the sound** (W8) on
+  the virtual-device modes; APO's Details say application presets are not available in APO mode.
+- **Preset by application texts are in all 29 languages** (W0–W8 and the APO Details sentence),
+  and the Windows Applications pane shows the heading and W1/W2 instead of Linux's empty-list
+  line. The initial chooser timings (3 s in front, 5 s to establish, 0.5/10/30 s releases) are
+  not yet tuned by live checks on a real PC; those checks (design §11) are still pending.
 - **`--status --json` stays schema 1:** the `apo` object now carries the shipping build's fields
   (`registered`, `removed_by_user`, `state`, `render_slot`, `default_on`, `registered_by`,
   `pending_removal`, `heartbeat`, `fresh`) instead of `{ "shipped": false }` in a build that ships

@@ -1788,6 +1788,10 @@ fn on_route(id: u32, direction: DeviceDirection, app: &AppKey, preset: &str) -> 
 
 #[test]
 fn where_the_engine_moved_an_application_is_said_once_and_its_return_too() {
+    // Linux's per-route report; on Windows the engine sends AppInForce instead.
+    if !crossfx_core::PLATFORM.app_presets_at_once {
+        return;
+    }
     let (mut app, engine, _dir) = started();
     play(
         &mut app,
@@ -1920,19 +1924,34 @@ fn the_pane_lists_the_running_applications_first_each_with_the_lanes_it_uses() {
             stream(4, OUT, &battlefield()),
         ],
     );
-    assert_eq!(
-        pane_rows(&app),
-        [
-            // Running, by name, each with a combo for the lanes it plays or records on.
-            row("Battlefield 6", true, &[(OUT, Some("Gaming"))]),
-            row("Discord", true, &[(OUT, None), (IN, None)]),
-            row("OBS Studio", true, &[(IN, None)]),
-            // Remembered, the most recently seen first. Their lanes are not known, so both, the
-            // one Brave has a preset of its own on too.
-            row("Brave", false, &[(OUT, Some("Volume Boost")), (IN, None)]),
-            row("Spotify", false, &[(OUT, None), (IN, None)]),
-        ]
-    );
+    let rows = pane_rows(&app);
+    if crossfx_core::PLATFORM.app_presets_at_once {
+        assert_eq!(
+            rows,
+            [
+                // Running, by name, each with a combo for the lanes it plays or records on.
+                row("Battlefield 6", true, &[(OUT, Some("Gaming"))]),
+                row("Discord", true, &[(OUT, None), (IN, None)]),
+                row("OBS Studio", true, &[(IN, None)]),
+                // Remembered, the most recently seen first. Their lanes are not known, so both, the
+                // one Brave has a preset of its own on too.
+                row("Brave", false, &[(OUT, Some("Volume Boost")), (IN, None)]),
+                row("Spotify", false, &[(OUT, None), (IN, None)]),
+            ]
+        );
+    } else {
+        // Windows, design S §6: one output combo per application, the microphone has no rules.
+        assert_eq!(
+            rows,
+            [
+                row("Battlefield 6", true, &[(OUT, Some("Gaming"))]),
+                row("Discord", true, &[(OUT, None)]),
+                row("OBS Studio", true, &[(OUT, None)]),
+                row("Brave", false, &[(OUT, Some("Volume Boost"))]),
+                row("Spotify", false, &[(OUT, None)]),
+            ]
+        );
+    }
 }
 
 #[test]
@@ -1944,24 +1963,26 @@ fn a_lane_heard_this_session_keeps_its_combo_after_the_application_leaves_it() {
         vec![stream(1, OUT, &discord()), stream(2, IN, &discord())],
     );
     play(&mut app, &engine, vec![stream(1, OUT, &discord())]);
-    assert_eq!(
-        pane_rows(&app),
-        [row("Discord", true, &[(OUT, None), (IN, None)])]
-    );
+    let lanes: &[(DeviceDirection, Option<&str>)] = if crossfx_core::PLATFORM.app_presets_at_once {
+        &[(OUT, None), (IN, None)]
+    } else {
+        &[(OUT, None)]
+    };
+    assert_eq!(pane_rows(&app), [row("Discord", true, lanes)]);
     // Quit: remembered, with the lanes it used.
     play(&mut app, &engine, Vec::new());
-    assert_eq!(
-        pane_rows(&app),
-        [row("Discord", false, &[(OUT, None), (IN, None)])]
-    );
-    // A lane with a preset of its own always has its combo, heard or not.
+    assert_eq!(pane_rows(&app), [row("Discord", false, lanes)]);
+    // A lane with a preset of its own always has its combo, heard or not (Linux; on Windows
+    // the microphone has no rules and every row has the output combo only).
     play(&mut app, &engine, vec![stream(5, OUT, &battlefield())]);
     app.set_app_preset(&battlefield(), IN, Some("Headset"))
         .expect("set");
-    assert_eq!(
-        pane_rows(&app)[0],
+    let expected = if crossfx_core::PLATFORM.app_presets_at_once {
         row("Battlefield 6", true, &[(OUT, None), (IN, Some("Headset"))])
-    );
+    } else {
+        row("Battlefield 6", true, &[(OUT, None)])
+    };
+    assert_eq!(pane_rows(&app)[0], expected);
 }
 
 #[test]
@@ -1978,14 +1999,25 @@ fn choosing_a_preset_on_a_remembered_row_keeps_the_other_lanes_combo() {
         },
         &mut pane,
     );
-    // Seen just now, so first; its lanes are still not known, so both stay.
-    assert_eq!(
-        pane_rows(&app),
-        [
-            row("Spotify", false, &[(OUT, None), (IN, Some("Clean"))]),
-            row("Brave", false, &[(OUT, Some("Volume Boost")), (IN, None)]),
-        ]
-    );
+    // Seen just now, so first; its lanes are still not known, so both stay on Linux, and on
+    // Windows there is one output combo per application (design S §6).
+    if crossfx_core::PLATFORM.app_presets_at_once {
+        assert_eq!(
+            pane_rows(&app),
+            [
+                row("Spotify", false, &[(OUT, None), (IN, Some("Clean"))]),
+                row("Brave", false, &[(OUT, Some("Volume Boost")), (IN, None)]),
+            ]
+        );
+    } else {
+        assert_eq!(
+            pane_rows(&app),
+            [
+                row("Spotify", false, &[(OUT, None)]),
+                row("Brave", false, &[(OUT, Some("Volume Boost"))]),
+            ]
+        );
+    }
     assert_eq!(pane.apps, app.app_rows());
 
     // Heard playing, it has the lane it plays on and the one it has a preset of its own on.
@@ -2006,10 +2038,12 @@ fn a_general_rule_is_one_row_running_for_every_program_it_covers() {
     app.set_app_preset(&by_name, IN, Some("Headset"))
         .expect("set");
     play(&mut app, &engine, vec![stream(1, IN, &discord())]);
-    assert_eq!(
-        pane_rows(&app),
-        [row("Discord", true, &[(IN, Some("Headset"))])]
-    );
+    let expected = if crossfx_core::PLATFORM.app_presets_at_once {
+        row("Discord", true, &[(IN, Some("Headset"))])
+    } else {
+        row("Discord", true, &[(OUT, None)])
+    };
+    assert_eq!(pane_rows(&app), [expected]);
     assert_eq!(app.app_rows()[0].app, by_name, "the rule's own key");
 }
 
@@ -2135,6 +2169,10 @@ fn the_open_pane_follows_the_applications_and_both_lanes_presets() {
 
 #[test]
 fn the_window_knows_which_applications_the_engine_moved_and_the_preset_lists_tip_says_so() {
+    // Linux's per-route list; Windows shows the rule in force in the preset box instead.
+    if !crossfx_core::PLATFORM.app_presets_at_once {
+        return;
+    }
     let (mut app, engine, _dir) = started();
     play(
         &mut app,
@@ -2175,4 +2213,1421 @@ fn the_window_knows_which_applications_the_engine_moved_and_the_preset_lists_tip
     play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
     assert!(app.state.routed_apps.is_empty());
     assert_eq!(crossfx_ui::views::pro::routed_apps_tip(&app.state), None);
+}
+
+// =============================================================================================
+// Presets by application on Windows: the rule in force, edits and picks, waiting and the glide
+// (item 3.6, design S ?4, ?5 and ?10)
+// =============================================================================================
+
+#[test]
+fn glide_params_go_flat_through_a_layout_change_and_interpolate_effects() {
+    use super::{glide_params, layout_changed};
+    let mut start = DspParams {
+        num_bands: 10,
+        ..DspParams::default()
+    };
+    start.band_center_hz[0] = 31.25;
+    start.band_boost_db[0] = 6.0;
+    start.set_effect(Effect::Bass, 1.0);
+    let mut target = DspParams {
+        num_bands: 5,
+        ..DspParams::default()
+    };
+    target.band_center_hz[0] = 62.5;
+    target.band_boost_db[0] = 4.0;
+    target.set_effect(Effect::Bass, 0.0);
+    assert!(layout_changed(&start, &target));
+    let quarter = glide_params(&start, &target, 0.25);
+    assert_eq!(quarter.num_bands, 10);
+    assert_eq!(quarter.band_center_hz[0], 31.25);
+    assert!((quarter.band_boost_db[0] - 3.0).abs() < 1e-5, "{quarter:?}");
+    assert!((quarter.effect(Effect::Bass) - 0.75).abs() < 1e-5);
+    let half = glide_params(&start, &target, 0.5);
+    assert_eq!(half.num_bands, 5);
+    assert_eq!(half.band_center_hz[0], 62.5);
+    assert_eq!(half.band_boost_db[0], 0.0, "layouts meet at flat");
+    assert!((half.effect(Effect::Bass) - 0.5).abs() < 1e-5);
+    let end = glide_params(&start, &target, 1.0);
+    assert_eq!(end.num_bands, 5);
+    assert_eq!(end.band_boost_db[0], 4.0);
+    assert_eq!(end.effect(Effect::Bass), 0.0);
+    assert!(!layout_changed(&start, &start));
+}
+
+#[cfg(windows)]
+mod windows_rule_tests {
+    use super::*;
+    use clap::Parser as _;
+    use crossfx_core::i18n::tr_args;
+    use crossfx_core::messages::AudioToUi;
+    use crossfx_ui::state::{RULE_BY_APP_JUST_CHANGED, RULE_BY_APP_OVERRIDE_NOTICE};
+    use std::time::{Duration, Instant};
+
+    fn rule(app: &mut App, key: &AppKey, preset: &str) {
+        app.set_app_preset(key, OUT, Some(preset)).expect("rule");
+    }
+
+    fn force(app: &mut App, key: Option<AppKey>, now: Instant) {
+        app.receive_at(AudioToUi::AppInForce(key), now);
+    }
+
+    fn select_output(app: &mut App, name: &str) {
+        app.handle(&[UiAction::SetEditDirection(OUT)]);
+        let at = app
+            .state
+            .presets
+            .iter()
+            .position(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        app.handle(&[UiAction::SelectPreset(at)]);
+    }
+
+    fn heard(app: &App) -> Option<&str> {
+        app.state.preset().map(|p| p.name.as_str())
+    }
+
+    fn run_line(app: &mut App, args: &[&str]) -> crate::commands::Outcome {
+        let cli =
+            crate::cli::Cli::try_parse_from(std::iter::once("crossfx").chain(args.iter().copied()))
+                .expect("parses");
+        crate::commands::run(app, &cli.commands())
+    }
+
+    #[test]
+    fn a_rule_loads_its_preset_for_the_engine_and_adopts_nothing() {
+        let (mut app, engine, _dir) = started();
+        assert_eq!(heard(&app), Some("Music"));
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+        assert_eq!(app.app_rule_preset(), Some("Gaming"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.state.rule_app.as_deref(), Some("Battlefield 6"));
+        assert_eq!(app.state.preset_label(), "Gaming \u{00b7} Battlefield 6");
+        let row = app
+            .app_rows()
+            .into_iter()
+            .find(|row| row.name == "Battlefield 6")
+            .expect("the application's row");
+        assert!(row.in_force);
+        assert_eq!(row.lanes.len(), 1, "one output combo on Windows");
+        assert_eq!(row.lanes[0].direction, OUT);
+        assert_eq!(row.lanes[0].preset.as_deref(), Some("Gaming"));
+        assert_eq!(app.tray_state().rule_app.as_deref(), Some("Battlefield 6"));
+        assert!(
+            app.tray_state()
+                .tooltip()
+                .contains("Gaming \u{00b7} Battlefield 6"),
+            "{}",
+            app.tray_state().tooltip()
+        );
+        assert!(
+            app.rule_tooltip()
+                .is_some_and(|tip| tip.contains("Battlefield 6"))
+        );
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.output.preset.as_deref(), Some("Gaming"));
+        let status = doc.output.app_rule.as_ref().expect("output.app_rule");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.binary, "bf6.exe");
+        assert_eq!(status.preset, "Gaming");
+        assert_eq!(status.own_preset, "Music");
+        assert!(
+            crate::commands::status_report(&app)
+                .contains("app rule: Gaming, for Battlefield 6 (own preset: Music)"),
+            "{}",
+            crate::commands::status_report(&app)
+        );
+        assert!(
+            (engine.params().unwrap().effect(Effect::Bass) - 0.6).abs() < 0.01,
+            "{}",
+            engine.params().unwrap().effect(Effect::Bass)
+        );
+
+        force(&mut app, None, t + Duration::from_millis(100));
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.state.rule_app, None);
+        assert_eq!(app.settings().output_preset, "Music");
+        assert!(
+            !app.app_rows()
+                .iter()
+                .find(|row| row.name == "Battlefield 6")
+                .is_some_and(|row| row.in_force)
+        );
+    }
+
+    #[test]
+    fn a_hand_pick_over_a_rule_is_an_override_without_touching_the_users_own() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        select_output(&mut app, "Volume Boost");
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert!(app.state.rule_app.is_none(), "plain picked name");
+        assert_eq!(app.settings().output_preset, "Music");
+        assert!(
+            app.rule_override_notice()
+                .is_some_and(|notice| notice.contains("Battlefield 6"))
+        );
+        // The hand pick is edited like any preset; the rule is still the application in force.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert!(
+            app.app_rows()
+                .iter()
+                .find(|row| row.name == "Battlefield 6")
+                .is_some_and(|row| row.in_force)
+        );
+        // Picking the rule's own preset again ends the override.
+        select_output(&mut app, "Gaming");
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.state.rule_app.as_deref(), Some("Battlefield 6"));
+        assert_eq!(app.settings().output_preset, "Music");
+        // Giving way brings the user's own back, not the override.
+        force(&mut app, None, t + Duration::from_secs(1));
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn edits_of_the_rule_preset_are_stashed_and_come_back_with_it() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+        force(&mut app, None, t + Duration::from_secs(1));
+        assert_eq!(heard(&app), Some("Music"));
+        assert!(!app.state.preset().is_some_and(|p| p.modified));
+        force(&mut app, Some(battlefield()), t + Duration::from_secs(2));
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert!(
+            (app.state.effects[Effect::Bass as usize] - 7.0).abs() < 0.05,
+            "{}",
+            app.state.effects[Effect::Bass as usize]
+        );
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn overwrite_and_undo_act_on_the_heard_preset_only_when_still_offered() {
+        let (mut app, _engine, _dir) = started();
+        with_raid(&mut app);
+        // A user preset of its own for the rule, with the user's own kept distinct.
+        app.settings.output_preset = "Music".to_owned();
+        rule(&mut app, &battlefield(), "Raid");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Raid"));
+        // Overwrite refuses when offered for another preset, and changes no file.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert!(!app.overwrite_preset_opened_for(OUT, "Music"));
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert!(app.overwrite_preset_opened_for(OUT, "Raid"));
+        assert_eq!(app.settings().output_preset, "Music");
+        // Undo refuses for another preset, then acts on Raid, still adopting nothing.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+        assert!(!app.undo_preset_changes_opened_for(OUT, "Music"));
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert!(app.undo_preset_changes_opened_for(OUT, "Raid"));
+        assert!(!app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn save_as_rename_delete_and_reset_under_a_rule_keep_the_users_own() {
+        let (mut app, _engine, _dir) = started();
+        // A user preset of the rule's own, with the user's own kept distinct.
+        select_output(&mut app, "Gaming");
+        app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+        app.settings.output_preset = "Music".to_owned();
+        rule(&mut app, &battlefield(), "RulePreset");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("RulePreset"));
+        // Save as new: the new preset is saved, plays as an override, and is not the own one.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        app.handle(&[UiAction::SavePresetAs("Mine".to_owned())]);
+        assert_eq!(heard(&app), Some("Mine"));
+        assert_eq!(app.app_rule_override(), Some("Mine"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert!(app.lane_has_preset(OUT, "Mine"));
+        // Rename the override: the rule keeps its own name, the own stays Music.
+        app.rename_preset("Mine2");
+        assert_eq!(heard(&app), Some("Mine2"));
+        assert_eq!(app.app_rule_override(), Some("Mine2"));
+        assert_eq!(app.settings().output_preset, "Music");
+        // Deleting the override brings the rule's own back.
+        app.handle(&[UiAction::DeletePreset]);
+        assert_eq!(heard(&app), Some("RulePreset"));
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.settings().output_preset, "Music");
+        // Reset presets reloads the heard preset; the own file is read on return.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 5.0)]);
+        let mut pane = app.settings_state();
+        app.handle_settings(&SettingsAction::ResetPresets, &mut pane);
+        assert_eq!(heard(&app), Some("RulePreset"));
+        assert!(!app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+        // Deleting the rule's own preset ends its rules and loads the user's own.
+        app.handle(&[UiAction::DeletePreset]);
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.app_rules().preset_for(&battlefield(), OUT), None);
+    }
+
+    #[test]
+    fn automatic_switches_wait_for_a_held_control_a_dialog_and_a_tuning_wait() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        app.set_rule_control_held(true, t);
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Music"), "held control blocks the switch");
+        app.set_rule_control_held(false, t + Duration::from_millis(200));
+        app.tend_app_rule(t + Duration::from_millis(2_100));
+        assert_eq!(heard(&app), Some("Music"), "and for 2 s after");
+        app.tend_app_rule(t + Duration::from_millis(2_201));
+        assert_eq!(heard(&app), Some("Gaming"));
+
+        let t2 = t + Duration::from_secs(5);
+        app.set_preset_dialog_open(true, t2);
+        force(&mut app, None, t2);
+        assert_eq!(heard(&app), Some("Gaming"));
+        app.set_preset_dialog_open(false, t2 + Duration::from_millis(10));
+        app.tend_app_rule(t2 + Duration::from_millis(2_000));
+        assert_eq!(heard(&app), Some("Gaming"));
+        app.tend_app_rule(t2 + Duration::from_millis(2_011));
+        assert_eq!(heard(&app), Some("Music"));
+
+        // Tuning: after an edit with the window in front, switches wait until 60 s without input.
+        app.set_window_focused(true);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+        let now = Instant::now();
+        force(&mut app, Some(battlefield()), now);
+        assert_eq!(heard(&app), Some("Music"));
+        app.note_window_input(now + Duration::from_secs(30));
+        app.tend_app_rule(now + Duration::from_secs(31));
+        assert_eq!(heard(&app), Some("Music"));
+        app.tend_app_rule(now + Duration::from_secs(91));
+        assert_eq!(heard(&app), Some("Gaming"));
+        app.set_window_focused(false);
+    }
+
+    #[test]
+    fn a_switch_while_sounding_glides_for_a_second_and_an_edit_ends_it() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Gaming"), "the window shows it at once");
+        assert!(app.apps.glide.is_some(), "the parameters glide");
+        let before = engine.params().expect("published").effect(Effect::Bass);
+        assert!((before - 0.0).abs() < 0.05, "{before}");
+        app.advance_glide(t + Duration::from_millis(500));
+        let mid = engine.params().expect("published").effect(Effect::Bass);
+        assert!(
+            mid > 0.15 && mid < 0.45,
+            "halfway between {before} and 0.6: {mid}"
+        );
+        app.advance_glide(t + Duration::from_millis(1_000));
+        let end = engine.params().expect("published").effect(Effect::Bass);
+        assert!((end - 0.6).abs() < 0.02, "reaches the target: {end}");
+        assert!(app.apps.glide.is_none());
+
+        // A new switch glides, and an edit ends it at once with the edit published.
+        force(&mut app, None, t + Duration::from_secs(2));
+        assert!(app.apps.glide.is_some());
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        assert!(app.apps.glide.is_none());
+        let params = app.played_params();
+        assert!(params.effect(Effect::Bass) > 0.0);
+        assert_eq!(
+            engine.params().expect("published").effect(Effect::Bass),
+            params.effect(Effect::Bass)
+        );
+    }
+
+    #[test]
+    fn command_line_undo_overwrite_and_preset_replies_speak_the_rule() {
+        let (mut app, _engine, _dir) = started();
+        with_raid(&mut app);
+        assert_eq!(app.settings().output_preset, "Raid");
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        // --preset while a rule is in force plays it and says until when.
+        let outcome = run_line(&mut app, &["--preset=Raid"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(app.app_rule_override(), Some("Raid"));
+        assert_eq!(
+            outcome.stderr,
+            tr_args(RULE_BY_APP_OVERRIDE_NOTICE, &["Battlefield 6"])
+        );
+        assert_eq!(app.settings().output_preset, "Raid");
+        // --overwrite_preset and --undo_preset are refused for 3 s after the automatic switch.
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+        app.apps.last_auto_switch = Some((Instant::now(), "Gaming".to_owned()));
+        let refused = run_line(&mut app, &["--overwrite_preset"]);
+        assert!(refused.failed);
+        assert_eq!(
+            refused.stderr,
+            tr_args(RULE_BY_APP_JUST_CHANGED, &["Gaming"])
+        );
+        app.apps.last_auto_switch = Some((Instant::now(), "Gaming".to_owned()));
+        let refused = run_line(&mut app, &["--undo_preset"]);
+        assert!(refused.failed);
+        assert_eq!(
+            refused.stderr,
+            tr_args(RULE_BY_APP_JUST_CHANGED, &["Gaming"])
+        );
+        // Once the 3 s are up they act on the preset heard and name it in the reply.
+        app.apps.last_auto_switch =
+            Some((Instant::now() - Duration::from_secs(4), "Gaming".to_owned()));
+        let outcome = run_line(&mut app, &["--undo_preset"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout, "Raid");
+        assert!(!app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Raid");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+        app.apps.last_auto_switch =
+            Some((Instant::now() - Duration::from_secs(4), "Gaming".to_owned()));
+        let outcome = run_line(&mut app, &["--overwrite_preset"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout, "Raid");
+        assert_eq!(app.settings().output_preset, "Raid");
+    }
+
+    fn heard_output(app: &App) -> Option<String> {
+        app.lane_preset(OUT).map(|(name, _)| name.to_owned())
+    }
+
+    fn fallback() -> AppKey {
+        key("bf6.exe", "bf6", "")
+    }
+
+    fn block_autosave(dir: &std::path::Path) {
+        let user = dir.join("user");
+        std::fs::create_dir_all(&user).expect("user directory");
+        let slot = user.join("AutoSave");
+        let _ = std::fs::remove_dir_all(&slot);
+        let _ = std::fs::remove_file(&slot);
+        std::fs::write(&slot, b"not a directory").expect("blocker");
+    }
+
+    #[test]
+    fn a_glide_ends_at_its_target_on_input_switch_and_a_mic_edit_and_glides_while_input_is_shown() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some());
+        app.advance_glide(t + Duration::from_millis(300));
+        let mid = engine.params().expect("published").effect(Effect::Bass);
+        assert!(mid > 0.05 && mid < 0.5, "mid-glide: {mid}");
+        let input_before = *app.input_params();
+        app.handle(&[UiAction::SetEditDirection(IN)]);
+        assert!(app.apps.glide.is_none(), "switching lanes ends the glide");
+        assert_eq!(app.state.direction, IN);
+        assert_eq!(heard_output(&app).as_deref(), Some("Gaming"));
+        assert!(
+            (engine.params().expect("published").effect(Effect::Bass) - 0.6).abs() < 0.02,
+            "lands on the target: {:?}",
+            engine.params().expect("published").effect(Effect::Bass)
+        );
+        assert_eq!(
+            engine.input_params().expect("published"),
+            input_before,
+            "the microphone's snapshot is untouched"
+        );
+
+        // The output lane glides for a second while the microphone is the edit direction, with
+        // the microphone's controls, preset and snapshot untouched.
+        force(&mut app, None, t + Duration::from_secs(2));
+        assert_eq!(app.state.direction, IN);
+        assert_eq!(app.state.preset().map(|p| p.name.as_str()), Some("Clean"));
+        assert!(app.apps.glide.is_some(), "the output glide still runs");
+        let before = engine.params().expect("published").effect(Effect::Bass);
+        assert!(
+            (before - 0.6).abs() < 0.02,
+            "the new target is not published before the glide steps: {before}"
+        );
+        let input_before = *app.input_params();
+        app.advance_glide(t + Duration::from_secs(2) + Duration::from_millis(500));
+        let mid = engine.params().expect("published").effect(Effect::Bass);
+        assert!(mid > 0.1 && mid < 0.5, "mid-glide towards Music: {mid}");
+        assert_eq!(
+            engine.input_params().expect("published"),
+            input_before,
+            "input snapshot unchanged while the output glides"
+        );
+        assert_eq!(app.state.preset().map(|p| p.name.as_str()), Some("Clean"));
+        assert_eq!(heard_output(&app).as_deref(), Some("Music"));
+
+        // A microphone edit ends the output glide at its target and publishes the edited input
+        // snapshot with it.
+        app.handle(&[UiAction::SetBandGain(0, 7.0)]);
+        assert!(app.apps.glide.is_none());
+        let target = engine.params().expect("published").effect(Effect::Bass);
+        assert!(target.abs() < 0.05, "lands on Music: {target}");
+        assert!(
+            (engine.input_params().expect("published").bands().1[0] - 7.0).abs() < 0.01,
+            "the microphone edit is published"
+        );
+        assert_eq!(app.state.direction, IN);
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+    }
+
+    #[test]
+    fn a_failed_stash_while_gliding_keeps_the_old_glide_and_lands_it() {
+        let (mut app, engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        rule(&mut app, &brave(), "Volume Boost");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some());
+        app.advance_glide(t + Duration::from_millis(200));
+        // Make the target preset look edited (unsaved changes to stash) and make the autosave
+        // impossible, then a new automatic switch tries to load Volume Boost.
+        let selected = app.state.selected_preset.expect("Gaming selected");
+        app.state.presets[selected].modified = true;
+        block_autosave(dir.path());
+        force(&mut app, Some(brave()), t + Duration::from_millis(300));
+        assert!(app.apps.rule_stash_failed);
+        assert_eq!(
+            heard_output(&app).as_deref(),
+            Some("Gaming"),
+            "no switch happened"
+        );
+        assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+        assert!(app.apps.glide.is_some(), "the old glide is still in place");
+        app.advance_glide(t + Duration::from_secs(1));
+        let end = engine.params().expect("published").effect(Effect::Bass);
+        assert!(
+            (end - 0.6).abs() < 0.02,
+            "the old glide lands on its target, not an intermediate: {end}"
+        );
+        assert!(app.apps.glide.is_none());
+    }
+
+    #[test]
+    fn a_failed_load_while_gliding_lands_the_users_own_preset() {
+        let (mut app, engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        rule(&mut app, &brave(), "Volume Boost");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some());
+        app.advance_glide(t + Duration::from_millis(250));
+        // Make Volume Boost listed but unreadable: its file is gone.
+        std::fs::remove_file(dir.path().join("factory").join("Volume Boost.fac"))
+            .expect("remove Volume Boost");
+        force(&mut app, Some(brave()), t + Duration::from_millis(350));
+        assert_eq!(app.apps.rule_load_failed.as_deref(), Some("Volume Boost"));
+        assert!(app.apps.glide.is_none(), "no glide is left running");
+        assert_eq!(
+            heard_output(&app).as_deref(),
+            Some("Music"),
+            "the user's own preset is back"
+        );
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.app_rule_override(), None);
+        let end = engine.params().expect("published").effect(Effect::Bass);
+        assert!(
+            end.abs() < 0.05,
+            "the engine landed on the user's own preset, not an intermediate: {end}"
+        );
+        assert!(
+            app.state
+                .notification
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Volume Boost")),
+            "{:?}",
+            app.state.notification
+        );
+    }
+
+    #[test]
+    fn explicit_rule_changes_and_forget_act_at_once_under_every_wait() {
+        #[derive(Clone, Copy, Debug)]
+        enum Wait {
+            Held,
+            Dialog,
+            Tuning,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Set,
+            Named,
+            Forget,
+        }
+        for wait in [Wait::Held, Wait::Dialog, Wait::Tuning] {
+            for action in [Action::Set, Action::Named, Action::Forget] {
+                for override_on in [false, true] {
+                    let (mut app, _engine, _dir) = started();
+                    rule(&mut app, &battlefield(), "Gaming");
+                    let t = Instant::now();
+                    force(&mut app, Some(battlefield()), t);
+                    assert_eq!(heard(&app), Some("Gaming"));
+                    app.apps.last_auto_switch = None;
+                    if override_on {
+                        select_output(&mut app, "Volume Boost");
+                        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+                    }
+                    match wait {
+                        Wait::Held => {
+                            app.set_rule_control_held(true, t + Duration::from_millis(10))
+                        }
+                        Wait::Dialog => {
+                            app.set_preset_dialog_open(true, t + Duration::from_millis(10));
+                        }
+                        Wait::Tuning => {
+                            app.set_window_focused(true);
+                            app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+                            app.note_rule_edit(t + Duration::from_millis(10));
+                        }
+                    }
+                    match action {
+                        Action::Set => {
+                            assert_eq!(
+                                app.set_app_preset(&battlefield(), OUT, Some("Volume Boost")),
+                                Ok(true)
+                            );
+                            assert_eq!(heard(&app), Some("Volume Boost"), "{wait:?} {action:?}");
+                            assert_eq!(app.app_rule_override(), None);
+                            assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+                        }
+                        Action::Named => {
+                            let done = app
+                                .set_named_app_preset("bf6.exe", OUT, Some("Volume Boost"))
+                                .expect("rule");
+                            assert!(done.changed);
+                            assert_eq!(heard(&app), Some("Volume Boost"), "{wait:?} {action:?}");
+                            assert_eq!(app.app_rule_override(), None);
+                            assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+                        }
+                        Action::Forget => {
+                            assert!(app.forget_app(&battlefield()));
+                            assert_eq!(heard(&app), Some("Music"), "{wait:?} {action:?}");
+                            assert_eq!(app.app_rule_override(), None);
+                            assert_eq!(app.app_rule_in_force(), None);
+                            assert_eq!(app.app_rules().preset_for(&battlefield(), OUT), None);
+                        }
+                    }
+                    assert_eq!(app.settings().output_preset, "Music");
+                    assert!(
+                        app.auto_switch_refusal(Instant::now()).is_none(),
+                        "an explicit rule change is not an automatic switch: {wait:?} {action:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_rule_change_that_cannot_stash_still_updates_state_and_status() {
+        let (mut app, _engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        select_output(&mut app, "Gaming"); // no-op pick of the rule's own preset? keep clean
+        app.set_rule_control_held(true, t);
+        app.set_preset_dialog_open(true, t);
+        block_autosave(dir.path());
+        assert_eq!(
+            app.set_app_preset(&battlefield(), OUT, Some("Volume Boost")),
+            Ok(true)
+        );
+        assert!(app.apps.rule_stash_failed);
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+        assert_eq!(app.app_rule_preset(), Some("Volume Boost"));
+        assert_eq!(
+            app.state.rule_app, None,
+            "shown sound is not the new rule preset yet"
+        );
+        let doc = crate::commands::status_document(&app);
+        let status = doc.output.app_rule.expect("the rule in force");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.preset, "Volume Boost");
+        assert_eq!(status.own_preset, "Music");
+        assert_eq!(doc.output.preset.as_deref(), Some("Gaming"));
+
+        // Forgetting the application under the same failed stash ends the rule state at once.
+        rule(&mut app, &battlefield(), "Gaming"); // app_presets_changed clears stash_failed
+        app.apps.rule_in_force = Some(battlefield());
+        app.apps.glide = None;
+        app.apps.rule_stash_failed = false;
+        block_autosave(dir.path());
+        assert!(app.forget_app(&battlefield()));
+        assert!(app.apps.rule_stash_failed);
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.app_rule_preset(), None);
+        let doc = crate::commands::status_document(&app);
+        assert!(doc.output.app_rule.is_none());
+        assert_eq!(doc.preset, "Gaming*");
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn a_rule_key_renamed_to_its_description_keeps_the_override_and_deadline_clear() {
+        let (mut app, engine, _dir) = started();
+        let old = fallback();
+        let new = battlefield();
+        rule(&mut app, &new, "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(old.clone()), t);
+        assert_eq!(app.app_rule_in_force(), Some(&old));
+        assert_eq!(heard(&app), Some("Gaming"));
+        select_output(&mut app, "Volume Boost");
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        let params_before = engine.params().expect("published");
+        let publications_before = engine.publications();
+        force(&mut app, Some(new.clone()), t + Duration::from_millis(100));
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.app_rule_in_force(), Some(&new));
+        assert_eq!(app.app_rule_preset(), Some("Gaming"));
+        assert_eq!(app.state.rule_app, None, "a hand pick shows the plain name");
+        assert_eq!(
+            engine.params(),
+            Some(params_before),
+            "no switch happens on the key's metadata"
+        );
+        assert_eq!(
+            engine.publications(),
+            publications_before,
+            "no parameters are published"
+        );
+        assert_eq!(
+            app.rule_deadline(t + Duration::from_millis(200)),
+            None,
+            "no switch or glide is pending"
+        );
+        let tray = app.tray_state();
+        assert_eq!(tray.rule_app, None);
+        assert!(
+            !tray.tooltip().contains('\u{00b7}'),
+            "plain override label: {}",
+            tray.tooltip()
+        );
+        let doc = crate::commands::status_document(&app);
+        let status = doc.output.app_rule.expect("the rule stays in force");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.binary, "bf6.exe");
+        assert_eq!(status.preset, "Gaming");
+        assert_eq!(doc.output.preset.as_deref(), Some("Volume Boost"));
+        // Repeated automatic passes do not switch or drop the override.
+        app.tend_app_rule(t + Duration::from_secs(5));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+    }
+
+    #[test]
+    fn a_fallback_name_adopts_the_files_description_and_saves_the_store() {
+        let (mut app, engine, dir) = started();
+        let file = dir.path().join("apps.toml");
+        app.use_app_rules_file_for_tests(file.clone());
+        play(&mut app, &engine, vec![stream(1, OUT, &fallback())]);
+        assert_eq!(app.app_rules().apps.len(), 1);
+        assert_eq!(app.app_rules().apps[0].key.name, "bf6");
+        assert!(
+            std::fs::read_to_string(&file)
+                .expect("apps.toml")
+                .contains("name = \"bf6\"")
+        );
+        // The user chooses the preset for the program by its program name while it still has
+        // the fallback name; it is kept when the description arrives.
+        let outcome = run_line(&mut app, &["--app-preset=bf6.exe=Gaming"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(app.app_rules().preset_for(&fallback(), OUT), Some("Gaming"));
+        let _ = engine.take_sent();
+        play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+        assert_eq!(app.app_rules().apps.len(), 1, "the same rule");
+        assert_eq!(app.app_rules().apps[0].key.name, "Battlefield 6");
+        assert_eq!(app.app_rules().apps[0].key.binary, "bf6.exe");
+        assert_eq!(
+            app.app_rules().preset_for(&battlefield(), OUT),
+            Some("Gaming")
+        );
+        let saved = std::fs::read_to_string(&file).expect("apps.toml");
+        assert!(saved.contains("name = \"Battlefield 6\""), "{saved}");
+        assert!(!saved.contains("name = \"bf6\""), "{saved}");
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.apps.len(), 1);
+        assert_eq!(doc.apps[0].name, "Battlefield 6");
+        assert_eq!(doc.apps[0].output_preset.as_deref(), Some("Gaming"));
+        assert!(doc.apps[0].running);
+        let listing = run_line(&mut app, &["--list-apps", "--json"]);
+        let json: serde_json::Value = serde_json::from_str(&listing.stdout).expect("JSON");
+        assert_eq!(json["apps"][0]["name"], "Battlefield 6");
+        assert_eq!(json["apps"][0]["output_preset"], "Gaming");
+        let routes = engine.take_sent();
+        assert!(
+            routes.iter().any(|message| match message {
+                UiToAudio::SetAppRoutes(routes) => routes.iter().any(|route| {
+                    route.app.name == "Battlefield 6"
+                        && route.app.binary == "bf6.exe"
+                        && route.direction == OUT
+                        && route.preset == "Gaming"
+                }),
+                _ => false,
+            }),
+            "the engine was given the renamed rule: {routes:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_only_rule_before_launch_is_not_shadowed_and_is_never_narrowed() {
+        let (mut app, engine, dir) = started();
+        let file = dir.path().join("apps.toml");
+        app.use_app_rules_file_for_tests(file.clone());
+        // Cold start: --app-preset "Battlefield 6=Gaming" is held until the first streams.
+        app.hold_app_presets();
+        let outcome = run_line(&mut app, &["--app-preset=Battlefield 6=Gaming"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert!(app.app_rules().apps.is_empty(), "held until streams arrive");
+        // First report: the program's fallback name before its FileDescription arrives; the
+        // held choice is released for the name the user wrote.
+        play(&mut app, &engine, vec![stream(1, OUT, &fallback())]);
+        assert_eq!(app.app_rules().apps.len(), 2, "{:?}", app.app_rules().apps);
+        // The description arrives: the provisional fallback rule is dropped, not left shadowing
+        // the name-only rule, and the name-only rule keeps its own shape.
+        play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+        assert_eq!(app.app_rules().apps.len(), 1, "{:?}", app.app_rules().apps);
+        let rule = &app.app_rules().apps[0];
+        assert_eq!(rule.key.name, "Battlefield 6");
+        assert_eq!(rule.key.binary, "", "a name-only rule is not narrowed");
+        assert_eq!(rule.output_preset, "Gaming");
+        let saved = std::fs::read_to_string(&file).expect("apps.toml");
+        assert!(
+            !saved.contains("bf6.exe"),
+            "no provisional rule persisted: {saved}"
+        );
+        assert!(saved.contains("name = \"Battlefield 6\""), "{saved}");
+        assert!(saved.contains("output_preset = \"Gaming\""), "{saved}");
+        // The engine's word applies the held choice through the name-only rule.
+        force(&mut app, Some(battlefield()), Instant::now());
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.settings().output_preset, "Music");
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.apps.len(), 1);
+        assert_eq!(doc.apps[0].name, "Battlefield 6");
+        assert_eq!(doc.apps[0].binary, "");
+        assert_eq!(doc.apps[0].output_preset.as_deref(), Some("Gaming"));
+        assert!(doc.apps[0].running);
+        assert_eq!(
+            doc.output.app_rule.as_ref().map(|r| r.preset.as_str()),
+            Some("Gaming")
+        );
+        let listing = run_line(&mut app, &["--list-apps", "--json"]);
+        let json: serde_json::Value = serde_json::from_str(&listing.stdout).expect("JSON");
+        assert_eq!(json["apps"][0]["name"], "Battlefield 6");
+        assert_eq!(json["apps"][0]["binary"], "");
+        assert_eq!(json["apps"][0]["output_preset"], "Gaming");
+    }
+
+    #[test]
+    fn detaching_the_output_lane_ends_the_rule_and_override_at_once_and_reattach_applies_it() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        select_output(&mut app, "Volume Boost");
+        app.set_rule_control_held(true, t);
+        app.set_preset_dialog_open(true, t);
+        app.set_window_focused(true);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+        app.note_window_input(t);
+        let _ = engine.take_sent();
+        app.handle(&[UiAction::DetachOutput]);
+        assert!(app.apps.glide.is_none());
+        assert_eq!(heard(&app), Some("Music"), "own preset back at once");
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.app_rule_wanted(), None);
+        assert_eq!(app.state.rule_app, None);
+        assert_eq!(app.tray_state().rule_app, None);
+        assert_eq!(app.settings().output_preset, "Music");
+        let doc = crate::commands::status_document(&app);
+        assert!(doc.output.app_rule.is_none());
+        assert_eq!(doc.output.preset.as_deref(), Some("Music"));
+        assert_eq!(doc.preset, "Music");
+        assert!(
+            engine
+                .take_sent()
+                .iter()
+                .any(|message| matches!(message, UiToAudio::DetachLane(OUT))),
+            "the lane was detached"
+        );
+        // A stale AppInForce(Some) from before the detach is ignored while the lane is off.
+        force(&mut app, Some(battlefield()), t + Duration::from_millis(50));
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        // Reattach and let the engine say who is in force again: the rule applies anew.
+        app.settings.set_lane_enabled(OUT, true);
+        app.settings_dirty = true;
+        app.set_rule_control_held(false, t);
+        app.set_preset_dialog_open(false, t);
+        app.set_window_focused(false);
+        let later = t + Duration::from_secs(120);
+        force(&mut app, Some(battlefield()), later);
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+    }
+
+    #[test]
+    fn status_under_a_rule_keeps_the_top_level_preset_clean_and_reports_the_rule_route() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+        assert!(
+            app.app_streams()
+                .first()
+                .is_some_and(|stream| stream.route.is_none()),
+            "Windows streams carry route: None"
+        );
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(app.state.preset_label(), "Gaming \u{00b7} Battlefield 6");
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(
+            doc.preset, "Gaming",
+            "top-level preset stays the plain name"
+        );
+        assert_eq!(doc.output.preset.as_deref(), Some("Gaming"));
+        let status = doc.output.app_rule.as_ref().expect("output.app_rule");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.binary, "bf6.exe");
+        assert_eq!(status.preset, "Gaming");
+        assert_eq!(status.own_preset, "Music");
+        let apps = &doc.apps;
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Battlefield 6");
+        assert_eq!(apps[0].output_preset.as_deref(), Some("Gaming"));
+        assert_eq!(apps[0].routed.output.as_deref(), Some("Gaming"));
+        assert_eq!(apps[0].routed.input, None);
+        let report = crate::commands::status_report(&app);
+        assert!(report.contains("preset: Gaming\n"), "{report}");
+        assert!(
+            !report.contains("Gaming \u{00b7} Battlefield 6\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("app rule: Gaming, for Battlefield 6 (own preset: Music)"),
+            "{report}"
+        );
+
+        // A hand pick over the rule plays as the heard preset, while routed.output still names
+        // the rule's own preset — the Windows meaning of app_routed.
+        select_output(&mut app, "Volume Boost");
+        assert_eq!(app.state.preset_label(), "Volume Boost");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 4.0)]);
+        assert_eq!(app.state.preset_label(), "Volume Boost*");
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.preset, "Volume Boost*");
+        assert!(!doc.preset.contains('\u{00b7}'));
+        assert_eq!(doc.selected_preset.as_deref(), Some("Volume Boost"));
+        assert_eq!(doc.output.preset.as_deref(), Some("Volume Boost"));
+        let status = doc.output.app_rule.as_ref().expect("rule stays in force");
+        assert_eq!(status.preset, "Gaming", "the rule's own preset stays named");
+        assert_eq!(doc.apps[0].routed.output.as_deref(), Some("Gaming"));
+        let report = crate::commands::status_report(&app);
+        assert!(report.contains("preset: Volume Boost*\n"), "{report}");
+        assert!(report.contains("app rule: Gaming, for Battlefield 6 (own preset: Music)"));
+        let listing = run_line(&mut app, &["--list-apps", "--json"]);
+        let json: serde_json::Value = serde_json::from_str(&listing.stdout).expect("JSON");
+        assert_eq!(json["apps"][0]["routed"]["output"], "Gaming");
+        assert_eq!(json["apps"][0]["running"], true);
+    }
+
+    #[test]
+    fn rule_actions_leave_the_users_own_preset_and_device_configs_alone() {
+        let (mut app, engine, _dir) = started();
+        with_raid(&mut app);
+        app.settings.output_preset = "Music".to_owned();
+        app.settings_dirty = true;
+        rule(&mut app, &battlefield(), "Raid");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        let configs_before = app.settings().device_configs.clone();
+        assert!(configs_before.is_empty());
+        // Picks, edits, save/undo/reset and command-line preset commands under the rule.
+        select_output(&mut app, "Volume Boost");
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SetBandGain(0, 5.0)]);
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SavePresetAs("RuleCopy".to_owned())]);
+        assert_eq!(heard(&app), Some("RuleCopy"));
+        assert_eq!(app.app_rule_override(), Some("RuleCopy"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 5.0)]);
+        assert!(app.undo_preset_changes_opened_for(OUT, "RuleCopy"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        let mut pane = app.settings_state();
+        app.handle_settings(&SettingsAction::ResetPresets, &mut pane);
+        assert_eq!(heard(&app), Some("RuleCopy"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        let _ = engine.take_sent();
+        let outcome = run_line(&mut app, &["--preset=Raid"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(
+            app.app_rule_override(),
+            None,
+            "picking the rule's preset ends the pick"
+        );
+        assert_eq!(heard(&app), Some("Raid"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+        app.apps.last_auto_switch =
+            Some((Instant::now() - Duration::from_secs(4), "Raid".to_owned()));
+        let outcome = run_line(&mut app, &["--undo_preset"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout, "Raid");
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+        app.apps.last_auto_switch =
+            Some((Instant::now() - Duration::from_secs(4), "Raid".to_owned()));
+        let outcome = run_line(&mut app, &["--overwrite_preset"]);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout, "Raid");
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(app.settings().device_configs, configs_before);
+        // Deleting the override resumes the rule's preset, without adopting the own preset.
+        assert_eq!(app.app_rule_override(), None);
+    }
+
+    #[test]
+    fn a_pick_during_a_glide_ends_it_at_its_target_and_plays_the_pick() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some());
+        app.advance_glide(t + Duration::from_millis(300));
+        let mid = engine.params().expect("published").effect(Effect::Bass);
+        assert!(mid > 0.05 && mid < 0.5, "mid-glide: {mid}");
+        select_output(&mut app, "Volume Boost");
+        assert!(app.apps.glide.is_none());
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert_eq!(
+            engine.params().expect("published"),
+            app.played_params(),
+            "the picked preset's snapshot is what the engine runs"
+        );
+        let boost = engine
+            .params()
+            .expect("published")
+            .effect(Effect::DynamicBoost);
+        assert!(
+            (boost - app.played_params().effect(Effect::DynamicBoost)).abs() < 1e-6,
+            "Volume Boost's effect: {boost}"
+        );
+        assert!(boost > 0.5, "Volume Boost's Dynamic Boost is on: {boost}");
+    }
+
+    #[test]
+    fn a_device_preference_set_under_a_rule_becomes_the_own_preset_silently() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Gaming"));
+        app.settings.remember_device_preset(
+            "dev.headphones",
+            "Headphones",
+            "Volume Boost",
+            "headphone",
+            OUT,
+        );
+        let publications = engine.publications();
+        app.bring_back_device_preset(OUT, "dev.headphones");
+        assert_eq!(
+            heard(&app),
+            Some("Gaming"),
+            "the rule stays in force; the device preset is not heard"
+        );
+        assert_eq!(app.app_rule_preset(), Some("Gaming"));
+        assert_eq!(app.settings().output_preset, "Volume Boost");
+        assert_eq!(
+            app.settings().preset_for_device("dev.headphones", OUT),
+            Some("Volume Boost")
+        );
+        assert_eq!(engine.publications(), publications, "nothing is published");
+        // When the rule gives way, the device's preset (now the own preset) is what plays.
+        let _ = engine.take_sent();
+        force(&mut app, None, t + Duration::from_secs(1));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.app_rule_in_force(), None);
+    }
+
+    #[test]
+    fn a_rule_preset_that_is_missing_keeps_the_users_own_and_says_so_once() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.apps.rules.apps[0].output_preset = "NotThere".to_owned();
+        app.app_presets_changed();
+        let t = Instant::now();
+        play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+        let notices = engine.take_sent();
+        let _ = notices;
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        assert!(
+            app.state
+                .notification
+                .as_deref()
+                .is_some_and(|notice| notice.contains("NotThere") && notice.contains("follow")),
+            "{:?}",
+            app.state.notification
+        );
+        // A second report says it once a session, not every tick.
+        app.state.notification = None;
+        play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+        assert_eq!(app.state.notification, None);
+    }
+
+    #[test]
+    fn streams_renaming_a_provisional_rule_keep_the_override_and_update_the_rule_in_force() {
+        let (mut app, engine, _dir) = started();
+        let old = fallback();
+        let new = battlefield();
+        rule(&mut app, &old, "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(old.clone()), t);
+        assert_eq!(heard(&app), Some("Gaming"));
+        assert_eq!(app.app_rule_in_force(), Some(&old));
+        select_output(&mut app, "Volume Boost");
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        let params_before = engine.params().expect("published");
+        let publications_before = engine.publications();
+
+        // The names worker answers: the rule's key adopts the description, and the rule wanted,
+        // the rule in force and the window follow it without resetting the override.
+        play(&mut app, &engine, vec![stream(1, OUT, &new)]);
+        assert_eq!(app.app_rules().apps.len(), 1);
+        assert_eq!(app.app_rules().apps[0].key.binary, "bf6.exe");
+        assert_eq!(app.app_rules().apps[0].key.name, "Battlefield 6");
+        assert_eq!(app.app_rules().apps[0].output_preset, "Gaming");
+        assert_eq!(app.app_rule_wanted(), Some(&new));
+        assert_eq!(app.app_rule_in_force(), Some(&new));
+        assert_eq!(app.app_rule_override(), Some("Volume Boost"));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.state.rule_app, None, "a hand pick shows the plain name");
+        assert_eq!(
+            engine.params(),
+            Some(params_before),
+            "no parameters re-published"
+        );
+        assert_eq!(engine.publications(), publications_before);
+        assert_eq!(app.rule_deadline(t + Duration::from_secs(5)), None);
+        let doc = crate::commands::status_document(&app);
+        let status = doc.output.app_rule.expect("the rule in force");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.preset, "Gaming");
+        assert_eq!(doc.output.preset.as_deref(), Some("Volume Boost"));
+        assert_eq!(doc.apps[0].name, "Battlefield 6");
+        assert_eq!(doc.apps[0].routed.output.as_deref(), Some("Gaming"));
+        assert_eq!(app.tray_state().rule_app, None);
+    }
+
+    #[test]
+    fn detaching_mid_glide_lands_own_preset_and_a_failed_stash_keeps_the_old_glide() {
+        // A successful detach from the middle of a glide goes straight to the user's own preset.
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some());
+        app.advance_glide(t + Duration::from_millis(250));
+        let mid = engine.params().expect("published").effect(Effect::Bass);
+        assert!(mid > 0.05 && mid < 0.5, "mid-glide: {mid}");
+        let input_before = *app.input_params();
+        app.handle(&[UiAction::DetachOutput]);
+        assert!(app.apps.glide.is_none(), "no glide survives the detach");
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.app_rule_wanted(), None);
+        assert!(
+            engine
+                .params()
+                .expect("published")
+                .effect(Effect::Bass)
+                .abs()
+                < 0.05,
+            "the engine landed on the user's own preset: {:?}",
+            engine.params().expect("published").effect(Effect::Bass)
+        );
+        assert_eq!(engine.input_params().expect("published"), input_before);
+
+        // A failed stash during the detach keeps the old glide, which still lands on its target
+        // rather than stranding an intermediate snapshot.
+        let (mut app, engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.advance_glide(t + Duration::from_millis(250));
+        let selected = app.state.selected_preset.expect("Gaming selected");
+        app.state.presets[selected].modified = true;
+        block_autosave(dir.path());
+        app.handle(&[UiAction::DetachOutput]);
+        assert!(app.apps.rule_stash_failed);
+        assert!(app.apps.glide.is_some(), "the old glide is still in place");
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.app_rule_wanted(), None);
+        app.advance_glide(t + Duration::from_secs(1));
+        let end = engine.params().expect("published").effect(Effect::Bass);
+        assert!(
+            (end - 0.6).abs() < 0.02,
+            "the old glide lands on its target, not an intermediate: {end}"
+        );
+        assert!(app.apps.glide.is_none());
+    }
+
+    #[test]
+    fn every_preset_action_under_a_rule_leaves_the_own_preset_and_device_configs_alone() {
+        type Case = (&'static str, fn(&mut App, &mut FakeEngine));
+        fn forced_rule_app() -> (App, FakeEngine, tempfile::TempDir) {
+            let (mut app, engine, dir) = started();
+            app.handle(&[UiAction::SetEditDirection(OUT)]);
+            // A user preset "Mine" for the rule to run, and the user's own "Music" kept distinct.
+            app.handle(&[UiAction::SavePresetAs("Mine".to_owned())]);
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            app.settings.remember_device_preset(
+                "dev.speakers",
+                "Speakers",
+                "Volume Boost",
+                "speaker",
+                OUT,
+            );
+            rule(&mut app, &battlefield(), "Mine");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            assert_eq!(heard(&app), Some("Mine"));
+            app.apps.last_auto_switch = None;
+            (app, engine, dir)
+        }
+        fn edit_session(app: &mut App, _engine: &mut FakeEngine) {
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        }
+        fn pick_volume_boost(app: &mut App, _engine: &mut FakeEngine) {
+            let at = app
+                .state
+                .presets
+                .iter()
+                .position(|preset| preset.name == "Volume Boost")
+                .expect("Volume Boost is listed");
+            app.handle(&[UiAction::SelectPreset(at)]);
+        }
+        let cases: Vec<Case> = vec![
+            ("set effect", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+            }),
+            ("set band gain", |app, _| {
+                app.handle(&[UiAction::SetBandGain(0, 5.0)]);
+            }),
+            ("set eq on", |app, _| {
+                app.handle(&[UiAction::SetEqEnabled(false)]);
+            }),
+            ("set band count", |app, _| {
+                app.handle(&[UiAction::SetBandCount(15)]);
+            }),
+            ("set filter q", |app, _| {
+                app.handle(&[UiAction::SetFilterQ(2.0)]);
+            }),
+            ("set master gain", |app, _| {
+                app.handle(&[UiAction::SetMasterGain(4.0)]);
+            }),
+            ("set balance", |app, _| {
+                app.handle(&[UiAction::SetBalance(2.0)]);
+            }),
+            ("set volume leveling", |app, _| {
+                app.handle(&[UiAction::SetVolumeLeveling(2.5)]);
+            }),
+            ("restore defaults", |app, _| {
+                app.handle(&[UiAction::RestoreDefaults]);
+            }),
+            ("select preset", pick_volume_boost),
+            ("save as new", |app, _| {
+                app.handle(&[UiAction::SavePresetAs("RulePick".to_owned())]);
+            }),
+            ("overwrite", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+                app.handle(&[UiAction::SavePreset]);
+            }),
+            ("undo", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+                app.handle(&[UiAction::UndoPresetChanges]);
+            }),
+            ("undo offered for", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+                app.handle(&[UiAction::UndoPresetChangesFor {
+                    direction: OUT,
+                    name: "Mine".to_owned(),
+                }]);
+            }),
+            ("delete", |app, _| {
+                app.handle(&[UiAction::DeletePreset]);
+            }),
+            ("reset (settings)", |app, _| {
+                let mut pane = app.settings_state();
+                app.handle_settings(&SettingsAction::ResetPresets, &mut pane);
+            }),
+            ("cli preset", |app, _| {
+                let outcome = run_line(app, &["--preset=Volume Boost"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli save as", |app, _| {
+                let outcome = run_line(app, &["--save_preset=RuleCopy"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli overwrite", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+                let outcome = run_line(app, &["--overwrite_preset"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli undo", |app, _| {
+                app.handle(&[UiAction::SetEffect(Effect::Bass, 6.0)]);
+                let outcome = run_line(app, &["--undo_preset"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli rename", |app, _| {
+                let outcome = run_line(app, &["--rename_preset=Mine2"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli delete", |app, _| {
+                let outcome = run_line(app, &["--delete_preset"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli next preset", |app, _| {
+                let outcome = run_line(app, &["--next-preset"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("cli previous preset", |app, _| {
+                let outcome = run_line(app, &["--prev-preset"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+            ("edit then save via command line", |app, engine| {
+                edit_session(app, engine);
+                let outcome = run_line(app, &["--save_preset=Edited"]);
+                assert!(!outcome.failed, "{}", outcome.stderr);
+            }),
+        ];
+        for (name, action) in cases {
+            let (mut app, mut engine, _dir) = forced_rule_app();
+            let own_before = app.settings().output_preset.clone();
+            let configs_before = app.settings().device_configs.clone();
+            assert_eq!(own_before, "Music", "{name}: setup own preset");
+            assert!(
+                configs_before
+                    .iter()
+                    .any(|config| config.preset == "Volume Boost"),
+                "{name}: setup device config"
+            );
+            action(&mut app, &mut engine);
+            assert_eq!(
+                app.settings().output_preset,
+                own_before,
+                "{name}: output_preset changed"
+            );
+            assert_eq!(
+                app.settings().device_configs,
+                configs_before,
+                "{name}: device_configs changed"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_and_exit_after_a_rule_and_override_use_the_users_own_preset() {
+        let (mut app, _engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        select_output(&mut app, "Volume Boost");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        assert_eq!(app.settings().output_preset, "Music");
+
+        // Killed while the rule and the hand pick were in force: the settings crossfx would have
+        // written still name the user's own preset, and the next start loads it.
+        let settings = app.settings().clone();
+        let engine = FakeEngine::new();
+        let restarted_kill = App::start_for_tests(
+            settings,
+            music_presets(dir.path()),
+            voice_presets(dir.path()),
+            &engine,
+        );
+        assert_eq!(
+            restarted_kill.lane_preset(OUT).map(|(name, _)| name),
+            Some("Music")
+        );
+        assert_eq!(restarted_kill.settings().output_preset, "Music");
+
+        // A clean exit stashes the edits of the preset heard, saves the rules and leaves the
+        // user's own preset alone; the next start still loads the user's own preset.
+        app.save_app_rules_on_exit();
+        app.shutdown();
+        assert_eq!(app.settings().output_preset, "Music");
+        let settings = app.settings().clone();
+        let engine = FakeEngine::new();
+        let restarted = App::start_for_tests(
+            settings,
+            music_presets(dir.path()),
+            voice_presets(dir.path()),
+            &engine,
+        );
+        assert_eq!(
+            restarted.lane_preset(OUT).map(|(name, _)| name),
+            Some("Music")
+        );
+        assert_eq!(restarted.settings().output_preset, "Music");
+    }
 }

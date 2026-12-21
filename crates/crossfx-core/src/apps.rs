@@ -226,6 +226,28 @@ impl AppKey {
             && self.name.trim() == other.name.trim()
     }
 
+    /// Whether this key's name is the placeholder a Windows program gets before its executable's
+    /// `FileDescription` is read (item 3.6, design S §2.3): its `name` is empty, or equals the
+    /// program's file name without a trailing `.exe`. A key with no program is never a placeholder.
+    #[must_use]
+    pub fn has_placeholder_name(&self) -> bool {
+        let binary = self.binary_basename();
+        if binary.is_empty() {
+            return false;
+        }
+        let name = self.name.trim();
+        if name.is_empty() {
+            return true;
+        }
+        let bytes = binary.as_bytes();
+        let stem = if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+            &binary[..binary.len() - 4]
+        } else {
+            binary
+        };
+        eq_ignoring_case(name, stem)
+    }
+
     /// [`AppKey::same_identity`] as a value, for finding duplicates among many rules at once.
     fn identity(&self) -> (String, String, String) {
         (
@@ -366,10 +388,24 @@ pub struct AppRules {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
     Seen(AppKey, u64),
+    /// A stream seen on Windows, where an executable's name may be replaced by its description
+    /// when the names worker answers.
+    SeenWithDescription(AppKey, u64),
     Upsert(AppKey, DeviceDirection, String, u64),
     /// The application of the rule that was forgotten.
     Forget(AppKey),
     Rename(DeviceDirection, String, String),
+}
+
+/// What [`AppRules::seen_with_description`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeenWithDescription {
+    /// Whether the store changed: a rule was remembered, refreshed, renamed or dropped.
+    pub changed: bool,
+    /// A specific rule's key adopted the incoming description, or a provisional fallback rule
+    /// was dropped because a general rule for the description already exists: the caller saves
+    /// and resolves routes at once.
+    pub identity_changed: bool,
 }
 
 impl AppRules {
@@ -479,6 +515,9 @@ impl AppRules {
             match change {
                 Change::Seen(key, now) => {
                     self.seen(key, *now);
+                }
+                Change::SeenWithDescription(key, now) => {
+                    let _ = self.seen_with_description(key, *now);
                 }
                 Change::Upsert(key, direction, preset, now) => {
                     self.upsert(key, *direction, preset, *now);
@@ -698,6 +737,12 @@ impl AppRules {
         }
         // Only the first time, not every refresh: the journal of a long session stays short.
         self.note(|| Change::Seen(key.clone(), now));
+        self.add_seen_rule(key, now)
+    }
+
+    /// Add a new rule for `key` following both lanes at `now`, keeping to the cap. Returns whether
+    /// the store changed: the rule stayed, or the cap took something else with it.
+    fn add_seen_rule(&mut self, key: &AppKey, now: u64) -> bool {
         let before = self.apps.len();
         self.apps.push(AppRule {
             key: key.clone(),
@@ -708,6 +753,85 @@ impl AppRules {
         // The new rule is last when it stayed; when it went, the store changed only if the cap
         // took something else with it.
         self.apps.last().is_some_and(|rule| rule.key == *key) || self.apps.len() != before
+    }
+
+    /// Remember that a stream of the application `key` names was seen at `now` on Windows, where
+    /// an executable's name starts as the program's fallback and arrives later as its
+    /// `FileDescription` (item 3.6, design S §2.3).
+    ///
+    /// When the matched rule is a program's own rule whose name is still a placeholder (empty or
+    /// the program's file name without `.exe`) and `key` brings a real description, the rule's
+    /// name is updated to the description and its choices are kept. If such a provisional rule
+    /// holds no choice and a general name-only rule already names the description, the provisional
+    /// rule is dropped instead of shadowing it; a general rule is never narrowed. A key that
+    /// still carries only the fallback never overwrites a stored description.
+    pub fn seen_with_description(&mut self, key: &AppKey, now: u64) -> SeenWithDescription {
+        if key.is_empty() {
+            return SeenWithDescription::default();
+        }
+        let now = now.min(TOML_INTEGER_MAX);
+        let Some(index) = self.best_match(key) else {
+            // Journal this as a Windows sighting too: a held file this session could not read
+            // may hold a provisional rule for the same program, and replaying the sighting must
+            // adopt this description into it rather than only refresh its old name.
+            self.note(|| Change::SeenWithDescription(key.clone(), now));
+            let changed = self.add_seen_rule(key, now);
+            return SeenWithDescription {
+                changed,
+                identity_changed: false,
+            };
+        };
+        let matched_key = self.apps[index].key.clone();
+        let same_program = !matched_key.binary_basename().is_empty()
+            && !key.binary_basename().is_empty()
+            && eq_ignoring_case(matched_key.binary_basename(), key.binary_basename())
+            && matched_key.flatpak.trim() == key.flatpak.trim();
+        let incoming_has_description = !key.has_placeholder_name() && !key.name.trim().is_empty();
+        if same_program
+            && matched_key.has_placeholder_name()
+            && incoming_has_description
+            && matched_key.name.trim() != key.name.trim()
+        {
+            let generic = self.apps.iter().position(|rule| {
+                rule.key.binary_basename().is_empty()
+                    && rule.key.flatpak.trim().is_empty()
+                    && rule.key.name.trim() == key.name.trim()
+            });
+            if let Some(generic) = generic
+                && !self.apps[index].holds_a_preset()
+            {
+                self.apps.remove(index);
+                let adjusted = if generic > index {
+                    generic - 1
+                } else {
+                    generic
+                };
+                let rule = &mut self.apps[adjusted];
+                rule.last_seen = rule.last_seen.max(now);
+                self.note(|| Change::SeenWithDescription(key.clone(), now));
+                return SeenWithDescription {
+                    changed: true,
+                    identity_changed: true,
+                };
+            }
+            let rule = &mut self.apps[index];
+            key.name.trim().clone_into(&mut rule.key.name);
+            rule.last_seen = rule.last_seen.max(now);
+            self.note(|| Change::SeenWithDescription(key.clone(), now));
+            return SeenWithDescription {
+                changed: true,
+                identity_changed: true,
+            };
+        }
+        let rule = &mut self.apps[index];
+        if rule.last_seen >= now {
+            return SeenWithDescription::default();
+        }
+        rule.last_seen = now;
+        SeenWithDescription {
+            changed: true,
+            identity_changed: false,
+        }
     }
 
     /// Forget the rule [`AppRules::rule`] answers with for `key`. Returns whether anything was
@@ -2022,6 +2146,139 @@ last_seen = 40
         assert!(rules.forget(&general));
         assert_eq!(rules.apps, vec![rule(specific, "Jazz", "", 2)]);
         assert!(!rules.forget(&key("mpv", "", "")), "nothing to forget");
+    }
+
+    #[test]
+    fn placeholder_names_are_empty_or_the_program_stem_without_its_exe_suffix() {
+        assert!(key("bf6.exe", "", "").has_placeholder_name());
+        assert!(key("bf6.exe", "bf6", "").has_placeholder_name());
+        assert!(key("C:\\Games\\BF6.EXE", "BF6", "").has_placeholder_name());
+        assert!(key("音乐.exe", "音乐", "").has_placeholder_name());
+        assert!(!key("bf6.exe", "Battlefield 6", "").has_placeholder_name());
+        assert!(!key("bf6.exe", "bf6 launcher", "").has_placeholder_name());
+        assert!(!key("", "bf6", "").has_placeholder_name());
+        assert!(!key("aЯ.bin", "aЯ", "").has_placeholder_name());
+    }
+
+    #[test]
+    fn a_provisional_program_rule_adopts_the_description_and_keeps_its_choice() {
+        let mut rules = AppRules::default();
+        let fallback = key("bf6.exe", "bf6", "");
+        let first = rules.seen_with_description(&fallback, 10);
+        assert!(
+            first.changed && !first.identity_changed,
+            "a new application"
+        );
+        assert_eq!(rules.apps.len(), 1);
+        assert!(rules.upsert(&fallback, OUT, "Gaming", 11));
+
+        // The names worker answers with the FileDescription and the executable's path in
+        // another case: the same program, its rule renamed and its preset kept.
+        let described = key("C:\\Games\\BF6.EXE", "Battlefield 6", "");
+        let outcome = rules.seen_with_description(&described, 20);
+        assert!(outcome.changed && outcome.identity_changed, "{outcome:?}");
+        assert_eq!(rules.apps.len(), 1);
+        assert_eq!(rules.apps[0].key.binary, "bf6.exe");
+        assert_eq!(rules.apps[0].key.name, "Battlefield 6");
+        assert_eq!(rules.apps[0].output_preset, "Gaming");
+        assert_eq!(rules.apps[0].last_seen, 20);
+
+        // A fallback key seen later refreshes the rule but never puts the old name back.
+        let later = rules.seen_with_description(&fallback, 30);
+        assert!(later.changed && !later.identity_changed);
+        assert_eq!(rules.apps.len(), 1);
+        assert_eq!(rules.apps[0].key.name, "Battlefield 6");
+        assert_eq!(rules.apps[0].last_seen, 30);
+
+        // A stored rule whose name is empty is a placeholder too.
+        let mut rules = AppRules::default();
+        rules.upsert(&key("bf6.exe", "", ""), OUT, "Music", 1);
+        let outcome = rules.seen_with_description(&key("BF6.EXE", "Battlefield 6", ""), 2);
+        assert!(outcome.changed && outcome.identity_changed, "{outcome:?}");
+        assert_eq!(rules.apps.len(), 1);
+        assert_eq!(rules.apps[0].key.name, "Battlefield 6");
+        assert_eq!(rules.apps[0].output_preset, "Music");
+    }
+
+    #[test]
+    fn a_provisional_rule_yields_to_a_name_only_rule_only_when_it_holds_no_choice() {
+        let generic_key = key("", "Battlefield 6", "");
+        let fallback = key("bf6.exe", "bf6", "");
+        let described = key("bf6.exe", "Battlefield 6", "");
+
+        // A provisional rule with no choice is dropped for the general name-only rule, which is
+        // never narrowed.
+        let mut rules = AppRules::default();
+        rules.upsert(&generic_key, OUT, "Gaming", 1);
+        rules.seen_with_description(&fallback, 5);
+        assert_eq!(rules.apps.len(), 2, "the provisional rule was remembered");
+        let outcome = rules.seen_with_description(&described, 6);
+        assert!(outcome.changed && outcome.identity_changed, "{outcome:?}");
+        assert_eq!(rules.apps.len(), 1);
+        assert_eq!(rules.apps[0].key, generic_key);
+        assert_eq!(rules.apps[0].output_preset, "Gaming");
+        assert_eq!(rules.apps[0].last_seen, 6);
+
+        // A provisional rule that holds a choice of its own is renamed, not dropped, and the
+        // more specific binary rule still wins over the general one.
+        let mut rules = AppRules::default();
+        rules.upsert(&fallback, OUT, "Raid", 1);
+        rules.upsert(&generic_key, OUT, "Gaming", 1);
+        assert_eq!(rules.apps.len(), 2);
+        let outcome = rules.seen_with_description(&described, 2);
+        assert!(outcome.changed && outcome.identity_changed, "{outcome:?}");
+        assert_eq!(rules.apps.len(), 2);
+        let own = rules
+            .apps
+            .iter()
+            .find(|rule| !rule.key.binary.is_empty())
+            .expect("the program's own rule");
+        assert_eq!(own.key.binary, "bf6.exe");
+        assert_eq!(own.key.name, "Battlefield 6");
+        assert_eq!(own.output_preset, "Raid");
+        assert_eq!(rules.preset_for(&described, OUT), Some("Raid"));
+        let general = rules
+            .apps
+            .iter()
+            .find(|rule| rule.key.binary.is_empty())
+            .expect("the general rule");
+        assert_eq!(general.key.name, "Battlefield 6");
+        assert_eq!(general.output_preset, "Gaming");
+    }
+
+    #[test]
+    fn a_description_seen_while_the_file_was_held_renames_the_stored_provisional_rule() {
+        fn see_description(rules: &mut AppRules) {
+            let outcome = rules.seen_with_description(&key("bf6.exe", "Battlefield 6", ""), 9);
+            assert!(outcome.changed, "{outcome:?}");
+        }
+        let provisional = rule(key("bf6.exe", "bf6", ""), "Gaming", "", 5);
+        let left = after_a_held_load(std::slice::from_ref(&provisional), &[see_description]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key.binary, "bf6.exe");
+        assert_eq!(left[0].key.name, "Battlefield 6");
+        assert_eq!(left[0].output_preset, "Gaming");
+    }
+
+    #[test]
+    fn a_name_only_rule_held_at_start_is_never_narrowed_by_the_fallback_rule() {
+        fn see_fallback(rules: &mut AppRules) {
+            let outcome = rules.seen_with_description(&key("bf6.exe", "bf6", ""), 8);
+            assert!(outcome.changed, "{outcome:?}");
+        }
+        fn see_description(rules: &mut AppRules) {
+            let outcome = rules.seen_with_description(&key("bf6.exe", "Battlefield 6", ""), 9);
+            assert!(outcome.identity_changed, "{outcome:?}");
+        }
+        let general = rule(key("", "Battlefield 6", ""), "Gaming", "", 5);
+        let left = after_a_held_load(
+            std::slice::from_ref(&general),
+            &[see_fallback, see_description],
+        );
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key.binary, "");
+        assert_eq!(left[0].key.name, "Battlefield 6");
+        assert_eq!(left[0].output_preset, "Gaming");
     }
 
     #[test]

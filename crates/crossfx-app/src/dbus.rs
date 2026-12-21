@@ -811,6 +811,7 @@ impl Properties {
             | AppEvent::Calibrated(_)
             | AppEvent::Browser { .. }
             | AppEvent::AudioMode(_)
+            | AppEvent::Apo(_)
             | AppEvent::Window { .. }
             | AppEvent::Quit => Update::default(),
         }

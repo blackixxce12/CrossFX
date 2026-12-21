@@ -445,6 +445,12 @@ pub struct FxComboBox<'a> {
     keep: &'a str,
     button: bool,
     keyboard: bool,
+    /// The closed box's label when an item is selected, instead of the item's own.
+    closed_label: Option<&'a str>,
+    /// A suffix drawn after the closed box's label on the same line, elided separately from the
+    /// label so a kept suffix such as `*` is never lost: the Windows preset box's
+    /// ` · Application` while a rule is in force (item 3.6, design S §6).
+    closed_suffix: Option<&'a str>,
 }
 
 impl<'a> FxComboBox<'a> {
@@ -469,7 +475,26 @@ impl<'a> FxComboBox<'a> {
             keep: "",
             button: false,
             keyboard: false,
+            closed_label: None,
+            closed_suffix: None,
         }
+    }
+
+    /// Show `label` in the closed box instead of the selected item's own text (the list of items
+    /// stays as it is).
+    #[must_use]
+    pub fn closed_label(mut self, label: Option<&'a str>) -> Self {
+        self.closed_label = label;
+        self
+    }
+
+    /// Draw `suffix` after the closed box's label, laid out separately from the label so the
+    /// label's [`FxComboBox::keep_suffix`] is preserved when the two do not fit together: used by
+    /// the preset box on Windows for ` · Application` while a rule is in force.
+    #[must_use]
+    pub fn closed_suffix(mut self, suffix: Option<&'a str>) -> Self {
+        self.closed_suffix = suffix;
+        self
     }
 
     /// Open the list with the selected item in view, and go through it with the keyboard
@@ -608,6 +633,8 @@ impl<'a> FxComboBox<'a> {
             keep,
             button,
             keyboard,
+            closed_label,
+            closed_suffix,
         } = self;
 
         let id = Id::unique("fx_combo_box").with(id_salt);
@@ -644,6 +671,8 @@ impl<'a> FxComboBox<'a> {
                 current,
                 keep,
                 right,
+                override_label: closed_label,
+                suffix: closed_suffix,
             },
             enabled,
             error,
@@ -849,6 +878,10 @@ struct BoxText<'a> {
     keep: &'a str,
     /// Where the text ends.
     right: f32,
+    /// [`FxComboBox::closed_label`].
+    override_label: Option<&'a str>,
+    /// [`FxComboBox::closed_suffix`].
+    suffix: Option<&'a str>,
 }
 
 /// Whether the list of the box with `response` is open.
@@ -877,6 +910,8 @@ fn paint_box(
         current,
         keep,
         right,
+        override_label,
+        suffix,
     } = text;
     let painter = ui.painter().clone();
     let corner = CornerRadius::same(corner_radius(rect.height()) as u8);
@@ -896,8 +931,12 @@ fn paint_box(
 
     let font = theme::semibold(font_size(rect.height()));
     let text = selected
-        .and_then(|index| items.get(index))
-        .map(String::as_str)
+        .and(override_label)
+        .or_else(|| {
+            selected
+                .and_then(|index| items.get(index))
+                .map(String::as_str)
+        })
         .or(current);
     let (label, colour, left) = match text {
         Some(label) => (
@@ -913,15 +952,28 @@ fn paint_box(
         ),
     };
     if !label.is_empty() {
-        draw_truncated(
-            &painter,
-            (label, keep),
-            font,
-            colour,
-            left,
-            right,
-            text_box(rect).center().y,
-        );
+        if let Some(suffix) = suffix.filter(|suffix| !suffix.is_empty()) {
+            draw_with_suffix(
+                &painter,
+                (label, keep),
+                suffix,
+                font,
+                colour,
+                left,
+                right,
+                text_box(rect).center().y,
+            );
+        } else {
+            draw_truncated(
+                &painter,
+                (label, keep),
+                font,
+                colour,
+                left,
+                right,
+                text_box(rect).center().y,
+            );
+        }
     }
 
     // The arrow is a `Drawable`, and `drawWithin` ignores the colour set on the graphics context,
@@ -1182,6 +1234,64 @@ fn draw_truncated(
     right: f32,
     center_y: f32,
 ) {
+    let _ = draw_text_kept(painter, (text, keep), font, colour, left, right, center_y);
+}
+
+/// Draw `label` and `suffix` on one line: `label` with its kept suffix first, within the room
+/// left after reserving up to half the space for `suffix`, and `suffix` elided separately in the
+/// remaining space. Neither piece's elision can cut away the label's kept suffix.
+#[allow(clippy::too_many_arguments)]
+fn draw_with_suffix(
+    painter: &egui::Painter,
+    (label, keep): (&str, &str),
+    suffix: &str,
+    font: FontId,
+    colour: Color32,
+    left: f32,
+    right: f32,
+    center_y: f32,
+) {
+    let room = (right - left).max(0.0);
+    if room <= 0.0 {
+        return;
+    }
+    let suffix_full = painter.layout_no_wrap(suffix.to_owned(), font.clone(), colour);
+    let reserve = suffix_full.size().x.min(room * 0.5);
+    let label_right = left + (room - reserve).max(0.0);
+    let used = draw_text_kept(
+        painter,
+        (label, keep),
+        font.clone(),
+        colour,
+        left,
+        label_right,
+        center_y,
+    );
+    let suffix_left = left + used;
+    if suffix_left < right {
+        let _ = draw_text_kept(
+            painter,
+            (suffix, ""),
+            font,
+            colour,
+            suffix_left,
+            right,
+            center_y,
+        );
+    }
+}
+
+/// Draw one kept line and return the width it used: the whole or elided `text`, with `keep`
+/// drawn separately and kept when the line is elided ([`draw_truncated`]).
+fn draw_text_kept(
+    painter: &egui::Painter,
+    (text, keep): (&str, &str),
+    font: FontId,
+    colour: Color32,
+    left: f32,
+    right: f32,
+    center_y: f32,
+) -> f32 {
     let room = (right - left).max(0.0);
     let line = |text: &str, room: f32| truncated_line(painter, text, font.clone(), colour, room);
     let galley = line(text, room);
@@ -1192,12 +1302,15 @@ fn draw_truncated(
         let tail = painter.layout_no_wrap(keep.to_owned(), font.clone(), colour);
         let head = line(head, (room - tail.size().x).max(0.0));
         let x = left + head.size().x;
+        let width = head.size().x + tail.size().x;
         painter.galley(pos2(left, center_y - head.size().y / 2.0), head, colour);
         painter.galley(pos2(x, center_y - tail.size().y / 2.0), tail, colour);
-        return;
+        return width;
     }
+    let width = galley.size().x;
     let y = center_y - galley.size().y / 2.0;
     painter.galley(pos2(left, y), galley, colour);
+    width
 }
 
 /// `text` on one line in `font`, cut with `…` where it passes `room`: the layout

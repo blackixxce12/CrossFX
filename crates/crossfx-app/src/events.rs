@@ -2133,6 +2133,11 @@ mod tests {
 
     #[test]
     fn an_application_the_engine_moves_reaches_every_consumer_as_app_routed_once() {
+        // Linux's route report; Windows reports AppInForce and emits app_routed for the rule in
+        // force (item 3.6, design S §6.2).
+        if !crossfx_core::PLATFORM.app_presets_at_once {
+            return;
+        }
         let (mut app, engine, _dir) = started();
         let (watch, bus) = (Recorder::default(), Recorder::default());
         let game = AppKey {

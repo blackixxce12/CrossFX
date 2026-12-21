@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apo;
+pub mod app_choice;
 pub mod apps;
 pub mod atomic;
 pub mod audio_mode;
@@ -38,6 +39,7 @@ pub mod speed;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+pub use app_choice::{AppPlay, ChoiceInput, ChoiceRule, Chooser};
 pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
 pub use audio_mode::AudioMode;
 pub use customization::{ThemeCredit, ThemePreset, VisualizerStyle};

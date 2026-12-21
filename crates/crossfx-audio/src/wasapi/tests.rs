@@ -62,6 +62,9 @@ mod apo_mode;
 /// A real device that is muted or at 0 %, and the devices' effects.
 mod silent;
 
+/// Presets by application on Windows (item 3.6, design S): chooser engine side.
+mod app_presets;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,
@@ -190,6 +193,52 @@ struct Fake {
     sessions_asked: usize,
     /// The fake wall clock as a UTC FILETIME.
     filetime: u64,
+    /// Process image paths ([`System::process_path`]) when different from `names`.
+    paths: HashMap<u32, String>,
+    /// The sessions of the virtual playback endpoint, by endpoint ID ([`System::playback_sessions`]).
+    app_sessions: HashMap<String, Vec<super::SessionSound>>,
+    /// The session listing fails ([`System::playback_sessions`] `None`).
+    playback_fails: bool,
+    /// How often the session list was read, and how often with meters.
+    playback_asked: usize,
+    playback_meters_asked: usize,
+    /// The playback endpoint whose sessions are watched for who plays ([`System::watch_app_sessions`]).
+    watched_apps: Option<String>,
+    /// The window in front ([`System::front`]).
+    front_pid: Option<u32>,
+    /// Paths asked of the fake names worker, and the answers it will give when polled.
+    name_requests: Arc<std::sync::Mutex<Vec<String>>>,
+    name_answers: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
+}
+
+/// The fake names worker: records requests; answers are put in by the test.
+struct FakeNameReader {
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    answers: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
+    pending: std::collections::HashSet<String>,
+}
+
+impl super::app_names::NameReader for FakeNameReader {
+    fn request(&mut self, path: &str) {
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.push(path.to_owned());
+        }
+        self.pending.insert(path.to_owned());
+    }
+
+    fn poll(&mut self) -> Vec<(String, Option<String>)> {
+        let mut out = Vec::new();
+        let paths: Vec<String> = self.pending.iter().cloned().collect();
+        if let Ok(mut answers) = self.answers.lock() {
+            for path in paths {
+                if let Some((_, answer)) = answers.remove_entry(&path) {
+                    self.pending.remove(&path);
+                    out.push((path, answer));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -648,11 +697,48 @@ impl System for Fake {
     }
 
     fn process_path(&mut self, pid: u32) -> Option<String> {
-        self.names.get(&pid).cloned()
+        self.paths
+            .get(&pid)
+            .or_else(|| self.names.get(&pid))
+            .cloned()
     }
 
     fn process_name(&mut self, pid: u32) -> Option<String> {
-        self.names.get(&pid).cloned()
+        self.names.get(&pid).cloned().or_else(|| {
+            self.paths.get(&pid).map(|path| {
+                path.rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        })
+    }
+
+    fn watch_app_sessions(&mut self, id: Option<&str>) {
+        self.watched_apps = id.map(str::to_owned);
+    }
+
+    fn playback_sessions(&mut self, id: &str, meters: bool) -> Option<Vec<super::SessionSound>> {
+        self.playback_asked += 1;
+        if meters {
+            self.playback_meters_asked += 1;
+        }
+        if self.playback_fails {
+            return None;
+        }
+        Some(self.app_sessions.get(id).cloned().unwrap_or_default())
+    }
+
+    fn front(&mut self) -> Option<u32> {
+        self.front_pid
+    }
+
+    fn name_reader(&mut self) -> Option<Box<dyn super::app_names::NameReader>> {
+        Some(Box::new(FakeNameReader {
+            requests: Arc::clone(&self.name_requests),
+            answers: Arc::clone(&self.name_answers),
+            pending: std::collections::HashSet::new(),
+        }))
     }
 
     fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
@@ -905,6 +991,15 @@ fn harness_kept(
         apo_write_attempts: 0,
         sessions_asked: 0,
         filetime: 134_000_000_000_000_000,
+        paths: HashMap::new(),
+        app_sessions: HashMap::new(),
+        playback_fails: false,
+        playback_asked: 0,
+        playback_meters_asked: 0,
+        watched_apps: None,
+        front_pid: None,
+        name_requests: Arc::default(),
+        name_answers: Arc::default(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover, params, dsp_events, meters) = lanes_with_everything_for_tests();

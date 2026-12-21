@@ -1173,7 +1173,7 @@ mod tests {
             "Not installed: tick it in CrossFX's setup",
             "FxSound LLC's driver, from setup",
             "Yes",
-            "Not in this version",
+            "One at a time",
             "Calls, exclusive sound and more",
             "FxSound device, while processing",
             "Needs a virtual cable",

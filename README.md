@@ -269,9 +269,13 @@ entry does.
   recording side, and the APO works on the sound output only in this version. In the driver modes
   one cable is enough; in the cable mode the speakers and the microphone need two cables.
   [The microphone](#the-microphone) says how it works.
-- **Presets for applications are Linux's** in this version: on Windows every application plays with
-  the one preset chosen in the window. APO mode processes the whole device, so it has no application
-  presets either.
+- **Preset by application on Windows works one preset at a time** ([below](#preset-by-application-windows)):
+  while an application with its own output preset is in charge, that preset applies to everything
+  CrossFX processes, and the preset box and tray name the application beside it. The sound mode
+  selector's line for it reads **One at a time** (details: **The application's preset applies to all
+  the sound**). In APO mode there are no application presets: that mode processes the whole device
+  and leaves application presets to the virtual-device modes. The microphone has no application
+  rules on Windows.
 - **Some sound is not processed** in any mode: calls keep the device you chose for them, an
   application you point at another device plays there, and an application that takes a device in
   exclusive mode bypasses CrossFX. In APO mode an unsupported device format, a stream mode other
@@ -317,7 +321,73 @@ render output only, in the ordinary effect slot, for 16–192 kHz and 2–8 chan
   calibration, the channel check and the soft stop are applied in the virtual-device modes, not in
   APO mode. Applications that take a device in exclusive mode, calls on devices with a separate
   communications mode where Windows bypasses the effect, RAW streams and unknown playback modes
-  bypass the effect. The effect has no application presets.
+  bypass the effect. Application presets are not available in APO mode; they work in the
+  virtual-device modes.
+
+## Preset by application (Windows)
+
+Settings > Applications exists on Windows too. Its heading is **Preset by application**: on
+Windows one preset works at a time — while an application with its own output preset is in
+charge, that preset applies to everything CrossFX processes — and while something else is
+playing, only the application whose window is in front can switch the preset. The tab lists the
+applications CrossFX has heard, the ones playing now first, each with its output preset combo
+(*CrossFX's preset* follows the lane again) and a filled dot for the application whose rule is in
+force.
+
+- **What you see.** While a rule is in force the Pro and Lite preset box shows `Gaming ·
+  Battlefield 6`; its tooltip says it was chosen for that application in Settings > Applications
+  and that changes now go into that preset. The tray tick stays on the preset heard, and its
+  tooltip adds `preset · application`. The sound mode selector's line reads **One at a time**,
+  with **The application's preset applies to all the sound** in Details. A hand pick while a rule
+  is in force shows the plain preset name and notice W4 ("This preset plays until … stops. To
+  change it for good, open Settings > Applications."). Picking the rule's own preset again ends
+  the hand pick. There is no toast on an automatic switch.
+- **How the preset is chosen.** An application with a rule takes over when its sound starts or is
+  heard while nothing else is sounding. While something else sounds, only its window in front for
+  3 seconds without a break, and sounding itself, lets it take over. Once it has been heard in 25
+  slots of 200 ms (5 seconds in all) it is established and keeps the preset through gaps of up to
+  30 seconds: a stopped stream or closed process gives way in 0.5 s when something else sounds or
+  10 s in quiet, a ping that never established gives way at once or after 10 s of quiet, and an
+  established silent stream after 30 s. An application released twice within 60 s because of other
+  sound is left out for 60 s. A rule that gives way to a more specific rule following the lane
+  stays masked by it, and a provisional program name is replaced by the executable's own
+  description without shadowing a rule written for it.
+- **Switching the sound.** An automatic switch while sound is playing glides for 1 second in 20
+  steps; when the equalizer layout changes the curve goes flat at the midpoint, changes layout and
+  rises again. An edit or a pick ends the glide at the target. Automatic switches wait while a
+  control is held, while a band solo or a preset menu, save, rename or delete dialog is open and
+  for 2 s after, and while the window with an edit stays in front plus 2 s (ending after 60 s
+  without input to the window). Changing a rule in Settings or with `--app-preset`, or forgetting
+  an application, acts at once, bypasses those waits and ends a hand pick; a change that cannot
+  stash unsaved edits leaves them and the heard preset as they are, with a notice. Turning the
+  power off or detaching the output lane ends the rule and any hand pick at once and brings your
+  own preset back, without a glide.
+- **Edits, picks and your own preset.** `output_preset` on disk is always your own preset: a rule,
+  an automatic switch and a hand pick never change it or a device's remembered preset. Edits made
+  while a rule is in force go into the preset heard (stashed as usual); Overwrite and Undo act on
+  the preset the command was offered for and refuse if the selection changed; picking another
+  preset or Save as new plays until the application gives way or another takes over (nothing is
+  recorded, and a saved new preset plays as a hand pick); Rename moves rules, your own preset and
+  device entries only where they held the old name; Delete of the hand pick resumes the rule's
+  preset and Delete of the rule's own preset ends its rules and brings your own back; Reset
+  Presets reloads the preset heard. Setting a device's preset in Output Device Preference makes
+  it your own silently while a rule stays in force. `--preset` while a rule is in force plays the
+  pick and says until when; `--undo` and `--overwrite` are refused for 3 seconds after an automatic
+  switch, with the new preset's name, and their reply always names the preset acted on.
+- **Desk checks and limits.** `--app-preset APP=PRESET`, `--list-apps` and `--watch` work as on
+  Linux; `--preset` and the other preset options reply as above. `--app-input-preset` is refused
+  on Windows ("presets for applications that record are not available on Windows"); an input rule
+  already in `apps.toml` is kept and never used. `--status` adds `output.app_rule` (`app`,
+  `binary`, `preset`, `own_preset`), its text has `app rule: Gaming, for Battlefield 6 (own
+  preset: Music)`, and `apps[].routed.output` (and `--list-apps`) names the rule's own preset
+  while it is in force, even during a hand pick; stream routes themselves stay `null`. `--watch`
+  keeps `preset` and `app_routed`, the latter meaning the application's preset is in force.
+  `--self-test` adds `session_meters`, whether session meters can be read. Applications that
+  share one executable (`javaw.exe`, a browser's web apps) are one application; applications
+  with their own executable are separate. Application rules are only for output on Windows:
+  microphone presets remain Linux-only, and APO mode has no application presets. The timings above
+  are initial values; the live checks on a real PC are still pending and may tune them in a later
+  release.
 
 ## Calibrating speakers and headphones
 

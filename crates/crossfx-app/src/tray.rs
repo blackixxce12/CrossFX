@@ -621,6 +621,9 @@ pub struct TrayState {
     /// CrossFX, or the original FxSound running (`App::tray_trouble`). Translated; `None` when
     /// nothing stands in the way.
     pub trouble: Option<String>,
+    /// On Windows, while an application's own preset is in force, its display name: the tooltip
+    /// adds `preset · application` beside the ticked preset (item 3.6, design S §6).
+    pub rule_app: Option<String>,
 }
 
 impl Default for TrayState {
@@ -640,6 +643,7 @@ impl Default for TrayState {
             microphone_needs_cable: false,
             speed: TraySpeed::default(),
             trouble: None,
+            rule_app: None,
         }
     }
 }
@@ -746,6 +750,16 @@ impl TrayState {
         // What stands in the way of the processing, right under it (the driver design §4.6, §4.7).
         if let Some(trouble) = &self.trouble {
             head = format!("{head}\n{trouble}");
+        }
+        // The preset heard with the application whose rule is in force (item 3.6, design S §6).
+        if let Some(rule_app) = &self.rule_app
+            && let Some(preset) = self
+                .output
+                .selected_preset
+                .and_then(|index| self.output.presets.get(index))
+                .map(preset_label)
+        {
+            head = format!("{head}\n{preset} · {rule_app}");
         }
         match self.speed.line() {
             // The speed mode under the status line, while it is not Normal (design §3.3).

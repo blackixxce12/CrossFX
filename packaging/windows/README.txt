@@ -40,6 +40,12 @@ other than the ordinary one and a device Windows gives no usable render endpoint
 unprocessed. When another application holds a device in exclusive mode, CrossFX stops, gives the
 sound back and asks you to try again once that application lets go.
 
+On Windows, Preset by application works one output preset at a time in the virtual-device modes:
+while an application with its own output preset is in charge, that preset applies to everything
+CrossFX processes; while something else plays, only the application whose window is in front can
+switch the preset. The sound mode selector's line reads "One at a time" and its Details form
+"The application's preset applies to all the sound". APO mode has no application presets.
+
 THE APO (WINDOWS 11)
 
 The APO (Audio Processing Object) is CrossFX's own effect loaded by Windows into its audio engine
@@ -76,7 +82,68 @@ the ordinary effect slot, for 16-192 kHz and 2-8 channels.
   calibration, the channel check and the soft stop are applied in the virtual-device modes, not in
   APO mode. Applications that take a device in exclusive mode, calls on devices with a separate
   communications mode where Windows bypasses the effect, RAW streams and unknown playback modes
-  bypass the effect. It has no application presets.
+  bypass the effect. Application presets are not available in APO mode; they work in the
+  virtual-device modes.
+
+PRESET BY APPLICATION
+
+Settings > Applications exists on Windows too. Its heading is "Preset by application": on Windows
+one preset works at a time (W1: "On Windows one preset works at a time: while an application with
+its own preset is in charge, that preset applies to everything CrossFX processes.") and while
+something else is playing, only the application whose window is in front can switch the preset
+(W2). The tab lists the applications CrossFX has heard, the ones playing now first, each with its
+output preset combo ("CrossFX's preset" follows the lane again) and a filled dot for the
+application whose rule is in force.
+
+  What you see. While a rule is in force the preset box shows "Gaming · Battlefield 6" (tooltip
+  W3: "Chosen for %s in Settings > Applications. Changes you make now go into this preset."); the
+  tray's tooltip adds "preset · application". The sound mode selector's line reads "One at a time"
+  (W7) with "The application's preset applies to all the sound" (W8) in Details. A hand pick while
+  a rule is in force shows the plain name and notice W4 ("This preset plays until %s stops. To
+  change it for good, open Settings > Applications."); picking the rule's own preset again ends
+  the override. There is no toast on an automatic switch.
+
+  How it chooses. An application with a rule takes over when it is heard alone. While something
+  else is playing, only its window in front for 3 seconds without a break, and sounding itself,
+  lets it take over. Once heard in 25 slots of 200 ms (5 seconds in all) it is established and
+  keeps the preset through gaps of up to 30 seconds: a stopped stream or closed process gives way
+  in 0.5 s when something else sounds or 10 s in quiet, a ping that never established gives way at
+  once or after 10 s quiet, and an established silent stream after 30 s. An application released
+  twice within 60 s because of other sound is left out for 60 s. A rule that gives way to a more
+  specific rule following the lane stays masked by it.
+
+  Switching the sound. An automatic switch while sound plays glides for 1 second in 20 steps,
+  going flat at the midpoint when the equalizer layout changes; an edit or pick ends the glide at
+  its target. Automatic switches wait while a control is held, while a band solo or a preset menu,
+  save, rename or delete dialog is open and for 2 s after, and after an edit while the window
+  stays in front plus 2 s (ending after 60 s without input to the window). Changing a rule in
+  Settings or with --app-preset, or forgetting an application, acts at once, bypasses those waits
+  and ends a hand pick. Power off or detaching the output lane ends the rule and override at once
+  and brings your own preset back without a glide.
+
+  Your own preset. output_preset on disk is always your own preset: a rule, automatic switch and
+  hand pick never change it or a device's remembered preset. Edits made while a rule is in force
+  go into the preset heard; Overwrite and Undo act on the preset they were offered for; picking
+  another preset plays without recording, and Save as new plays as a hand pick; Rename moves
+  rules, your own preset and device entries only where they held the old name; deleting the hand
+  pick resumes the rule's preset and deleting the rule's preset ends its rules and brings your
+  own back; Reset reloads the heard preset. Setting a device's preset in Output Device Preference
+  makes it your own silently while the rule stays in force.
+
+  Scripts and limits. --app-preset APP=PRESET, --list-apps and --watch work as on Linux;
+  --app-input-preset is refused on Windows ("presets for applications that record are not
+  available on Windows") and an input rule already in apps.toml is kept and never used. --preset
+  while a rule is in force plays the pick and says until when (W4); --undo and --overwrite are
+  refused for 3 seconds after an automatic switch (W6: "The preset has just changed to %s.
+  Nothing was saved or undone.") and their reply always names the preset acted on. --status adds
+  output.app_rule (app, binary, preset, own_preset) and the text line "app rule: Gaming, for
+  Battlefield 6 (own preset: Music)"; its top-level preset stays the plain preset name with
+  optional "*". apps[].routed.output and --list-apps name the rule's own preset while it is in
+  force (stream routes stay null); --watch keeps app_routed, meaning that application's preset is
+  in force. --self-test adds session_meters, whether session meters can be read. Programs sharing
+  one executable are one application; applications with their own executable are separate. The
+  microphone has no rules on Windows, and APO mode has no application presets. The timings above
+  are initial values; the live checks on a real PC are still pending.
 
 THE FXSOUND DRIVER
 
@@ -505,6 +572,12 @@ CrossFX переходит к следующему. Пока работает о
 Если другая программа заняла устройство в монопольном режиме, CrossFX останавливается, возвращает
 звук и просит повторить попытку, когда та программа освободит устройство.
 
+В Windows «Шаблон по приложению» работает по одному шаблону за раз в режимах с виртуальным
+устройством: пока действует шаблон приложения, он применяется ко всему звуку, который обрабатывает
+CrossFX; пока играет что-то ещё, сменить шаблон может только приложение, чьё окно впереди. Строка
+в списке режимов звука называется «По одному», а в окне «Подробнее…» написано «Шаблон приложения
+действует на весь звук». В режиме APO шаблонов по приложению нет.
+
 APO (WINDOWS 11)
 
 APO (Audio Processing Object) — собственный эффект CrossFX, который Windows загружает в свой
@@ -545,7 +618,74 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   наушников, проверка каналов и мягкая остановка применяются в режимах с виртуальным устройством, а
   в режиме APO не применяются. Звук, который программа выводит в монопольном режиме, звонки на
   устройствах с отдельным режимом связи, где Windows обходит эффект, потоки RAW и неизвестные
-  режимы воспроизведения проходят мимо эффекта. Шаблонов для приложений у него нет.
+  режимы воспроизведения проходят мимо эффекта. Шаблонов по приложению в режиме APO нет: они
+  работают в режимах с виртуальным устройством.
+
+ШАБЛОН ПО ПРИЛОЖЕНИЮ
+
+Раздел «Настройки > Приложения» есть и в Windows. Его заголовок — «Шаблон по приложению»: в
+Windows одновременно работает один шаблон («В Windows одновременно работает один шаблон: пока
+действует шаблон приложения, он применяется ко всему звуку, который обрабатывает CrossFX»), а
+пока играет что-то ещё, сменить шаблон может только приложение, чьё окно впереди. В списке —
+приложения, звук которых слышал CrossFX: сначала играющие сейчас, у каждого свой список шаблонов
+для вывода («Шаблон CrossFX» снова следует за устройством вывода) и заполненная точка у
+приложения, чей шаблон сейчас действует.
+
+  Что видно в окне. Пока действует шаблон приложения, в поле шаблона написано «Gaming ·
+  Battlefield 6» (подсказка: «Выбран для приложения «%s» в разделе «Настройки > Приложения».
+  Ваши изменения сейчас попадут в этот шаблон.»); подсказка в трее добавляет «шаблон ·
+  приложение». В списке режимов звука строка называется «По одному», в «Подробнее…» — «Шаблон
+  приложения действует на весь звук». Выбранный вручную шаблон при действующем шаблоне
+  приложения показывается без имени приложения и с уведомлением: «Этот шаблон действует, пока
+  играет «%s». Чтобы сменить его насовсем, откройте «Настройки > Приложения».» Выбор шаблона
+  самого приложения снова отменяет ручной выбор. При автоматической смене всплывающего
+  уведомления нет.
+
+  Как выбирается шаблон. Приложение со своим шаблоном берёт управление, когда его звук слышен в
+  одиночку. Пока играет что-то ещё, взять управление может только приложение, чьё окно было
+  впереди 3 секунды без перерыва и чей звук слышен. Если приложение слышно в 25 слотах по 200 мс
+  (всего 5 секунд), оно считается установившимся и держит шаблон через паузы до 30 секунд:
+  остановленный поток или закрытый процесс уступает через 0,5 с, когда звучит что-то ещё, или
+  через 10 с в тишине; короткий сигнал, который так и не установился, уступает сразу или через
+  10 с тишины; установившийся молчащий поток — через 30 с. Приложение, уступившее дважды за 60 с
+  из-за другого звука, исключается на 60 с. Если более общее правило уступает более точному
+  правилу, следующему за устройством вывода, оно остаётся им перекрытым.
+
+  Как меняется звук. Автоматическая смена при играющем звуке идёт плавно 1 секунду за 20 шагов;
+  при смене раскладки эквалайзера кривая посередине выравнивается, меняет раскладку и снова
+  поднимается. Правка или выбор шаблона сразу завершают плавный переход на цели. Автоматические
+  смены ждут, пока удерживают элемент управления, открыто меню шаблона, сохранения, переименования
+  или удаления, ещё 2 с после этого, а после правки — пока окно остаётся впереди, плюс 2 с (ожидание
+  заканчивается после 60 с без ввода в окно). Смена правила в настройках или через --app-preset,
+  как и забывание приложения, действует сразу, обходит это ожидание и отменяет ручной выбор.
+  Выключение питания или отключение выходной линии сразу завершают правило и ручной выбор и
+  возвращают ваш собственный шаблон без плавного перехода.
+
+  Ваш собственный шаблон. output_preset на диске — всегда ваш собственный шаблон: правило,
+  автоматическая смена и ручной выбор никогда не меняют его и запомненный шаблон устройства.
+  Правки при действующем правиле идут в слышимый шаблон; «Перезаписать» и «Отменить» действуют на
+  тот шаблон, для которого были предложены; выбор другого шаблона играет без записи, а «Сохранить
+  как новый» — как ручной выбор; переименование переносит правила, ваш собственный шаблон и записи
+  устройств только там, где стояло старое имя; удаление ручного выбора возвращает шаблон правила, а
+  удаление шаблона правила завершает его правила и возвращает ваш собственный; сброс заново
+  загружает слышимый шаблон. Выбор шаблона устройства в «Предпочтении устройств вывода» тихо
+  делает его вашим собственным, пока правило остаётся в силе.
+
+  Команды и ограничения. --app-preset APP=PRESET, --list-apps и --watch работают как в Linux;
+  --app-input-preset в Windows отклоняется («presets for applications that record are not available
+  on Windows»), а правило ввода, уже записанное в apps.toml, сохраняется и не используется.
+  --preset при действующем правиле включает ручной выбор и пишет, до какого момента он действует;
+  --undo и --overwrite отклоняются на 3 секунды после автоматической смены («Шаблон только что
+  сменился на «%s». Ничего не сохранено и не отменено.»), а их ответ всегда называет шаблон, с
+  которым они работали. --status добавляет output.app_rule (app, binary, preset, own_preset) и
+  строку «app rule: Gaming, for Battlefield 6 (own preset: Music)»; его верхнеуровневый preset —
+  просто имя шаблона с возможной «*». apps[].routed.output и --list-apps называют собственный
+  шаблон правила, пока правило действует (маршруты потоков остаются null); --watch сохраняет
+  app_routed, означающее, что шаблон этого приложения действует. --self-test добавляет
+  session_meters — можно ли читать измерители сеансов. Программы, использующие один исполняемый
+  файл, — одно приложение; приложения со своим исполняемым файлом — разные. У микрофона в Windows
+  правил нет, и в режиме APO шаблонов по приложению нет. Значения времени выше — начальные;
+  живые проверки на реальном компьютере ещё предстоят.
 
 ДРАЙВЕР FXSOUND
 

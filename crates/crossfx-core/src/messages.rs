@@ -1134,6 +1134,11 @@ pub enum UiToAudio {
     /// and tears down what is no longer asked for. Empty means no application has a preset of its
     /// own.
     ///
+    /// On Windows the routes are not built: the output-lane entries whose `preset` is not empty
+    /// are the rules that name a preset the store has and that loads, keys for the chooser
+    /// ([`crossfx_core::app_choice::Chooser`]); `[]` with the power off means nobody is in force.
+    /// Input-lane entries are ignored there.
+    ///
     /// Resent whenever a rule changes, a preset a rule uses is saved, renamed or deleted, or the
     /// output levels every chain shares — master gain, balance, levelling, band count — change;
     /// never because a stream came or went, so a route outlives its application's streams by the
@@ -1262,8 +1267,15 @@ pub enum AudioToUi {
     /// Every application stream in the graph, both directions, whenever the set or a stream's
     /// route changes (`docs/0.4.0-apps.md`; [`AppStream`] says which streams count). The full
     /// list each time, so the Applications list is always what the graph holds and never an
-    /// accumulation of changes.
+    /// accumulation of changes. On Windows, where there are no routes, it lists the applications
+    /// playing into the output lane's virtual device (direction `Output`, `route: None`), sent
+    /// when that set changes.
     AppStreams(Vec<AppStream>),
+    /// The application whose own preset is in force on Windows, or `None` for the user's own
+    /// preset (item 3.6, design S: one preset at a time). Sent when the choice changes, and once
+    /// with the first report. Never sent on Linux, where rules move streams onto routes and each
+    /// stream's `route` says so.
+    AppInForce(Option<AppKey>),
     /// How the sound mode resolves now (Windows only): the user's choice, the entry that runs, the
     /// choice's reason when it cannot run (notice N7), and each entry's availability and reason —
     /// what the selector, `--status` and `--self-test` show. Sent at the start and whenever it

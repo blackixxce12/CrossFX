@@ -171,6 +171,41 @@ pub fn output_levels() -> Result<Vec<OutputLevels>, AudioError> {
         })
 }
 
+/// Whether the playback sessions of the default output endpoint can be listed — and so their
+/// meters read — for `--self-test` (item 3.6, design S §6.2). Read only: the sessions are listed
+/// and let go, on a thread of its own in the multithreaded apartment, and nothing is changed.
+///
+/// # Errors
+/// [`AudioError::WindowsAudioUnavailable`] when COM, the MMDevice API or the endpoint's session
+/// manager cannot be reached.
+pub fn session_meters() -> Result<bool, AudioError> {
+    let unavailable =
+        |error: windows_core::Error| AudioError::WindowsAudioUnavailable(error.message());
+    std::thread::Builder::new()
+        .name("crossfx-session-meters".to_owned())
+        .spawn(move || {
+            let _apartment = com::Apartment::join().map_err(unavailable)?;
+            let enumerator = com::Enumerator::new().map_err(unavailable)?;
+            let defaults = enumerator.defaults(DeviceDirection::Output);
+            let id = defaults
+                .get(Role::Multimedia)
+                .or_else(|| defaults.get(Role::Console))
+                .ok_or_else(|| {
+                    AudioError::WindowsAudioUnavailable("no default playback endpoint".to_owned())
+                })?
+                .to_owned();
+            let device = enumerator.device(&id).map_err(unavailable)?;
+            device.sessions().map(|_| true).map_err(unavailable)
+        })
+        .map_err(|error| AudioError::WindowsAudioUnavailable(error.to_string()))?
+        .join()
+        .unwrap_or_else(|_| {
+            Err(AudioError::WindowsAudioUnavailable(
+                "the session meters' thread panicked".to_owned(),
+            ))
+        })
+}
+
 /// One direction's part of [`endpoint_list`], the active endpoints first.
 fn list_endpoints(
     out: &mut String,

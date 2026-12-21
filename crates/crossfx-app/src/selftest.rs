@@ -462,6 +462,9 @@ pub fn run(env: &Environment) -> Report {
         let effects =
             running.then(|| crossfx_audio::device_effects().map_err(|err| err.to_string()));
         checks.push(check_device_effects(effects));
+        let session_meters =
+            running.then(|| crossfx_audio::session_meters().map_err(|err| err.to_string()));
+        checks.push(check_session_meters(session_meters));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
     checks.push(check_browser_server(&env.browser));
@@ -806,6 +809,20 @@ fn check_output_levels(levels: Option<Result<Vec<crossfx_audio::OutputLevels>, S
         Check::ok(NAME, "no real output is known to be muted or at 0 %")
     } else {
         Check::ok(NAME, silent.join("; "))
+    }
+}
+
+/// Whether the playback sessions' meters can be read, for presets by application (item 3.6,
+/// design S §6.2): one line of `--self-test`. Never a failure when not probed; fails only when
+/// the default output endpoint's sessions cannot be listed.
+#[cfg(windows)]
+fn check_session_meters(probe: Option<Result<bool, String>>) -> Check {
+    const NAME: &str = "session_meters";
+    match probe {
+        None => Check::skip(NAME, "not probed"),
+        Some(Ok(true)) => Check::ok(NAME, "session meters can be read"),
+        Some(Ok(false)) => Check::fail(NAME, "session meters cannot be read"),
+        Some(Err(why)) => Check::skip(NAME, why),
     }
 }
 
@@ -1941,6 +1958,7 @@ pub(crate) mod tests {
                     | "third_party_notices"
                     | "output_levels"
                     | "device_effects"
+                    | "session_meters"
                     | "browser_server"
             ) {
                 Status::Skip
@@ -2128,6 +2146,7 @@ pub(crate) mod tests {
                 "third_party_notices",
                 "output_levels",
                 "device_effects",
+                "session_meters",
                 "control_pipe",
                 "browser_server",
             ]
@@ -2229,6 +2248,13 @@ pub(crate) mod tests {
             Status::Skip
         );
         assert_eq!(check_device_effects(None).status, Status::Skip);
+        assert_eq!(check_session_meters(Some(Ok(true))).status, Status::Ok);
+        assert_eq!(check_session_meters(Some(Ok(false))).status, Status::Fail);
+        assert_eq!(
+            check_session_meters(Some(Err("gone".to_owned()))).status,
+            Status::Skip
+        );
+        assert_eq!(check_session_meters(None).status, Status::Skip);
     }
 
     #[cfg(windows)]
