@@ -67,16 +67,26 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
-    <release version="1.2.0" date="2026-12-20">
+    <release version="1.2.0" date="2026-12-21">
       <description>
         <p>
           The APO mode on Windows 11: CrossFX's own render effect runs inside Windows' audio engine
           on your speakers or headphones, without the FxSound Speakers virtual device or a cable
-          for the sound output. Settings &gt; Experimental &gt; Audio mode offers Set up, Restore,
-          Start now and Remove APO with confirmations and administrator prompts, and the installers
-          carry the APO helper and effect. Settings &gt; Assistant (MCP) adds an opt-in local
-          assistant bridge, off by default, with no network port or token and a user-set ceiling
-          over the speakers' lane.
+          for the sound output; without a virtual cable an eligible microphone is processed in
+          Windows by CrossFX's own capture effect. Settings &gt; Experimental &gt; Audio mode offers
+          Set up, Restore, Start now and Remove APO with confirmations and administrator prompts,
+          and also Install driver and Remove driver, with a one-time offer after another program's
+          FxSound driver is gone. The installers carry the APO helper and effects. Speaker delays
+          and microphone measurement with room bass cuts are available for the virtual-device
+          modes.
+        </p>
+        <p>
+          Settings &gt; Appearance adds nine colour themes, six visualizer styles and festive
+          snow, garland and rainbow wordmark; Slowed + Reverb gains five reverb types and seven
+          sliders. Your PC's sound along with the microphone can be mixed into the processed
+          microphone on Windows. Settings &gt; Assistant (MCP) adds an opt-in local assistant
+          bridge, off by default, with no network port or token and a user-set ceiling over the
+          speakers' lane.
         </p>
         <p>
           Preset by application on Windows: one output preset at a time follows the application in

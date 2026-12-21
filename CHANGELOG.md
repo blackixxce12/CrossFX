@@ -5,14 +5,18 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] — 2026-12-20
+## [1.2.0] — 2026-12-21
 
 CrossFX 1.2.0 adds the **APO mode** on Windows 11: CrossFX's own audio effect now runs inside
 Windows' audio engine on the chosen speakers or headphones, with no virtual device and no cable
-needed for the sound output. Windows also gets **Preset by application**: one output preset at a
-time follows the application in charge (design S). It reads the settings and files of 1.0 and every
-1.1 as they are; the new APO state lives in separate keys and values, and a 1.1 file with
-`audio_mode = "apo"` comes back when the APO can run again.
+needed for the sound output, and without a virtual cable an eligible microphone is processed in
+Windows by CrossFX's own capture effect as well. Windows also gets **Preset by application** (one
+output preset at a time follows the application in charge, design S), **your PC's sound along
+with the microphone**, and **Install driver** and **Remove driver** actions. Everywhere it adds
+speaker-delay and microphone measurement calibration, **Appearance** (nine themes, six visualizer
+styles and festive effects) and five **reverb types** with seven sliders for Slowed + Reverb. It
+reads the settings and files of 1.0 and every 1.1 as they are; the new APO state lives in separate
+keys and values, and a 1.1 file with `audio_mode = "apo"` comes back when the APO can run again.
 
 ### Added
 - **Speaker delay (Settings > Audio > Calibrate… > Speaker delay…).** Every speaker position
@@ -54,20 +58,67 @@ time follows the application in charge (design S). It reads the settings and fil
   then the APO, then a virtual cable; on Windows 10, ARM64 and the portable `.zip` the APO entry
   shows why it cannot run. The effect is unsigned; where Smart App Control is on, the APO mode is
   unavailable and CrossFX uses the driver or a cable. The entry's Details dialog explains the
-  effect, its limits, and the microphone stays on its ordinary path with a virtual cable. The
-  effect processes 16-192 kHz and 2-8 channels; exclusive-mode streams, calls on devices with a
-  separate communications mode where Windows bypasses the effect, RAW streams, unknown modes and
-  unsupported formats play unprocessed. Application presets are not available in APO mode (they
-  work in the virtual-device modes); speaker calibration, the channel check and the soft stop are
-  not applied in APO mode in this version.
+  effect, its limits, and the two microphone paths (in Windows on an eligible microphone without a
+  cable, or through a virtual cable). The effect processes 16-192 kHz and 2-8 channels;
+  exclusive-mode streams, calls on devices with a separate communications mode where Windows
+  bypasses the effect, RAW streams, unknown modes and unsupported formats play unprocessed. It has
+  no application presets; speaker calibration, the channel check, speaker delays, room cuts,
+  microphone measurement and the soft stop are not applied in APO render mode in this version.
+- **The microphone effect in Windows (capture APO, "CrossFX microphone").** In APO mode on Windows
+  11 x64 without a virtual cable, CrossFX's own capture effect processes the one selected eligible
+  hardware microphone through the voice chain and WebRTC echo cancellation on the reference Windows
+  chooses (read-only "Chosen by Windows: %s" in Settings > Microphone, with hover text chosen by
+  the reference role; unknown reads as the default output). Eligible means a hardware microphone
+  without vendor effect lists in any of its capture CLSID lists, with no active Windows effect
+  pack other than the default Voice Clarity pack, audio enhancements on, and a 1-2 channel format
+  in 16-192 kHz; the feature needs Windows 11 x64, an installed setup or `.msi` edition (not the
+  portable `.zip`), ARM64 excluded and Smart App Control off. A virtual cable installed wins: the
+  microphone then keeps its ordinary lane. The effect is registered only by the set-up/repair
+  helper (path E, one confirmation and UAC, with the render effect), never by an installer and
+  never by background tasks; only one microphone is registered at a time. Windows' Voice Clarity
+  is likely off on that microphone while the effect is set up there and comes back when it is
+  removed; apps that open the microphone in RAW mode (such as browsers) get it unprocessed where
+  the microphone supports RAW (the RAW hint itself carries no Voice Clarity note; the selector's
+  Details does). Exclusive-mode streams bypass it; a wrong-format reference reports
+  `reference_format` and runs the voice chain without the canceller; the effect's latency is
+  taken per lock (held while engaged, 0 when disengaged). There is no live microphone meter in
+  this path. When the microphone is no longer due (another microphone selected, a cable
+  installed, microphone processing off, leaving APO mode), the hidden SYSTEM task "CrossFX Engine
+  Repair" removes the capture registration within about a minute, restoring Voice Clarity;
+  **Remove APO...**, **Restore** and uninstalling CrossFX remove it as well. A write-ahead pending
+  flag keyed to the Audio service instance and boot marks a registration that waits for the audio
+  service restart, suppresses path U while pending, and offers "Start now..." / Restore; path E
+  makes one combined audio-restart decision for render and capture changes. A clean-exit lease and
+  guard still disengage the capture blob. The capture release-gate rows M1, M4, M7, M8 and M9
+  in `packaging/windows/apo/release-gate.toml` stay `pending` until the product capture-object
+  live checks are run on the owner's PC; a release build refuses `mic_apo != none` until they
+  pass, and the historical E1b-AEC spike is not a substitute.
+- **Microphone settings and calibration in the capture path.** Settings > Microphone in the
+  capture path shows "Processed in Windows by CrossFX's effect" (or "Processed in Windows for
+  call apps" in the communications-only build), remaining honest reasons (maker effects,
+  enhancements off, effect pack, format, not set up/registered/loaded, restart pending), the
+  read-only echo reference and its hover, the RAW hint where RAW is supported (the Voice Clarity
+  note is in the selector's Details), and **Set up...** / **Restore** / **Start now...** for the
+  microphone's due state. The no-cable notice prefers APO mode where the capture effect is
+  supported for the host and microphone, and keeps the VB-CABLE wording and link otherwise. The
+  calibration wizard runs a temporary capture-only measurement stream for the calibration in
+  this path (RAW where supported; otherwise it disengages the effect and waits for a fresh
+  unprocessed lock acknowledge, up to two seconds, reporting "Another program is using the
+  microphone..." or that CrossFX could not confirm the microphone's sound is unprocessed),
+  re-engaging once when measuring ends or fails. PC-sound-in-mic mixing is unavailable in the
+  capture path with reason `pc_sound_in_mic` (it needs the cable/lane path). The capture path's
+  microphone and echo-reference names are not exposed outside `path = "apo"`.
 - **APO controls in Settings > Experimental > Audio mode.** Entry 1 shows its state (not set up,
   waiting for a restart, Windows did not load the effect, why the device cannot run it). **Set
-  up...** registers the effect after confirmation, asking for administrator rights; Windows may
-  restart its audio service and sound stops briefly. **Restore** and **Start now...** repair a
-  registration Windows did not load or finish, and are disabled while the original FxSound runs.
-  **Remove APO...** disengages CrossFX's effect and removes its registration after confirmation
-  (sound may stop briefly, some applications may need restarting; if Windows Audio is busy the
-  removal finishes after Windows restarts). Uninstalling CrossFX removes the effect as well.
+  up...** registers the render effect and, when the capture path is due, the capture effect on
+  the selected microphone after confirmation, asking for administrator rights; Windows may
+  restart its audio service once for both and sound stops briefly. **Restore** and **Start now...**
+  repair a registration Windows did not load or finish (including a registration waiting for the
+  audio service restart, shown as a pending restart), and are disabled while the original FxSound
+  runs. **Remove APO...** disengages CrossFX's effects and removes their registrations after
+  confirmation (sound may stop briefly, some applications may need restarting; if Windows Audio is
+  busy the removal finishes after Windows restarts). Uninstalling CrossFX removes the effects as
+  well.
 - **The APO's registration is written only where it is needed:** by the x64 setup program and
   `.msi` after the driver step when no FxSound driver works and the saved mode allows it (or the
   saved choice is APO), by **Set up...**, or when restoring a registration; the helper refuses
@@ -149,16 +200,86 @@ time follows the application in charge (design S). It reads the settings and fil
   provisional program name is replaced when the description arrives and never shadows a rule
   written for the description.
 
+- **Themes, visualizer styles and festive effects (Settings > Appearance).** Nine colour themes
+  ship: Default (the original dark/light pair), Nord, Gruvbox, Dracula, Tokyo Night, Rosé Pine,
+  Kanagawa, Everforest and Christmas; the seven community schemes keep their names and are
+  credited in README and `THIRD-PARTY-NOTICES.txt` (Nord by Sven Greb, MIT; Gruvbox by Pavel
+  Pertsev, MIT; Dracula by Zeno Rocha and the Dracula Theme contributors, MIT; Tokyo Night by
+  Folke Lemaitre, Apache-2.0; Rosé Pine by Rosé Pine, MIT; Kanagawa by Tommaso Laurenzi, MIT;
+  Everforest by sainnhe, MIT). External presets are dark-only and hide the Light/Dark menu and
+  tray items; the new settings (`theme_preset`, `visualizer_style`, `snow_animation`,
+  `garland_animation`, `rainbow_wordmark`, `reduced_motion`) deserialize leniently per key, are
+  omitted at their defaults, and `--status` reports the effective `theme` plus additive
+  `theme_preset` under schema 1. Six visualizer styles ship for the Pro view's spectrum strip:
+  Classic, Wave, Spectrum bars, Mirror pulse, LED matrix and Aurora. Festive snowfall, a
+  fairy-light garland and a rainbow wordmark can be switched on or off; Christmas turns snowfall
+  and garland on by default until changed, and snow and garland animate only while sound is
+  active or fading out, requesting no redraws in silence. **Less motion** turns snow, garland and
+  the rainbow wordmark off and uses the Classic visualizer. Presets and their sound are unchanged.
+- **Five reverb types and seven sliders for Slowed + Reverb.** Room, Hall (default), Plate, Ambient
+  and Cathedral ship with their own defaults, and seven controls: strength (10-100 %), decay /
+  RT60 (0.2-6.0 s), pre-delay (0-200 ms), damping (1-16 kHz), low cut / high-pass (20-1000 Hz),
+  high cut / low-pass (2-20 kHz, off at 19.5 kHz and above) and stereo width (0-2; 0 mono, 1
+  natural, 2 wide), with **Reset reverb defaults**. `speed_reverb_config` is stored leniently in
+  `settings.toml` (an unknown type falls back to Hall while keeping valid fields; a bad field
+  falls back to that type's default alone). The default Hall with nothing changed keeps the
+  calibrated 1.1 mapping and is bit-for-bit the 1.1 Hall; switching type or changing a slider
+  glides without a click, and every type's tail is gone within 0.4 s after turning the reverb or
+  mode off (including the former Hall's long tail). The browser script moves to revision 7 with
+  the type and slider fields, cost-based impulse rebuild throttling and the 0.4 s tail. The APO
+  blob gains a v1.1 custom reverb payload while keeping v1.0 readers compatible: the default Hall
+  and Off stay on the v1.0 blob, and a custom type applies only with a fresh processing heartbeat
+  and applied minor 1, otherwise `speed_mode.reverb` reports `unavailable` with reason
+  `apo_cannot_apply_reverb` and the page's own reverb plays meanwhile. Presets and their sound
+  are unchanged.
+- **Your PC's sound along with the microphone (Windows).** Settings > Microphone has an opt-in
+  switch, off by default, that adds what other programs play through CrossFX's output device (or
+  the default playback device) to the processed microphone after the whole voice chain, so that
+  the other side of a call hears a game or a video as well as the voice. With no positively
+  identified recording program nothing is mixed; while one records, per-process WASAPI loopback
+  (Windows 11, or Windows 10 build 20348 and newer) includes only non-excluded process trees: the
+  recording program, its windows, child processes, every process of the same executable and
+  CrossFX's own streams are left out, and Windows system sounds are not added. A loopback-only
+  recorder stays a documented boundary. Multiple streams are mixed frame-aligned on a 48 kHz QPC
+  timeline, added at -6 dB with a 30 ms ramp, a 0.48 s ring and a damped PI drift controller; a
+  soft limiter acts only on the PC component, so voice samples are never altered. It fails closed
+  on older Windows or when recording programs, processes, render endpoints or capture are
+  unreadable, saying why. `--status --json` adds `pc_sound_in_mic: { on, running, detail }` under
+  schema 1 (`detail` one of `""`, `microphone_off`, `starting`, `idle`, `no_output`, `old_windows`,
+  `capture_unknown`, `process_unknown`, `render_unknown`, `unavailable`), the text status has a
+  `pc_sound_in_mic:` line while on or blocked, and `--watch` emits a `pc_sound_in_mic` event. In
+  the capture APO path the feature is unavailable with reason `pc_sound_in_mic`; the cable/lane
+  path carries the mixing.
+- **Install driver and Remove driver in Settings > Experimental > Audio mode.** Entry 3 offers
+  **Install driver** (when the installed setup or `.msi` carries the helper and package, on x64,
+  with no original FxSound, other FxSound driver, CrossFX device or restart pending) and **Remove
+  driver** (while CrossFX's own device is present). Each asks for confirmation, makes one
+  administrator prompt, disables the buttons while busy, and reports every outcome and helper exit
+  code in clear notices. Removal first runs a read-only unelevated dry run: if another program has
+  installed a driver on CrossFX's device it asks a second question with No as the default, leaves
+  the driver untouched while the original FxSound is installed or running, in another user's
+  session or when CrossFX cannot hand the playback default back first, and may ask for a Windows
+  restart. The helper's `FxvadDeclined` marker (DWORD under `HKLM\SOFTWARE\CrossFX`) records a
+  removal or a decline in the installer; `setup.exe` and `.msi` updates honor it (an upgrade does
+  not restore the driver unless explicitly chosen again) and uninstall clears it. When another
+  program's FxSound driver was seen and is gone, no FxSound driver is installed and the user has
+  not declined or removed it, CrossFX offers once to install the bundled driver with an **Install
+  driver** button, in the window or as a desktop notification at a hidden start, never a startup
+  window; the manual buttons remain available.
+
 ### Changed
 - **Calibration limits in 1.2.0.** Speaker delays and microphone measurement are applied in the
-  virtual-device sound modes (driver and cable), not in APO mode, and are off while "Like the
-  original FxSound LLC" includes the sound; headphones get neither speaker delays nor microphone
-  measurement. Measurement requires RAW capture on Windows and separate speakers; room correction
+  virtual-device sound modes (driver and cable), not in APO render mode, and are off while "Like
+  the original FxSound LLC" includes the sound; headphones get neither speaker delays nor
+  microphone measurement. Measurement requires RAW capture on Windows and separate speakers; room correction
   applies the same cuts to all channels including LFE, does not boost dips and does not measure a
   subwoofer's arrival delay (manual LFE delay remains available). No full-range microphone
   correction without a calibrated microphone file in 1.2.0. During a measurement the music fades
   through the calibrated stages while the raw measurement signal is added after the room stage, so
-  saved calibration never feeds back into a new measurement.
+  saved calibration never feeds back into a new measurement. In APO render mode the measurement
+  availability policy refuses with `sound_mode_unsupported`; the ordinary microphone calibration
+  wizard for the voice chain still works in the capture APO path through its temporary
+  capture-only stream.
 - **Settings > Experimental > Audio mode entry 1 is no longer "in development"** and no longer
   says "CrossFX 1.2"; its texts and the new confirmation and status texts are in all 29 languages.
   The sound-mode selector's default precedence (driver, APO, cable) and the saved `audio_mode`
@@ -173,7 +294,9 @@ time follows the application in charge (design S). It reads the settings and fil
 - **`--status --json` stays schema 1:** the `apo` object now carries the shipping build's fields
   (`registered`, `removed_by_user`, `state`, `render_slot`, `default_on`, `registered_by`,
   `pending_removal`, `heartbeat`, `fresh`) instead of `{ "shipped": false }` in a build that ships
-  the APO; a build without it keeps `{ "shipped": false }`.
+  the APO; a build without it keeps `{ "shipped": false }`. The document also gains `theme_preset`,
+  `pc_sound_in_mic`, `apo.microphone`, `output.calibration.measurement` and `output.app_rule` as
+  additive keys under schema 1.
 - **The APO remembers the console user's chosen mode** in `HKCU\Software\CrossFX\Mode` as a paper
   record for the installer's check, together with `mic_apo_due` (the bare braced GUID of the
   selected microphone the capture effect is due on, or the empty string when not due; absent or
@@ -186,7 +309,25 @@ time follows the application in charge (design S). It reads the settings and fil
   gate rows M1, M4, M7, M8 and M9 in `packaging/windows/apo/release-gate.toml` stay `pending`
   until the product capture-object live checks are run on the owner's PC; a release build refuses
   `mic_apo != none` until they pass. The render gate's record keeps schema 1 with the capture
-  constants and rows added as required fields of the same 1.2.0 candidate record.
+  constants (`mic_apo`, `ref_role`, `browser_raw`) and rows added as required fields of the same
+  1.2.0 candidate record.
+### Fixed
+- **Windows same-session process checks no longer open other processes.** The stand-aside and
+  coexistence checks use `WTSEnumerateProcessesW` to read every running process's executable name
+  and session ID without opening it, so an ordinary user's own processes are told from another
+  user's of the same name without elevation; a process whose session cannot be read counts as
+  running, every process counts when this process's own session cannot be read, and an unreadable
+  list ends nothing. The matching texts were updated.
+- **`--uninstalling` names what it left behind.** The uninstaller repair's last log line names
+  each still-claimed default and each levelled device still recorded as raised, by endpoint ID
+  and with its standing and heard levels, instead of a generic "something is still held … the
+  lines above say which"; a disconnected device skipped that way is now named.
+- **Small hygiene and documentation fixes.** The `ms_ago` test helper tolerates a fresh uptime
+  (tests that need an older boot skip themselves instead of failing), a shadowed `frames` variable
+  in `take_block` was renamed to `block_frames`, and the Windows README, man page and ARCHITECTURE
+  paragraphs were reflowed; they now note that a lane moved off the FxSound device (to the cable or
+  another device) stands aside for nobody and asks again only once it processes on an FxSound
+  device.
 
 ## [1.1.5] — 2026-12-20
 

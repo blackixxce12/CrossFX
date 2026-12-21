@@ -1,94 +1,139 @@
 # Roadmap
 
-What is planned for CrossFX 1.2, and what may come after it. It is a plan, not a promise: there are
-no dates, and something that turns out not to work well is changed or left out. What has already
-changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
+What has shipped in CrossFX 1.2.0, and what may come after it. It is a plan, not a promise: there
+are no dates, and something that turns out not to work well is changed or left out. What has
+already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
 
-## CrossFX 1.2
+## CrossFX 1.2.0
 
-### Assistant (MCP)
+### APO mode: the effect inside Windows' audio engine (Windows 11)
 
-CrossFX 1.2 includes an opt-in bridge for AI assistants that speak the Model Context Protocol:
-`crossfx --mcp` is a local stdio server that reaches the running CrossFX over its protected
-control channel, with no network port or token. It is off by default under Settings > Assistant
-(MCP). Its eleven tools read and adjust the output lane (speakers) and can lower freely; raises
-are capped per call and never above the level the user set in CrossFX, with the ceiling kept only
-in memory. The microphone's devices, settings and data are not exposed, while the power switch is
-global and also turns microphone processing on or off. Device and program names shown to the
-assistant are sent to its service, which the pane warns about directly.
+CrossFX 1.2.0 includes **APO mode** on Windows 11 x64. CrossFX's own render effect runs inside
+Windows' audio engine on the speakers or headphones you use: the sound output needs neither
+FxSound LLC's driver nor a virtual cable, your speakers stay the default device, Windows' volume
+slider is simply theirs, and the sound is processed at the rate your device is set to (16–192 kHz,
+2–8 channels; the virtual device stops at 48 kHz). The driver stays the first choice where it is
+installed; the effect steps in where there is none and can be chosen in Settings > Experimental >
+Audio mode. The effect is unsigned, so Smart App Control blocks it and CrossFX goes on with the
+driver or a cable. Exclusive-mode streams, calls on devices with a separate communications mode,
+RAW render streams, unknown modes and unsupported formats play unprocessed; application presets
+and speaker calibration are not available in APO render mode.
 
-### APO: the effect right on your speakers (Windows 11)
-
-Today CrossFX takes the sound from a virtual device, processes it and plays it to your speakers. In
-1.2 it can work as an effect inside Windows' own audio engine instead, on the speakers or headphones
-themselves.
-
-- The sound output needs neither a driver nor a virtual cable. Your speakers stay the default
-  device, and Windows' volume slider is simply theirs.
-- The sound is processed at the rate your device is set to. The virtual device stops at 48 kHz.
-- There are no two devices whose clocks have to be matched, and less delay.
-
-What it will not do: it needs Windows 11, it cannot tell applications apart, and a program that
-takes the device for itself (exclusive mode) plays past it. The effect is not signed, so where Smart
-App Control blocks it, CrossFX goes on with the driver or a cable.
-
-The driver stays the first choice where it is installed. The effect steps in where there is none,
-and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the
-render effect and the microphone effect below are built for 1.2.0, with the live checks before the
-release still to pass.
-
-- **A microphone without a cable in APO mode.** On Windows 11, without a virtual cable, CrossFX's
-  own microphone effect ("CrossFX microphone") runs in Windows' audio engine on one selected
-  hardware microphone without its maker's own effects: voice chain and echo cancellation on the
-  reference Windows chooses (read-only "Chosen by Windows"), RAW apps bypass it where supported,
-  Voice Clarity is likely off while it is set up and returns when the effect is removed, and the
-  effect is removed automatically within about a minute once the microphone is no longer due.
-  Calibration works in this path through a temporary capture-only measurement stream. PC sound
-  along with the microphone still needs the virtual-cable path. The capture release-gate rows
-  (M1, M4, M7, M8, M9) await the product live check on the owner's PC.
+- **A microphone without a cable in APO mode.** On Windows 11 x64, without a virtual cable,
+  CrossFX's capture effect ("CrossFX microphone") runs in Windows' audio engine on one selected
+  eligible hardware microphone without its maker's own effects: the voice chain and WebRTC echo
+  cancellation on the reference Windows chooses (read-only "Chosen by Windows: …"), RAW apps
+  bypass it where supported, exclusive-mode streams bypass it, a wrong-format reference reports
+  `reference_format`, there is no live microphone meter, Voice Clarity is likely off while it is
+  set up and returns when the effect is removed, and the hidden task "CrossFX Engine Repair"
+  removes the capture registration within about a minute once the microphone is no longer due.
+  A virtual cable installed wins and keeps the microphone on its ordinary lane. Calibration of
+  the voice chain works in this path through a temporary capture-only measurement stream; PC
+  sound along with the microphone needs the cable/lane path. The capture release-gate rows
+  (M1, M4, M7, M8, M9) are still pending the product capture-object live check on the owner's PC;
+  the live checks are recorded in `packaging/windows/apo/release-gate.toml`.
 
 ### Your PC's sound along with the microphone
 
-Some programs share your screen without its sound: Telegram Desktop does in one-to-one calls on
-Windows. CrossFX will be able to add what your programs play to the processed microphone, so that
-the other side hears the game or the video as well as your voice, and never themselves. In the
-capture APO path this needs the cable/lane path (the capture effect has no output mix point), so
-the microphone path reports `pc_sound_in_mic` and a cable is required while the feature is on.
+Shipped on Windows in Settings > Microphone, off by default: CrossFX adds what other programs play
+through CrossFX's output device (or the default playback device) to the processed microphone after
+the whole voice chain, so that the other side hears a game or a video as well as your voice. With
+no recording program identified nothing is mixed; while one records, per-process loopback
+(Windows 11 or Windows 10 build 20348 and newer) leaves out the recording program, its windows,
+child processes and every process of the same executable, and Windows system sounds are not added.
+A loopback-only recorder stays a documented boundary. In the capture APO path the feature is
+unavailable with reason `pc_sound_in_mic` (the cable/lane path carries it). Whether Windows ducks
+the voice sent to VB-CABLE during a call is a separate live check that needs VB-CABLE installed.
 
 ### Preset by application on Windows
 
-On Linux a game, a browser and a player can each have a preset of their own at the same time.
-Windows gives CrossFX one sound for all programs, so CrossFX 1.2 brings **Preset by application**:
-one output preset at a time follows the application in charge and applies to everything CrossFX
-processes. Settings > Applications lists the applications heard, each with an output preset combo;
-a rule acts at once when changed, a hand pick while a rule is in force plays as an override with
-notice W4, and an automatic switch while sound plays glides for 1 second. The preset box shows
+Shipped in CrossFX 1.2.0: **Preset by application** (design S) gives Windows one output preset at
+a time that follows the application in charge and applies to everything CrossFX processes.
+Settings > Applications lists the applications heard, each with an output preset combo; a rule
+acts at once when changed, a hand pick while a rule is in force plays as an override with notice
+W4, and an automatic switch while sound plays glides for 1 second. The preset box shows
 `Gaming · Battlefield 6` with tooltip W3, the tray adds `preset · application`, and the sound mode
-selector says **One at a time** (W7) and **The application's preset applies to all the sound** (W8).
-`--app-preset`, `--list-apps`, `--status` (`output.app_rule`, `apps[].routed.output`) and
-`--watch` work on Windows; `--app-input-preset` is refused there, programs that share one executable
-are one application, and APO mode has no application presets (the virtual-device modes do). The
-chooser's timings — window in front for 3 s, established after 5 s, 0.5/10/30 s releases — are
-initial values; the live checks on a real PC (design §11) are still pending.
+selector says **One at a time** (W7) and **The application's preset applies to all the sound**
+(W8). `--app-preset`, `--list-apps`, `--status` (`output.app_rule`, `apps[].routed.output`) and
+`--watch` work on Windows; `--app-input-preset` is refused there, programs that share one
+executable are one application, and APO mode has no application presets. The chooser's timings —
+window in front for 3 s, established after 5 s, 0.5/10/30 s releases — remain initial values; the
+live checks on a real PC (design §11) are still pending.
 
-### More calibration
+### Calibration
 
-Shipped in CrossFX 1.2.0: manual speaker delays (0–20 ms, with latency note) and microphone
-measurement of relative channel level/arrival delay plus five-position room bass cuts (30–300 Hz,
-up to six cuts, cuts only). The limits are documented in README and ARCHITECTURE: separate speakers
-only, no headphones, RAW microphone required on Windows, APO mode has no calibration in 1.2.0, no
-dips boosted, no subwoofer arrival measurement by microphone and no full-range microphone
-correction without a calibrated microphone file.
+Shipped in CrossFX 1.2.0: manual speaker delays (0–20 ms, with the added latency shown) and
+microphone measurement of relative channel level and arrival delay (separate speakers only) plus
+five-position room bass cuts (30–300 Hz, up to six cuts, cuts only). The limits are documented in
+README and ARCHITECTURE: separate speakers only, no headphones, RAW microphone required on
+Windows, APO render mode has no calibration in 1.2.0 (the measurement policy refuses with
+`sound_mode_unsupported`; the microphone calibration wizard for the voice chain still works in
+the capture APO path), no dips boosted, no subwoofer arrival measurement by microphone and no
+full-range microphone correction without a calibrated microphone file. Presets and their sound
+are unchanged.
 
-Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
-correction, the AutoEq database download, and subwoofer alignment.
+### Themes, visualizer styles and festive effects
+
+Shipped under Settings > Appearance: nine colour themes (Default, Nord, Gruvbox, Dracula, Tokyo
+Night, Rosé Pine, Kanagawa, Everforest and CrossFX's own Christmas), with the community schemes'
+authors and licences in README and `THIRD-PARTY-NOTICES.txt`; six visualizer styles (Classic,
+Wave, Spectrum bars, Mirror pulse, LED matrix, Aurora); snowfall, a fairy-light garland and a
+rainbow wordmark that animate only while sound is active or fading out and request no redraws in
+silence; and Less motion, which disables the decorations and keeps Classic. Presets and their
+sound are unchanged.
+
+### Five reverbs and seven sliders
+
+Shipped for Slowed + Reverb: Room, Hall, Plate, Ambient and Cathedral, each with its defaults and
+seven controls (strength, RT60, pre-delay, damping, low cut, high cut, stereo width), a reset
+button, click-free type/parameter gliding and a tail gone within 0.4 s for every type after
+turning the reverb or mode off. The default Hall with nothing changed is bit-for-bit the 1.1 Hall;
+presets are unchanged. The browser script moves to revision 7.
+
+### Driver actions
+
+Shipped in Settings > Experimental > Audio mode: **Install driver** and **Remove driver** for the
+FxSound driver CrossFX installed, with confirmation, one administrator prompt, safe refusal while
+the original FxSound is installed or running, protection of another program's driver (No keeps the
+device by default), and one-time offer to install the bundled driver after another program's
+FxSound driver is gone, never for users who declined or removed it. A removed or declined driver
+is remembered (`FxvadDeclined`) and is not brought back by an update through `setup.exe` or the
+`.msi` unless explicitly chosen again.
+
+### Assistant (MCP)
+
+Shipped in CrossFX 1.2.0: an opt-in bridge for AI assistants that speak the Model Context Protocol
+under Settings > Assistant (MCP). `crossfx --mcp` is a local stdio server that reaches the running
+CrossFX over its protected control channel, with no network port or token. Its eleven tools read
+and adjust the output lane (speakers) and can lower freely; raises are capped per call and never
+above the level the user set in CrossFX, with the ceiling kept only in memory. The microphone's
+devices, settings and data are not exposed, while the power switch is global and also turns
+microphone processing on or off. Device and program names shown to the assistant are sent to its
+service, which the pane warns about directly.
+
+## After 1.2.0 (1.2.x and later)
 
 ### A newer driver
 
-A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
+A newer signed build of FxSound LLC's driver once it ships with the fixes reported in
 [#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
-[#12](https://github.com/fxsound2/fxsound-driver/issues/12).
+[#12](https://github.com/fxsound2/fxsound-driver/issues/12): bump the pin, reset the release gate
+and run the driver checks in CI again.
+
+### APO calibration and speed-mode extras
+
+- Calibration stages (speaker delays, room cuts, microphone measurement) inside APO render mode:
+  not applied there in 1.2.0.
+- Speed-mode extras requested from TestHydrogen, with no version promised: keep original pitch,
+  per-site rules set only in CrossFX and respecting power-off, hotkeys and hold-to-speed (off by
+  default, no Alt+←/Alt+→), a panel and CFX badge on the page, A–B repeat, speeds 0.25–4× and
+  reverb at normal and fast speeds (which changes the earlier Slowed-only reverb answer).
+
+### More calibration
+
+Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
+correction, the AutoEq database download, and subwoofer alignment.
 
 ## A driver of our own: wanted most, and in need of a signature
 
@@ -100,7 +145,8 @@ What stands in the way is not the code but the signature. Windows loads a new dr
 Microsoft has signed it, and Microsoft does that for companies registered in its hardware program.
 There is no company behind CrossFX, so it takes an organisation that would review the driver and
 have it signed. If yours could, please open an
-[issue](https://github.com/blackixxce12/CrossFX/issues).
+[issue](https://github.com/blackixxce12/CrossFX/issues). Work on the code does not start before a
+signature path exists.
 
 The other way leads through FxSound LLC's driver, which is open source too. A steadier clock
 ([#12](https://github.com/fxsound2/fxsound-driver/issues/12)) and rates above 48 kHz

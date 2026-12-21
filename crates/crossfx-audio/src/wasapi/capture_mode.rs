@@ -175,10 +175,9 @@ impl<S: System> Engine<S> {
             // Healthy registration: a later break is a new episode with its own attempt.
             self.capture_broken_removal_attempted = false;
         }
-        // PC-sound-in-mic policy hook: the integrated branch owns the real `pc_sound_in_mic`
-        // setting and passes it into `resolve_capture_path`; this tree has no such settings key,
-        // so it passes false. When wired, the path becomes `none` with reason `pc_sound_in_mic`,
-        // status marks the mix unavailable, and `mic_apo_due` clears (not due on the capture APO).
+        // PC-sound-in-mic policy: with the setting on, the capture APO path becomes `none` with
+        // reason `pc_sound_in_mic`, status marks the mix unavailable, and `mic_apo_due` clears
+        // (not due on the capture APO); the cable/lane path carries the mixing.
         self.resolve_capture_path(now);
         changed
     }
@@ -208,9 +207,8 @@ impl<S: System> Engine<S> {
 
     /// Resolve the capture path on the current facts and publish the microphone status when it
     /// changed. PC-sound-in-mic has no mix point in the capture APO path: the pure resolver
-    /// returns `None { reason: "pc_sound_in_mic" }` when the fact is set; this tree has no such
-    /// setting yet (the integration branch passes its real setting) and passes `false`. The
-    /// policy is documented in [`capture_apo`].
+    /// returns `None { reason: "pc_sound_in_mic" }` when the setting is on; the cable/lane path
+    /// carries the mixing. The policy is documented in [`capture_apo`].
     pub(crate) fn resolve_capture_path(&mut self, now: Instant) {
         let inputs = CapturePathInputs {
             cable_installed: crate::InstalledCables::among(&self.endpoints).cable,
@@ -227,7 +225,7 @@ impl<S: System> Engine<S> {
                     .selected
                     .unwrap_or(SelectedMicrophone::None),
             ),
-            pc_sound_in_mic: false,
+            pc_sound_in_mic: self.pc_sound_in_mic,
         };
         let mut decision = capture_apo::decide_path(&inputs);
         if self.capture_probe.restart_pending && matches!(decision.path, MicApoPath::Apo) {

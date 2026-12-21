@@ -11,7 +11,7 @@
 .\"
 .\" Copyright (C) 2026 CrossFX contributors
 .\" Licensed under the GNU Affero General Public License, version 3 or later.
-.TH CROSSFX 1 "2026-12-20" "crossfx 1.1.5" "User Commands"
+.TH CROSSFX 1 "2026-12-21" "crossfx 1.2.0" "User Commands"
 .SH NAME
 crossfx \- system-wide audio enhancement for PipeWire
 .SH SYNOPSIS
@@ -76,11 +76,15 @@ CrossFX ships and downloads no profile.
 For separate speakers the window also has manual speaker delays (0 to 20 ms
 per position, with the added latency shown) and a microphone measurement of
 relative channel level, arrival delay and five-position room bass cuts
-(30 to 300 Hz, cuts only, at most six); headphones have neither, and the
-measurement is unavailable in APO mode and in \(lqLike the original FxSound
-LLC\(rq with sound, needs RAW capture on Windows and honest refusals are shown
+(30 to 300 Hz, cuts only, at most six); headphones have neither, and this
+output-lane measurement is unavailable in APO mode and in \(lqLike the original
+FxSound LLC\(rq with sound, needs RAW capture on Windows and honest refusals are shown
 for muted outputs, Bluetooth/virtual/echo-cancel microphones, active device
-effects and built-in speakers when the user chose built-in speakers.
+effects and built-in speakers when the user chose built-in speakers. In APO
+render mode the measurement policy reports
+.B sound_mode_unsupported
+and the controls say it is unavailable; the ordinary microphone calibration
+wizard for the voice chain still works in the capture APO path.
 What is saved is kept for that device and port, plays in front of the sound
 card after the volume (the profile in front of the presets), is off while the
 lane plays the original's sound, and is reported by
@@ -131,6 +135,24 @@ assistant's changes, is the limit. On Linux an application with its own routed
 preset keeps that preset. The assistant surface has eleven tools: get_status,
 list_presets, list_devices, list_apps, set_power, select_preset,
 select_output_device, set_master_gain, set_bass, set_effects and set_eq_band.
+.PP
+Settings \(-> Appearance changes only the look: nine colour themes (Default, Nord, Gruvbox,
+Dracula, Tokyo Night, Rosé Pine, Kanagawa, Everforest and Christmas), six visualizer styles for
+the Pro view's strip (Classic, Wave, Spectrum bars, Mirror pulse, LED matrix and Aurora), and the
+festive snowfall, fairy-light garland and rainbow wordmark, which animate only while sound is
+active or fading out and ask for no redraws in silence. Less motion turns the decorations off and
+keeps the Classic visualizer. Presets and their sound are unchanged; under
+\(lqLike the original FxSound LLC\(rq = Interface and Interface and sound the Appearance choices
+are disabled and the original palette returns. On Windows, Settings \(-> Microphone also has
+\(lqYour PC's sound along with the microphone\(rq (off by default): while a recording program
+runs, it mixes what other programs play through CrossFX's output device (or the default playback
+device) into the processed microphone after the voice chain, at \-6 dB with a 30 ms ramp and a
+soft limiter on the PC part alone. The recording program, its windows, child processes, every
+process of the same executable and CrossFX's own streams are left out, and Windows system sounds
+are not added; a loopback-only recorder is a documented boundary. It needs per-process loopback
+(Windows 11 or Windows 10 build 20348 and newer), fails closed with a reason otherwise, and is
+unavailable in the capture APO path (reason
+.BR pc_sound_in_mic ).
 .PP
 Run with no options,
 .B crossfx
@@ -755,14 +777,35 @@ Choose the speed mode the browser script plays every player in the browser at:
 .BR slowed\-reverb " and " slowed+reverb ).
 It needs the browser script, installed once from Settings \(-> Browser in
 Tampermonkey, Violentmonkey or ScriptCat (Greasemonkey is not supported);
-the rates, the reverb strength and whether the mode is remembered across
-restarts are set there, and kept in the settings file as
+the rates, the reverb type and its seven controls and whether the mode is
+remembered across restarts are set there, and kept in the settings file as
 .BR speed_rate_slowed ", " speed_rate_speed ", " speed_rate_slowed_reverb ,
-.BR speed_reverb_strength ", " speed_mode_remember " and " speed_mode .
+.BR speed_reverb_strength ", " speed_reverb_config ", " speed_mode_remember " and " speed_mode .
 With the power off the browser plays at normal speed. Refused while the speed
 modes are hidden (Settings \(-> Browser \(-> Show the speed modes unticked:
 .B speed_modes_off
 in the settings file). Works at a cold start too.
+.IP
+Slowed + Reverb offers five reverb types
+.RB ( room ", " hall ", " plate ", " ambient " and " cathedral ;
+Hall is the default) with seven controls: strength (10\(en100 %), decay / RT60
+(0.2\(en6.0 s), pre-delay (0\(en200 ms), damping (1\(en16 kHz), low cut /
+high-pass (20\(en1000 Hz), high cut / low-pass (2\(en20 kHz, bypassed at or
+above 19.5 kHz) and stereo width (0\(en2; 0 mono, 1 natural, 2 wide), plus
+Reset reverb defaults. The default Hall with nothing changed keeps the calibrated
+1.1 mapping and is bit-for-bit the 1.1 Hall; switching type or changing a slider
+glides without a click, and every type's tail is gone within 0.4 s after turning
+the reverb or mode off. Presets and their sound are unchanged.
+.I speed_reverb_config
+is read leniently: an unknown type falls back to Hall while keeping valid
+fields, and a bad field falls back to that type's default alone. In APO mode a
+custom type needs a fresh processing heartbeat and applied minor 1; otherwise
+.B speed_mode.reverb
+is
+.B unavailable
+with reason
+.B apo_cannot_apply_reverb
+and the page's own reverb plays meanwhile.
 .IP
 For the script CrossFX listens on 127.0.0.1 only, on the port it last used for a
 whole run (kept in
@@ -778,7 +821,7 @@ nothing is reachable from the network. Slowed + Reverb's reverb is added in the
 browser's tab where it can be, and otherwise by CrossFX's output chain while a
 slowed track needs it.
 (1.1.2) It ends with the sound that fed it: a pause, the end of a track or a
-mute fades it away in a fraction of a second (the script's revision 5 does it
+mute fades it away within 0.4 s for every type (the script's revision 7 does it
 in the tab; the output chain does it for any revision, told by what the script
 reports), and it does not ring on under what plays next.
 The browser script is answered only on 127.0.0.1 and only for programs of the
@@ -869,7 +912,9 @@ or
 (the same availability object as
 .B output.calibration.measurement
 in the JSON document, from the shared measurement availability policy),
-the view and the theme,
+the view, the theme and
+.B theme_preset
+(the theme preset actually drawn),
 .BR windows_parity ,
 on Windows
 .B audio_mode
@@ -887,7 +932,20 @@ for the mode before the audio engine has read the devices) and
 .IR usable ,
 or
 .I not_in_this_version
-in a build without the APO),
+in a build without the APO) and, when the
+.B apo
+status carries a
+.B microphone
+object, a
+.B microphone:
+line with
+.IR path= ,
+optional
+.IR state= ,
+.IR echo= ,
+.IR cap_held=
+and
+.IR fresh= ,
 .B fxsound_driver
 (who installed it, which driver, its version and date where CrossFX's record
 keeps them, and
@@ -926,6 +984,13 @@ under
 .BR "STATUS DOCUMENT" ;
 1.1) before
 .BR echo_cancel .
+When PC-sound-in-mic is on, running or blocked, a
+.B pc_sound_in_mic:
+line follows
+.BR echo_cancel ,
+giving
+.IR "on|off, running|stopped" "
+and the reason in parentheses when there is one.
 A last
 .B speed_mode:
 line follows when the speed mode is not
@@ -971,7 +1036,7 @@ document); after that
 .BR power ", " preset_changed ", " device_changed ", " devices_changed ", "
 .BR audio_state ", " direction ", " notice ", " echo_cancel ", " calibrated ", "
 .BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " audio_mode ,
-.BR apo ", " window " and " quit
+.BR apo ", " pc_sound_in_mic ", " window " and " quit
 as they happen;
 .B windows_parity
 carries the new
@@ -982,6 +1047,10 @@ carries the new
 object of the status
 .RB ( chosen ", " effective ", " reason ", " waiting ", " entries )
 whenever one of them changes;
+.B pc_sound_in_mic
+(Windows, 1.2) carries
+.BR on ", " running " and " detail
+whenever they change;
 .B apo
 (Windows, 1.2) carries the
 .B apo
@@ -1195,14 +1264,22 @@ exist on the output lane only and are always the output lane's.
 .RI ( original )
 The version, and whether processing is on.
 .TP
-.BR audio ", " preset ", " device ", " edit_direction ", " view ", " theme
+.BR audio ", " preset ", " device ", " edit_direction ", " view ", " theme ,
+.B theme_preset
 The edit direction's lane
 .RB ( processing ", " idle " or " unavailable ),
 its preset with
 .B *
 for unsaved changes, its device by description, the edit direction
 .RB ( output " or " input ),
-and the window's view and theme. The top-level
+the window's view, the theme actually drawn
+.RB ( dark " or " light )
+and (additive, 1.2) the theme preset actually drawn by its key
+.RB ( default ", " nord ", " gruvbox ", " dracula ", " tokyo\-night ", " rose\-pine ,
+.BR kanagawa ", " everforest " or " christmas );
+a custom preset is dark-only, and both give way to
+.B default
+at \(lqLike the original FxSound LLC\(rq = Interface and above. The top-level
 .B preset
 is the plain preset name with optional
 .B *
@@ -1289,7 +1366,9 @@ and (1.2)
 with
 .BR available " and " reason
 (the closed refusal code or
-.BR null ).
+.BR null ;
+in APO render mode the reason is
+.B sound_mode_unsupported ).
 A preview is unsaved and reports its parts inactive with empty data.
 .B output
 adds on Windows (1.2)
@@ -1398,6 +1477,26 @@ before AEC3 has one),
 .I hint <n> ms
 and, while they hold,
 .IR "echo left" " and " "gain capped" .
+.TP
+.B pc_sound_in_mic
+Windows (1.2), additive under schema 1: whether the PC's sound is mixed into the
+processed microphone
+.RB ( "Your PC's sound along with the microphone" ):
+.B on
+(the setting),
+.B running
+(mixing now) and
+.B detail
+(the engine's short reason key when not mixing, or empty:
+.BR "" ", " microphone_off ", " starting ", " idle ", " no_output ", " old_windows ,
+.BR capture_unknown ", " process_unknown ", " render_unknown " or " unavailable ).
+The text status adds a
+.B pc_sound_in_mic:
+line while on or blocked, and
+.B \-\-watch
+emits a
+.B pc_sound_in_mic
+event when on, running or detail changes.
 .TP
 .B presets
 .RI ( original )
@@ -1796,7 +1895,7 @@ for
 (only the browser's own reverb plays) or
 .BR unavailable ),
 .B reverb_reason
-.RB ( original_fxsound ", " no_output_lane ", " browser_not_on_lane " (Linux: no browser stream reaches the speakers' lane), " power_off
+.RB ( original_fxsound ", " no_output_lane ", " browser_not_on_lane " (Linux: no browser stream reaches the speakers' lane), " power_off ", " apo_cannot_apply_reverb
 or
 .BR null ),
 .B reverb_tune
@@ -2236,6 +2335,24 @@ once the desktop's portal has set the shortcuts up.
 (1.1.2) lists, as endpoint IDs and at most 64, the real output devices whose low
 volume the user kept with \(lqLeave it\(rq; it is written only when it is not empty,
 and a device leaves it when its volume is 50 % or more.
+.BR theme_preset ", " visualizer_style ", " snow_animation ", " garland_animation ,
+.B rainbow_wordmark
+and
+.B reduced_motion
+(1.2) are Settings \(-> Appearance: the theme key (default, nord, gruvbox,
+dracula, tokyo-night, rose-pine, kanagawa, everforest or christmas), the
+visualizer key (classic, wave, bars, pulse, dots or aurora), the snow and
+garland overrides (absent follows the Christmas theme), the rainbow wordmark and
+Less motion; each is read leniently on its own, and the defaults are omitted.
+.B pc_sound_in_mic
+(1.2, Windows) is \(lqYour PC's sound along with the microphone\(rq, off by
+default and written only when on.
+.B speed_reverb_config
+(1.2) is Slowed + Reverb's type and six acoustic sliders
+.RB ( algorithm ", " rt60_s ", " pre_delay_ms ", " damping_hz ", " hp_hz ", " lp_hz
+and
+.BR stereo_width ),
+omitted at the default Hall and read leniently field by field.
 .B output_calibrations
 (1.1.4) is a list of tables,
 .BR [[output_calibrations]] ,
@@ -2587,62 +2704,78 @@ Windows 11 x64, installed by the x64 setup program or .msi), \(lqVirtual
 cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq and \(lqFxSound driver
 (installed separately)\(rq. In APO mode there is no virtual playback device for
 the sound output: the effect processes the speakers or headphones you use, your
-default device stays yours, and the effect's limits (exclusive-mode sound,
-calls where Windows uses a separate communications mode, RAW and unknown modes,
-unsupported formats, the microphone still on its cable, application presets
-not available in APO mode (they work in the virtual-device modes), and speaker
-calibration, channel check, soft stop, speaker delays, room cuts and microphone
-measurement not applied in APO mode in this version) are in its Details dialog.
+default device stays yours, and the render effect's limits (exclusive-mode sound,
+calls where Windows uses a separate communications mode, RAW render streams and
+unknown modes, unsupported formats, application presets not available in APO
+mode (they work in the virtual-device modes), and speaker calibration, channel
+check, soft stop, speaker delays, room cuts and microphone measurement not
+applied in APO render mode in this version; the ordinary microphone calibration
+for the voice chain still works in the capture path) are in its Details dialog.
 The effect is unsigned, so Smart App
 Control blocks it and CrossFX uses the driver or a cable. By default CrossFX
 chooses automatically: the FxSound driver before the APO, the APO before a
 virtual cable; once an entry has been picked, the link \(lqChoose
 automatically\(rq under them gives the choice back. Entry 1 shows its state
 when it cannot run and offers Set up..., Restore, Start now... and Remove APO...
-after confirmation, which ask for administrator rights; Windows may restart its
-audio service and sound stops briefly while setting up or removing the effect
+after confirmation, which ask for administrator rights; Set up registers or
+repairs the render effect and, when due, the capture effect on the selected
+microphone in one combined step, and Windows may restart its audio service once
+for both and sound stops briefly while setting up or removing the effect
 (removal may finish after a Windows restart when Windows Audio is busy).
-Uninstalling CrossFX removes the effect as well. An entry that cannot run says
-why. A 1.0 user whose cable CrossFX 1.1 no longer uses after the upgrade is told
-so once, the first time the window is shown. Details and the APO helper's
-commands are in the README and ARCHITECTURE.md.
+Restore and Start now... finish a registration waiting for the audio service
+restart (shown as pending). Uninstalling CrossFX removes both effects as well.
+An entry that cannot run says why. A 1.0 user whose cable CrossFX 1.1 no longer
+uses after the upgrade is told so once, the first time the window is shown.
+Details and the APO helper's commands are in the README and ARCHITECTURE.md.
 .PP
 In APO mode without a virtual cable, the capture effect \(\lqCrossFX
 microphone\(rq runs in Windows' audio engine on the one selected microphone that
 is eligible: a hardware microphone without vendor effect lists, without an
 active Windows effect pack other than the default Voice Clarity pack, with
-enhancements on and a 1-2 channel format in 16-192 kHz. Settings \(-> Microphone
-then shows \(lqProcessed in Windows by CrossFX's effect\(rq (or \(lqProcessed in
-Windows for call apps\(rq in a communications-only build), the honest reason on
-an ineligible microphone, the read-only \(lqChosen by Windows: <device>\(rq echo
-reference with its hover text (Windows chooses the reference; if the echo is
-heard, make the device the call app plays to the default, or the default
-communications device), and the RAW hint. The selector's Details say that
-Voice Clarity is likely off on that microphone while the effect is set up there
-and returns when it is removed. Apps that open the microphone in RAW mode (browsers) get it
-unprocessed where the microphone supports RAW; exclusive-mode streams bypass the
-effect; a wrong-format reference reports
+enhancements on and a 1-2 channel format in 16-192 kHz. It has the render
+effect's host limits (unsigned; Windows 11 x64 only; an installed setup or .msi
+edition, not the portable .zip; not ARM64; Smart App Control off), and a virtual
+cable installed wins, keeping the microphone on its ordinary lane. Settings
+\(-> Microphone then shows \(\lqProcessed in Windows by CrossFX's effect\(rq (or
+\(\lqProcessed in Windows for call apps\(rq in a communications-only build), the
+honest reason on an ineligible microphone, the read-only \(\lqChosen by
+Windows: <device>\(rq echo reference with its hover text (Windows chooses the
+reference, and unknown reads as the default output; if the echo is heard, make
+the device the call app plays to the default, or the default communications
+device), and the RAW hint where RAW is supported. The RAW hint itself names only
+RAW; the selector's Details say that Voice Clarity is likely off on that
+microphone while the effect is set up there and returns when it is removed.
+Apps that open the microphone in RAW mode (browsers) get it unprocessed where
+the microphone supports RAW; exclusive-mode streams bypass the effect; a
+wrong-format reference reports
 .B reference_format
 and runs the voice chain without the canceller; the effect takes its latency per
 lock (held while engaged, 0 when disengaged) and writes no live microphone
 meter. The capture effect is registered only by set-up/restore on the selected
 due microphone (never by an installer and never by a background task), and a
-hidden SYSTEM task \(lqCrossFX Engine Repair\(rq removes it within about a minute
+hidden SYSTEM task \(\lqCrossFX Engine Repair\(rq removes it within about a minute
 when the microphone is no longer due (another microphone selected, a cable
 installed, microphone processing off, leaving APO mode), restoring Voice
 Clarity; Remove APO..., Restore and uninstalling CrossFX remove it as well. A
 capture registration waiting for the audio service restart is marked pending
 .B restart_pending
-with Start now.../Restore and is never removed as
-broken. The calibration wizard in this path records through a temporary
-capture-only stream: RAW where supported, otherwise after disengaging the effect
-and waiting up to two seconds for a new unprocessed lock acknowledge
+with Start now.../Restore and is never removed as broken; path E makes one
+combined audio-restart decision for render and capture changes. The calibration
+wizard in this path records through a temporary capture-only stream: RAW where
+supported, otherwise after disengaging the effect and waiting up to two seconds
+for a new unprocessed lock acknowledge
 (\(lqAnother program is using the microphone. Close it and try again.\(rq or
 \(lqCrossFX could not confirm that the microphone's sound is unprocessed. Try
 again.\(rq), re-engaging once when measuring ends or fails. PC sound along with
 the microphone needs the cable/lane path and is unavailable in the capture path
 (reason
 .BR pc_sound_in_mic ).
+Its release-gate rows M1, M4, M7, M8 and M9 in
+.I packaging/windows/apo/release-gate.toml
+stay pending until the product capture-object live checks are run on the owner's
+PC; a release build refuses
+.B mic_apo != none
+until they pass.
 .PP
 The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
 in front of the voice chain, and is no longer experimental (1.1): Settings \(->
@@ -2666,6 +2799,46 @@ The lane captures nothing and takes no cable until a microphone is picked for
 it. Whether it comes up is its own switch's alone, as on Linux: a 1.0 settings
 file whose lane is switched on brings it up at the first start of 1.1, whatever
 its Microphone processing said.
+.PP
+On Windows, Settings \(-> Microphone also has \(lqYour PC's sound along with the
+microphone\(rq, off by default: while a recording program runs, CrossFX mixes
+what other programs play through CrossFX's output device (or the default
+playback device) into the processed microphone after the whole voice chain, at
+-6 dB with a 30 ms ramp and a soft limiter on the PC part alone. With no
+positively identified recording program nothing is mixed; per-process WASAPI
+loopback (Windows 11 or Windows 10 build 20348 and newer) leaves out the
+recording program, its windows, child processes, every process of the same
+executable and CrossFX's own streams, and Windows system sounds are not added.
+A loopback-only recorder stays a documented boundary. It fails closed on older
+Windows or when recording programs, processes, render endpoints or capture are
+unreadable, saying why; see
+.B pc_sound_in_mic
+under
+.BR "STATUS DOCUMENT" .
+In the capture APO path it is unavailable with reason
+.BR pc_sound_in_mic ;
+the cable/lane path carries the mixing.
+.PP
+On Windows 11 x64 the FxSound driver entry of Settings \(-> Experimental \(->
+Audio mode also offers Install driver and Remove driver (when the installed
+setup or .msi carries the helper and package): each asks for confirmation and
+one administrator prompt, disables the buttons while busy, and reports every
+outcome and helper exit code. Remove driver removes only the driver CrossFX
+installed: a read-only unelevated dry run asks a second question (default No,
+leave the device) if another program has installed a driver on CrossFX's device,
+leaves the driver untouched while the original FxSound is installed or running,
+in another user's session or when CrossFX cannot hand the playback default back
+first, and may ask for a Windows restart. The helper's
+.B FxvadDeclined
+marker (DWORD under
+.IR HKLM\eSOFTWARE\eCrossFX )
+records a removal or a decline in an installer; setup and .msi updates honor it
+(an upgrade does not restore the driver unless explicitly chosen again) and
+uninstall clears it. When another program's FxSound driver was seen and is gone,
+no FxSound driver is installed and the user has not declined or removed it,
+CrossFX offers once to install the bundled driver with an Install driver button
+(in the window, or as a desktop notification at a hidden start; never a startup
+window). The manual buttons remain available.
 .PP
 While the original FxSound (FxSound.exe) runs, the output lane stands aside: it
 takes no default and processes nothing, and says why, with the hint to turn off
@@ -2801,7 +2974,9 @@ kill that took the guard with it) goes down to the level it was heard at,
 unless the user has moved it since, and the default devices CrossFX held go
 back. Nothing while the original FxSound runs; it ends itself within 15
 seconds. A device that is not connected then (a monitor on HDMI or DisplayPort
-that is switched off, a USB DAC or a dock that is unplugged) stays as it is.
+that is switched off, a USB DAC or a dock that is unplugged) stays as it is;
+the repair's last log line names each default still claimed and each device
+still recorded as raised, by endpoint ID and with levels.
 The setup program's uninstaller reads the files of the account whose rights
 allowed the uninstall, so with another administrator's account it lowers
 nothing; the
@@ -2824,7 +2999,14 @@ speed, counted in
 On Windows there are no per-application routes (Preset by application changes the one output preset
 instead), so CrossFX's reverb for Slowed + Reverb is on the whole output lane while a slowed track
 needs it, and a browser set to play to a device CrossFX does not process may get no reverb in a
-tab.
+tab. In APO mode the default Hall plays through the v1.0 reverb payload and a custom type needs the
+v1.1 payload with a fresh processing heartbeat; otherwise
+.B speed_mode.reverb
+is
+.B unavailable
+with reason
+.B apo_cannot_apply_reverb
+and the page's own reverb plays meanwhile.
 .PP
 The interface language (\c
 .B \-\-language=system

@@ -6579,7 +6579,7 @@ impl<S: System> Engine<S> {
             .or_else(|| self.lanes.output.target.clone())
     }
 
-    fn set_pc_sound_in_mic(&mut self, want: bool, _now: Instant) {
+    fn set_pc_sound_in_mic(&mut self, want: bool, now: Instant) {
         if self.pc_sound_in_mic != want {
             log::info!(
                 "input lane: the PC's sound {} mixed into the microphone",
@@ -6587,6 +6587,8 @@ impl<S: System> Engine<S> {
             );
         }
         self.pc_sound_in_mic = want;
+        self.resolve_capture_path(now);
+        self.sync_capture(now);
         let wanted = self.pc_mix_plan();
         if self
             .lanes
