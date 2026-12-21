@@ -54,6 +54,7 @@ mod alerts;
 pub(crate) mod apo;
 mod device_notices;
 mod driver;
+pub mod driver_setup;
 mod hotkeys;
 pub(crate) mod mode_record;
 mod modes;
@@ -65,6 +66,7 @@ mod wireplumber;
 mod words;
 
 pub use driver::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
+pub use driver_setup::DriverPrompt;
 pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
 };
@@ -744,6 +746,8 @@ pub struct App {
     /// The FxSound driver's app surface (`driver`): what the lanes' trouble and the notices N1–N11
     /// keep between the engine's messages.
     driver: driver::DriverSurface,
+    /// The FxSound driver's install/remove actions, the once-only offer and their helper runs.
+    driver_setup: driver_setup::DriverTools,
     /// The latest live APO status from the engine (`AudioToUi::ApoStatus`, rev 4 R4-D42):
     /// `--status --json`'s `heartbeat`/`fresh`, `--watch`'s `apo` event and the selector's pane.
     apo_status: Option<crossfx_core::apo::ApoStatusSnapshot>,
@@ -923,6 +927,7 @@ impl App {
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
+            driver_setup: driver_setup::DriverTools::new(persist),
             apo_status: None,
             apo_record: apo::ApoRecordInfo::default(),
             read_apo_record: apo::read_record_for(persist),
@@ -1104,6 +1109,7 @@ impl App {
         self.tend_alerts(now);
         // A finished elevated helper run, with or without an engine (rev 4 R4-D42).
         self.poll_apo_helper();
+        self.poll_driver_setup(now);
 
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
@@ -1411,6 +1417,10 @@ impl App {
             // The sound mode's resolution (Windows): kept for the selector, `--status` and
             // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
+            AudioToUi::DefaultHandedBack {
+                direction,
+                released,
+            } => self.default_handed_back(direction, released),
             // The APO's live status (Windows; rev 4 R4-D42): kept for `--status --json`'s
             // `heartbeat`/`fresh`, `--watch`'s `apo` event and the selector's pane.
             AudioToUi::ApoStatus(snapshot) => {
@@ -1865,6 +1875,12 @@ impl App {
             // The window opens the dialog.
             UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) => {
                 self.state.dismiss_notification();
+            }
+            // The offer's (and N4/E3's) button installs the driver straight away: the UAC prompt
+            // is the answer it asks for. The Settings button asks its confirmation first.
+            UiAction::OpenNoticeLink(NoticeLink::InstallDriver) => {
+                self.note_driver_offer_clicked();
+                self.start_driver_install();
             }
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => {
@@ -3544,6 +3560,7 @@ impl App {
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
+            driver_setup: driver_setup::DriverTools::new(false),
             apo_status: None,
             apo_record: apo::ApoRecordInfo::default(),
             read_apo_record: apo::no_apo_record,
@@ -6080,6 +6097,17 @@ impl App {
             }
             A::ApoRemove => {
                 self.start_apo_remove();
+                state.modes = self.modes_pane();
+            }
+            A::RemoveDriver => {
+                self.start_driver_remove();
+                state.modes = self.modes_pane();
+            }
+            A::InstallDriver => {
+                // An explicit click on the driver install action settles the once-only offer,
+                // even if the administrator prompt is then cancelled or the helper fails.
+                self.note_driver_offer_clicked();
+                self.start_driver_install();
                 state.modes = self.modes_pane();
             }
 

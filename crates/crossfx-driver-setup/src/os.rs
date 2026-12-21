@@ -227,6 +227,14 @@ pub trait Os {
     /// # Errors
     /// The values could not be written.
     fn write_outcome(&mut self, code: u32, time: u64) -> Result<(), OsError>;
+    /// `HKLM\SOFTWARE\CrossFX` `FxvadDeclined = 1` ([`crossfx_core::fxvad::FXVAD_DECLINED`]): the
+    /// user removed the driver or declined it; installers do not restore it automatically.
+    fn fx_vad_declined(&mut self) -> bool;
+    /// Write `FxvadDeclined` (1 or 0) under `HKLM\SOFTWARE\CrossFX`.
+    ///
+    /// # Errors
+    /// The value could not be written.
+    fn set_fx_vad_declined(&mut self, declined: bool) -> Result<(), OsError>;
 }
 
 /// Where the record lives: the hardening crate's protected key (`crate::win`) or a fake.

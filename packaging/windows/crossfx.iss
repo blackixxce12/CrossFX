@@ -539,6 +539,10 @@ const
   // record exists only while CrossFX owns something, and only the helper writes or deletes it.
   CrossFxKey = 'SOFTWARE\CrossFX';
   FxvadRecordKey = 'SOFTWARE\CrossFX\Fxvad';
+  // The helper's FxvadDeclined value (crossfx_core::fxvad::FXVAD_DECLINED): 1 when the user
+  // removed the driver or declined it in the installer, so an upgrade does not restore it and
+  // CrossFX offers no reminder.
+  FxvadDeclinedValue = 'FxvadDeclined';
   // The original FxSound's Windows Installer upgrade code (crossfx_core::fxvad::
   // FXSOUND_UPGRADE_CODE): asked of Windows Installer only, read-only, whether that product is
   // registered; nothing of the original's own is read (rev 2 section 3.4.3).
@@ -837,6 +841,10 @@ const
 
 var
   PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled: Boolean;
+  // FxvadDeclined = 1 was in HKLM\SOFTWARE\CrossFX at start: the user removed or declined the
+  // driver, so an upgrade's wizard leaves the task unticked unless the command line names it.
+  DriverDeclined: Boolean;
+  DriverDeclinedDword: Cardinal;
   // Whether the plan ran, and its exit code: 2, 7, 8 and 30 say that CrossFX's own device is
   // there, with its record or only its tag (rev 2 section 3.4.3 item 4), which DriverStep then
   // adopts, updates or repairs with "install --owned-only" whether or not the task is chosen.
@@ -1480,6 +1488,9 @@ begin
   EarlierStartMenu := GetPreviousData('StartMenuTask', '');
   EarlierDriver := GetPreviousData('FxvadTask', '');
 #ifdef Fxvad
+  DriverDeclined := False;
+  if RegQueryDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, DriverDeclinedDword) then
+    DriverDeclined := DriverDeclinedDword <> 0;
   CreateDriverPages;
 #endif
 end;
@@ -1500,9 +1511,9 @@ begin
   if StartMenuDeclined then
     WizardSelectTasks('!startmenuicon');
 #ifdef Fxvad
-  if DriverOffered and (EarlierDriver = 'no') and (TaskSwitch('fxvad') = -1) then
+  if DriverOffered and ((EarlierDriver = 'no') or DriverDeclined) and (TaskSwitch('fxvad') = -1) then
   begin
-    Log('The driver was declined before: its task is not ticked');
+    Log('The driver was declined or removed before: its task is not ticked');
     WizardSelectTasks('!fxvad');
   end;
 #endif
@@ -1748,6 +1759,22 @@ begin
 #ifdef Fxvad
     // Never touched by RemoveLeftovers: drivers\ is not one of its folders.
     DriverStep;
+    // A driver that was offered and not chosen is recorded as declined in HKLM\SOFTWARE\CrossFX
+    // (crossfx_core::fxvad::FXVAD_DECLINED): CrossFX shows no reminder and an upgrade leaves the
+    // task unticked. A chosen task that installed the driver clears it in the helper.
+    if PlanOffered and not WizardIsTaskSelected('fxvad') then
+    begin
+      if RegWriteDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, 1) then
+      begin
+        if RegQueryDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, DriverDeclinedDword) and
+           (DriverDeclinedDword = 1) then
+          Log('The driver was not chosen: the declined marker is recorded')
+        else
+          Log('The driver was not chosen, and the declined marker did not read back as 1');
+      end
+      else
+        Log('The driver was not chosen, and the declined marker could not be recorded');
+    end;
 #endif
     ApoInstallStep;
   end;
@@ -2124,6 +2151,9 @@ begin
       end;
     9:
       Result := RetryFxsoundRunning;
+    15:
+      // R2d: CrossFX runs in a session nobody is at; the device is kept.
+      UninstallNote := CustomMessage('FxvadKeptElsewhere');
     30:
       begin
         Log('The driver step: Windows asks for a restart');
@@ -2152,7 +2182,8 @@ begin
     end;
     Verb := '';
     case Code of
-      // CrossFX's device; 4: another installer has since put a driver on it.
+      // CrossFX's device; 4: another installer has since put a driver on it; 15: CrossFX runs
+      // in a session nobody is at (R2d), kept without a question.
       0, 4:
         if CrossFxElsewhere then
         begin
@@ -2178,6 +2209,12 @@ begin
             Verb := 'remove'
           else
             Verb := 'forget';
+        end;
+      15:
+        begin
+          Log('CrossFX runs in a session nobody is at: the device is kept');
+          Verb := 'forget';
+          UninstallNote := CustomMessage('FxvadKeptElsewhere');
         end;
       // Nothing of CrossFX's.
       2:
@@ -2331,6 +2368,9 @@ begin
         DriverUninstallStep;
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');
+        // A real uninstall leaves no choice for a later install: a fresh setup starts at its
+        // defaults (the driver task ticked), not on a decline from an uninstalled copy.
+        RegDeleteValue(HKLM64, CrossFxKey, FxvadDeclinedValue);
       end;
     // What CrossFX writes for itself, not the setup, so the uninstaller does not know of it:
     // the "Launch on system startup" Run value, which left behind would start a program that is no

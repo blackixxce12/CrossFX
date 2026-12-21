@@ -1237,7 +1237,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 55] = [
+const MEAN_THE_ORIGINAL: [&str; 88] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The calibration of speakers and headphones is off in that mode (AGENTS.md 3.13,
@@ -1308,6 +1308,41 @@ const MEAN_THE_ORIGINAL: [&str; 55] = [
     "CrossFX does not install the driver while the original FxSound is installed. Use “%s”, which runs on the original's device, or uninstall the original FxSound, then change CrossFX's installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver.",
     "No FxSound driver from another program is installed. The FxSound driver CrossFX installed is the entry “%s”.",
     "No FxSound driver from another program is installed, and CrossFX's setup cannot install one here. Use a virtual cable.",
+    // The driver's actions, confirmations, notices and offer (1.2.0, `crossfx-ui/src/state.rs`
+    // `INSTALL_DRIVER_NOTE` and `modes.rs` DRIVER_*): FxSound LLC's driver and the original.
+    "Installs the FxSound driver that CrossFX's setup carries. Windows asks for administrator permission.",
+    "Removes the FxSound driver installed by CrossFX. Drivers from other programs are not touched.",
+    "Remove the FxSound driver installed by CrossFX?",
+    "Another program has installed a driver on CrossFX's device. Remove the device anyway? Choose No to leave it in place.",
+    "Install the FxSound driver that CrossFX's setup carries? Windows asks for administrator permission.",
+    "No FxSound driver is installed now. CrossFX can install the FxSound driver that its setup carries.",
+    "The FxSound driver is not installed. Choose “Install driver” to install it, or choose another audio mode.",
+    "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Choose “Install driver” to install it again, or choose another audio mode.",
+    "The FxSound driver installed by CrossFX's setup did not start after the restart. Choose “Install driver” to install it again, or choose another audio mode.",
+    "Choose “Install driver” to try installing the FxSound driver again. CrossFX's README explains the code.",
+    "Choose “Install driver” to install the FxSound Audio Enhancer driver CrossFX's setup carries.",
+    "Choose “Install driver” to install the FxSound Audio Enhancer driver without changing the .msi installation.",
+    "Choose “Install driver” to install the FxSound driver again.",
+    "No FxSound driver from another program is installed. Choose “Install driver” to install the FxSound driver CrossFX's setup carries; it then appears as “%s”.",
+    "CrossFX is running in another user's session, so the FxSound driver was left in place. Nothing was removed.",
+    "The FxSound driver's device is disabled in Device Manager, so CrossFX left it as it is.",
+    "The FxSound driver is not available on this computer's architecture. Nothing was changed.",
+    "A file of the FxSound driver package is missing or damaged, so the driver was not installed.",
+    "The FxSound driver could not be installed: the driver helper failed and left nothing changed.",
+    "The FxSound driver could not be removed: the driver helper failed and left the driver in place.",
+    "Changing the FxSound driver failed, and undoing the change did not finish. Run the same action again to complete the undo.",
+    "CrossFX could not hand the playback default back, so the FxSound driver was left in place. Nothing was removed.",
+    "The FxSound driver installed by CrossFX is installed.",
+    "The FxSound driver installed by CrossFX was removed.",
+    "Restart Windows to finish removing the FxSound driver.",
+    "No FxSound driver installed by CrossFX was found. Nothing was removed.",
+    "The original FxSound is installed or running, so CrossFX left the FxSound driver untouched.",
+    "Another program has installed a driver on CrossFX's device, so the device was left in place. Nothing was removed.",
+    "An FxSound driver installed by another program is present, so CrossFX left it untouched.",
+    "The FxSound driver was not changed: the administrator prompt was cancelled.",
+    "The FxSound driver could not be changed (code %s).",
+    "The FxSound driver could not be changed.",
+    "The FxSound driver helper is missing. Run CrossFX's setup program to manage the FxSound driver.",
 ];
 
 /// The browser script's name in English (`@name`), which a removal note may quote beside the

@@ -86,7 +86,18 @@ pub enum NoticeLink {
     /// "Device effects…", with the notice of a finding about the devices' effects: Settings > Audio
     /// with that dialog open.
     DeviceEffects,
+    /// "Install driver": install the FxSound driver CrossFX's setup carries from the installed
+    /// helper and package, after the window's confirmation (`crossfx-driver-setup.exe install`).
+    /// Shown in place of the setup/releases link where the files are present locally, and as the
+    /// button of the offer after the original FxSound is gone.
+    InstallDriver,
 }
+
+/// The button that installs the FxSound driver CrossFX's setup carries ([`NoticeLink::InstallDriver`]).
+pub const INSTALL_DRIVER_BUTTON: &str = "Install driver";
+/// What it does, on hover.
+pub const INSTALL_DRIVER_NOTE: &str = "Installs the FxSound driver that CrossFX's setup carries. \
+                                        Windows asks for administrator permission.";
 
 /// The button that opens a device's own page in Windows' settings.
 pub const OPEN_WINDOWS_SETTINGS: &str = "Open Windows settings";
@@ -290,6 +301,7 @@ impl NoticeLink {
             Self::ProcessAgain => tr(PROCESS_AGAIN_LINK),
             Self::WindowsSettings(_) | Self::LevelByHand(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
+            Self::InstallDriver => tr(INSTALL_DRIVER_BUTTON),
             Self::Level(_) => tr(LEVEL_BUTTON),
             Self::LeaveQuiet(_) => tr(LEAVE_QUIET_BUTTON),
         }
@@ -318,6 +330,7 @@ impl NoticeLink {
                 tr(CROSSFX_RELEASES_NOTE)
             }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
+            Self::InstallDriver => tr(INSTALL_DRIVER_NOTE),
             Self::Level(_) => tr(LEVEL_NOTE),
             // N10's and N8's own sentences say what these do.
             Self::StepAside(_)
@@ -348,7 +361,8 @@ impl NoticeLink {
             | Self::Level(_)
             | Self::LevelByHand(_)
             | Self::LeaveQuiet(_)
-            | Self::DeviceEffects => None,
+            | Self::DeviceEffects
+            | Self::InstallDriver => None,
         }
     }
 }

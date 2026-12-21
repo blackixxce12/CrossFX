@@ -201,6 +201,20 @@
       <RegistrySearch Id="FxvadRecordId" Root="HKLM" Key="SOFTWARE\CrossFX\Fxvad"
                       Name="RecordId" Type="raw" Bitness="always64" />
     </Property>
+<?ifdef Fxvad?>
+    <!-- FxvadDeclined = 1 under HKLM\SOFTWARE\CrossFX (crossfx_core::fxvad::FXVAD_DECLINED): the
+         user removed the driver or declined it in the installer. An upgrade then leaves the
+         feature off unless explicitly chosen (Level 0 below; FxvadDeclinedState after
+         MigrateFeatureStates makes sure migration does not restore it), and the package records
+         a decline when the feature is offered and left out (FxvadDeclineNote). Read-only here.
+         Type="raw" is the only search type Windows Installer has for a value: a DWORD 1 comes
+         back as "#1", which the conditions compare with. -->
+    <Property Id="FXVADDECLINED" Secure="yes">
+      <RegistrySearch Id="FxvadDeclinedValue" Root="HKLM" Key="SOFTWARE\CrossFX"
+                      Name="FxvadDeclined" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="FXVADDECLINEDHANDLED" Secure="yes" />
+<?endif?>
 
     <Feature Id="CrossFX" Title="CrossFX" AllowAbsent="no" AllowAdvertise="no" Display="expand">
       <ComponentGroupRef Id="Program" />
@@ -245,11 +259,11 @@
                Title="FxSound Audio Enhancer driver (by FxSound LLC)"
                Description="FxSound LLC's driver, unmodified, attestation-signed through Microsoft. Removed with CrossFX only if CrossFX installed it and FxSound is absent.">
   <?ifdef CiServerDriverTest?>
-        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620))" />
-        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620)" />
+        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED)))" />
+        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED))" />
   <?else?>
-        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620))" />
-        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620)" />
+        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED)))" />
+        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED))" />
   <?endif?>
         <ComponentGroupRef Id="FxvadPackage" />
       </Feature>
@@ -521,6 +535,33 @@
                  Value="[FXVADRUNSTART]" />
     <CustomAction Id="FxvadOutcomeEnsure" BinaryRef="CrossFxMsiActions" DllEntry="FxvadOutcomeEnsure"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- Offered and left out: records FxvadDeclined = 1 under HKLM\SOFTWARE\CrossFX (deferred, as
+         LocalSystem: the only way to write HKLM from a custom action), so CrossFX shows no reminder
+         and an upgrade does not restore the driver. Runs when the feature is absent after this
+         run (!FxvadDriver=2) and not being installed (&FxvadDriver<>3), where it could have been
+         offered (not original FxSound, client Windows, x64). A chosen feature is installed by
+         FxvadInstall, whose helper clears the marker on success. -->
+    <CustomAction Id="FxvadDeclineNote" BinaryRef="CrossFxMsiActions" DllEntry="FxvadDeclineNote"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- An upgrade after a removal or decline: MigrateFeatureStates can put the old product's
+         installed driver feature back after CostFinalize's Level conditions ran, so this action
+         follows MigrateFeatureStates in both sequences and turns the feature absent again when
+         the marker is set and the command line did not ask for it explicitly (ADDLOCAL naming
+         FxvadDriver or ALL). It sets FXVADDECLINEDHANDLED so the execute sequence does not undo
+         a choice the wizard's feature page then made. The CA reads the marker itself, so it does
+         not depend on when AppSearch ran. -->
+    <CustomAction Id="FxvadDeclinedState" BinaryRef="CrossFxMsiActions" DllEntry="FxvadDeclinedState"
+                  Execute="immediate" Return="ignore" />
+    <InstallUISequence>
+      <Custom Action="FxvadDeclinedState" After="MigrateFeatureStates"
+              Condition="WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="FxvadDeclinedState" After="MigrateFeatureStates"
+              Condition="WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED" />
+      <Custom Action="FxvadDeclineNote" Before="InstallFinalize"
+              Condition="NOT REMOVE AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1" />
+    </InstallExecuteSequence>
     <InstallExecuteSequence>
       <Custom Action="FxvadRunInit" Before="InstallInitialize"
               Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
@@ -669,30 +710,32 @@
          feature. Before RemoveFiles, while the helper is still there. The helper's
          "remove - -dry-run" says what "remove" would do, and the uninstall's silent defaults follow
          (rev 2 section 3.4.3; the .msi asks nothing): 0, CrossFX's device - "remove"; 4, another
-         program has put a driver on it since, or CrossFX runs in a session nobody is at (another
-         account's, switched away, which Restart Manager does not close; the helper's own rule,
-         it runs in session 0, ignores the active sessions) - "forget", which keeps the device
+         program has put a driver on it since (R2b) - "forget", which keeps the device and drops
+         the record; 15, CrossFX runs in a session nobody is at (another account's, switched away,
+         which Restart Manager does not close; the helper's own rule, it runs in session 0, ignores
+         the active sessions; R2d, both the dry run and remove) - "forget", which keeps the device
          and drops the record; 3, the original FxSound is installed - "remove", which then changes
-         nothing but CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
-         and every other code - nothing. cmd.exe tells the codes apart with "if errorlevel N"
-         (N or more): below 5, then 4, else 3, else from 0 up to 1, so that one branch at most
-         runs and a code below 0 (an abnormal end) or of 5 and more matches none; %h is the
-         helper's quoted path, which keeps the line within the 255 characters of the
-         CustomAction table's Target column (ICE03). Checked against a stand-in program for the
-         codes -1, 0 to 5, 9, 30 and 0xC0000409 (engineer-4.md). -->
+         nothing but CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named
+         FxSound.exe runs, and every other code - nothing. cmd.exe tells the codes apart with
+         delayed expansion: `set e=!errorlevel!` after the dry run, then 0 and 3 - "remove", 4 and
+         15 - "forget", so one branch at most runs and any other code (including an abnormal end)
+         matches none; %h is the helper's quoted path, which keeps the line within the 255
+         characters of the CustomAction table's Target column (ICE03). Checked against a stand-in
+         program for the codes -1, 0 to 5, 9, 15, 30 and 0xC0000409 (engineer-4.md). -->
     <SetProperty Id="FxvadRemove" Sequence="execute" Before="FxvadRemove"
-                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;for %h in (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;) do @(%h remove --dry-run &amp; if not errorlevel 5 if errorlevel 4 (%h forget) else if errorlevel 3 (%h remove) else if not errorlevel 1 if errorlevel 0 (%h remove))&quot;" />
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /v:on /c &quot;for %h in (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;) do @(%h remove --dry-run &amp; set e=!errorlevel!&amp; if !e!==0 (%h remove) else if !e!==3 (%h remove) else if !e!==4 (%h forget) else if !e!==15 (%h forget))&quot;" />
     <CustomAction Id="FxvadRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- The helper's last outcome (FxvadOutcome, FxvadOutcomeTime under HKLM\SOFTWARE\CrossFX,
          crossfx_core::fxvad), which the helper (or this package's FxvadOutcomeEnsure, with 20)
          writes and Windows Installer does not know of, goes with the edition values on a real
-         uninstall (section 3.2 item 8), as the setup program's uninstaller deletes it. Those two
-         values only: the key also holds the edition values, which Windows Installer removes,
+         uninstall (section 3.2 item 8), as the setup program's uninstaller deletes it, and so does
+         the declined marker (FxvadDeclined = 1) so a fresh install starts at its defaults. Those
+         three values only: the key also holds the edition values, which Windows Installer removes,
          and, under it, CrossFX's record, which only the helper deletes. reg.exe exits 1 for a
          value that is not there, hence Return="ignore". -->
     <SetProperty Id="FxvadForgetOutcome" Sequence="execute" Before="FxvadForgetOutcome"
-                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcome /f /reg:64 &amp; &quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcomeTime /f /reg:64&quot;" />
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;for %v in (FxvadOutcome FxvadOutcomeTime FxvadDeclined) do @[System64Folder]reg.exe delete HKLM\SOFTWARE\CrossFX /v %v /f /reg:64&quot;" />
     <CustomAction Id="FxvadForgetOutcome" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>

@@ -26,7 +26,7 @@
 //! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
 //! and `--audio-mode` only saves the choice.
 
-use crossfx_core::audio_mode::{A9, Entry, Resolution, Unavailable, UpgradeNotice, a9};
+use crossfx_core::audio_mode::{A9, Entry, Reason, Resolution, Unavailable, UpgradeNotice, a9};
 use crossfx_core::messages::UiToAudio;
 use crossfx_core::{AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
@@ -160,13 +160,26 @@ impl App {
     /// the lane, the original FxSound's state and the APO's live facts.
     #[must_use]
     pub fn modes_pane(&self) -> ModesPane {
+        let driver_install_available = self.local_driver_install_available();
+        let resolution = self.audio_mode.clone();
+        let driver_remove_available = resolution.as_ref().is_some_and(|resolution| {
+            let cf = resolution.facts.crossfx_driver;
+            self.driver_setup.availability.helper_present
+                && cf.devnode.is_some()
+                && !cf.original_installed
+                && !resolution.facts.outside_console
+                && resolution.status(Entry::FxsoundCrossfx).reason != Some(Reason::OtherSession)
+        });
         ModesPane {
-            resolution: self.audio_mode.clone(),
+            resolution,
             halt: self.modes_halt(),
             original_running: self.original_fxsound_running(),
             apo_busy: self.apo_busy,
             apo_pending_removal: self.apo_record.pending_removal,
             apo: self.apo_status.clone(),
+            driver_install_available,
+            driver_remove_available,
+            driver_busy: self.driver_busy(),
         }
     }
 
@@ -215,20 +228,35 @@ impl App {
     /// newly cannot run, decide A9 at the run's first resolution, and tell the stream.
     pub(super) fn adopt_audio_mode(&mut self, resolution: Resolution) {
         let first = self.audio_mode.is_none();
+        let latch_before = self.settings.seen_external_fxsound;
         let n7_before = self.audio_mode.as_ref().and_then(n7_of);
         let n7_now = n7_of(&resolution);
-        let before = self.audio_mode.replace(resolution);
+        let before = self.audio_mode.replace(resolution.clone());
+        self.note_driver_offer_state(&resolution, latch_before);
         if first {
             self.decide_a9();
         }
+        // The once-only offer after the original FxSound is gone says what to do instead of N7
+        // and N4 for the same change: a notice with the "Install driver" button.
+        let offer_due = PLATFORM.audio_modes && self.driver_offer_due();
         // The driver lost (N4, N5, N9; the driver design §4.2, §4.9): said instead of N7 where the
-        // same change makes both, since it says what happened to the driver and what to do.
-        let lost = PLATFORM.audio_modes && self.driver_loss(before.as_ref());
-        if !lost
+        // same change makes both, since it says what happened to the driver and what to do. An
+        // explicit removal just said so with its own notice.
+        let quiet_loss = std::mem::take(&mut self.driver_setup.quiet_loss);
+        let lost =
+            !offer_due && !quiet_loss && PLATFORM.audio_modes && self.driver_loss(before.as_ref());
+        if !offer_due
+            && !lost
             && let Some((unavailable, effective)) = n7_now
             && n7_now != n7_before
         {
-            self.raise_notice(Words::new(move || modes::n7(unavailable, effective)));
+            let local_install = self.local_driver_install_available();
+            self.raise_notice(Words::new(move || {
+                modes::n7_with(unavailable, effective, local_install)
+            }));
+        }
+        if offer_due {
+            let _ = self.maybe_offer_driver_install();
         }
         // The status's `registered_by`/`pending_removal` come from the helper's record; the
         // paper `Mode` record follows every resolution change (rev 4 R4-D42).
@@ -281,7 +309,7 @@ impl App {
         let resolution = self.audio_mode.as_ref()?;
         (message == crossfx_audio::AudioError::NoVirtualDevice.to_string()
             && modes::e3_offers_the_driver(&resolution.facts))
-        .then(|| modes::e3_driver_link(resolution.facts.crossfx_driver.edition))
+        .then(|| self.driver_install_link(resolution.facts.crossfx_driver.edition))
     }
 
     /// Tell the stream the sound mode, if it changed since it last did.

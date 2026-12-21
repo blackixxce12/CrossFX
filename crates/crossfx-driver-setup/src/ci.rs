@@ -321,6 +321,14 @@ impl<O: Os> Os for Faulting<'_, O> {
     fn write_outcome(&mut self, code: u32, time: u64) -> Result<(), OsError> {
         self.inner.write_outcome(code, time)
     }
+
+    fn fx_vad_declined(&mut self) -> bool {
+        self.inner.fx_vad_declined()
+    }
+
+    fn set_fx_vad_declined(&mut self, declined: bool) -> Result<(), OsError> {
+        self.inner.set_fx_vad_declined(declined)
+    }
 }
 
 // ---- T-C6: the foreign-devnode tool's guards -------------------------------------------------------

@@ -1372,7 +1372,10 @@ fn t_u5_neither_removes_the_device_its_package_and_the_record() {
         .iter()
         .map(|c| c.split(' ').next().unwrap().to_owned())
         .collect();
-    assert_eq!(changes, ["!uninstall-device", "!uninstall-package"]);
+    assert_eq!(
+        changes,
+        ["!declined", "!uninstall-device", "!uninstall-package"]
+    );
     assert!(crossfx_devnodes(&fake).is_empty());
     assert!(fake.store.is_empty());
     assert!(record.values.is_empty());
@@ -1402,11 +1405,12 @@ fn t_u5_the_shared_device_signal_is_exit_4_on_the_dry_run() {
     }
 }
 
-/// Review C, e15-2: a CrossFX that runs in a session nobody is at (another account's, after fast
-/// user switching) plays through the device, so the dry run says exit 4, which the setup
+/// Review C, e15-2 and DRV-A3: a CrossFX that runs in a session nobody is at (another account's,
+/// after fast user switching) plays through the device, so both `remove` and `remove --dry-run`
+/// keep it with exit 15 (distinct from exit 4, a foreign driver on CrossFX's device); the setup
 /// program's uninstaller and the `.msi`'s command line both answer with `forget`.
 #[test]
-fn t_u5_a_crossfx_in_a_session_nobody_is_at_makes_the_dry_run_exit_4() {
+fn t_u5_a_crossfx_in_a_session_nobody_is_at_is_exit_15_and_keeps_the_device() {
     let (mut fake, mut record) = installed();
     // Nobody elsewhere: R2 as before.
     let report = remove_with(&mut fake, &mut record, true);
@@ -1417,12 +1421,23 @@ fn t_u5_a_crossfx_in_a_session_nobody_is_at_makes_the_dry_run_exit_4() {
     let values_before = record.values.clone();
     let devices_before = fake.devnodes.clone();
     let report = remove_with(&mut fake, &mut record, true);
-    assert_eq!(report.exit, Exit::SharedDevice, "{:#?}", report.lines);
-    assert_eq!(report.exit.code(), 4);
+    assert_eq!(report.exit, Exit::Unattended, "{:#?}", report.lines);
+    assert_eq!(report.exit.code(), 15);
     assert!(report.lines.iter().any(|l| l.contains("R2d")));
     assert_eq!(record.values, values_before, "a dry run changes nothing");
     assert_eq!(fake.devnodes, devices_before);
     assert!(fake.changes().is_empty(), "{:?}", fake.changes());
+    // A real `remove` refuses too, before writing the marker or touching anything.
+    fake.calls.clear();
+    let report = remove_with(&mut fake, &mut record, false);
+    assert_eq!(report.exit, Exit::Unattended, "{:#?}", report.lines);
+    assert_eq!(record.values, values_before, "remove changes nothing");
+    assert_eq!(fake.devnodes, devices_before);
+    assert!(fake.changes().is_empty(), "{:?}", fake.changes());
+    assert!(
+        !fake.declined,
+        "no decline is recorded for an unattended session"
+    );
     // What both installers then run: forget keeps the device, tagged, and drops the record.
     let instance = read(&record).unwrap().device_instance_id.unwrap();
     let deadline = Deadline::new(fake.clock(), engine::REMOVE_LIMIT);
@@ -1444,11 +1459,21 @@ fn t_u5_the_session_question_is_asked_only_where_a_device_is_crossfxs_to_remove(
         remove_with(&mut fake, &mut record, true).exit,
         Exit::FxsoundInstalled
     );
+    assert!(
+        !fake.calls.contains(&"crossfx".to_owned()),
+        "R1 does not look at the sessions: {:?}",
+        fake.calls
+    );
     fake.product = ProductQuery::NotInstalled;
     fake.process = true;
     assert_eq!(
         remove_with(&mut fake, &mut record, true).exit,
         Exit::FxsoundRunning
+    );
+    assert!(
+        !fake.calls.contains(&"crossfx".to_owned()),
+        "exit 9 does not look at the sessions: {:?}",
+        fake.calls
     );
     fake.process = false;
     let instance = read(&record).unwrap().device_instance_id.unwrap();
@@ -1456,12 +1481,8 @@ fn t_u5_the_session_question_is_asked_only_where_a_device_is_crossfxs_to_remove(
     d.install_date = Some(d.install_date.unwrap() + 1);
     assert_eq!(
         remove_with(&mut fake, &mut record, true).exit,
-        Exit::SharedDevice
-    );
-    assert!(
-        !fake.calls.contains(&"crossfx".to_owned()),
-        "{:?}",
-        fake.calls
+        Exit::Unattended,
+        "unattended wins over a shared device: the device is kept"
     );
     let mut clean = Fake::new();
     clean.crossfx_unattended = true;
@@ -1471,6 +1492,25 @@ fn t_u5_the_session_question_is_asked_only_where_a_device_is_crossfxs_to_remove(
         Exit::Nothing
     );
     assert!(!clean.calls.contains(&"crossfx".to_owned()));
+    // Without another installer's driver, the dry run says the new exit 15, not 4.
+    let (mut fake2, mut record2) = installed();
+    let instance2 = read(&record2).unwrap().device_instance_id.unwrap();
+    let d2 = fake2.devnode_mut(&instance2).unwrap();
+    d2.install_date = Some(d2.install_date.unwrap() + 1);
+    fake2.crossfx_unattended = true;
+    assert_eq!(
+        remove_with(&mut fake2, &mut record2, true).exit,
+        Exit::Unattended
+    );
+    fake2.crossfx_unattended = false;
+    assert_eq!(
+        remove_with(&mut fake2, &mut record2, true).exit,
+        Exit::SharedDevice
+    );
+    // And the real remove of a shared device without another session still works (the
+    // user's explicit Yes after the question).
+    let report = remove_with(&mut fake2, &mut record2, false);
+    assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
 }
 
 #[test]
@@ -1961,3 +2001,304 @@ mod races_and_restarts;
 // ---- the CI-only parts (rev 2 section 6.3): T-C5's faults, T-C0's acceptance, T-C6's guards ----
 
 mod ci_parts;
+
+// ---- 1.2.0: FxvadDeclined, the user's removal/decline marker the installers and app read ----
+
+mod declined_marker {
+    use super::*;
+
+    #[test]
+    fn a_successful_remove_sets_the_declined_marker_before_the_removal_and_install_clears_it() {
+        let (mut fake, mut record) = installed();
+        assert!(!fake.declined);
+        let report = remove_with(&mut fake, &mut record, false);
+        assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+        assert!(fake.declined, "the removal records the user's choice");
+        let changes = fake.changes();
+        let marker = changes
+            .iter()
+            .position(|c| c == "!declined 1")
+            .expect("the marker is written");
+        let removed = changes
+            .iter()
+            .position(|c| c.starts_with("!uninstall-device"))
+            .expect("the device is removed");
+        assert!(
+            marker < removed,
+            "the marker goes in before removal: {changes:?}"
+        );
+
+        // An explicit install empties the marker again, before it changes the device.
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+        assert!(!fake.declined, "the successful install clears the marker");
+        let changes = fake.changes();
+        let cleared = changes
+            .iter()
+            .position(|c| c == "!declined 0")
+            .expect("the marker is cleared");
+        let staged = changes
+            .iter()
+            .position(|c| c.starts_with("!stage"))
+            .expect("the package is staged");
+        assert!(
+            cleared < staged,
+            "the marker is cleared before install: {changes:?}"
+        );
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("declined marker is cleared"))
+        );
+    }
+
+    #[test]
+    fn a_dry_run_and_forget_leave_the_marker_alone() {
+        let (mut fake, mut record) = installed();
+        let dry = remove_with(&mut fake, &mut record, true);
+        assert_eq!(dry.exit, Exit::Changed);
+        assert!(!fake.declined, "a dry run changes nothing");
+        assert!(!fake.changes().iter().any(|c| c.starts_with("!declined")));
+
+        // `forget` keeps the device; it does not record a removal.
+        let deadline = Deadline::new(fake.clock(), engine::REMOVE_LIMIT);
+        let _report = engine::forget(&mut fake, &mut record, &deadline, &options());
+        assert!(!fake.declined);
+        assert!(!fake.changes().iter().any(|c| c.starts_with("!declined")));
+    }
+
+    #[test]
+    fn a_failed_install_keeps_the_declined_marker() {
+        let mut fake = Fake::new();
+        fake.declined = true;
+        fake.fail = Some("!stage");
+        let mut record = FakeRecord::default();
+        let report = install(&mut fake, &mut record);
+        assert!(
+            !matches!(report.exit, Exit::Changed | Exit::RestartNeeded),
+            "{:#?}",
+            report.lines
+        );
+        assert!(fake.declined, "only a successful install clears the marker");
+        let changes = fake.changes();
+        assert!(changes.contains(&"!declined 0".to_owned()), "{changes:?}");
+        assert_eq!(
+            changes
+                .iter()
+                .rev()
+                .find(|c| c.starts_with("!declined"))
+                .map(String::as_str),
+            Some("!declined 1"),
+            "the marker is put back after the failure: {changes:?}"
+        );
+        assert!(record.values.is_empty());
+    }
+
+    #[test]
+    fn a_failed_marker_clear_aborts_an_install_before_any_change() {
+        let mut fake = Fake::new();
+        fake.declined = true;
+        fake.fail = Some("!declined");
+        let mut record = FakeRecord::default();
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+        assert!(fake.declined, "the marker alone stays");
+        assert!(
+            fake.changes()
+                .iter()
+                .all(|c| c == "!declined 0" || c == "!outcome 20"),
+            "no install change: {:?}",
+            fake.changes()
+        );
+        assert!(record.values.is_empty());
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("declined marker could not be changed")),
+            "{:#?}",
+            report.lines
+        );
+
+        // Row 6 (driver already current): the failed clear is a failure too, with the driver
+        // left as it was.
+        let (mut fake, mut record) = installed();
+        fake.declined = true;
+        fake.fail = Some("!declined");
+        fake.calls.clear();
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+        assert!(fake.declined);
+        assert_eq!(crossfx_devnodes(&fake).len(), 1);
+        assert!(
+            fake.changes()
+                .iter()
+                .all(|c| c.starts_with("!declined") || c == "!outcome 20"),
+            "{:?}",
+            fake.changes()
+        );
+    }
+
+    #[test]
+    fn a_failed_marker_write_aborts_a_remove_before_any_change() {
+        let (mut fake, mut record) = installed();
+        fake.fail = Some("!declined");
+        let values_before = record.values.clone();
+        let devices_before = fake.devnodes.clone();
+        let report = remove_with(&mut fake, &mut record, false);
+        assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+        assert!(!fake.declined);
+        assert_eq!(record.values, values_before);
+        assert_eq!(fake.devnodes, devices_before);
+        assert!(
+            fake.changes()
+                .iter()
+                .all(|c| !c.starts_with("!uninstall") && !c.starts_with("!remove")),
+            "{:?}",
+            fake.changes()
+        );
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("declined marker could not be changed")),
+            "{:#?}",
+            report.lines
+        );
+    }
+
+    #[test]
+    fn a_failed_remove_after_the_marker_write_puts_the_marker_back() {
+        let (mut fake, mut record) = installed();
+        let instance = read(&record).unwrap().device_instance_id.unwrap();
+        fake.fail = Some("!uninstall-device");
+        let report = remove_with(&mut fake, &mut record, false);
+        assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+        assert!(
+            !fake.declined,
+            "nothing was removed, so the decline is not recorded"
+        );
+        let changes = fake.changes();
+        assert!(changes.contains(&"!declined 1".to_owned()), "{changes:?}");
+        assert!(
+            changes.last().is_some_and(|c| c == "!declined 0"),
+            "{changes:?}"
+        );
+        assert!(fake.devnode_mut(&instance).is_some_and(|d| d.present));
+    }
+
+    #[test]
+    fn row_six_clears_a_stale_marker_on_nothing_but_row_eleven_keeps_the_decline() {
+        // Row 6: current driver, stale declined marker from a removal that left it or an older
+        // build; an explicit install clears it even though nothing else changes (exit 2).
+        let (mut fake, mut record) = installed();
+        fake.declined = true;
+        fake.calls.clear();
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Nothing, "{:#?}", report.lines);
+        assert!(!fake.declined, "row 6 clears the stale marker");
+        assert!(fake.changes().iter().any(|c| c == "!declined 0"));
+        assert!(fake.changes().iter().any(|c| c == "!outcome 2"));
+
+        // Row 11: --owned-only with nothing of CrossFX's is not an install; the user's decline
+        // stays.
+        let mut fake = Fake::new();
+        fake.declined = true;
+        let mut record = FakeRecord::default();
+        let report = install_with(
+            &mut fake,
+            &mut record,
+            &Options {
+                owned_only: true,
+                ..options()
+            },
+        );
+        assert_eq!(report.exit, Exit::Nothing, "{:#?}", report.lines);
+        assert!(fake.declined, "row 11 never clears the user's decline");
+        assert!(!fake.changes().iter().any(|c| c.starts_with("!declined")));
+        assert!(report.lines.iter().any(|l| l == "setup.action=none"));
+    }
+
+    #[test]
+    fn row_six_takes_the_change_guard_and_writes_nothing_out_of_place_or_unelevated() {
+        // Row 6 is "nothing to do", but clearing a stale marker is an HKLM write and the outcome
+        // is written too: both need E0's guard. A copy elsewhere (even elevated) and an
+        // unelevated run keep the row's exit, change nothing and write no outcome.
+        for declined in [false, true] {
+            for (case, elevated, in_place) in
+                [("out of place", true, false), ("unelevated", false, true)]
+            {
+                let (mut fake, mut record) = installed();
+                fake.declined = declined;
+                fake.elevated = elevated;
+                fake.in_place = in_place;
+                fake.calls.clear();
+                let report = install(&mut fake, &mut record);
+                assert_eq!(
+                    report.exit,
+                    Exit::Nothing,
+                    "{case}, declined {declined}: {:#?}",
+                    report.lines
+                );
+                assert_eq!(fake.declined, declined, "{case}: the marker is left");
+                assert!(
+                    fake.changes().is_empty(),
+                    "{case}, declined {declined}: {:?}",
+                    fake.changes()
+                );
+                assert!(
+                    fake.outcome.is_empty(),
+                    "{case}, declined {declined}: no outcome"
+                );
+                assert!(
+                    report.lines.iter().any(|l| l.contains("refused")),
+                    "{case}, declined {declined}: the refusal is logged: {:#?}",
+                    report.lines
+                );
+            }
+        }
+
+        // The installed, elevated, in-place row 6 takes the lock before it writes the marker (or
+        // the outcome when no marker needs clearing).
+        let (mut fake, mut record) = installed();
+        fake.declined = true;
+        fake.calls.clear();
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Nothing, "{:#?}", report.lines);
+        assert!(!fake.declined, "row 6 clears the stale marker");
+        let begin = fake
+            .calls
+            .iter()
+            .position(|c| c == "begin")
+            .expect("row 6 takes the single-run guard");
+        let clear = fake
+            .calls
+            .iter()
+            .position(|c| c == "!declined 0")
+            .expect("the marker is cleared");
+        assert!(begin < clear, "{:?}", fake.calls);
+
+        let (mut fake, mut record) = installed();
+        fake.calls.clear();
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Nothing, "{:#?}", report.lines);
+        assert_eq!(fake.changes(), vec!["!outcome 2"]);
+        let begin = fake
+            .calls
+            .iter()
+            .position(|c| c == "begin")
+            .expect("row 6 takes the single-run guard");
+        let outcome = fake
+            .calls
+            .iter()
+            .position(|c| c == "!outcome 2")
+            .expect("the outcome is written");
+        assert!(begin < outcome, "{:?}", fake.calls);
+    }
+
+    #[test]
+    fn the_marker_constant_is_the_installers_value() {
+        assert_eq!(crossfx_core::fxvad::FXVAD_DECLINED, "FxvadDeclined");
+    }
+}

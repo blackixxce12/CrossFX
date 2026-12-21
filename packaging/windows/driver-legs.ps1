@@ -420,7 +420,7 @@ function Assert-NoDriverOnSystem([string]$what) {
 }
 
 function Assert-Uninstalled([string]$what) {
-    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime')) {
+    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime', 'FxvadDeclined')) {
         Assert ($null -eq (Get-HklmValue $crossFxKey $name)) "$what left HKLM\$crossFxKey $name behind"
     }
     Assert-NoDriver $what
@@ -748,6 +748,7 @@ if ($Leg -contains 'T-C2') {
 if ($Leg -contains 'T-C4m') {
     Write-Step "T-C4m: the CI-only .msi, /qn ADDLOCAL=ALL (branch $Branch)"
     Assert ($CiServerMsi -and (Test-Path -LiteralPath $CiServerMsi -PathType Leaf)) 'T-C4m needs -CiServerMsi'
+    $firstCiServerMsi = $CiServerMsi
     $name = 'T-C4m'
     Assert-CleanRunner $name
     $since = Get-FileTimeNow
@@ -818,6 +819,18 @@ if ($Leg -contains 'T-C4m') {
             Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name's Modify removed $relative"
         }
         Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'msi') "$name's Modify removed the edition"
+        # The removal records FxvadDeclined = 1. A same-version upgrade to the first package after
+        # it must keep the feature absent (FxvadDeclinedState and the quoted Level condition), run
+        # no FxvadInstall, leave no package files, and keep the marker for the app and installers.
+        Assert ((Get-HklmValue $crossFxKey 'FxvadDeclined') -eq 1) "$name's Modify did not record the declined marker"
+        $declinedLog = Join-Path $LogDir "$name-upgrade-after-removal.log"
+        $code = Install-Msi $firstCiServerMsi '' $declinedLog
+        Assert ($code -eq 0 -or $code -eq 3010) "$name's upgrade after the removal exited with $code"
+        $declinedText = Get-LogText $declinedLog
+        Assert (-not (Test-ActionRan $declinedText 'FxvadInstall')) "$name's upgrade after the removal restored the driver"
+        Assert-NoDriver "$name's upgrade after the removal"
+        Assert ((Get-HklmValue $crossFxKey 'FxvadDeclined') -eq 1) "$name's upgrade after the removal lost the declined marker"
+        $CiServerMsi = $firstCiServerMsi
     }
     $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
     Uninstall-Msi $CiServerMsi $uninstallLog

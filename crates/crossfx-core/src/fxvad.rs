@@ -218,6 +218,12 @@ pub const FXVAD_BUNDLED: &str = "FxvadBundled";
 pub const FXVAD_OUTCOME: &str = "FxvadOutcome";
 /// `FxvadOutcomeTime` (QWORD) under [`INSTALL_KEY`]: the UTC FILETIME at the end of that run.
 pub const FXVAD_OUTCOME_TIME: &str = "FxvadOutcomeTime";
+/// `FxvadDeclined` (DWORD) under [`INSTALL_KEY`]: 1 when the user removed the FxSound driver
+/// CrossFX installed, declined it in the installer, or the installer left it out: no automatic
+/// restore on an upgrade, no reminder offer, and the manual buttons stay available. The helper
+/// sets it on a removal, the installers write it when they leave the driver out, and a successful
+/// install clears it to 0. Absent or 0 means no such choice is recorded.
+pub const FXVAD_DECLINED: &str = "FxvadDeclined";
 
 /// The helper's exit code for "installed; the endpoint appears after a restart" (driver design
 /// §3.2 item 8): `FxvadOutcome = 30` counts as a working install until the next boot shows

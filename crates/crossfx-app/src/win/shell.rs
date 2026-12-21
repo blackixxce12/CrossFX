@@ -160,6 +160,152 @@ pub fn open_device_page(id: &str, direction: DeviceDirection) -> Result<(), Stri
     open_with(control.as_os_str(), device_list(direction))
 }
 
+/// How a helper process started by [`run_elevated_hidden`] or [`run_hidden`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    /// The process ended with this exit code (as the process reported it, cast to `i32`).
+    Exited(i32),
+    /// The UAC prompt was cancelled (the shell's `ERROR_CANCELLED`).
+    Cancelled,
+    /// The process did not end within the time limit; the handle was closed (an elevated process
+    /// keeps running under its own watchdog).
+    Timeout,
+}
+
+/// Run `program` with `parameters` elevated (`runas`), hidden, with no owner window, and wait for
+/// it at most `timeout` (bounded). `program` must already be a resolved existing path.
+///
+/// # Errors
+///
+/// The shell refused to start it for a reason other than a cancelled prompt.
+pub fn run_elevated_hidden(
+    program: &Path,
+    parameters: &str,
+    timeout: std::time::Duration,
+) -> Result<ProcessOutcome, String> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let file = HSTRING::from(program.as_os_str());
+    let parameters = HSTRING::from(parameters);
+    let verb = w!("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    // SAFETY: `info` is a valid SHELLEXECUTEINFOW whose strings live through the call; the shell
+    // fills its process handle, closed below.
+    if let Err(error) = unsafe { ShellExecuteExW(&raw mut info) } {
+        if is_cancelled_shell_code(error.code().0) {
+            return Ok(ProcessOutcome::Cancelled);
+        }
+        return Err(format!("{error}"));
+    }
+    let process = info.hProcess;
+    if process.is_invalid() {
+        return Err("the shell started it without a process handle".to_owned());
+    }
+    // SAFETY: `process` is the handle the shell returned, alive until closed below.
+    let waited = unsafe {
+        WaitForSingleObject(
+            process,
+            u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+        )
+    };
+    if waited != WAIT_OBJECT_0 {
+        // The elevated helper cannot be ended from here and may still be removing the device: the
+        // runner keeps the process handle and waits for the process itself (its own watchdog
+        // bounds it in normal operation) instead of reporting a timeout while it lives. The
+        // window's timer says so meanwhile, keeping the run busy and the default handed back.
+        log::warn!(
+            "the elevated driver helper did not end within {timeout:?}; still waiting for it"
+        );
+        // SAFETY: `process` is the handle the shell returned, alive until closed below.
+        let ended =
+            unsafe { WaitForSingleObject(process, windows::Win32::System::Threading::INFINITE) };
+        if ended != WAIT_OBJECT_0 {
+            // SAFETY: the process handle, closed once.
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+            return Err("waiting for the elevated helper failed".to_owned());
+        }
+    }
+    let mut exit = 0_u32;
+    // SAFETY: `process` is open and `exit` is a local out-pointer.
+    let read = unsafe { GetExitCodeProcess(process, &raw mut exit) };
+    // SAFETY: the process handle, closed once.
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    if read.is_err() {
+        return Err("its exit code could not be read".to_owned());
+    }
+    Ok(ProcessOutcome::Exited(exit as i32))
+}
+
+/// Whether a shell error is the cancelled UAC prompt (`ERROR_CANCELLED`, 1223, or its
+/// `HRESULT_FROM_WIN32` form).
+fn is_cancelled_shell_code(code: i32) -> bool {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    let raw = code.cast_unsigned();
+    raw == ERROR_CANCELLED.0 || raw == (0x8007_0000 | ERROR_CANCELLED.0)
+}
+
+/// Run `program` with `parameters` unelevated, hidden, in `dir` (when given), and wait for it at
+/// most `timeout`; on time-out the child is ended. `parameters` is split on whitespace.
+///
+/// # Errors
+///
+/// The process could not be started or ended.
+pub fn run_hidden(
+    program: &Path,
+    parameters: &str,
+    dir: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<ProcessOutcome, String> {
+    use std::os::windows::process::CommandExt as _;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut command = std::process::Command::new(program);
+    command.args(parameters.split_whitespace());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command.creation_flags(CREATE_NO_WINDOW.0);
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("it could not be started: {err}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(ProcessOutcome::Exited(status.code().unwrap_or(-1)));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let killed = child.kill();
+                    let waited = child.wait();
+                    return match (killed, waited) {
+                        (Ok(()), Ok(_)) => Ok(ProcessOutcome::Timeout),
+                        _ => Err("it did not end after the time limit".to_owned()),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(format!("waiting for it failed: {err}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +330,17 @@ mod tests {
         APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, COINIT_MULTITHREADED,
         CoGetApartmentType,
     };
+
+    #[test]
+    fn the_cancelled_prompt_is_recognised_in_both_its_codings() {
+        // ERROR_CANCELLED as a plain Win32 code and as HRESULT_FROM_WIN32.
+        assert!(is_cancelled_shell_code(1223));
+        assert!(is_cancelled_shell_code(0x8007_04C7_u32 as i32));
+        // Another HRESULT with the same low word is not the cancelled prompt.
+        assert!(!is_cancelled_shell_code(0x8004_04C7_u32 as i32));
+        assert!(!is_cancelled_shell_code(5));
+        assert!(!is_cancelled_shell_code(0));
+    }
 
     #[test]
     fn the_shells_codes_read_as_reasons_and_above_32_as_done() {

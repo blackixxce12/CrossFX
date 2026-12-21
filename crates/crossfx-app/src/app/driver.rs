@@ -243,6 +243,9 @@ pub(super) enum OnShown {
     RestartSeen(String),
     /// A9's record (`Settings::audio_mode_notice = "shown"`).
     UpgradeShown,
+    /// The driver offer reached the window (`Settings::driver_offer_done = true`): a hidden start
+    /// that exits before the window ever shows it leaves the offer pending for the next run.
+    DriverOffer,
 }
 
 /// A notice raised while the window was out of sight, for the first time it is in sight.
@@ -692,8 +695,11 @@ impl App {
             .audio_mode
             .as_ref()
             .filter(|resolution| !resolution.facts.crossfx_driver.arm64)
-            .map(|_| modes::e3_driver_link(edition));
-        let words = Words::new(move || DriverNotice::NotStartedAfterRestart.text(edition));
+            .map(|_| self.driver_install_link(edition));
+        let local_install = link == Some(NoticeLink::InstallDriver);
+        let words = Words::new(move || {
+            DriverNotice::NotStartedAfterRestart.text_with(edition, local_install)
+        });
         log::info!("the FxSound driver did not start after the restart: notice N4 (exit 30)");
         self.notify(Message::alert(words.text()));
         self.raise_for_the_window(words, link, Some(OnShown::RestartSeen(mark)));
@@ -841,7 +847,7 @@ impl App {
             .or(self.settings.fxvad_restart_seen.as_deref());
         let decision = loss_notice(before, now, seen);
         let edition = now.facts.crossfx_driver.edition;
-        let link = (!now.facts.crossfx_driver.arm64).then(|| modes::e3_driver_link(edition));
+        let link = (!now.facts.crossfx_driver.arm64).then(|| self.driver_install_link(edition));
         if let Some(mark) = decision.seen {
             // A driver works after the restart: the wait ends, and a notice not yet in sight
             // would say something no longer true (pb4).
@@ -870,7 +876,8 @@ impl App {
         };
         log::info!("the FxSound driver is lost for this lane: {notice:?}");
         let offers_the_setup = notice.offers_the_setup();
-        let words = Words::new(move || notice.text(edition));
+        let local_install = self.local_driver_install_available();
+        let words = Words::new(move || notice.text_with(edition, local_install));
         if notice != DriverNotice::OtherSession {
             self.alert(&words, Cause::NoMode);
         }
@@ -973,6 +980,7 @@ impl App {
         match on_shown {
             OnShown::RestartSeen(mark) => self.settings.fxvad_restart_seen = Some(mark),
             OnShown::UpgradeShown => self.settings.audio_mode_notice = Some(UpgradeNotice::Shown),
+            OnShown::DriverOffer => self.settings.driver_offer_done = true,
         }
         self.persist_settings();
     }

@@ -700,6 +700,28 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_check: Option<bool>,
 
+    /// Whether CrossFX observed an FxSound driver from another program (typically the original
+    /// FxSound) and the user may still want CrossFX's driver installed after it is gone: set on a
+    /// resolution that shows such a driver, cleared when CrossFX's own devnode is present or the
+    /// driver is installed or removed. Windows only; written only when set.
+    #[serde(
+        default,
+        deserialize_with = "crate::audio_mode::serde_fields::flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub seen_external_fxsound: bool,
+    /// Whether the once-only offer to install the FxSound driver from CrossFX's setup is settled:
+    /// set when the offer is made, when the user declined it in the installer (or the installer
+    /// left the driver out), and when the user removed the driver in CrossFX; cleared when
+    /// CrossFX installs the driver or sees its devnode. While set, no reminder offer is shown;
+    /// the manual buttons stay available. Windows only; written only when set.
+    #[serde(
+        default,
+        deserialize_with = "crate::audio_mode::serde_fields::flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub driver_offer_done: bool,
+
     /// What CrossFX already told of a device, or the user chose to keep, and does not say again:
     /// `<id>:<device label>`, at most [`crate::device_notices::MOST`], the oldest dropped. That a
     /// real device is silent ([`crate::silent_output`]) and the findings about the devices'
@@ -804,6 +826,8 @@ impl Default for Settings {
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
+            seen_external_fxsound: false,
+            driver_offer_done: false,
             device_notices: Vec::new(),
             quiet_devices: Vec::new(),
             output_calibrations: Vec::new(),
@@ -3416,6 +3440,35 @@ noise_floor_db = -48.0
                     .expect("never the file");
             assert!(read.quiet_devices.is_empty() && !read.power, "{value}");
         }
+    }
+
+    #[test]
+    fn the_driver_offer_state_is_written_only_when_set_and_bad_values_are_false() {
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+        // A settings file without the keys starts with neither state and writes neither back.
+        let mut settings: Settings = toml::from_str("power = false\n").expect("parse");
+        assert!(!settings.seen_external_fxsound);
+        assert!(!settings.driver_offer_done);
+        let text = written(&settings);
+        assert!(!text.contains("seen_external_fxsound"), "{text}");
+        assert!(!text.contains("driver_offer_done"), "{text}");
+        // Values of the wrong type are false, not a broken file.
+        let bad: Settings =
+            toml::from_str("power = false\nseen_external_fxsound = 3\ndriver_offer_done = [1]\n")
+                .expect("never fails");
+        assert!(!bad.seen_external_fxsound);
+        assert!(!bad.driver_offer_done);
+        assert!(bad.extra.is_empty());
+        // Both set: written and read back as they were.
+        settings.seen_external_fxsound = true;
+        settings.driver_offer_done = true;
+        let text = written(&settings);
+        assert!(text.contains("seen_external_fxsound = true"), "{text}");
+        assert!(text.contains("driver_offer_done = true"), "{text}");
+        let read: Settings = toml::from_str(&text).expect("parse");
+        assert!(read.seen_external_fxsound);
+        assert!(read.driver_offer_done);
+        assert!(read.extra.is_empty());
     }
 
     #[test]

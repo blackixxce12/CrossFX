@@ -118,8 +118,8 @@ use crossfx_app::dbus::{self, DbusHandle};
 use crossfx_app::{
     App, WindowVisibility,
     app::{
-        FORBIDDEN_PRESET_NAME_CHARS, MAX_PRESET_NAME_CHARS, PresetMenu, UPDATE_QUESTION,
-        preset_name_available, rename_name_available,
+        DriverPrompt, FORBIDDEN_PRESET_NAME_CHARS, MAX_PRESET_NAME_CHARS, PresetMenu,
+        UPDATE_QUESTION, preset_name_available, rename_name_available,
     },
     cli::{Cli, Command},
     commands::{self, WindowRequest},
@@ -140,7 +140,10 @@ use crossfx_ui::{
         settings::{NavIcons, SettingsAction, SettingsDialog, SettingsState},
     },
     layout,
-    modes::{APO_REMOVE_QUESTION, APO_REPAIR_QUESTION, APO_SETUP_QUESTION},
+    modes::{
+        APO_REMOVE_QUESTION, APO_REPAIR_QUESTION, APO_SETUP_QUESTION, DRIVER_INSTALL_QUESTION,
+        DRIVER_REMOVE_QUESTION, DRIVER_REMOVE_SHARED_QUESTION,
+    },
     state::{NoticeLink, PresetEntry},
     theme,
     views::ViewScratch,
@@ -517,6 +520,10 @@ fn main() -> eframe::Result<()> {
     // Step 9: the update check, which asks nothing of the network before the user allows it, and
     // "Save diagnostics…". Their threads wake the pump.
     app.serve_updates(&waker);
+
+    // The installed driver helper and package, and the once-only driver offer after the original
+    // FxSound is gone (Windows).
+    app.serve_driver_setup(&waker);
 
     let mut runtime = Runtime {
         app,
@@ -1284,6 +1291,9 @@ struct Panes {
     export: Option<ExportState>,
     folder_picker: Option<crossbeam_channel::Receiver<Option<PathBuf>>>,
     changelog: bool,
+    /// Questions from the controller waiting for the window's message box: kept across a hide so
+    /// a shared-device question is never lost.
+    pending_confirms: std::collections::VecDeque<Confirm>,
 }
 
 /// The eframe application: one window, one frame at a time, over a borrowed [`Runtime`].
@@ -1340,6 +1350,9 @@ struct Shell<'a> {
     /// A question the window is asking before it does something that cannot be taken back from
     /// inside CrossFX: deleting a preset, discarding every unsaved change.
     confirm: Option<Confirm>,
+    /// Questions that arrived while another message box or a modal pane was open: shown one at a
+    /// time, in order, and never overwriting the one in hand.
+    pending_confirms: std::collections::VecDeque<Confirm>,
     /// The window asked the compositor to minimise it — the minimise button with no tray icon
     /// there (0.4.0 audit #43), or a start in the tray that found none — and has not had the
     /// focus or the pointer since. `--show` has to bring it back ([`show_action`]).
@@ -1456,6 +1469,16 @@ enum Confirm {
     ApoRepair,
     /// Entry 1's «Удалить APO…»: the engine disengages and the helper runs `remove --restart-audio`.
     ApoRemove,
+    /// Entry 3's «Установить драйвер»: the elevated driver helper installs the FxSound driver
+    /// CrossFX's setup carries after the answer.
+    InstallDriver,
+    /// Entry 3's «Удалить драйвер»: the helper's dry run decides whether a question about another
+    /// program's driver is needed before the elevated removal.
+    RemoveDriver,
+    /// The question of the dry run's exit 4: another program has put a driver on CrossFX's device.
+    /// No (the default choice the wording asks for) leaves the device in place and says nothing
+    /// was removed. Exit 15 (a session nobody is at) is never asked about.
+    RemoveDriverShared,
 }
 
 impl Confirm {
@@ -1471,6 +1494,9 @@ impl Confirm {
             Self::ApoSetUp => tr(APO_SETUP_QUESTION),
             Self::ApoRepair => tr(APO_REPAIR_QUESTION),
             Self::ApoRemove => tr(APO_REMOVE_QUESTION),
+            Self::InstallDriver => tr(DRIVER_INSTALL_QUESTION),
+            Self::RemoveDriver => tr(DRIVER_REMOVE_QUESTION),
+            Self::RemoveDriverShared => tr(DRIVER_REMOVE_SHARED_QUESTION),
         };
         self.question_from(ctx, &template)
     }
@@ -1485,7 +1511,10 @@ impl Confirm {
             | Self::UpdateCheck
             | Self::ApoSetUp
             | Self::ApoRepair
-            | Self::ApoRemove => template.to_owned(),
+            | Self::ApoRemove
+            | Self::InstallDriver
+            | Self::RemoveDriver
+            | Self::RemoveDriverShared => template.to_owned(),
         }
     }
 }
@@ -1509,6 +1538,7 @@ impl<'a> Shell<'a> {
             export,
             folder_picker,
             changelog,
+            pending_confirms,
         } = std::mem::take(&mut rt.panes);
         // The tray's Settings item may have been chosen while there was no window.
         if std::mem::take(&mut rt.settings_requested) && settings.is_none() {
@@ -1542,6 +1572,7 @@ impl<'a> Shell<'a> {
             resized_at: None,
             compositor_sized: false,
             confirm: None,
+            pending_confirms,
             minimised: false,
             minimise_asked: None,
             was_focused: None,
@@ -2316,6 +2347,15 @@ impl<'a> Shell<'a> {
                     self.confirm = Some(Confirm::ApoRemove);
                     continue;
                 }
+                // Entry 3's driver actions ask first too; the UAC prompt follows on the answer.
+                SettingsAction::RemoveDriver => {
+                    self.confirm = Some(Confirm::RemoveDriver);
+                    continue;
+                }
+                SettingsAction::InstallDriver => {
+                    self.confirm = Some(Confirm::InstallDriver);
+                    continue;
+                }
                 _ => {}
             }
             self.rt.app.handle_settings(action, state);
@@ -2351,6 +2391,38 @@ impl<'a> Shell<'a> {
         }
     }
 
+    /// Questions the controller raised for the message box: queued so a prompt never replaces a
+    /// question already open (or one under a modal pane); shown as soon as the box is free.
+    fn receive_driver_prompts(&mut self) {
+        if let Some(prompt) = self.rt.app.take_driver_prompt() {
+            match prompt {
+                DriverPrompt::RemoveShared => {
+                    self.pending_confirms.push_back(Confirm::RemoveDriverShared);
+                }
+            }
+        }
+        self.present_pending_confirm();
+    }
+
+    /// Whether a modal pane owns the window and a message box has to wait for it.
+    fn modal_blocks_confirm(&self) -> bool {
+        self.import.is_some()
+            || self.export.is_some()
+            || self.changelog
+            || self.calibration.is_some()
+            || self.output_calibration.is_some()
+    }
+
+    /// Show the next queued question when no box is open and no modal pane is over it.
+    fn present_pending_confirm(&mut self) {
+        if self.confirm.is_none()
+            && !self.modal_blocks_confirm()
+            && let Some(next) = self.pending_confirms.pop_front()
+        {
+            self.confirm = Some(next);
+        }
+    }
+
     /// Put the question away and act on a Yes.
     ///
     /// Delete goes ahead only if the preset asked about is still the one selected on the lane
@@ -2363,13 +2435,33 @@ impl<'a> Shell<'a> {
         // Any answer is one, closing the question too: it is never asked again.
         if confirm == Confirm::UpdateCheck {
             self.rt.app.set_update_check(choice == ConfirmChoice::Yes);
+            self.present_pending_confirm();
+            return;
+        }
+        if confirm == Confirm::RemoveDriverShared && choice != ConfirmChoice::Yes {
+            // No or a closed box: leave the device in place and say that nothing was removed.
+            self.rt.app.decline_shared_driver_removal();
+            if let Some(state) = self.settings.as_mut() {
+                state.modes = self.rt.app.modes_pane();
+            }
+            self.present_pending_confirm();
             return;
         }
         if choice != ConfirmChoice::Yes {
+            self.present_pending_confirm();
+            return;
+        }
+        if confirm == Confirm::RemoveDriverShared {
+            self.rt.app.confirm_shared_driver_removal();
+            if let Some(state) = self.settings.as_mut() {
+                state.modes = self.rt.app.modes_pane();
+            }
+            self.present_pending_confirm();
             return;
         }
         match confirm {
             Confirm::UpdateCheck => {}
+            Confirm::RemoveDriverShared => unreachable!("handled above"),
             Confirm::Delete { lane, name } => {
                 let app = &mut self.rt.app;
                 if app.state.direction == lane && app.state.preset().is_some_and(|p| p.name == name)
@@ -2383,13 +2475,20 @@ impl<'a> Shell<'a> {
             | Confirm::RestartWirePlumber
             | Confirm::ApoSetUp
             | Confirm::ApoRepair
-            | Confirm::ApoRemove => {
+            | Confirm::ApoRemove
+            | Confirm::InstallDriver
+            | Confirm::RemoveDriver => {
                 let action = match confirm {
                     Confirm::ResetPresets => SettingsAction::ResetPresets,
                     Confirm::RestartWirePlumber => SettingsAction::RestartWirePlumber,
                     Confirm::ApoSetUp => SettingsAction::ApoSetUp,
                     Confirm::ApoRepair => SettingsAction::ApoRepair,
-                    _ => SettingsAction::ApoRemove,
+                    Confirm::ApoRemove => SettingsAction::ApoRemove,
+                    Confirm::InstallDriver => SettingsAction::InstallDriver,
+                    Confirm::RemoveDriver => SettingsAction::RemoveDriver,
+                    Confirm::Delete { .. } | Confirm::UpdateCheck | Confirm::RemoveDriverShared => {
+                        unreachable!("handled above or in its own arm")
+                    }
                 };
                 let open = self.settings.is_some();
                 let mut state = self
@@ -2403,6 +2502,7 @@ impl<'a> Shell<'a> {
                 }
             }
         }
+        self.present_pending_confirm();
     }
 
     /// Draw the changelog pane over Settings, if it is open.
@@ -2676,6 +2776,7 @@ impl eframe::App for Shell<'_> {
         }
         self.follow_minimised(ctx);
         let request = self.rt.tick();
+        self.receive_driver_prompts();
         if std::mem::take(&mut self.rt.settings_requested) {
             self.open_settings();
         }
@@ -2689,6 +2790,7 @@ impl eframe::App for Shell<'_> {
         if self.rt.app.calibration_is_live()
             || self.rt.app.output_calibration_is_live()
             || self.rt.app.apo_busy()
+            || self.rt.app.driver_busy()
         {
             // Measured behind a minimised window too, which has no frames; an APO helper run is
             // polled for its finish on the tick.
@@ -2819,6 +2921,17 @@ impl Drop for Shell<'_> {
         // A gesture ends with its window, and a solo is one: the window hidden with the button
         // still down on a band leaves nobody to let go of it.
         self.rt.app.end_solo();
+        // A driver question already moved from the queue into the message box is put back at
+        // the front, so hiding the window while it stands does not lose it.
+        let mut pending_confirms = std::mem::take(&mut self.pending_confirms);
+        if let Some(confirm) = self.confirm.take()
+            && matches!(
+                &confirm,
+                Confirm::InstallDriver | Confirm::RemoveDriver | Confirm::RemoveDriverShared
+            )
+        {
+            pending_confirms.push_front(confirm);
+        }
         self.rt.panes = Panes {
             scratch: std::mem::take(&mut self.scratch),
             settings: self.settings.take(),
@@ -2826,6 +2939,7 @@ impl Drop for Shell<'_> {
             export: self.export.take(),
             folder_picker: self.folder_picker.take(),
             changelog: self.changelog,
+            pending_confirms,
         };
     }
 }
@@ -4754,6 +4868,9 @@ mod confirmation_tests {
                     Confirm::ApoSetUp,
                     Confirm::ApoRepair,
                     Confirm::ApoRemove,
+                    Confirm::InstallDriver,
+                    Confirm::RemoveDriver,
+                    Confirm::RemoveDriverShared,
                 ]
                 .into_iter()
                 .chain(names.iter().map(|name| Confirm::Delete {
@@ -4768,6 +4885,9 @@ mod confirmation_tests {
                         Confirm::ApoSetUp => APO_SETUP_QUESTION,
                         Confirm::ApoRepair => APO_REPAIR_QUESTION,
                         Confirm::ApoRemove => APO_REMOVE_QUESTION,
+                        Confirm::InstallDriver => DRIVER_INSTALL_QUESTION,
+                        Confirm::RemoveDriver => DRIVER_REMOVE_QUESTION,
+                        Confirm::RemoveDriverShared => DRIVER_REMOVE_SHARED_QUESTION,
                     };
                     let question = confirm.question_from(ui.ctx(), &translate(key));
                     let galley =
@@ -4990,6 +5110,145 @@ mod confirmation_tests {
             assert!(shell.confirm.is_none());
             assert!(shell.settings.is_some(), "the pane stays open");
         }
+    }
+
+    #[test]
+    fn driver_actions_ask_first_and_keep_the_pane_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_settings();
+        for (action, confirm) in [
+            (SettingsAction::InstallDriver, Confirm::InstallDriver),
+            (SettingsAction::RemoveDriver, Confirm::RemoveDriver),
+        ] {
+            let mut state = shell.settings.take().expect("the pane is open");
+            let closed = shell.act_on_settings(std::slice::from_ref(&action), &mut state);
+            assert!(!closed);
+            shell.settings = Some(state);
+            assert_eq!(shell.confirm.as_ref(), Some(&confirm));
+            // No starts nothing; the window and its pane stay as they were.
+            shell.answer(ConfirmChoice::No);
+            assert!(shell.confirm.is_none());
+            assert!(shell.settings.is_some(), "the pane stays open");
+        }
+    }
+
+    #[test]
+    fn the_shared_driver_question_treats_no_and_dismissal_as_leaving_the_device() {
+        use crossfx_ui::modes::DRIVER_SHARED_LEFT_NOTICE;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        for choice in [ConfirmChoice::No, ConfirmChoice::Dismissed] {
+            shell.rt.app.state.dismiss_notification();
+            shell.confirm = Some(Confirm::RemoveDriverShared);
+            shell.answer(choice);
+            assert!(shell.confirm.is_none());
+            assert_eq!(
+                shell.rt.app.state.notification.as_deref(),
+                Some(tr(DRIVER_SHARED_LEFT_NOTICE).as_str()),
+                "{choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_driver_question_is_queued_behind_another_box_or_modal_pane_and_never_lost() {
+        use crossfx_app::app::driver_setup::{DriverRunResult, DriverSetupAvailability};
+        use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, resolve};
+        use crossfx_core::messages::AudioToUi;
+        use crossfx_ui::modes::DRIVER_SHARED_LEFT_NOTICE;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let engine = FakeEngine::new();
+        let presets = PresetStore::with_dirs(Vec::new(), dir.path().join("presets"));
+        let voices =
+            InputPresetStore::with_dirs(Vec::new(), dir.path().join("presets").join("Input"));
+        let mut app = App::start_for_tests(Settings::default(), presets, voices, &engine);
+        app.serve_driver_setup_with(
+            DriverSetupAvailability {
+                helper_present: true,
+                package_present: true,
+            },
+            crossfx_app::wake::Waker::new(),
+        );
+        app.set_driver_runner_for_tests(|_| DriverRunResult::Exited(4));
+        let facts = crossfx_core::audio_mode::ModeFacts {
+            crossfx_driver: CrossfxDriverFacts {
+                devnode: Some(DriverState::Working),
+                edition: crossfx_core::audio_mode::Edition::Setup,
+                bundled: true,
+                ..CrossfxDriverFacts::default()
+            },
+            cable: true,
+            ..crossfx_core::audio_mode::ModeFacts::default()
+        };
+        engine.feed(AudioToUi::AudioMode(resolve(
+            &crossfx_core::AudioMode::FxsoundCrossfx,
+            &facts,
+        )));
+        app.poll_audio();
+        rt.app = app;
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+
+        // Another question is open when the dry run reports the shared device. The prompt waits
+        // in the queue instead of replacing or being lost behind the open box.
+        shell.confirm = Some(Confirm::ResetPresets);
+        shell.rt.app.start_driver_remove();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shell.pending_confirms.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            shell.rt.app.poll_audio();
+            shell.receive_driver_prompts();
+        }
+        assert_eq!(shell.confirm.as_ref(), Some(&Confirm::ResetPresets));
+        assert_eq!(
+            shell.pending_confirms.iter().collect::<Vec<_>>(),
+            [&Confirm::RemoveDriverShared]
+        );
+        // Answering the open box brings the queued question up next.
+        shell.answer(ConfirmChoice::No);
+        assert_eq!(shell.confirm.as_ref(), Some(&Confirm::RemoveDriverShared));
+        assert!(shell.pending_confirms.is_empty());
+        shell.answer(ConfirmChoice::No);
+        assert!(shell.confirm.is_none());
+        assert_eq!(
+            shell.rt.app.state.notification.as_deref(),
+            Some(tr(DRIVER_SHARED_LEFT_NOTICE).as_str())
+        );
+
+        // A modal pane blocks it too, and closing the pane lets it through.
+        shell.rt.app.state.dismiss_notification();
+        shell.changelog = true;
+        shell
+            .pending_confirms
+            .push_back(Confirm::RemoveDriverShared);
+        shell.receive_driver_prompts();
+        assert!(shell.confirm.is_none());
+        assert_eq!(shell.pending_confirms.len(), 1);
+        shell.changelog = false;
+        shell.receive_driver_prompts();
+        assert_eq!(shell.confirm.as_ref(), Some(&Confirm::RemoveDriverShared));
+        assert!(shell.pending_confirms.is_empty());
+        // Leaving the window with a driver question already in the message box (moved out of the
+        // queue) keeps it at the front of the pane's state for the next showing, ahead of any
+        // later queued one, instead of dropping it.
+        shell.confirm = Some(Confirm::RemoveDriverShared);
+        shell.pending_confirms.push_back(Confirm::InstallDriver);
+        drop(shell);
+        assert_eq!(
+            rt.panes.pending_confirms.iter().collect::<Vec<_>>(),
+            [&Confirm::RemoveDriverShared, &Confirm::InstallDriver]
+        );
+        // The next window presents the preserved question again.
+        let mut resumed = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        resumed.receive_driver_prompts();
+        assert_eq!(resumed.confirm.as_ref(), Some(&Confirm::RemoveDriverShared));
+        assert_eq!(
+            resumed.pending_confirms.iter().collect::<Vec<_>>(),
+            [&Confirm::InstallDriver]
+        );
     }
 
     #[test]

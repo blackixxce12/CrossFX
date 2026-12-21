@@ -23,7 +23,8 @@
 //! test binary of its own, its tests taking turns at [`LANGUAGE`].
 
 use crossfx_core::audio_mode::{
-    ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, resolve,
+    ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, Unavailable,
+    resolve,
 };
 use crossfx_core::enhancers::{
     DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
@@ -1120,6 +1121,26 @@ fn mode_states() -> Vec<(&'static str, SettingsState)> {
                 None,
             ),
         ),
+        // Entry 3's driver actions (1.2.0): "Install driver" when the local helper and package
+        // can install it, and the secondary "Remove driver" while CrossFX's device is there.
+        ("entry 3 install driver locally", {
+            let mut state = mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Setup, true, false, false)),
+                None,
+            );
+            state.modes.driver_install_available = true;
+            state
+        }),
+        ("entry 3 remove driver", {
+            let mut state = mode_state(
+                AudioMode::Auto,
+                Some(mode_facts(Some(DriverState::Working), None, None, true)),
+                None,
+            );
+            state.modes.driver_remove_available = true;
+            state
+        }),
         // Entry 1's 1.2.0 states (rev 4 R4-D42): "Set up…", "Restore", "Start now…" disabled
         // while the original FxSound runs, and the secondary "Remove APO…".
         (
@@ -1215,6 +1236,8 @@ fn every_language_fits_the_sound_mode_selector_in_each_of_its_states() {
                 "entry 3 removed, msi",
                 "entry 3 in the zip, nothing runs",
                 "entry 3 chosen, the original installed",
+                "entry 3 install driver locally",
+                "entry 3 remove driver",
                 "APO not set up",
                 "APO usable with remove",
                 "APO not loaded",
@@ -1329,6 +1352,7 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
                 NoticeLink::VbCable,
                 NoticeLink::CrossfxSetup,
                 NoticeLink::CrossfxReleases,
+                NoticeLink::InstallDriver,
             ] {
                 let action = line_width(ctx, &link.label(), normal.clone());
                 let needed = details + action + 2.0 * pad + gap;
@@ -1345,6 +1369,19 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
                 found.push(format!(
                     "{code}: \"Details…\" and Remove APO need too much room"
                 ));
+            }
+            // Entry 3's buttons: "Install driver" beside "Details…", and "Remove driver" on the
+            // right (one at a time: entry 3 has no primary action beside its remove button).
+            for label in [
+                i18n::tr(crossfx_ui::state::INSTALL_DRIVER_BUTTON),
+                i18n::tr(modes::REMOVE_DRIVER_BUTTON),
+            ] {
+                let width = line_width(ctx, &label, normal.clone());
+                if details + width + pad + gap > rects.buttons.width() + SLACK {
+                    found.push(format!(
+                        "{code}: \"Details…\" and {label:?} need too much room"
+                    ));
+                }
             }
             for label in [
                 i18n::tr(modes::APO_SET_UP),
@@ -1505,6 +1542,33 @@ fn every_language_fits_the_driver_dialog_of_entries_three_and_four_in_each_of_it
             mode_facts(None, None, Some(DriverState::Working), true),
         ),
     ];
+    let local_states: Vec<(&str, Entry, ModeFacts)> = vec![
+        (
+            "entry 3, not installed, local install",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Setup, true, false, true),
+        ),
+        (
+            "entry 3, removed, msi, local install",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Msi, true, true, true),
+        ),
+        (
+            "entry 3, the .msi feature off, local install",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Msi, true, false, true),
+        ),
+        (
+            "entry 3, install failed, local install",
+            Entry::FxsoundCrossfx,
+            mode_facts(Some(DriverState::DisabledDevice), Some(999), None, true),
+        ),
+        (
+            "entry 4, none present, local install",
+            Entry::FxsoundOther,
+            mode_facts(None, None, None, true),
+        ),
+    ];
     in_every_language(|code| {
         let mut found = Vec::new();
         for (what, entry, facts) in &states {
@@ -1516,6 +1580,178 @@ fn every_language_fits_the_driver_dialog_of_entries_three_and_four_in_each_of_it
                 *entry,
                 &i18n::tr(modes::DRIVER_DETAILS_TITLE),
             ));
+        }
+        for (what, entry, facts) in &local_states {
+            let mut state = mode_state(AudioMode::Auto, Some(*facts), None);
+            state.modes.driver_install_available = true;
+            found.extend(details_dialog_problems(
+                code,
+                what,
+                state,
+                *entry,
+                &i18n::tr(modes::DRIVER_DETAILS_TITLE),
+            ));
+        }
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_every_driver_action_notice() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        let link = Some(NoticeLink::InstallDriver);
+        let notices: Vec<(String, Option<NoticeLink>)> = vec![
+            (i18n::tr(modes::DRIVER_OFFER_NOTICE), link.clone()),
+            (i18n::tr(modes::N4_INSTALL), link.clone()),
+            (i18n::tr(modes::N4_GONE_INSTALL), link.clone()),
+            (i18n::tr(modes::N4_AFTER_RESTART_INSTALL), link.clone()),
+            (i18n::tr(modes::DRIVER_INSTALLED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_REMOVED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_RESTART_REMOVE_NOTICE), None),
+            (i18n::tr(modes::DRIVER_NOTHING_TO_REMOVE_NOTICE), None),
+            (i18n::tr(modes::DRIVER_ORIGINAL_PROTECTED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_SHARED_LEFT_NOTICE), None),
+            (i18n::tr(modes::DRIVER_UNATTENDED_LEFT_NOTICE), None),
+            (i18n::tr(modes::DRIVER_DISABLED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_REFUSED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_WRONG_ARCH_NOTICE), None),
+            (i18n::tr(modes::DRIVER_PACKAGE_DAMAGED_NOTICE), None),
+            (i18n::tr(modes::DRIVER_TIME_LIMIT_NOTICE), None),
+            (i18n::tr(modes::DRIVER_FAILED_INSTALL_NOTICE), None),
+            (i18n::tr(modes::DRIVER_FAILED_REMOVE_NOTICE), None),
+            (i18n::tr(modes::DRIVER_ROLLBACK_INCOMPLETE_NOTICE), None),
+            (i18n::tr(modes::DRIVER_NO_HANDBACK_NOTICE), None),
+            (i18n::tr(modes::DRIVER_OTHER_PRESENT_NOTICE), None),
+            (i18n::tr(modes::DRIVER_CANCELLED_NOTICE), None),
+            (modes::driver_failed_code_notice(-1), None),
+            (i18n::tr(modes::DRIVER_FAILED_GENERIC_NOTICE), None),
+            (i18n::tr(modes::DRIVER_TIMEOUT_NOTICE), None),
+            (i18n::tr(modes::DRIVER_HELPER_MISSING_NOTICE), None),
+            (
+                modes::n7_with(
+                    Unavailable {
+                        entry: Entry::FxsoundCrossfx,
+                        reason: Reason::NotInstalled,
+                    },
+                    Entry::Cable,
+                    true,
+                ),
+                None,
+            ),
+            (
+                modes::n7_with(
+                    Unavailable {
+                        entry: Entry::FxsoundCrossfx,
+                        reason: Reason::MsiFeatureOff,
+                    },
+                    Entry::Cable,
+                    true,
+                ),
+                None,
+            ),
+        ];
+        for (text, link) in notices {
+            for view in [ViewMode::Pro, ViewMode::Lite] {
+                let state = UiState {
+                    view,
+                    notification: Some(text.clone()),
+                    notice_link: link.clone(),
+                    ..UiState::default()
+                };
+                let painted = main_window(&state, None);
+                let screen = Rect::from_min_size(Pos2::ZERO, views::window_size(view));
+                let whole = |text: &str| {
+                    painted
+                        .iter()
+                        .any(|p| p.text == text && !p.elided && screen.contains_rect(p.rect))
+                };
+                if let Some(link) = &link
+                    && !whole(&link.label())
+                {
+                    found.push(format!("{code} {view:?}: {:?} is cut", link.label()));
+                }
+                if view == ViewMode::Pro && !whole(&text) {
+                    found.push(format!("{code}: {text:?} is cut in the Pro window"));
+                }
+            }
+        }
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_the_driver_button_tooltips() {
+    let rects = mode_pane::rects(experimental_pane_rect());
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        let mut install = mode_state(
+            AudioMode::FxsoundCrossfx,
+            Some(driver_absent(Edition::Setup, true, false, false)),
+            None,
+        );
+        install.modes.driver_install_available = true;
+        let remove_state = {
+            let mut state = mode_state(
+                AudioMode::Auto,
+                Some(mode_facts(Some(DriverState::Working), None, None, true)),
+                None,
+            );
+            state.modes.driver_remove_available = true;
+            state
+        };
+        let install_label = i18n::tr(crossfx_ui::state::INSTALL_DRIVER_BUTTON);
+        let remove_label = i18n::tr(modes::REMOVE_DRIVER_BUTTON);
+        let cases = [
+            (
+                &install,
+                Some(install_label.as_str()),
+                None,
+                i18n::tr(crossfx_ui::state::INSTALL_DRIVER_NOTE),
+            ),
+            (
+                &remove_state,
+                None,
+                Some(remove_label.as_str()),
+                i18n::tr(modes::REMOVE_DRIVER_NOTE),
+            ),
+        ];
+        for (state, action, remove, tip) in cases {
+            let rect = with_fonts(|ctx| {
+                let (_, action_rect, remove_rect) =
+                    mode_pane::button_rects_with(ctx, rects.buttons, action, remove);
+                action_rect.or(remove_rect).expect("the button")
+            });
+            let palette = Palette::new(ThemeMode::Dark);
+            let mut icons = NavIcons::new();
+            let mut assets = AssetCache::new();
+            let outer = Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+            let painted = paint(
+                WINDOW_SIZE,
+                &[vec![Event::PointerMoved(rect.center())]],
+                |ui| {
+                    ui.ctx().all_styles_mut(|style| {
+                        style.interaction.tooltip_delay = 0.0;
+                        style.interaction.show_tooltips_only_when_still = false;
+                    });
+                    let _ = SettingsDialog::new(state).show(
+                        ui,
+                        outer,
+                        palette,
+                        &mut assets,
+                        &mut icons,
+                    );
+                },
+            );
+            let screen = Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+            match painted.iter().find(|p| p.text == tip) {
+                Some(p) if !p.elided && screen.contains_rect(p.rect) => {}
+                Some(p) => found.push(format!(
+                    "{code}: the driver tooltip {tip:?} leaves the window: {:?}",
+                    p.rect
+                )),
+                None => found.push(format!("{code}: no driver tooltip {tip:?}")),
+            }
         }
         found
     });
@@ -1727,6 +1963,10 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
                 NoticeLink::LeaveQuiet(String::new()),
             ));
         }
+        notices.push((
+            i18n::tr(modes::DRIVER_OFFER_NOTICE),
+            NoticeLink::InstallDriver,
+        ));
         for (text, link) in notices {
             for view in [ViewMode::Pro, ViewMode::Lite] {
                 let state = UiState {

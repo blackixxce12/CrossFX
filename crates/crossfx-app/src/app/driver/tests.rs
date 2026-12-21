@@ -770,6 +770,68 @@ fn a_driver_loss_raises_n4_instead_of_n7_with_the_setups_link() {
 }
 
 #[test]
+fn a_driver_loss_with_local_files_offers_install_driver_and_names_the_button() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let chosen = AudioMode::FxsoundCrossfx;
+    for edition in [Edition::Setup, Edition::Msi] {
+        let (mut app, _engine) = with_engine();
+        app.settings.audio_mode_notice = Some(crossfx_core::audio_mode::UpgradeNotice::Checked);
+        app.serve_driver_setup_with(
+            crate::app::driver_setup::DriverSetupAvailability {
+                helper_present: true,
+                package_present: true,
+            },
+            crate::wake::Waker::new(),
+        );
+        let mut facts = ours(Some(DriverState::Working), true);
+        facts.crossfx_driver.edition = edition;
+        app.receive(AudioToUi::AudioMode(resolve(&chosen, &facts)));
+        let _ = notices(&mut app);
+        facts.crossfx_driver.devnode = None;
+        app.receive(AudioToUi::AudioMode(resolve(&chosen, &facts)));
+        assert_eq!(
+            notices(&mut app),
+            [DriverNotice::Gone.text_with(edition, true)],
+            "{edition:?}"
+        );
+        assert_eq!(
+            app.state.notice_link,
+            Some(NoticeLink::InstallDriver),
+            "{edition:?}"
+        );
+        // Without the helper or package the old installer instructions stay.
+        let mut plain = App::headless_for_tests();
+        plain.settings.audio_mode_notice = Some(crossfx_core::audio_mode::UpgradeNotice::Checked);
+        plain.serve_driver_setup_with(
+            crate::app::driver_setup::DriverSetupAvailability::default(),
+            crate::wake::Waker::new(),
+        );
+        let plain_facts = |devnode| {
+            let mut facts = ours(devnode, true);
+            facts.crossfx_driver.edition = edition;
+            facts
+        };
+        plain.receive(AudioToUi::AudioMode(resolve(
+            &chosen,
+            &plain_facts(Some(DriverState::Working)),
+        )));
+        let _ = notices(&mut plain);
+        plain.receive(AudioToUi::AudioMode(resolve(&chosen, &plain_facts(None))));
+        assert_eq!(notices(&mut plain), [DriverNotice::Gone.text(edition)]);
+        assert_eq!(
+            plain.state.notice_link,
+            Some(if edition == Edition::Msi {
+                NoticeLink::CrossfxReleases
+            } else {
+                NoticeLink::CrossfxSetup
+            })
+        );
+    }
+}
+
+#[test]
 fn r11s_notice_waits_for_a_driver_still_arriving_then_for_the_window_and_marks_once_seen() {
     if !PLATFORM.audio_modes {
         return;

@@ -1279,6 +1279,13 @@ pub enum AudioToUi {
     /// [`UiToAudio::WatchBrowsers`] asks. A browser that records from a microphone is in a call and
     /// does not count. On Linux a stream that runs counts, its level not being known.
     BrowserAudible(bool),
+    /// The engine finished a [`UiToAudio::SetAsDefault`] with `want: false`: it has handed the
+    /// direction's default back (or tried to; `released` is false when the claim could not be
+    /// given back). Windows only; sent after the stream stopped and the writes are made.
+    DefaultHandedBack {
+        direction: DeviceDirection,
+        released: bool,
+    },
     /// The devices the lane `direction`'s next [`AudioToUi::Error`] is about, by the friendly
     /// names the Sound control panel shows (Windows only; the driver design rev 2 §4.9, notices
     /// N1–N3 and N9; the owner's decision of 2026-12-06): sent just before the error that a lane

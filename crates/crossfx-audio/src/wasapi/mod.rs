@@ -2832,10 +2832,16 @@ impl<S: System> Engine<S> {
                         self.disengage_apo(now, "the power is off");
                     }
                     // Now, and on a lane that is off too: whatever it holds goes back.
-                    self.stop_lane(direction, Stop::HandBack);
+                    let released = self.stop_lane(direction, Stop::HandBack);
                     let lane = self.lanes.get_mut(direction);
                     lane.held = lane.target.is_some();
                     lane.dormant = false;
+                    // Answered only now, after the writes: a caller that removes the FxSound
+                    // device waits for this, so the default is already off it.
+                    self.notify(AudioToUi::DefaultHandedBack {
+                        direction,
+                        released,
+                    });
                 }
             }
             UiToAudio::Restart => {
@@ -6204,7 +6210,7 @@ impl<S: System> Engine<S> {
 
     /// Stop a lane's stream, handing its default back first, keeping it, or leaving it to the
     /// original FxSound.
-    fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) {
+    fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) -> bool {
         let playing = self.lanes.get(direction).stream.is_some();
         if direction == DeviceDirection::Output {
             // A test sound asked for on this stream is not played on the next (design §4.4).
@@ -6218,8 +6224,8 @@ impl<S: System> Engine<S> {
             self.leave_levelled(None);
             self.sound_goes_straight();
         }
-        match how {
-            Stop::Keep => {}
+        let released = match how {
+            Stop::Keep => true,
             Stop::HandBack => self.release(direction),
             Stop::Abandon => {
                 if self.lanes.get_mut(direction).claim.take().is_some() {
@@ -6235,8 +6241,9 @@ impl<S: System> Engine<S> {
                     // Its to give back, not a killed run's of CrossFX.
                     self.keep_claimed(direction, None);
                 }
+                true
             }
-        }
+        };
         self.forget_real_output(direction);
         let lane = self.lanes.get_mut(direction);
         lane.volume = None;
@@ -6246,7 +6253,7 @@ impl<S: System> Engine<S> {
             lane.hand_over_until = None;
         }
         let Some(stream) = lane.stream.take() else {
-            return;
+            return released;
         };
         let tail = if how == Stop::HandBack && playing {
             HAND_BACK_TAIL
@@ -6255,6 +6262,7 @@ impl<S: System> Engine<S> {
         };
         let ended = stream.stop(tail);
         self.take_back(direction, ended);
+        released
     }
 
     // ---- the defaults ------------------------------------------------------------------------
@@ -6395,18 +6403,18 @@ impl<S: System> Engine<S> {
     /// Give a lane's claim back (module docs, "The default devices"), and with it whatever default
     /// of Windows' lies in CrossFX's path ([`Self::put_placements_back`]): nothing the lane found
     /// on a cable is left there as it ends. A lane holding nothing writes nothing.
-    fn release(&mut self, direction: DeviceDirection) {
+    fn release(&mut self, direction: DeviceDirection) -> bool {
         if self.lanes.get(direction).claim.is_none() {
-            return;
+            return true;
         }
         for each in DeviceDirection::ALL {
             self.put_placements_back(each, Some(direction));
         }
         let Some(claim) = self.lanes.get_mut(direction).claim.take() else {
-            return;
+            return true;
         };
         self.lanes.get_mut(direction).reclaim = false;
-        self.give_back(direction, &claim);
+        self.give_back(direction, &claim)
     }
 
     /// Write every role `claim` still holds back to a real device ([`defaults::hand_back`]), and
@@ -6415,7 +6423,7 @@ impl<S: System> Engine<S> {
     /// Never back onto the claim's own device: a cable no lane stands on is a device like any
     /// other, but the one a default is being given back from — a killed run's, which no lane
     /// stands on any more — is the device it is leaving.
-    fn give_back(&mut self, direction: DeviceDirection, claim: &Claim) {
+    fn give_back(&mut self, direction: DeviceDirection, claim: &Claim) -> bool {
         let current = self.system.defaults(direction);
         *self.defaults.get_mut(direction) = current.clone();
         let leaving = endpoints::device_of(&claim.endpoint, &self.endpoints);
@@ -6433,11 +6441,13 @@ impl<S: System> Engine<S> {
                 "{} lane: nothing to give the default back to; it stays on the virtual device",
                 direction.key()
             );
+            false
         } else {
             log::info!("{} lane: the default is given back", direction.key());
             if self.claimed.get(direction).as_deref() == Some(claim.endpoint.as_str()) {
                 self.keep_claimed(direction, None);
             }
+            true
         }
     }
 

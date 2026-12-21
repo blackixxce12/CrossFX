@@ -534,6 +534,10 @@ pub struct CrossfxDriverFacts {
     pub installed_version: Option<crate::fxvad::DriverVersion>,
     /// That driver's date (`InstalledDate`), likewise.
     pub installed_date: Option<crate::fxvad::DriverDate>,
+    /// The user removed the driver or declined it in the installer (`FxvadDeclined = 1` under
+    /// `HKLM\SOFTWARE\CrossFX`): no automatic restore and no reminder offer; the manual buttons
+    /// stay available.
+    pub declined: bool,
 }
 
 impl CrossfxDriverFacts {
