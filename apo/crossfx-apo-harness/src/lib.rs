@@ -22,10 +22,10 @@ mod tests {
     };
     use crossfx_core::apo::{
         APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128, APO_CONTEXT_GUID_U128,
-        APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS,
-        APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoCaptureBlob,
-        ApoControlBlob, EchoVerdict, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128,
-        MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_blob, decode_apo_heartbeat, decode_apo_meters,
+        APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_PID,
+        APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoCaptureBlob, ApoControlBlob,
+        EchoVerdict, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128,
+        MODE_RAW_U128, decode_apo_blob, decode_apo_heartbeat, decode_apo_meters,
         decode_capture_heartbeat, encode_apo_blob, encode_capture_blob,
     };
     use crossfx_core::messages::{DspParams, InputDspParams, ModeReverb};

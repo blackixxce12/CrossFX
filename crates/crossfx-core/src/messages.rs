@@ -1144,7 +1144,7 @@ pub enum UiToAudio {
     ///
     /// On Windows the routes are not built: the output-lane entries whose `preset` is not empty
     /// are the rules that name a preset the store has and that loads, keys for the chooser
-    /// ([`crossfx_core::app_choice::Chooser`]); `[]` with the power off means nobody is in force.
+    /// ([`crate::app_choice::Chooser`]); `[]` with the power off means nobody is in force.
     /// Input-lane entries are ignored there.
     ///
     /// Resent whenever a rule changes, a preset a rule uses is saved, renamed or deleted, or the

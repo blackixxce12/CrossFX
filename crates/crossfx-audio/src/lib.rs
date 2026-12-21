@@ -201,6 +201,7 @@ mod lane_dsp;
 pub mod locale;
 mod measure_capture;
 mod measure_session;
+#[cfg(windows)]
 mod pc_mix;
 mod per_direction;
 #[cfg(target_os = "linux")]

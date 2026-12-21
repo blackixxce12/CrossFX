@@ -350,6 +350,7 @@ impl Call {
 /// What `crossfx ARGV` would answer without asking the running instance anything: clap's text
 /// for a line it cannot parse, failed as `crossfx` exits 2 for it; `--help` and `--version`,
 /// which succeed with the text on stdout.
+#[allow(clippy::result_large_err)]
 pub fn apply_commands(argv: &[String]) -> Result<Vec<Command>, Response> {
     let options = match argv.split_first() {
         Some((first, rest)) if is_program_name(first) => rest,

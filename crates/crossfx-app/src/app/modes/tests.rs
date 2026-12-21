@@ -22,6 +22,7 @@ use crate::App;
 use crate::audio_link::{AudioLink, FakeEngine};
 use crate::cli::Command;
 use crate::commands::run;
+#[cfg(windows)]
 use crate::events::AppEvent;
 
 /// A headless controller whose settings file is a 1.0 one (no A9 record yet) unless `record`.
@@ -88,6 +89,7 @@ fn status_text(app: &mut App) -> String {
     run(app, &[Command::Status { json: false }]).stdout
 }
 
+#[cfg(windows)]
 fn notices(events: &[AppEvent]) -> Vec<String> {
     events
         .iter()

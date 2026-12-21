@@ -78,11 +78,11 @@ use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
 use crossfx_core::audio_mode::Entry;
 use crossfx_core::enhancers::Finding;
+use crossfx_core::i18n::tr_args;
 use crossfx_core::reverb::{
     DAMPING_RANGE_HZ, HIGH_PASS_RANGE_HZ, LOW_PASS_RANGE_HZ, PRE_DELAY_RANGE_MS, RT60_RANGE,
     STEREO_WIDTH_RANGE,
 };
-use crossfx_core::i18n::tr_args;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
     InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, ReverbAlgorithm, ReverbConfig,
@@ -3965,8 +3965,8 @@ pub mod microphone {
     pub const LINE_HEIGHT: f32 = 20.0;
     /// The same line on Windows, where the second checkbox leaves less room (1.2).
     pub const PC_LINE_HEIGHT: f32 = 18.0;
-    /// The second checkbox's row on Windows: shorter than [`TOGGLE_HEIGHT`], its tick box is
-    /// [`TICK_BOX_SIDE`] tall.
+    /// The second checkbox's row on Windows: shorter than [`TOGGLE_HEIGHT`], with the tick box's
+    /// usual side length.
     pub const PC_TOGGLE_HEIGHT: f32 = 24.0;
     /// The microphones' rows on Windows with the second checkbox: 30 points, still above the
     /// combo's small-font threshold.
