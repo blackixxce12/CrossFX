@@ -1860,6 +1860,10 @@ impl<'a> Shell<'a> {
         if !self.menu.open {
             return None;
         }
+        if self.menu.just_opened {
+            let state = &self.rt.app.state;
+            self.menu.opened_for = Some((state.direction, state.preset().map(|p| p.name.clone())));
+        }
 
         let app = &self.rt.app;
         let chrome = match app.state.view {
@@ -2172,8 +2176,17 @@ impl<'a> Shell<'a> {
                 };
             }
             Some(choice) => {
+                let opened_for = self.menu.opened_for.take();
                 self.menu.close();
-                self.act_on_menu(choice);
+                match (choice, opened_for) {
+                    (MenuChoice::Overwrite, Some((lane, Some(name)))) => {
+                        self.rt.app.overwrite_preset_opened_for(lane, &name);
+                    }
+                    (MenuChoice::Undo, Some((lane, Some(name)))) => {
+                        self.rt.app.undo_preset_changes_opened_for(lane, &name);
+                    }
+                    (choice, _) => self.act_on_menu(choice),
+                }
             }
             None if close => self.menu.close(),
             None => {}
@@ -2677,6 +2690,17 @@ impl eframe::App for Shell<'_> {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_began = Instant::now();
+        // What holds automatic preset switches while the user's hand is busy (item 3.6, design S
+        // §4.1): a held pointer button, any preset popup, menu or question, and any input to the
+        // window for the tuning wait's 60 s.
+        let now = self.frame_began;
+        let (input, held) = ctx.input(|i| (!i.events.is_empty(), i.pointer.any_down()));
+        if input {
+            self.rt.app.note_window_input(now);
+        }
+        self.rt.app.set_rule_control_held(held, now);
+        let dialog = self.menu.open || self.confirm.is_some() || egui::Popup::is_any_open(ctx);
+        self.rt.app.set_preset_dialog_open(dialog, now);
         // A start in the tray that found no tray icon: minimised where the compositor has such a
         // thing, or into the tray after all should an icon have come up since.
         if std::mem::take(&mut self.rt.start_minimised) {
@@ -2829,8 +2853,12 @@ impl eframe::App for Shell<'_> {
 impl Drop for Shell<'_> {
     fn drop(&mut self) {
         // A gesture ends with its window, and a solo is one: the window hidden with the button
-        // still down on a band leaves nobody to let go of it.
+        // still down on a band leaves nobody to let go of it. A held control or open dialog goes
+        // with the window too, so automatic preset switches are not blocked for ever.
         self.rt.app.end_solo();
+        let now = Instant::now();
+        self.rt.app.set_rule_control_held(false, now);
+        self.rt.app.set_preset_dialog_open(false, now);
         self.rt.panes = Panes {
             scratch: std::mem::take(&mut self.scratch),
             settings: self.settings.take(),
@@ -2992,6 +3020,9 @@ struct Menu {
     just_opened: bool,
     /// The inline name editor, when Save New Preset or Rename Preset is unfolded.
     editor: Option<NameEditor>,
+    /// The lane and preset the menu was opened on: Overwrite and Undo carry them so a switch
+    /// while the menu is open refuses (item 3.6, design S §4.1).
+    opened_for: Option<(crossfx_core::DeviceDirection, Option<String>)>,
 }
 
 impl Menu {
@@ -3008,6 +3039,7 @@ impl Menu {
         self.open = false;
         self.just_opened = false;
         self.editor = None;
+        self.opened_for = None;
     }
 }
 

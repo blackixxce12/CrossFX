@@ -18,12 +18,12 @@ use crate::app::{App, AppRuleRefusal, detach, list_apps, select_on};
 use crate::cli::{
     AppPresetChoice, Command, DeviceCommand, PowerCommand, PresetCommand, WindowCommand,
 };
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::messages::AppStream;
 use crossfx_core::{AppRules, AudioDevice, DeviceDirection, Effect, ParityClass, ViewMode, eq};
 use crossfx_ui::{
     UiAction,
-    state::{MICROPHONE_NEEDS_CABLE, UiState},
+    state::{MICROPHONE_NEEDS_CABLE, RULE_BY_APP_OVERRIDE_NOTICE, UiState},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -255,7 +255,10 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
         }
 
         Command::ListApps { json } => {
-            outcome.stdout = app_listing(app_statuses(app.app_rules(), app.app_streams()), *json);
+            outcome.stdout = app_listing(
+                app_statuses_with_rule(app.app_rules(), app.app_streams(), app.app_rule_in_force()),
+                *json,
+            );
         }
 
         Command::Power(power) => {
@@ -667,18 +670,45 @@ fn next_device(app: &App, lane: DeviceDirection) -> Option<usize> {
 /// name the other lane has is almost certainly that lane's preset, so the message says how to
 /// reach it.
 fn run_preset(app: &mut App, command: &PresetCommand) -> Outcome {
+    // --undo and --overwrite have no name to carry: refused for 3 s after an automatic switch,
+    // with the new preset's name (item 3.6, design S §4.1).
+    if matches!(command, PresetCommand::Overwrite | PresetCommand::Undo)
+        && let Some(refusal) = app.auto_switch_refusal(std::time::Instant::now())
+    {
+        return Outcome::refused(refusal);
+    }
     if let Err(refusal) = app.preset_command_allowed(command) {
         return Outcome::refused(refusal.to_string());
     }
+    let mut outcome = Outcome::default();
     match command {
         PresetCommand::Select(name) => {
             if let Some(index) = app.state.presets.iter().position(|p| p.name == *name) {
                 app.handle(&[UiAction::SelectPreset(index)]);
+                // While a rule is in force, say until when the picked preset plays.
+                if app.state.direction == DeviceDirection::Output
+                    && let Some(rule_app) = app.app_rule_in_force()
+                {
+                    let app_name = rule_app.display().to_owned();
+                    outcome.stderr = tr_args(RULE_BY_APP_OVERRIDE_NOTICE, &[&app_name]);
+                }
             }
         }
         PresetCommand::SaveAs(name) => app.handle(&[UiAction::SavePresetAs(name.clone())]),
-        PresetCommand::Overwrite => app.handle(&[UiAction::SavePreset]),
-        PresetCommand::Undo => app.handle(&[UiAction::UndoPresetChanges]),
+        PresetCommand::Overwrite => {
+            let acted = app.state.preset().map(|p| p.name.clone());
+            app.handle(&[UiAction::SavePreset]);
+            if let Some(name) = acted {
+                outcome.stdout = name;
+            }
+        }
+        PresetCommand::Undo => {
+            let acted = app.state.preset().map(|p| p.name.clone());
+            app.handle(&[UiAction::UndoPresetChanges]);
+            if let Some(name) = acted {
+                outcome.stdout = name;
+            }
+        }
         // The menu's Rename in one step: the saved file moves, everything that named the preset
         // follows it, and the stream hears the new name once.
         PresetCommand::Rename(name) => app.rename_preset(name),
@@ -686,7 +716,7 @@ fn run_preset(app: &mut App, command: &PresetCommand) -> Outcome {
         PresetCommand::Next => app.cycle_preset(true),
         PresetCommand::Previous => app.cycle_preset(false),
     }
-    Outcome::default()
+    outcome
 }
 
 /// `--app-preset APP=PRESET` and `--app-input-preset APP=PRESET`, and D-Bus's `SetAppPreset`:
@@ -704,6 +734,11 @@ fn run_app_preset(
     name: &str,
     preset: &AppPresetChoice,
 ) -> Outcome {
+    if lane == DeviceDirection::Input && !crossfx_core::PLATFORM.app_input_presets {
+        return Outcome::refused(
+            "presets for applications that record are not available on Windows".to_owned(),
+        );
+    }
     let runs = match lane {
         DeviceDirection::Output => "plays",
         DeviceDirection::Input => "records",
@@ -779,6 +814,10 @@ pub struct AppStatus {
 /// Per lane, the preset of the route CrossFX has moved an application's streams onto — what
 /// `app_routed` last said. `null` while they are on the lane's own chain: it follows the lane,
 /// it is not playing or recording there, or its route could not be made.
+///
+/// On Windows there are no routes of their own: `routed.output` is the preset of the application's
+/// rule while that rule is in force (`output.app_rule`), even when a hand pick overrides what is
+/// heard. `AppStream.route` stays `null` there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RoutedStatus {
     pub output: Option<String>,
@@ -798,6 +837,18 @@ pub struct AppListing {
 /// ([`list_apps`]), with what `streams` — the engine's last report — say they are doing.
 #[must_use]
 pub fn app_statuses(rules: &AppRules, streams: &[AppStream]) -> Vec<AppStatus> {
+    app_statuses_with_rule(rules, streams, None)
+}
+
+/// [`app_statuses`], with the Windows output rule in force ([`App::app_rule_in_force`]): there
+/// are no per-route `AppStream.route` values, so `routed.output` is that rule's own preset while
+/// it is in force — matching `app_routed` — even when a hand pick overrides what is heard.
+#[must_use]
+pub fn app_statuses_with_rule(
+    rules: &AppRules,
+    streams: &[AppStream],
+    rule_in_force: Option<&crossfx_core::AppKey>,
+) -> Vec<AppStatus> {
     list_apps(rules, streams)
         .into_iter()
         .map(|listed| {
@@ -813,6 +864,19 @@ pub fn app_statuses(rules: &AppRules, streams: &[AppStream]) -> Vec<AppStatus> {
                 }]
                 .map(str::to_owned)
             };
+            let in_force_preset = if crossfx_core::PLATFORM.app_presets_at_once {
+                None
+            } else {
+                rule_in_force
+                    .and_then(|key| {
+                        rules
+                            .rule(key)
+                            .filter(|own_rule| std::ptr::eq(*own_rule, rule))
+                            .and_then(|_| rules.preset_for(key, DeviceDirection::Output))
+                    })
+                    .filter(|preset| !preset.trim().is_empty())
+                    .map(str::to_owned)
+            };
             AppStatus {
                 name: rule.key.display().to_owned(),
                 binary: rule.key.binary.clone(),
@@ -821,7 +885,7 @@ pub fn app_statuses(rules: &AppRules, streams: &[AppStream]) -> Vec<AppStatus> {
                 output_preset: own(DeviceDirection::Output),
                 input_preset: own(DeviceDirection::Input),
                 routed: RoutedStatus {
-                    output: routed(DeviceDirection::Output),
+                    output: routed(DeviceDirection::Output).or(in_force_preset),
                     input: routed(DeviceDirection::Input),
                 },
             }
@@ -2279,6 +2343,9 @@ pub struct LaneStatus {
     pub preset: Option<String>,
     /// Whether that preset has unsaved changes.
     pub modified: bool,
+    /// The application whose own preset is in force on Windows (`output` only), with its preset
+    /// and the user's own; `null` when no rule is in force (item 3.6, design S §6.2).
+    pub app_rule: Option<AppRuleStatus>,
     /// Whether the lane is processing audio right now.
     pub active: bool,
     /// Seconds of audio the lane has processed since CrossFX started.
@@ -2435,6 +2502,19 @@ pub fn status_document(app: &App) -> StatusDocument {
             node_name: device.map(|d| d.name.clone()),
             preset: preset.map(|(name, _)| name.to_owned()),
             modified: preset.is_some_and(|(_, modified)| modified),
+            app_rule: (direction == DeviceDirection::Output)
+                .then(|| {
+                    app.app_rule_in_force().map(|key| AppRuleStatus {
+                        app: key.display().to_owned(),
+                        binary: key.binary.clone(),
+                        preset: app.app_rule_preset().unwrap_or_default().to_owned(),
+                        own_preset: app
+                            .settings()
+                            .preset_for_direction(DeviceDirection::Output)
+                            .to_owned(),
+                    })
+                })
+                .flatten(),
             active: match direction {
                 DeviceDirection::Output => state.output_active,
                 DeviceDirection::Input => state.input_active,
@@ -2471,7 +2551,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         } else {
             "idle"
         },
-        preset: state.preset_label(),
+        preset: state.preset_label_plain(),
         device: state.device().map(|d| d.description.clone()),
         edit_direction: edit.key(),
         view: match state.view {
@@ -2533,7 +2613,7 @@ pub fn status_document(app: &App) -> StatusDocument {
             .device_for(DeviceDirection::Input)
             .map(|d| d.description.clone()),
         equalizer: equalizer(state),
-        apps: app_statuses(app.app_rules(), app.app_streams()),
+        apps: app_statuses_with_rule(app.app_rules(), app.app_streams(), app.app_rule_in_force()),
         windows_parity: parity.key(),
         apps_hidden: parity.changes(ParityClass::Full),
         speed_mode: SpeedModeStatus::of(app),
@@ -2568,6 +2648,19 @@ pub fn status_document(app: &App) -> StatusDocument {
             .then(|| DeviceEffectsStatus::of(app))
             .flatten(),
     }
+}
+
+/// The rule in force on the output lane (`output.app_rule`, item 3.6, design S §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppRuleStatus {
+    /// The application's name as the window shows it.
+    pub app: String,
+    /// Its program.
+    pub binary: String,
+    /// The preset its rule runs (even while a hand pick plays over it).
+    pub preset: String,
+    /// The user's own preset, back when the rule gives way.
+    pub own_preset: String,
 }
 
 /// A preset list split into factory and user presets, each keeping the picker's order.
@@ -2730,6 +2823,13 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
         let _ = writeln!(out, "input: {}", or_none(&doc.input.lane.device));
     }
     let _ = writeln!(out, "output_preset: {}", preset(&doc.output));
+    if let Some(rule) = &doc.output.app_rule {
+        let _ = writeln!(
+            out,
+            "app rule: {}, for {} (own preset: {})",
+            rule.preset, rule.app, rule.own_preset
+        );
+    }
     if let Some(calibration) = &doc.output.calibration {
         let _ = writeln!(out, "calibration: {}", calibration.line());
     }
@@ -5448,8 +5548,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 19.
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(19));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 20.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(20));
     }
 
     #[cfg(target_os = "linux")]
@@ -5918,14 +6018,14 @@ mod tests {
         let _ = engine.take_sent();
         let direction = a.state.direction;
 
-        let outcome = run_line(
-            &mut a,
-            &[
-                "--app-preset=BF6.EXE=Gaming",
-                "--app-preset=brave=Volume Boost",
-                "--app-input-preset=COM.DISCORDAPP.DISCORD=Headset",
-            ],
-        );
+        let mut args = vec![
+            "--app-preset=BF6.EXE=Gaming",
+            "--app-preset=brave=Volume Boost",
+        ];
+        if crossfx_core::PLATFORM.app_input_presets {
+            args.push("--app-input-preset=COM.DISCORDAPP.DISCORD=Headset");
+        }
+        let outcome = run_line(&mut a, &args);
         assert!(
             !outcome.failed && outcome.stderr.is_empty(),
             "{}",
@@ -5936,17 +6036,27 @@ mod tests {
         assert_eq!(a.app_rules().apps.len(), 3, "no rule was added");
         assert_eq!(chosen(&a, &battlefield(), OUT), "Gaming");
         assert_eq!(chosen(&a, &brave(), OUT), "Volume Boost");
-        assert_eq!(chosen(&a, &discord(), IN), "Headset");
+        assert_eq!(
+            chosen(&a, &discord(), IN),
+            if crossfx_core::PLATFORM.app_input_presets {
+                "Headset"
+            } else {
+                ""
+            }
+        );
+        let mut routes = vec![
+            triple(OUT, "Battlefield 6", "Gaming"),
+            triple(OUT, "Brave", "Volume Boost"),
+            // Discord's rule follows the speakers, and it could outrank the two above for a
+            // stream that carried its id and their program or name.
+            triple(OUT, "Discord", ""),
+        ];
+        if crossfx_core::PLATFORM.app_input_presets {
+            routes.push(triple(IN, "Discord", "Headset"));
+        }
         assert_eq!(
             routes_sent(&engine),
-            Some(vec![
-                triple(OUT, "Battlefield 6", "Gaming"),
-                triple(OUT, "Brave", "Volume Boost"),
-                // Discord's rule follows the speakers, and it could outrank the two above for a
-                // stream that carried its id and their program or name.
-                triple(OUT, "Discord", ""),
-                triple(IN, "Discord", "Headset"),
-            ]),
+            Some(routes),
             "sent at once, the way the Settings pane's choice is"
         );
 
@@ -5974,7 +6084,12 @@ mod tests {
         );
 
         // No Flatpak is called `discord`, and a program is: the one called `Discord Canary`.
-        run_line(&mut a, &["--app-input-preset=discord=Headset"]);
+        if crossfx_core::PLATFORM.app_input_presets {
+            run_line(&mut a, &["--app-input-preset=discord=Headset"]);
+        } else {
+            a.set_named_app_preset("discord", IN, Some("Headset"))
+                .expect("input rule");
+        }
         assert_eq!(chosen(&a, &canary, IN), "Headset");
         assert_eq!(
             chosen(&a, &vesktop, IN),
@@ -5982,12 +6097,22 @@ mod tests {
             "its name is Discord, its program is not"
         );
 
-        run_line(
-            &mut a,
-            &["--app-input-preset=com.discordapp.discordcanary=Clean"],
-        );
+        if crossfx_core::PLATFORM.app_input_presets {
+            run_line(
+                &mut a,
+                &["--app-input-preset=com.discordapp.discordcanary=Clean"],
+            );
+        } else {
+            a.set_named_app_preset("com.discordapp.discordcanary", IN, Some("Clean"))
+                .expect("input rule");
+        }
         assert_eq!(chosen(&a, &canary, IN), "Clean");
-        run_line(&mut a, &["--app-input-preset=/usr/bin/VESKTOP=Headset"]);
+        if crossfx_core::PLATFORM.app_input_presets {
+            run_line(&mut a, &["--app-input-preset=/usr/bin/VESKTOP=Headset"]);
+        } else {
+            a.set_named_app_preset("/usr/bin/VESKTOP", IN, Some("Headset"))
+                .expect("input rule");
+        }
         assert_eq!(
             chosen(&a, &vesktop, IN),
             "Headset",
@@ -6093,9 +6218,24 @@ mod tests {
             "the engine has the rule before the game plays"
         );
 
-        // The game starts: the rule was waiting for it.
+        // The game starts: the rule was waiting for it. On Linux the program rule covers it as
+        // it is; on Windows the executable's FileDescription replaces the provisional empty name
+        // and the engine is given the renamed rule at once.
         play(&mut a, &engine, vec![stream(1, OUT, &battlefield())]);
-        assert_eq!(routes_sent(&engine), None, "nothing new to say");
+        if crossfx_core::PLATFORM.app_presets_at_once {
+            assert_eq!(routes_sent(&engine), None, "nothing new to say");
+            assert_eq!(a.app_rules().apps[0].key, key("bf6.exe", "", ""));
+        } else {
+            assert_eq!(
+                routes_sent(&engine),
+                Some(vec![triple(OUT, "Battlefield 6", "Gaming")]),
+                "the renamed rule reaches the engine at once"
+            );
+            assert_eq!(
+                a.app_rules().apps[0].key,
+                key("bf6.exe", "Battlefield 6", "")
+            );
+        }
         assert_eq!(
             a.app_rules().apps.len(),
             1,
@@ -6103,26 +6243,51 @@ mod tests {
         );
 
         let outcome = run_line(&mut a, &["--app-input-preset=OBS=Headset"]);
-        assert!(
-            outcome.stderr.contains("once it records"),
-            "{}",
-            outcome.stderr
-        );
+        if crossfx_core::PLATFORM.app_input_presets {
+            assert!(
+                outcome.stderr.contains("once it records"),
+                "{}",
+                outcome.stderr
+            );
+        } else {
+            assert!(outcome.failed);
+            assert_eq!(
+                outcome.stderr,
+                "presets for applications that record are not available on Windows"
+            );
+        }
     }
 
     #[test]
     fn a_flatpak_id_or_a_name_not_seen_yet_is_kept_as_what_it_is_and_the_note_says_so() {
         let (mut a, engine, _dir) = with_apps();
+        let lane = if crossfx_core::PLATFORM.app_input_presets {
+            IN
+        } else {
+            OUT
+        };
+        let runs = if crossfx_core::PLATFORM.app_input_presets {
+            "records"
+        } else {
+            "plays"
+        };
         // The manual's own example, on a first run.
-        let outcome = run_line(
-            &mut a,
-            &["--app-input-preset=com.discordapp.Discord=Headset"],
-        );
+        let flag = if crossfx_core::PLATFORM.app_input_presets {
+            "--app-input-preset="
+        } else {
+            "--app-preset="
+        };
+        let preset = if crossfx_core::PLATFORM.app_input_presets {
+            "Headset"
+        } else {
+            "Volume Boost"
+        };
+        let outcome = run_line(&mut a, &[&format!("{flag}com.discordapp.Discord={preset}")]);
         assert!(!outcome.failed, "{}", outcome.stderr);
         assert!(
-            outcome.stderr.contains(
-                "kept for the Flatpak \"com.discordapp.Discord\" and runs once it records"
-            ),
+            outcome.stderr.contains(&format!(
+                "kept for the Flatpak \"com.discordapp.Discord\" and runs once it {runs}"
+            )),
             "{}",
             outcome.stderr
         );
@@ -6135,8 +6300,8 @@ mod tests {
             outcome.stderr
         );
         assert_eq!(
-            chosen(&a, &key("", "", "com.discordapp.Discord"), IN),
-            "Headset"
+            chosen(&a, &key("", "", "com.discordapp.Discord"), lane),
+            preset
         );
         assert_eq!(chosen(&a, &key("", "Battlefield 6", ""), OUT), "Gaming");
 
@@ -6147,7 +6312,7 @@ mod tests {
             vec![stream(1, IN, &discord()), stream(2, OUT, &battlefield())],
         );
         assert_eq!(a.app_rules().apps.len(), 2, "{:?}", a.app_rules());
-        assert_eq!(chosen(&a, &discord(), IN), "Headset");
+        assert_eq!(chosen(&a, &discord(), lane), preset);
         assert_eq!(chosen(&a, &battlefield(), OUT), "Gaming");
     }
 
@@ -6241,11 +6406,18 @@ mod tests {
              --app-input-preset gives"
         );
         let outcome = run_line(&mut a, &["--app-input-preset=bf6.exe=Gaming"]);
-        assert_eq!(
-            outcome.stderr,
-            "no input preset is called \"Gaming\"; it is an output preset, which --app-preset \
-             gives"
-        );
+        if crossfx_core::PLATFORM.app_input_presets {
+            assert_eq!(
+                outcome.stderr,
+                "no input preset is called \"Gaming\"; it is an output preset, which --app-preset \
+                 gives"
+            );
+        } else {
+            assert_eq!(
+                outcome.stderr,
+                "presets for applications that record are not available on Windows"
+            );
+        }
         // Preset names are exact, as `--preset` takes them.
         assert!(run_line(&mut a, &["--app-preset=bf6.exe=gaming"]).failed);
         assert_eq!(chosen(&a, &battlefield(), OUT), "");
@@ -6328,12 +6500,21 @@ mod tests {
     #[test]
     fn the_status_document_carries_every_application_under_apps() {
         let (mut a, engine, _dir) = with_apps();
-        play(
-            &mut a,
-            &engine,
-            vec![on_route(1, IN, &discord(), "Headset")],
-        );
-        run_line(&mut a, &["--app-input-preset=discord=Headset"]);
+        if crossfx_core::PLATFORM.app_input_presets {
+            play(
+                &mut a,
+                &engine,
+                vec![on_route(1, IN, &discord(), "Headset")],
+            );
+            run_line(&mut a, &["--app-input-preset=discord=Headset"]);
+        } else {
+            play(
+                &mut a,
+                &engine,
+                vec![on_route(1, OUT, &battlefield(), "Gaming")],
+            );
+            run_line(&mut a, &["--app-preset=bf6.exe=Gaming"]);
+        }
         let document = status(&mut a);
         let apps = document["apps"].as_array().expect("an array");
         assert_eq!(apps.len(), 1);
@@ -6354,8 +6535,13 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected);
-        assert_eq!(apps[0]["input_preset"], "Headset");
-        assert_eq!(apps[0]["routed"]["input"], "Headset");
+        if crossfx_core::PLATFORM.app_input_presets {
+            assert_eq!(apps[0]["input_preset"], "Headset");
+            assert_eq!(apps[0]["routed"]["input"], "Headset");
+        } else {
+            assert_eq!(apps[0]["output_preset"], "Gaming");
+            assert_eq!(apps[0]["routed"]["output"], "Gaming");
+        }
         assert_eq!(
             document["apps"],
             serde_json::from_str::<Value>(&run_line(&mut a, &["--list-apps", "--json"]).stdout)

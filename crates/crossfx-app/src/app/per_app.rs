@@ -57,15 +57,22 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossfx_core::apps::{AppRule, unix_now};
-use crossfx_core::messages::{AppRoute, AppStream, DspParams, InputDspParams, RouteParams};
-use crossfx_core::{AppKey, AppPreset, AppRules, DeviceDirection, Preset, UiToAudio};
+use crossfx_core::messages::{
+    AppRoute, AppStream, DspEvent, DspParams, InputDspParams, RouteParams,
+};
+use crossfx_core::{AppKey, AppPreset, AppRules, DeviceDirection, Effect, Preset, UiToAudio};
 use crossfx_preset::input::InputPreset;
 use crossfx_ui::dialogs::settings::{AppLane, AppRow};
 use crossfx_ui::state::RoutedApp;
+use crossfx_ui::state::{
+    RULE_BY_APP_JUST_CHANGED, RULE_BY_APP_OVERRIDE_NOTICE, RULE_BY_APP_TOOLTIP,
+};
 
 use crossfx_dsp::preset::{MusicLevels, preset_params};
 
-use super::{App, PresetVoicing, apply_microphone_settings, lane_index, voice_params};
+use super::{
+    App, LaneControls, PresetVoicing, apply_microphone_settings, lane_index, voice_params,
+};
 use crate::events::AppEvent;
 use crossfx_core::i18n::tr_args;
 
@@ -133,6 +140,116 @@ pub(super) struct AppPresets {
     /// combos the Applications pane gives a row. The store does not say which lanes an
     /// application uses, so one not heard this session gets both.
     used: HashSet<(AppKey, DeviceDirection)>,
+
+    // ---- presets by application on Windows (item 3.6, design S) -----------------------------
+    /// The application the engine last said is in force ([`crossfx_core::AudioToUi::AppInForce`]).
+    pub(super) rule_wanted: Option<AppKey>,
+    /// The application whose own preset is in force in the output lane now (it has a preset that
+    /// exists and loaded).
+    pub(super) rule_in_force: Option<AppKey>,
+    /// A preset picked by hand while a rule is in force: plays until the application gives way
+    /// or another takes over; `None` otherwise.
+    pub(super) rule_override: Option<String>,
+    /// The last automatic switch, and the preset it changed to, for the 3 s refusal of `--undo`
+    /// and `--overwrite`.
+    pub(super) last_auto_switch: Option<(Instant, String)>,
+    /// An automatic switch was refused because stashing the unsaved edits failed; kept until a
+    /// rule, the store, the word from the engine or the power changes.
+    pub(super) rule_stash_failed: bool,
+    /// The target preset whose load failed automatically, to avoid retrying it every frame.
+    pub(super) rule_load_failed: Option<String>,
+    /// The 1 s parameter glide in progress after an automatic switch while sound is playing.
+    pub(super) glide: Option<ParamGlide>,
+    /// Whether the shell says a control is held down (a slider or the equalizer).
+    pub(super) ui_held: bool,
+    /// Whether the shell says a preset menu, save, rename or delete dialog is open.
+    pub(super) ui_dialog: bool,
+    /// When a held control, solo or open preset dialog was last active, for the 2 s wait after.
+    pub(super) last_ui_block: Option<Instant>,
+    /// After an edit, automatic switches wait while the window stays in front and for 2 s after,
+    /// ending after 60 s without any input to the window.
+    pub(super) tuning_wait: bool,
+    /// When the window last received an input event, and when it last lost the focus.
+    pub(super) last_window_input: Option<Instant>,
+    pub(super) last_focus_lost: Option<Instant>,
+}
+
+/// A parameter glide in progress: an automatic switch while sound is playing takes about 1 s in
+/// 20 intermediate parameter sets (item 3.6, design S §3.4).
+#[derive(Debug, Clone)]
+pub(super) struct ParamGlide {
+    pub(super) start: DspParams,
+    pub(super) target: DspParams,
+    pub(super) started: Instant,
+    pub(super) last_step: u32,
+}
+
+/// How long an automatic switch while sound is playing takes, and in how many steps.
+pub(super) const GLIDE_DURATION: Duration = Duration::from_millis(1000);
+pub(super) const GLIDE_STEPS: u32 = 20;
+/// The time between two parameter sets of the glide.
+const GLIDE_STEP: Duration = Duration::from_millis(50);
+
+/// Why an automatic or hand preset load did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PresetLoadError {
+    /// Stashing the unsaved edits failed; the preset named is the one whose edits they were.
+    SaveFailed(String),
+    /// Loading the preset failed.
+    Load(String, String),
+}
+
+/// Whether two snapshots have different equalizer layouts: another band count or other centre
+/// frequencies (the live bands).
+pub(super) fn layout_changed(start: &DspParams, target: &DspParams) -> bool {
+    start.num_bands != target.num_bands || start.bands().0 != target.bands().0
+}
+
+/// One step of the glide at `t` in `0.0..=1.0`: effects move straight over the whole second;
+/// the equalizer's gains move straight when the layout is the same, or go flat over the first
+/// half, change layout at the midpoint and rise over the second half (design S §3.4).
+pub(super) fn glide_params(start: &DspParams, target: &DspParams, t: f32) -> DspParams {
+    let t = t.clamp(0.0, 1.0);
+    let layout_changed = layout_changed(start, target);
+    let mut out = *target;
+    for effect in Effect::ALL {
+        out.set_effect(
+            effect,
+            start.effect(effect) + (target.effect(effect) - start.effect(effect)) * t,
+        );
+    }
+    if !layout_changed {
+        let n = usize::from(target.num_bands);
+        for i in 0..n {
+            out.band_boost_db[i] =
+                start.band_boost_db[i] + (target.band_boost_db[i] - start.band_boost_db[i]) * t;
+        }
+        return out;
+    }
+    out.eq_on = if t < 0.5 { start.eq_on } else { target.eq_on };
+    if t < 0.5 {
+        let f = t / 0.5;
+        out.num_bands = start.num_bands;
+        out.band_center_hz = start.band_center_hz;
+        out.band_boost_db = start.band_boost_db;
+        for slot in out
+            .band_boost_db
+            .iter_mut()
+            .take(usize::from(start.num_bands))
+        {
+            *slot *= 1.0 - f;
+        }
+    } else {
+        let f = (t - 0.5) / 0.5;
+        for slot in out
+            .band_boost_db
+            .iter_mut()
+            .take(usize::from(target.num_bands))
+        {
+            *slot *= f;
+        }
+    }
+    out
 }
 
 impl AppPresets {
@@ -423,6 +540,12 @@ fn same_name(a: &str, b: &str) -> bool {
     !program_a.is_empty() && same_ignoring_case(program_a, program_b)
 }
 
+/// Whether two keys name the same application: identical, or matching as [`AppKey::matches`]
+/// does (the same binary when a later `FileDescription` changed the name, for instance).
+fn same_app(a: &AppKey, b: &AppKey) -> bool {
+    a == b || a.matches(b)
+}
+
 /// `route` as it was, with the power off in its parameters: what a route the engine keeps once no
 /// rule names it goes on running ([`App::refresh_app_routes`]).
 fn switched_off(mut route: AppRoute) -> AppRoute {
@@ -529,14 +652,27 @@ impl App {
                         || used[listed.index][lane_index(direction)]
                 };
                 let known = DeviceDirection::ALL.into_iter().any(heard);
-                let lanes: Vec<DeviceDirection> = DeviceDirection::ALL
-                    .into_iter()
-                    .filter(|&direction| !known || heard(direction) || rule.has_preset(direction))
-                    .collect();
+                // On Windows there is one output combo per application (design S §6); the
+                // microphone lane has no rules there, and an input rule in the store stays unused.
+                let lanes: Vec<DeviceDirection> = if !crossfx_core::PLATFORM.app_presets_at_once {
+                    vec![DeviceDirection::Output]
+                } else {
+                    DeviceDirection::ALL
+                        .into_iter()
+                        .filter(|&direction| {
+                            !known || heard(direction) || rule.has_preset(direction)
+                        })
+                        .collect()
+                };
+                let in_force =
+                    self.apps.rule_in_force.as_ref().is_some_and(|key| {
+                        rules.rule(key).is_some_and(|own| std::ptr::eq(own, rule))
+                    });
                 AppRow {
                     app: rule.key.clone(),
                     name: rule.key.display().to_owned(),
                     running: listed.is_running(),
+                    in_force,
                     lanes: lanes
                         .into_iter()
                         .map(|direction| AppLane {
@@ -644,7 +780,9 @@ impl App {
         }
         if changed {
             self.save_app_rules();
+            self.rule_choices_changed(direction, &apps, now);
             self.app_presets_changed();
+            self.tend_app_rule_explicit(Instant::now());
         }
         Ok(NamedAppRule {
             apps,
@@ -652,6 +790,19 @@ impl App {
             held: false,
             changed,
         })
+    }
+
+    /// A rule changed for `apps` in `direction`: on Windows a rule in force for one of them ends
+    /// its hand pick at once (design S §4).
+    fn rule_choices_changed(&mut self, direction: DeviceDirection, apps: &[AppKey], _now: u64) {
+        if direction != DeviceDirection::Output {
+            return;
+        }
+        if let Some(active) = self.apps.rule_in_force.as_ref()
+            && apps.iter().any(|app| same_app(app, active))
+        {
+            self.apps.rule_override = None;
+        }
     }
 
     /// A choice for `text` in `direction` that is accepted takes the place of the ones held for
@@ -743,7 +894,9 @@ impl App {
         let changed = self.apps.rules.upsert(app, direction, preset, unix_now());
         if changed {
             self.save_app_rules();
+            self.rule_choices_changed(direction, std::slice::from_ref(app), 0);
             self.app_presets_changed();
+            self.tend_app_rule_explicit(Instant::now());
         }
         Ok(changed)
     }
@@ -762,8 +915,14 @@ impl App {
         for stream in &self.apps.streams {
             self.apps.rules.seen(&stream.app, now);
         }
+        if let Some(active) = self.apps.rule_in_force.as_ref()
+            && same_app(app, active)
+        {
+            self.apps.rule_override = None;
+        }
         self.save_app_rules();
         self.app_presets_changed();
+        self.tend_app_rule_explicit(Instant::now());
         true
     }
 
@@ -796,13 +955,24 @@ impl App {
         let now = unix_now();
         let mut new_application = false;
         let mut seen_again = false;
+        let mut identity_changed = false;
         for stream in &streams {
             self.apps
                 .used
                 .insert((stream.app.clone(), stream.direction));
             let known = self.apps.rules.rule(&stream.app).is_some();
-            if self.apps.rules.seen(&stream.app, now) {
-                if known {
+            let outcome = if crossfx_core::PLATFORM.app_presets_at_once {
+                crossfx_core::apps::SeenWithDescription {
+                    changed: self.apps.rules.seen(&stream.app, now),
+                    identity_changed: false,
+                }
+            } else {
+                self.apps.rules.seen_with_description(&stream.app, now)
+            };
+            if outcome.changed {
+                if outcome.identity_changed {
+                    identity_changed = true;
+                } else if known {
                     seen_again = true;
                 } else {
                     new_application = true;
@@ -810,7 +980,19 @@ impl App {
             }
         }
         self.apps.streams = streams;
-        self.note_app_routes();
+        if identity_changed {
+            // A provisionally named rule adopted its executable's description (or a provisional
+            // fallback rule was dropped for a general one): the stored keys and routes change at
+            // once, not after the five-minute "seen again" delay.
+            self.sync_rule_keys();
+            self.note_app_routes();
+            self.save_app_rules();
+            self.resolve_app_routes();
+            self.refresh_app_routes();
+            self.refresh_rule_ui();
+        } else {
+            self.note_app_routes();
+        }
         if new_application {
             self.save_app_rules();
             self.resolve_app_routes();
@@ -828,6 +1010,8 @@ impl App {
     /// or the rules did: every rule's preset is read again and the routes that follow sent if they
     /// changed.
     pub(super) fn app_presets_changed(&mut self) {
+        self.apps.rule_stash_failed = false;
+        self.apps.rule_load_failed = None;
         self.resolve_app_routes();
         self.refresh_app_routes();
         self.say_app_route_trouble();
@@ -1154,32 +1338,48 @@ impl App {
 
     /// Say, for every application whose streams the engine has moved onto a route or off one
     /// since its last report, where they are now ([`AppEvent::AppRouted`]). An application that
-    /// has gone while routed is back on nothing, and says so the same way.
+    /// has gone while routed is back on nothing, and says so the same way. On Windows, where
+    /// there are no routes, `app_routed` means "this application's preset is in force".
     fn note_app_routes(&mut self) {
         let mut now: Vec<(DeviceDirection, AppKey, String)> = Vec::new();
-        for stream in &self.apps.streams {
-            if let Some(preset) = &stream.route
-                && !now
-                    .iter()
-                    .any(|(direction, app, _)| *direction == stream.direction && *app == stream.app)
+        if !crossfx_core::PLATFORM.app_presets_at_once {
+            if let Some(app) = self.apps.rule_in_force.as_ref()
+                && let Some(preset) = self.apps.rules.preset_for(app, DeviceDirection::Output)
             {
-                now.push((stream.direction, stream.app.clone(), preset.clone()));
+                now.push((DeviceDirection::Output, app.clone(), preset.to_owned()));
+            }
+        } else {
+            for stream in &self.apps.streams {
+                if let Some(preset) = &stream.route
+                    && !now.iter().any(|(direction, app, _)| {
+                        *direction == stream.direction && *app == stream.app
+                    })
+                {
+                    now.push((stream.direction, stream.app.clone(), preset.clone()));
+                }
             }
         }
-        self.state.routed_apps = now
-            .iter()
-            .map(|(direction, app, preset)| RoutedApp {
-                direction: *direction,
-                name: app.display().to_owned(),
-                preset: preset.clone(),
-            })
-            .collect();
+        // On Windows `routed_apps` would be a Linux-style list of routes; the one rule in force
+        // shows in the preset box and its W3 tooltip instead.
+        self.state.routed_apps = if crossfx_core::PLATFORM.app_presets_at_once {
+            now.iter()
+                .map(|(direction, app, preset)| RoutedApp {
+                    direction: *direction,
+                    name: app.display().to_owned(),
+                    preset: preset.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let before = std::mem::replace(&mut self.apps.routed, now);
+        let mut told = false;
         for (direction, app, preset) in &self.apps.routed {
             let unchanged = before.iter().any(|(was_direction, was_app, was)| {
-                was_direction == direction && was_app == app && was == preset
+                was_direction == direction && same_app(was_app, app) && was == preset
             });
             if !unchanged {
+                told = true;
                 self.events.push(AppEvent::AppRouted {
                     app: app.clone(),
                     direction: *direction,
@@ -1188,11 +1388,11 @@ impl App {
             }
         }
         for (direction, app, _) in before {
-            let still =
-                self.apps.routed.iter().any(|(now_direction, now_app, _)| {
-                    *now_direction == direction && *now_app == app
-                });
+            let still = self.apps.routed.iter().any(|(now_direction, now_app, _)| {
+                *now_direction == direction && same_app(now_app, &app)
+            });
             if !still {
+                told = true;
                 self.events.push(AppEvent::AppRouted {
                     app,
                     direction,
@@ -1200,8 +1400,731 @@ impl App {
                 });
             }
         }
+        // The tray's tick is on the preset heard and its tooltip may carry the rule's application;
+        // an AppRouted event names neither of the two patterns that already redraw it.
+        if told {
+            self.tray_stale = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+// =============================================================================================
+// Presets by application on Windows: the rule in force, its override, waiting and the glide
+// (item 3.6, design S)
+// =============================================================================================
+
+impl App {
+    /// The application whose own preset is in force on Windows, if any.
+    #[must_use]
+    pub fn app_rule_in_force(&self) -> Option<&AppKey> {
+        self.apps.rule_in_force.as_ref()
+    }
+
+    /// The application the engine last said is in force (the chooser's last word), if any.
+    #[must_use]
+    pub fn app_rule_wanted(&self) -> Option<&AppKey> {
+        self.apps.rule_wanted.as_ref()
+    }
+
+    /// The preset the rule in force names, if any (its own preset, not a hand pick).
+    #[must_use]
+    pub fn app_rule_preset(&self) -> Option<&str> {
+        let app = self.apps.rule_in_force.as_ref()?;
+        self.apps.rules.preset_for(app, DeviceDirection::Output)
+    }
+
+    /// The preset picked by hand while a rule is in force, if any.
+    #[must_use]
+    pub fn app_rule_override(&self) -> Option<&str> {
+        self.apps.rule_override.as_deref()
+    }
+
+    /// The preset actually heard under the output lane's rule over user's own: the hand pick
+    /// when one overrides, else the rule's own. `None` when no rule is in force.
+    #[must_use]
+    pub fn app_rule_heard_preset(&self) -> Option<String> {
+        self.app_rule_override()
+            .map(str::to_owned)
+            .or_else(|| self.app_rule_preset().map(str::to_owned))
+    }
+
+    /// The notice W4 a hand pick under a rule raises, with the application's name; `None` when
+    /// no rule is in force.
+    #[must_use]
+    pub fn rule_override_notice(&self) -> Option<String> {
+        let app = self.apps.rule_in_force.as_ref()?;
+        Some(tr_args(RULE_BY_APP_OVERRIDE_NOTICE, &[app.display()]))
+    }
+
+    /// The tooltip W3 for the preset box while a rule is in force without an override.
+    #[must_use]
+    pub fn rule_tooltip(&self) -> Option<String> {
+        let app = self.state.rule_app.as_ref()?;
+        Some(tr_args(RULE_BY_APP_TOOLTIP, &[app.as_str()]))
+    }
+
+    /// W6 refusal text for `--undo` and `--overwrite` within 3 s of an automatic switch.
+    #[must_use]
+    pub fn auto_switch_refusal(&self, now: Instant) -> Option<String> {
+        let (at, name) = self.apps.last_auto_switch.as_ref()?;
+        (now.saturating_duration_since(*at) < Duration::from_secs(3))
+            .then(|| tr_args(RULE_BY_APP_JUST_CHANGED, &[name.as_str()]))
+    }
+
+    /// Tell the controller whether a control is held down in the window: automatic switches wait
+    /// while one is, and for 2 s after.
+    pub fn set_rule_control_held(&mut self, held: bool, now: Instant) {
+        let was = self.apps.ui_held;
+        self.apps.ui_held = held;
+        if held || was {
+            self.apps.last_ui_block = Some(now);
+        }
+    }
+
+    /// Tell the controller whether a preset menu, save, rename or delete dialog is open:
+    /// automatic switches wait while one is, and for 2 s after.
+    pub fn set_preset_dialog_open(&mut self, open: bool, now: Instant) {
+        let was = self.apps.ui_dialog;
+        self.apps.ui_dialog = open;
+        if open || was {
+            self.apps.last_ui_block = Some(now);
+        }
+    }
+
+    /// The window received an input event: a tuning wait ends 60 s after the last one.
+    pub fn note_window_input(&mut self, now: Instant) {
+        self.apps.last_window_input = Some(now);
+    }
+
+    /// An edit was made while the output lane's preset is shown: automatic switches now wait
+    /// while the window stays in front, and for 2 s after it loses the focus or the user stops
+    /// touching it for 60 s (design S §4.1).
+    pub(super) fn note_rule_edit(&mut self, now: Instant) {
+        if self.state.direction == DeviceDirection::Output {
+            self.apps.tuning_wait = true;
+            self.apps.last_window_input = Some(now);
+        }
+    }
+
+    /// Whether an automatic switch may happen now: no control held, no band solo, no preset
+    /// dialog, 2 s after any of them, and no tuning wait.
+    pub(super) fn rule_wait_allowed(&mut self, now: Instant) -> bool {
+        let blocked = self.apps.ui_held || self.apps.ui_dialog || self.solo.is_some();
+        if blocked {
+            self.apps.last_ui_block = Some(now);
+            return false;
+        }
+        if let Some(at) = self.apps.last_ui_block {
+            if now.saturating_duration_since(at) < Duration::from_secs(2) {
+                return false;
+            }
+            self.apps.last_ui_block = None;
+        }
+        if self.apps.tuning_wait {
+            if self.window_focused {
+                let quiet = self
+                    .apps
+                    .last_window_input
+                    .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(60));
+                if !quiet {
+                    return false;
+                }
+            } else if self
+                .apps
+                .last_focus_lost
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2))
+            {
+                return false;
+            }
+            self.apps.tuning_wait = false;
+        }
+        true
+    }
+
+    /// The user's own output preset: what `output_preset` holds if the store still has it, else
+    /// the current output device's remembered preset, else the first output preset.
+    pub(super) fn user_own_output_preset(&self) -> Option<String> {
+        let own = self
+            .settings
+            .preset_for_direction(DeviceDirection::Output)
+            .trim()
+            .to_owned();
+        if !own.is_empty() && self.lane_has_preset(DeviceDirection::Output, &own) {
+            return Some(own);
+        }
+        if let Some(remembered) = self
+            .state
+            .device_for(DeviceDirection::Output)
+            .and_then(|device| {
+                self.settings
+                    .preset_for_device(&device.name, DeviceDirection::Output)
+            })
+            .filter(|name| self.lane_has_preset(DeviceDirection::Output, name))
+        {
+            return Some(remembered.to_owned());
+        }
+        self.presets
+            .entries()
+            .first()
+            .map(|entry| entry.name.clone())
+    }
+
+    /// The preset heard on the output lane now (the window's edit direction's, or the parked
+    /// controls' when the microphone is being edited).
+    fn output_heard_name(&self) -> Option<String> {
+        self.lane_preset(DeviceDirection::Output)
+            .map(|(name, _)| name.to_owned())
+    }
+
+    /// Update the window's rule fields (`UiState::rule_app`), the tray and the `app_routed` events
+    /// from the rule state in force.
+    pub(super) fn refresh_rule_ui(&mut self) {
+        let rule_app = if self.state.direction == DeviceDirection::Output
+            && !self.windows_parity().interface()
+        {
+            match (&self.apps.rule_in_force, &self.apps.rule_override) {
+                (Some(app), None) => {
+                    let rule_name = self.apps.rules.preset_for(app, DeviceDirection::Output);
+                    (rule_name.is_some() && rule_name == self.output_heard_name().as_deref())
+                        .then(|| app.display().to_owned())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if self.state.rule_app != rule_app {
+            self.state.rule_app = rule_app;
+            self.tray_stale = true;
+        }
+        self.note_app_routes();
+    }
+
+    /// The engine's last word on who is in force ([`AudioToUi::AppInForce`], Windows only).
+    pub(super) fn adopt_app_in_force(&mut self, wanted: Option<AppKey>, now: Instant) {
+        // An answer sent before the engine heard of a power-off or an output detach can still
+        // be in the queue: while the lane is off or detached it means nobody.
+        let wanted = if wanted.is_some()
+            && (!self.state.power || !self.settings.lane_enabled(DeviceDirection::Output))
+        {
+            None
+        } else {
+            wanted
+        };
+        let same = match (&self.apps.rule_wanted, &wanted) {
+            (Some(old), Some(new)) => same_app(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.apps.rule_wanted = wanted;
+            self.apps.rule_stash_failed = false;
+            self.apps.rule_load_failed = None;
+        } else {
+            // The same application, possibly with its executable's description in place of the
+            // program's fallback name: keep the newer key metadata, but do not drop a pending
+            // override or reset a failed stash or load just because the name arrived.
+            self.apps.rule_wanted = wanted;
+        }
+        self.tend_app_rule(now);
+    }
+
+    /// Bring the stored rule keys (`rule_wanted`, `rule_in_force`) up to the richer metadata the
+    /// rules or streams now carry for the same application (e.g. a `FileDescription` replacing the
+    /// program's fallback name). Identity is [`same_app`], not exact equality.
+    fn sync_rule_keys(&mut self) {
+        fn refreshed(key: &AppKey, rules: &AppRules, streams: &[AppStream]) -> AppKey {
+            if let Some(stream) = streams
+                .iter()
+                .find(|stream| same_app(&stream.app, key) && !stream.app.has_placeholder_name())
+            {
+                return stream.app.clone();
+            }
+            if let Some(rule) = rules.rule(key)
+                && !rule.key.has_placeholder_name()
+            {
+                return rule.key.clone();
+            }
+            if let Some(stream) = streams.iter().find(|stream| same_app(&stream.app, key)) {
+                return stream.app.clone();
+            }
+            if let Some(rule) = rules.rule(key) {
+                return rule.key.clone();
+            }
+            key.clone()
+        }
+        if let Some(key) = self.apps.rule_wanted.clone() {
+            let updated = refreshed(&key, &self.apps.rules, &self.apps.streams);
+            if updated != key {
+                self.apps.rule_wanted = Some(updated);
+            }
+        }
+        if let Some(key) = self.apps.rule_in_force.clone() {
+            let updated = refreshed(&key, &self.apps.rules, &self.apps.streams);
+            if updated != key {
+                self.apps.rule_in_force = Some(updated);
+            }
+        }
+    }
+
+    /// End the rule and override when the power goes off: the user's own preset is back in the
+    /// window at once, with no waiting and no glide.
+    pub(super) fn end_rule_on_power_off(&mut self, now: Instant) {
+        self.end_rule_now(now, true);
+    }
+
+    /// End the rule and override immediately, without waiting and with no 1 s glide: the user's
+    /// own preset comes back. Used when the power goes off and when the output lane is detached
+    /// (design S §5; power off and a detached lane are "nobody").
+    pub(super) fn end_rule_now(&mut self, now: Instant, clear_wanted: bool) {
+        if clear_wanted {
+            self.apps.rule_wanted = None;
+        }
+        self.apps.rule_stash_failed = false;
+        self.apps.rule_load_failed = None;
+        if self.apps.rule_in_force.is_none() && self.apps.rule_override.is_none() {
+            if self.apps.glide.is_some() {
+                self.finish_glide();
+            }
+            self.refresh_rule_ui();
+            return;
+        }
+        let own = self.user_own_output_preset();
+        let heard_own = own
+            .as_deref()
+            .is_some_and(|own| self.output_heard_name().as_deref() == Some(own));
+        if heard_own || own.is_none() {
+            // The preset heard is the user's own already (or there is none to return to): land a
+            // glide still running at its target so no intermediate snapshot is left behind.
+            self.finish_glide();
+        }
+        self.apps.rule_in_force = None;
+        self.apps.rule_override = None;
+        if !heard_own && let Some(own) = own {
+            // A glide in progress is kept until this switch succeeds: a failed stash or a load
+            // that fails must still land the old target instead of stranding an intermediate
+            // snapshot. On success the switch clears the glide and publishes the own preset.
+            let _ = self.switch_output_preset_auto(&own, None, None, now, false, false);
+        }
+        self.apps.last_auto_switch = None;
+        self.refresh_rule_ui();
+    }
+
+    /// Apply the engine's latest word and any rule change (Windows, design S §4): load the
+    /// rule's preset, an override's preset, or the user's own when the rule gives way. Automatic
+    /// switches wait while the user's hand is busy and glide for 1 s while sound is playing.
+    pub(super) fn tend_app_rule(&mut self, now: Instant) {
+        self.tend_app_rule_with(now, false);
+    }
+
+    /// An explicit rule change or forget by the user acts at once, bypassing the waits for a
+    /// held control, an open dialog and a tuning wait, and ends any override. It uses the usual
+    /// 20 ms path rather than the automatic 1 s glide.
+    pub(super) fn tend_app_rule_explicit(&mut self, now: Instant) {
+        self.tend_app_rule_with(now, true);
+        self.refresh_rule_ui();
+    }
+
+    fn tend_app_rule_with(&mut self, now: Instant, explicit: bool) {
+        if !crossfx_core::PLATFORM.app_presets || crossfx_core::PLATFORM.app_presets_at_once {
+            return;
+        }
+        if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
+            return;
+        }
+        if !self.state.power {
+            if self.apps.rule_in_force.take().is_some() || self.apps.rule_override.take().is_some()
+            {
+                self.refresh_rule_ui();
+            }
+            return;
+        }
+        let wanted = self.apps.rule_wanted.clone();
+        let wanted_rule =
+            wanted
+                .as_ref()
+                .and_then(|app| match self.app_preset(app, DeviceDirection::Output) {
+                    AppPreset::Preset(name)
+                        if !self.apps.unloadable.iter().any(|(direction, preset)| {
+                            *direction == DeviceDirection::Output && preset == name
+                        }) =>
+                    {
+                        Some((app.clone(), name.to_owned()))
+                    }
+                    _ => None,
+                });
+        let Some((rule_app, rule_name)) = wanted_rule else {
+            // Nobody with a valid rule is wanted: if a rule or an override was in force, give
+            // way to the user's own preset.
+            if self.apps.rule_in_force.is_none() && self.apps.rule_override.is_none() {
+                self.refresh_rule_ui();
+                return;
+            }
+            if let Some(own) = self.user_own_output_preset() {
+                if self.output_heard_name().as_deref() == Some(own.as_str()) {
+                    self.apps.rule_in_force = None;
+                    self.apps.rule_override = None;
+                    self.refresh_rule_ui();
+                    return;
+                }
+                if !explicit && !self.rule_wait_allowed(now) {
+                    return;
+                }
+                let _ = self.switch_output_preset_auto(&own, None, None, now, !explicit, !explicit);
+            } else {
+                self.apps.rule_in_force = None;
+                self.apps.rule_override = None;
+                self.refresh_rule_ui();
+            }
+            return;
+        };
+        let same_rule = self
+            .apps
+            .rule_in_force
+            .as_ref()
+            .is_some_and(|active| same_app(active, &rule_app));
+        if same_rule {
+            // The same application, possibly with its description replacing the program's
+            // fallback name: update the stored key metadata without losing an override.
+            if self.apps.rule_in_force.as_ref() != Some(&rule_app) {
+                self.apps.rule_in_force = Some(rule_app.clone());
+            }
+            let override_still = self
+                .apps
+                .rule_override
+                .clone()
+                .filter(|name| self.lane_has_preset(DeviceDirection::Output, name));
+            if let Some(over) = override_still {
+                if self.output_heard_name().as_deref() == Some(over.as_str()) {
+                    self.refresh_rule_ui();
+                    return;
+                }
+                if !explicit && !self.rule_wait_allowed(now) {
+                    return;
+                }
+                let _ = self.switch_output_preset_auto(
+                    &over,
+                    Some(rule_app),
+                    Some(over.clone()),
+                    now,
+                    !explicit,
+                    !explicit,
+                );
+                return;
+            }
+            // Override gone (or never set): the rule's own preset is heard.
+            if self.output_heard_name().as_deref() == Some(rule_name.as_str()) {
+                self.apps.rule_override = None;
+                self.refresh_rule_ui();
+                return;
+            }
+            if !explicit && !self.rule_wait_allowed(now) {
+                return;
+            }
+            let _ = self.switch_output_preset_auto(
+                &rule_name,
+                Some(rule_app),
+                None,
+                now,
+                !explicit,
+                !explicit,
+            );
+            return;
+        }
+        // A new rule (or the first word for this application): its preset is heard.
+        if self.output_heard_name().as_deref() == Some(rule_name.as_str()) {
+            self.apps.rule_in_force = Some(rule_app);
+            self.apps.rule_override = None;
+            self.apps.rule_stash_failed = false;
+            self.apps.rule_load_failed = None;
+            self.refresh_rule_ui();
+            return;
+        }
+        if !explicit && !self.rule_wait_allowed(now) {
+            return;
+        }
+        let _ = self.switch_output_preset_auto(
+            &rule_name,
+            Some(rule_app),
+            None,
+            now,
+            !explicit,
+            !explicit,
+        );
+    }
+
+    /// Load `target_name` into the output lane's controls without publishing and without
+    /// touching the input lane, returning its played snapshot and whether the equalizer band
+    /// count changed from what the lane showed. While the microphone is the edit direction the
+    /// parked output controls are swapped in and the microphone's controls back out afterwards
+    /// (both stay in `lane_controls` for the duration, so `note_presets` sees both lanes), with
+    /// no glide ended and no input parameter or control changed.
+    fn load_output_rule_target(
+        &mut self,
+        target_name: &str,
+    ) -> Result<(DspParams, bool), PresetLoadError> {
+        let quiet_swap = self.state.direction != DeviceDirection::Output;
+        if quiet_swap {
+            let input_controls = LaneControls::take(&self.state);
+            let Some(output_controls) =
+                self.lane_controls[lane_index(DeviceDirection::Output)].take()
+            else {
+                return Err(PresetLoadError::Load(
+                    target_name.to_owned(),
+                    "the output lane's controls are unavailable".to_owned(),
+                ));
+            };
+            self.lane_controls[lane_index(DeviceDirection::Input)] = Some(input_controls);
+            output_controls.put(&mut self.state);
+            self.state.direction = DeviceDirection::Output;
+        }
+        let result = (|| -> Result<(DspParams, bool), PresetLoadError> {
+            let Some(at) = self
+                .state
+                .presets
+                .iter()
+                .position(|preset| preset.name == target_name)
+            else {
+                return Err(PresetLoadError::Load(
+                    target_name.to_owned(),
+                    "no such preset".to_owned(),
+                ));
+            };
+            let bands_before = self.state.eq_bands.len();
+            self.load_preset_at(at, false)?;
+            let reset_filter = self.state.eq_bands.len() != bands_before;
+            self.rebuild_params_from_state();
+            let target = self.played_params();
+            Ok((target, reset_filter))
+        })();
+        if quiet_swap {
+            self.lane_controls[lane_index(DeviceDirection::Output)] =
+                Some(LaneControls::take(&self.state));
+            self.state.direction = DeviceDirection::Input;
+            if let Some(input_controls) =
+                self.lane_controls[lane_index(DeviceDirection::Input)].take()
+            {
+                input_controls.put(&mut self.state);
+            }
+        }
+        result
+    }
+
+    /// Change the output lane to `target_name`, recording the rule state that goes with it.
+    /// With `allow_glide` and sound playing on the output lane, the parameter change glides over
+    /// 1 s while the microphone (whichever lane the window edits) stays untouched; otherwise the
+    /// usual 20 ms path publishes it at once. `record_auto_switch` says whether this is an
+    /// automatic switch that arms the 3 s refusal of `--undo` and `--overwrite`.
+    // The rule switch's pieces are all needed at the call sites; bundling them would hide which
+    // path is automatic and which is explicit.
+    #[allow(clippy::too_many_arguments)]
+    fn switch_output_preset_auto(
+        &mut self,
+        target_name: &str,
+        new_rule: Option<AppKey>,
+        new_override: Option<String>,
+        now: Instant,
+        allow_glide: bool,
+        record_auto_switch: bool,
+    ) -> bool {
+        let start = self.played_params();
+        let editing_output = self.state.direction == DeviceDirection::Output;
+        let sounding = self.state.output_active || (editing_output && self.state.audio_active);
+        let use_glide = allow_glide && sounding && self.state.power;
+        // The old glide (if any) is left in place until the stash and load succeed: a failed
+        // stash or load must not strand the output at an intermediate snapshot.
+        let outcome = self.load_output_rule_target(target_name);
+        match outcome {
+            Ok((target, reset_filter)) => {
+                self.apps.glide = None;
+                self.apps.rule_in_force = new_rule;
+                self.apps.rule_override = new_override;
+                self.apps.rule_stash_failed = false;
+                self.apps.rule_load_failed = None;
+                if record_auto_switch {
+                    self.apps.last_auto_switch = Some((now, target_name.to_owned()));
+                }
+                if use_glide {
+                    let changed_layout = layout_changed(&start, &target);
+                    if changed_layout && let Some(engine) = &self.engine {
+                        engine.send_event(DeviceDirection::Output, DspEvent::ResetFilterState);
+                    }
+                    self.params = start;
+                    self.apps.glide = Some(ParamGlide {
+                        start,
+                        target,
+                        started: now,
+                        last_step: 0,
+                    });
+                } else {
+                    self.params = target;
+                    self.params_sent_reverb = self.played_params().mode_reverb;
+                    if reset_filter && let Some(engine) = &self.engine {
+                        engine.send_event(DeviceDirection::Output, DspEvent::ResetFilterState);
+                    }
+                    self.publish_params();
+                }
+                self.refresh_rule_ui();
+                true
+            }
+            Err(PresetLoadError::SaveFailed(preset)) => {
+                log::warn!(
+                    "not switching to {target_name}: could not save the unsaved edits of {preset}"
+                );
+                self.apps.rule_stash_failed = true;
+                if new_rule.is_none() && new_override.is_none() {
+                    // Giving way to the user's own was refused because the heard preset could
+                    // not be stashed: the sound stays as it is, but the rule state ends so the
+                    // window and status do not claim a rule that is no longer wanted.
+                    self.apps.rule_in_force = None;
+                    self.apps.rule_override = None;
+                }
+                self.refresh_rule_ui();
+                false
+            }
+            Err(PresetLoadError::Load(name, err)) => {
+                log::warn!("could not load preset {name} for an application: {err}");
+                // A glide of the rule that was in force has to land at its target before the
+                // user's own takes over; otherwise an intermediate snapshot would be left behind.
+                self.finish_glide();
+                self.apps.glide = None;
+                self.apps.rule_load_failed = Some(target_name.to_owned());
+                self.apps.rule_in_force = None;
+                self.apps.rule_override = None;
+                // The user's own preset stays (design S §7): when a rule that was already in
+                // force fails to give way to another, its own comes back rather than the old
+                // rule's preset lingering under no rule.
+                if let Some(own) = self.user_own_output_preset()
+                    && own != target_name
+                    && self.lane_has_preset(DeviceDirection::Output, &own)
+                {
+                    let play = |app: &mut Self| {
+                        if let Some(at) = app.state.presets.iter().position(|p| p.name == own) {
+                            let _ = app.load_preset_at(at, true);
+                        }
+                    };
+                    self.in_lane(DeviceDirection::Output, play);
+                }
+                self.refresh_rule_ui();
+                self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                false
+            }
+        }
+    }
+
+    /// End a glide at its target now (a pick, or an explicit finish): source and engine agree
+    /// on the target snapshot. Called before a pick so the glide never leaves old values behind.
+    pub(super) fn finish_glide(&mut self) {
+        let Some(glide) = self.apps.glide.take() else {
+            return;
+        };
+        self.params = glide.target;
+        let params = self.played_params();
+        self.params_sent_reverb = params.mode_reverb;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_params(params);
+        }
+    }
+
+    /// Advance the 1 s glide to `now`: send the intermediate snapshot for the step due (at most
+    /// 20 over 1 s), and finish on the target at the end. Called once per UI poll.
+    pub(super) fn advance_glide(&mut self, now: Instant) {
+        let Some(mut glide) = self.apps.glide.take() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(glide.started);
+        let step = (elapsed.as_millis() / GLIDE_STEP.as_millis().max(1)) as u32;
+        if elapsed >= GLIDE_DURATION || step >= GLIDE_STEPS {
+            self.params = glide.target;
+            self.apps.glide = None;
+            let params = self.played_params();
+            self.params_sent_reverb = params.mode_reverb;
+            if let Some(engine) = self.engine.as_mut() {
+                engine.set_params(params);
+            }
+            return;
+        }
+        if step > glide.last_step {
+            let fraction = step as f32 / GLIDE_STEPS as f32;
+            let snapshot = glide_params(&glide.start, &glide.target, fraction);
+            glide.last_step = step;
+            self.params = snapshot;
+            let params = self.played_params();
+            self.params_sent_reverb = params.mode_reverb;
+            if let Some(engine) = self.engine.as_mut() {
+                engine.set_params(params);
+            }
+        }
+        self.apps.glide = Some(glide);
+    }
+
+    /// After deleting a preset that was also the user's own while a rule stays in force: the
+    /// today's neighbour (or the device's preset) becomes the user's own silently, not heard
+    /// until the rule ends (design S §4).
+    pub(super) fn adopt_next_own_after_delete(
+        &mut self,
+        lane: DeviceDirection,
+        fallback_index: usize,
+    ) {
+        if self.state.presets.is_empty() {
+            return;
+        }
+        let at = self
+            .device_preset_index()
+            .unwrap_or_else(|| fallback_index.min(self.state.presets.len() - 1));
+        let name = self.state.presets[at].name.clone();
+        self.settings.set_preset_for_direction(lane, &name);
+        self.settings_dirty = true;
+        if self.state.direction == lane {
+            self.remember_preset_for_selected_device(&name);
+        }
+    }
+
+    /// When the controller next needs a wake-up for the rule's glide or a waiting automatic
+    /// switch; `None` while the rule state is settled.
+    pub(super) fn rule_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.apps.glide.is_some() {
+            return Some(now + Duration::from_millis(16));
+        }
+        if !crossfx_core::PLATFORM.app_presets || crossfx_core::PLATFORM.app_presets_at_once {
+            return None;
+        }
+        if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
+            return None;
+        }
+        let heard = self.output_heard_name_pub();
+        let pending = match (&self.apps.rule_wanted, &self.apps.rule_in_force) {
+            (Some(wanted), Some(active)) if same_app(wanted, active) => {
+                let rule_name = self.apps.rules.preset_for(active, DeviceDirection::Output);
+                let over = self
+                    .apps
+                    .rule_override
+                    .as_deref()
+                    .filter(|name| self.lane_has_preset(DeviceDirection::Output, name));
+                let desired = over.or(rule_name);
+                desired.is_some_and(|desired| heard.as_deref() != Some(desired))
+            }
+            (Some(wanted), None) => matches!(
+                self.app_preset(wanted, DeviceDirection::Output),
+                AppPreset::Preset(_)
+            ),
+            (None, Some(_)) => true,
+            (None, None) => self.apps.rule_override.is_some(),
+            (Some(_), Some(_)) => true,
+        };
+        if pending && self.state.power {
+            Some(now + Duration::from_millis(100))
+        } else {
+            None
+        }
+    }
+
+    /// [`App::output_heard_name`] for the deadline, readable without borrowing the store.
+    fn output_heard_name_pub(&self) -> Option<String> {
+        self.lane_preset(DeviceDirection::Output)
+            .map(|(name, _)| name.to_owned())
+    }
+}

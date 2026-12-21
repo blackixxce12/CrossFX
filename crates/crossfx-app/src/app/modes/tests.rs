@@ -903,6 +903,7 @@ fn registered_apo_facts() -> ModeFacts {
     facts
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     let mut a = app(Some(UpgradeNotice::Checked));
@@ -979,6 +980,7 @@ fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
     let mut a = app(Some(UpgradeNotice::Checked));
@@ -1213,6 +1215,7 @@ fn set_up_clears_the_record_refreshes_and_saves_the_apo_choice_on_success() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn remove_disengages_engine_only_keeps_the_choice_and_reports_pending_removal() {
     let _guard = HELPER_TEST_LOCK.lock().expect("lock");
@@ -1256,6 +1259,7 @@ fn remove_disengages_engine_only_keeps_the_choice_and_reports_pending_removal() 
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
     let _guard = HELPER_TEST_LOCK.lock().expect("lock");

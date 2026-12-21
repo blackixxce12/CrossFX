@@ -41,7 +41,7 @@
 
 use crate::assets::{AssetCache, FxImage};
 use crate::layout;
-use crate::state::{NoticeLink, UiAction, UiResponse, UiState};
+use crate::state::{NoticeLink, RULE_BY_APP_TOOLTIP, UiAction, UiResponse, UiState};
 use crate::theme::{self, FxColor, Palette};
 use crate::views::{
     self, ColumnFace, ViewScratch, at, equalizer_controls, titlebar, window_origin, window_rect,
@@ -51,7 +51,7 @@ use crate::widgets::slider::Fidelity;
 use crate::widgets::{
     EqualizerWidget, FESTIVE_FRAME_INTERVAL, FxSlider, IconButton, VisualizerWidget, festive,
 };
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::{Effect, ViewMode, WindowsLook, scale};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -329,6 +329,10 @@ pub fn show(
 pub fn routed_apps_tip(state: &UiState) -> Option<String> {
     if state.hide_tooltips {
         return None;
+    }
+    // On Windows a rule in force shows its W3 tooltip instead of the per-route list.
+    if let Some(app) = &state.rule_app {
+        return Some(tr_args(RULE_BY_APP_TOOLTIP, &[app.as_str()]));
     }
     let lines: Vec<String> = state
         .routed_apps

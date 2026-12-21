@@ -260,10 +260,20 @@ pub(crate) fn preset_combo(
         } else {
             combo::MODIFIED_SUFFIX
         };
+    // On Windows while an application's rule is in force, the closed box shows the heard preset
+    // with the application after a middle dot: `Gaming · Battlefield 6` (design S §6); the list's
+    // rows keep their plain names. The application suffix is drawn and elided separately from
+    // the preset label so its kept `*` is never lost.
+    let closed_suffix = state
+        .rule_app
+        .as_ref()
+        .filter(|_| !state.windows_parity.interface())
+        .map(|app| format!(" · {app}"));
     let (combo, picked) = FxComboBox::new(&presets, state.selected_preset)
         .enabled(state.presets_offered())
         .keep_suffix(keep)
         .button(undo)
+        .closed_suffix(closed_suffix.as_deref())
         .separator_before(first_user_preset(&state.presets))
         .show(ui, rect, palette, assets, "preset_list");
     if let Some(index) = picked {
@@ -308,7 +318,10 @@ fn undo_button(
         if button.has_focus() {
             combo.request_focus();
         }
-        response.push(UiAction::UndoPresetChanges);
+        response.push(UiAction::UndoPresetChangesFor {
+            direction: state.direction,
+            name: state.preset().map(|p| p.name.clone()).unwrap_or_default(),
+        });
     }
 }
 
@@ -1442,9 +1455,61 @@ mod tests {
     }
 
     #[test]
+    fn a_long_modified_rule_label_keeps_its_star_beside_the_undo_button_in_both_views() {
+        use crossfx_core::WindowsParity;
+        let long = "Evening Headphones Mix For The Late Train Home And Back Again";
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let rect = preset_box(view);
+            let state = UiState {
+                windows_parity: WindowsParity::Off,
+                rule_app: Some("Battlefield 6".to_owned()),
+                ..preset_state(view, long, true)
+            };
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            let shapes = harness.settle(&state);
+            let boxed: Vec<(String, Rect, bool)> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let bounds = clipped.shape.visual_bounding_rect();
+                        rect.contains(bounds.center())
+                            .then(|| (text.galley.text().to_owned(), bounds, text.galley.elided))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                boxed
+                    .iter()
+                    .any(|(text, ..)| text == combo::MODIFIED_SUFFIX),
+                "{view:?}: the star was lost: {boxed:?}"
+            );
+            let command_left = combo::button_box(rect).left();
+            for (text, bounds, _) in &boxed {
+                assert!(
+                    bounds.left() >= rect.left() && bounds.right() <= command_left + 0.5,
+                    "{view:?}: {text:?} at {bounds:?} crosses the undo button at {command_left}"
+                );
+            }
+            assert!(
+                boxed.iter().any(|(_, _, elided)| *elided),
+                "{view:?}: the long name was not elided: {boxed:?}"
+            );
+            let joined: String = boxed.iter().map(|(text, ..)| text.as_str()).collect();
+            assert!(
+                joined.contains('\u{00b7}'),
+                "{view:?}: the application suffix is missing: {boxed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_changed_preset_has_an_undo_button_in_its_closed_box_that_does_not_open_the_list() {
         use crossfx_core::WindowsParity;
-        let undo = [UiAction::UndoPresetChanges];
+        let undo = [UiAction::UndoPresetChangesFor {
+            direction: crossfx_core::DeviceDirection::Output,
+            name: "Rock".to_owned(),
+        }];
         for view in [ViewMode::Pro, ViewMode::Lite] {
             let at = combo::button_box(preset_box(view)).center();
             for parity in WindowsParity::SLIDER_LEVELS {
@@ -1489,7 +1554,10 @@ mod tests {
             harness.settle(&changed);
             assert_eq!(
                 harness.click(&changed, at),
-                [UiAction::UndoPresetChanges],
+                [UiAction::UndoPresetChangesFor {
+                    direction: crossfx_core::DeviceDirection::Output,
+                    name: "Rock".to_owned(),
+                }],
                 "and the button is back"
             );
         }
@@ -1518,7 +1586,13 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(sent, [UiAction::UndoPresetChanges]);
+        assert_eq!(
+            sent,
+            [UiAction::UndoPresetChangesFor {
+                direction: crossfx_core::DeviceDirection::Output,
+                name: "Rock".to_owned(),
+            }]
+        );
         assert_eq!(
             harness.ctx.memory(egui::Memory::focused),
             Some(egui::Id::unique("fx_combo_box").with("preset_list"))
@@ -1550,6 +1624,57 @@ mod tests {
             assert!(
                 mark.right() <= combo::button_box(rect).left(),
                 "{parity:?}: {mark:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_shows_the_middle_dot_and_w3_tip_in_both_views() {
+        use crate::state::RULE_BY_APP_TOOLTIP;
+        use crossfx_core::i18n::tr_args;
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let mut state = preset_state(view, "Gaming", false);
+            state.rule_app = Some("Battlefield 6".to_owned());
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            harness.ctx.all_styles_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let shapes = harness.settle(&state);
+            let painted: Vec<String> = testing::texts(&shapes)
+                .into_iter()
+                .map(|(text, ..)| text)
+                .collect();
+            let expected = "Gaming \u{00b7} Battlefield 6";
+            assert!(painted.concat().contains(expected), "{view:?}: {painted:?}");
+            let over = match view {
+                ViewMode::Pro => layout::pro::preset_combo().center(),
+                ViewMode::Lite => layout::lite::preset_combo().center(),
+            };
+            let tip = tr_args(RULE_BY_APP_TOOLTIP, &["Battlefield 6"]);
+            let shown = harness.rest(&state, over);
+            assert!(shown.iter().any(|text| text == &tip), "{view:?}: {shown:?}");
+            let hidden = UiState {
+                hide_tooltips: true,
+                ..state.clone()
+            };
+            let shown = harness.rest(&hidden, over);
+            assert!(!shown.iter().any(|text| text == &tip), "{view:?}");
+            // With a hand pick over it, `rule_app` is empty and the box shows the plain name.
+            let plain = UiState {
+                rule_app: None,
+                ..state
+            };
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            let shapes = harness.settle(&plain);
+            let painted: Vec<String> = testing::texts(&shapes)
+                .into_iter()
+                .map(|(text, ..)| text)
+                .collect();
+            assert!(painted.iter().any(|text| text == "Gaming"), "{view:?}");
+            assert!(
+                !painted.iter().any(|text| text.contains("Battlefield 6")),
+                "{view:?}: {painted:?}"
             );
         }
     }

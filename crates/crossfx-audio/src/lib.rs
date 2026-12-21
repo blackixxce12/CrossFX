@@ -257,7 +257,7 @@ pub use wasapi::guard as wasapi_guard;
 pub use wasapi::probe as wasapi_probe;
 /// Every endpoint Windows remembers, with its state and roles, for "Save diagnostics…". Read only.
 #[cfg(windows)]
-pub use wasapi::{OutputLevels, device_effects, endpoint_list, output_levels};
+pub use wasapi::{OutputLevels, device_effects, endpoint_list, output_levels, session_meters};
 
 /// The virtual devices installed on Windows, as the engine tells them apart (`wasapi`'s
 /// endpoints): what the window reads to offer VB-Audio's page on a machine with no cable for

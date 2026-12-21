@@ -68,6 +68,7 @@ use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
     LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
+    RULE_BY_APP_FRONT, RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET,
     SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
@@ -903,6 +904,9 @@ pub struct AppRow {
     /// Whether it plays or records now: drawn with a dot, full colour and first, where a
     /// remembered one is grey, as a device that is not connected is in the priority lists.
     pub running: bool,
+    /// Whether its own preset is in force on Windows: the dot is filled for this application
+    /// there (item 3.6, design S §6).
+    pub in_force: bool,
     /// A combo per direction the application has used, outputs first — both when that is not
     /// known — each with the preset chosen for it.
     pub lanes: Vec<AppLane>,
@@ -4290,6 +4294,51 @@ pub const FOLLOW_PRESET: &str = "CrossFX's preset";
 /// What the empty list says.
 pub const NO_APPLICATIONS: &str = "No application has played or recorded through CrossFX yet";
 
+/// Where the Windows "Preset by application" heading and its two lines sit above the list, in
+/// pane-local coordinates.
+pub mod windows_applications {
+    use super::*;
+    /// The heading `Preset by application` (W0): under the pane's title.
+    pub const HEADING_Y: f32 = 34.0;
+    pub const HEADING_HEIGHT: f32 = 20.0;
+    /// W1: one preset at a time, applies to all the sound. Room for wrapped lines in the
+    /// longest languages.
+    pub const ONE_PRESET_Y: f32 = 58.0;
+    pub const ONE_PRESET_HEIGHT: f32 = 60.0;
+    /// W2: while something else plays, only the window in front switches.
+    pub const FRONT_Y: f32 = 122.0;
+    pub const FRONT_HEIGHT: f32 = 58.0;
+    /// The list starts under the three.
+    pub const LIST_Y: f32 = 184.0;
+
+    /// The heading's rect.
+    #[must_use]
+    pub fn heading_rect(pane: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(pane.left() + X_MARGIN, pane.top() + HEADING_Y),
+            vec2(pane.width() - X_MARGIN * 2.0, HEADING_HEIGHT),
+        )
+    }
+
+    /// W1's rect.
+    #[must_use]
+    pub fn one_preset_rect(pane: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(pane.left() + X_MARGIN, pane.top() + ONE_PRESET_Y),
+            vec2(pane.width() - X_MARGIN * 2.0, ONE_PRESET_HEIGHT),
+        )
+    }
+
+    /// W2's rect.
+    #[must_use]
+    pub fn front_rect(pane: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(pane.left() + X_MARGIN, pane.top() + FRONT_Y),
+            vec2(pane.width() - X_MARGIN * 2.0, FRONT_HEIGHT),
+        )
+    }
+}
+
 /// The list: at the pane's first row, as wide as the Audio pane's, down to the bottom margin.
 #[must_use]
 pub fn app_list_rect(pane: Rect) -> Rect {
@@ -4410,7 +4459,44 @@ fn applications_pane(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
-    let list = app_list_rect(pane);
+    let windows = !state.platform.app_presets_at_once;
+    if windows {
+        ui.painter().text(
+            windows_applications::heading_rect(pane).left_center(),
+            Align2::LEFT_CENTER,
+            tr(RULE_BY_APP_HEADING),
+            normal_font(),
+            palette.color(FxColor::HighlightedText),
+        );
+        draw_wrapped(
+            ui.painter(),
+            &tr(RULE_BY_APP_ONE_PRESET),
+            small_font(),
+            palette.color(FxColor::HintText),
+            windows_applications::one_preset_rect(pane),
+        );
+        draw_wrapped(
+            ui.painter(),
+            &tr(RULE_BY_APP_FRONT),
+            small_font(),
+            palette.color(FxColor::HintText),
+            windows_applications::front_rect(pane),
+        );
+    }
+    let list = if windows {
+        Rect::from_min_max(
+            pos2(
+                pane.left() + X_MARGIN,
+                pane.top() + windows_applications::LIST_Y,
+            ),
+            pos2(
+                pane.left() + X_MARGIN + output_list_rect(pane).width(),
+                pane.bottom() - applications::BOTTOM_MARGIN,
+            ),
+        )
+    } else {
+        app_list_rect(pane)
+    };
     ui.painter().rect_filled(
         list,
         CornerRadius::same(device_row::CORNER as u8),
@@ -4422,12 +4508,12 @@ fn applications_pane(
         // Wrapped and centred line by line in the middle of the box, clipped to it.
         let colour = palette.color(FxColor::HintText);
         let width = rows.width() - applications::EMPTY_TEXT_INSET * 2.0;
-        let mut job = egui::text::LayoutJob::simple(
-            tr(NO_APPLICATIONS),
-            small_font(),
-            colour,
-            width.max(0.0),
-        );
+        let empty = if windows {
+            tr(RULE_BY_APP_NO_APPS)
+        } else {
+            tr(NO_APPLICATIONS)
+        };
+        let mut job = egui::text::LayoutJob::simple(empty, small_font(), colour, width.max(0.0));
         job.halign = egui::Align::Center;
         let galley = ui.painter().layout_job(job);
         let at = pos2(rows.center().x, rows.center().y - galley.size().y / 2.0);
@@ -4463,10 +4549,19 @@ fn applications_pane(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for app in &state.apps {
+                    let lines = if windows {
+                        app.lanes
+                            .iter()
+                            .filter(|lane| lane.direction == DeviceDirection::Output)
+                            .count()
+                            .max(1)
+                    } else {
+                        app.lines()
+                    };
                     let (row, _) = ui.allocate_exact_size(
                         vec2(
                             ui.available_width(),
-                            app.lines() as f32 * applications::LINE_HEIGHT,
+                            lines as f32 * applications::LINE_HEIGHT,
                         ),
                         Sense::hover(),
                     );
@@ -4484,6 +4579,7 @@ fn applications_pane(
                             captions: &captions,
                             items: &items,
                             names,
+                            windows,
                         },
                         palette,
                         assets,
@@ -4502,6 +4598,8 @@ struct AppRowStyle<'a> {
     /// Each direction's combo entries ([`app_preset_items`]) and its presets' own names.
     items: &'a [Vec<String>; 2],
     names: [&'a Vec<String>; 2],
+    /// Windows: output combos only, and the dot filled for the application in force.
+    windows: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4517,7 +4615,12 @@ fn app_row(
     let id = Id::unique("fx_app_row").with(&app.app);
     let first = app_line_rect(row, 0);
 
-    if app.running {
+    let dot_filled = if style.windows {
+        app.in_force
+    } else {
+        app.running
+    };
+    if dot_filled {
         ui.painter().circle_filled(
             app_dot_rect(first).center(),
             applications::DOT_DIAMETER / 2.0,
@@ -4539,7 +4642,26 @@ fn app_row(
         Align2::LEFT_CENTER,
     );
 
-    for (line, lane) in app.lanes.iter().enumerate() {
+    let output_only: Vec<&AppLane> = app
+        .lanes
+        .iter()
+        .filter(|lane| lane.direction == DeviceDirection::Output)
+        .collect();
+    let fallback;
+    let lanes: Vec<&AppLane> = if style.windows {
+        if output_only.is_empty() {
+            fallback = AppLane {
+                direction: DeviceDirection::Output,
+                preset: None,
+            };
+            vec![&fallback]
+        } else {
+            output_only
+        }
+    } else {
+        app.lanes.iter().collect()
+    };
+    for (line, lane) in lanes.into_iter().enumerate() {
         let line = app_line_rect(row, line);
         let lane_index = match lane.direction {
             DeviceDirection::Output => 0,
@@ -9302,36 +9424,42 @@ mod tests {
                     app: key("bf6.exe", "Battlefield 6"),
                     name: "Battlefield 6".into(),
                     running: true,
+                    in_force: false,
                     lanes: vec![lane(OUT, Some("Gaming"))],
                 },
                 AppRow {
                     app: key("Discord", "Discord"),
                     name: "Discord".into(),
                     running: true,
+                    in_force: false,
                     lanes: vec![lane(OUT, None), lane(IN, Some("Headset"))],
                 },
                 AppRow {
                     app: key("firefox", "Firefox"),
                     name: "Firefox".into(),
                     running: true,
+                    in_force: false,
                     lanes: vec![lane(OUT, None)],
                 },
                 AppRow {
                     app: key("brave", "Brave"),
                     name: "Brave".into(),
                     running: false,
+                    in_force: false,
                     lanes: vec![lane(OUT, Some("Volume Boost"))],
                 },
                 AppRow {
                     app: key("spotify", "Spotify"),
                     name: "Spotify".into(),
                     running: false,
+                    in_force: false,
                     lanes: vec![lane(OUT, None), lane(IN, None)],
                 },
                 AppRow {
                     app: key("chromium", "Chromium"),
                     name: "Chromium".into(),
                     running: false,
+                    in_force: false,
                     lanes: vec![lane(OUT, Some("Loudness"))],
                 },
             ],
@@ -9352,6 +9480,7 @@ mod tests {
                 app: key(&format!("app{index}"), &name),
                 name,
                 running: index % 5 == 0,
+                in_force: false,
                 lanes: match index % 3 {
                     0 => vec![lane(OUT, Some("Music"))],
                     1 => vec![lane(IN, Some("Clean"))],
@@ -11365,13 +11494,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_has_no_applications_tab_and_its_nav_leaves_no_gap() {
+    fn every_platform_has_every_tab_and_its_nav_leaves_no_gap() {
+        // Since 1.2 Windows has the Applications tab too (item 3.6, design S §6).
         let defaults = Settings::default();
-        for tab in SettingsTab::ALL {
-            assert!(tab.offered_on(Platform::LINUX), "{tab:?}");
-            assert_eq!(tab.row(Platform::LINUX, &defaults), tab.index(), "{tab:?}");
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            for tab in SettingsTab::ALL {
+                assert!(tab.offered_on(platform), "{tab:?} on {platform:?}");
+                assert_eq!(tab.row(platform, &defaults), tab.index(), "{tab:?}");
+            }
         }
-        assert!(!SettingsTab::Applications.offered_on(Platform::WINDOWS));
+        assert!(SettingsTab::Applications.offered_on(Platform::WINDOWS));
         let allowed = Settings {
             windows_microphone: true,
             ..Settings::default()
@@ -11381,11 +11513,9 @@ mod tests {
             .filter(|tab| tab.shown(Platform::WINDOWS, &allowed))
             .map(|tab| tab.row(Platform::WINDOWS, &allowed))
             .collect();
-        assert_eq!(rows, (0..SettingsTab::ALL.len() - 1).collect::<Vec<_>>());
+        assert_eq!(rows, (0..SettingsTab::ALL.len()).collect::<Vec<_>>());
 
-        // Asked for anyway — a remembered tab, a link — the pane Windows lacks shows the first
-        // one instead, and its tab is drawn nowhere.
-        for (platform, applications) in [(Platform::LINUX, true), (Platform::WINDOWS, false)] {
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
             let state = SettingsState {
                 tab: SettingsTab::Applications,
                 platform,
@@ -11393,14 +11523,9 @@ mod tests {
             };
             let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
             let texts = painted(&shapes);
-            assert_eq!(
-                texts.iter().any(|text| text == "Applications"),
-                applications,
-                "{texts:?}"
-            );
-            assert_eq!(
-                texts.iter().any(|text| text == OUTPUT_PREFERENCE_TITLE),
-                !applications,
+            assert!(texts.iter().any(|text| text == "Applications"), "{texts:?}");
+            assert!(
+                !texts.iter().any(|text| text == OUTPUT_PREFERENCE_TITLE),
                 "{texts:?}"
             );
         }
@@ -11424,7 +11549,7 @@ mod tests {
             .filter(|tab| tab.shown(windows_1_0, &defaults))
             .map(|tab| tab.row(windows_1_0, &defaults))
             .collect();
-        assert_eq!(rows, (0..SettingsTab::ALL.len() - 2).collect::<Vec<_>>());
+        assert_eq!(rows, (0..SettingsTab::ALL.len() - 1).collect::<Vec<_>>());
 
         // Asked for anyway — the tray's microphone item, a remembered tab — the hidden pane shows
         // the first one instead, and its tab is drawn nowhere; ticked, it is back.
@@ -12536,9 +12661,10 @@ mod tests {
             ]
         );
         assert_eq!(notes[6], REVERB_SCOPE_LINUX);
-        // Without per-application presets (Windows), the scope note says until when.
+        // Windows has per-application presets since 1.2 too, so its note is the Linux one as
+        // well (design S §5).
         let windows = browser_items(&english, &browser_state(Platform::WINDOWS));
-        assert_eq!(texts(&windows).last().copied(), Some(REVERB_SCOPE_WINDOWS));
+        assert_eq!(texts(&windows).last().copied(), Some(REVERB_SCOPE_LINUX));
         // The managers line follows what the app says of ScriptCat's status.
         let mut official = browser_state(Platform::LINUX);
         official.browser.managers = "Tampermonkey, Violentmonkey or ScriptCat".to_owned();
@@ -12944,7 +13070,7 @@ mod tests {
         for _ in 0..30 {
             shapes = window.frame(&state, Vec::new()).1;
         }
-        let note = tr(REVERB_SCOPE_WINDOWS);
+        let note = tr(REVERB_SCOPE_LINUX);
         let (rect, clip) = shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
@@ -12957,6 +13083,81 @@ mod tests {
         assert!(
             clip.contains_rect(rect.shrink(0.5)) && clip.bottom() <= body.bottom() + 0.5,
             "{rect:?} in {clip:?}"
+        );
+    }
+
+    #[test]
+    fn the_windows_applications_pane_shows_the_heading_lines_output_combos_and_force_dot() {
+        use crate::state::{
+            RULE_BY_APP_FRONT, RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET,
+        };
+        let mut state = apps_state();
+        state.platform = Platform::WINDOWS;
+        state.apps[0].in_force = true;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::new(mode);
+            let shapes = applications_shapes(&state, mode);
+            let painted: Vec<String> = shapes
+                .iter()
+                .filter_map(|(shape, _)| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for key in [
+                RULE_BY_APP_HEADING,
+                RULE_BY_APP_ONE_PRESET,
+                RULE_BY_APP_FRONT,
+            ] {
+                assert!(
+                    painted.iter().any(|text| text.as_str() == key),
+                    "{mode:?}: {key:?} in {painted:?}"
+                );
+            }
+            assert!(
+                !painted.iter().any(|text| text == &tr("Input")),
+                "{mode:?}: no input combos on Windows"
+            );
+            let combos = shapes
+                .iter()
+                .filter(|(shape, _)| match shape {
+                    egui::Shape::Rect(rect) => {
+                        (rect.rect.size()
+                            - vec2(applications::PRESET_WIDTH, applications::COMBO_HEIGHT))
+                        .length()
+                            < 1e-3
+                            && rect.fill != Color32::TRANSPARENT
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                combos,
+                state.apps.len(),
+                "{mode:?}: one output combo per row"
+            );
+            let dots = shapes
+                .iter()
+                .filter(|(shape, _)| match shape {
+                    egui::Shape::Circle(circle) => {
+                        circle.fill == palette.color(FxColor::SelectedRowOutline)
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                dots, 1,
+                "{mode:?}: only the application in force has a filled dot"
+            );
+        }
+        state.apps.clear();
+        let shapes = applications_shapes(&state, ThemeMode::Dark);
+        assert!(
+            shapes.iter().any(|(shape, _)| match shape {
+                egui::Shape::Text(text) => text.galley.text() == tr(RULE_BY_APP_NO_APPS),
+                _ => false,
+            }),
+            "the empty list says W5"
         );
     }
 }

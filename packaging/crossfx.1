@@ -292,7 +292,9 @@ finds the preset in the microphone's list. Naming the preset that is already
 selected changes nothing, as picking it again in the window does, and keeps
 its unsaved changes;
 .B \-\-undo_preset
-reads it back from its file.
+reads it back from its file. On Windows, while a preset by application is in force, a picked output
+preset plays as a hand pick (an override) until the application gives way or another takes over,
+changes nothing on disk, and the reply on standard error says until when (notice W4).
 .TP
 .BI \-\-save_preset= NAME
 Save the current settings as a new user preset: its unsaved changes, or a copy
@@ -306,10 +308,14 @@ Presets and Import Presets wait for none.
 .TP
 .B \-\-overwrite_preset
 Overwrite the selected user preset with its unsaved changes. A factory preset
-is refused: save its changes as a new preset instead.
+is refused: save its changes as a new preset instead. On Windows it is refused for 3 seconds
+after an automatic switch of the preset by application, with notice W6 naming the new preset
+(\[lqThe preset has just changed to %s. Nothing was saved or undone.\[rq), and its reply on
+standard output always names the preset it acted on.
 .TP
 .B \-\-undo_preset
-Discard the selected preset's unsaved changes.
+Discard the selected preset's unsaved changes. On Windows it has the same 3-second refusal after
+an automatic switch and always prints the name of the preset it acted on.
 .TP
 .BI \-\-rename_preset= NAME
 Rename the selected user preset. A factory preset, one with unsaved changes
@@ -604,6 +610,32 @@ other application until the power is turned on again, and one that holds on to
 its preset's node by itself stays there unprocessed. At most four presets of
 one lane run this way at a time. Settings \(-> Applications offers the same choices. None
 of these options raises the window.
+.PP
+On Windows the feature is called \[lqPreset by application\[rq and works one output preset at a
+time: while an application with a preset of its own is in charge, that preset applies to
+everything CrossFX processes (W1). Settings \(-> Applications has the heading \[lqPreset by
+application\[rq (W0), the lines W1 and W2 above the list, one output preset combo per application
+and a filled dot for the application in force; the microphone has no rules there. An application
+with a rule takes over when it is heard alone; while something else plays, only its window in
+front for 3 seconds without a break and sounding itself lets it take over (W2). An automatic
+switch while sound plays glides for 1 second; an edit or pick ends the glide at its target.
+Automatic switches wait while a control is held, a preset dialog or menu is open and for 2 seconds
+after, and during the tuning wait after an edit while the window stays in front plus 2 seconds
+(ending after 60 seconds without input to the window). A rule changed in Settings or with
+.B \-\-app\-preset
+acts at once and ends a hand pick. While a rule is in force the Pro and Lite preset box shows
+.IB gaming " · " Battlefield\ 6
+(with tooltip W3) and the tray's tooltip adds
+.IB preset " · " application ;
+a hand pick shows the plain name. Picking the rule's preset ends the hand pick. Your own
+.B output_preset
+on disk and a device's remembered preset are never changed by a rule, an automatic switch or a
+hand pick; power off or detaching the output lane ends the rule and hand pick at once and brings
+your own preset back without a glide. The sound mode selector's caption is \[lqPreset by
+application\[rq (W0), its value \[lqOne at a time\[rq (W7), its long form \[lqThe application's
+preset applies to all the sound\[rq (W8); APO mode has no application presets. Programs sharing
+one executable are one application. The chooser's timings are initial values: the live checks on a
+real PC are still pending.
 .TP
 .BI \-\-app\-preset= APP=PRESET
 Give an application a playback preset of its own.
@@ -639,7 +671,11 @@ to have the application follow the output lane's preset again. A preset the
 output lane does not have is an error. May be given more than once.
 .TP
 .BI \-\-app\-input\-preset= APP=PRESET
-The same for what an application records, with a voice preset.
+The same for what an application records, with a voice preset. On Windows presets for applications
+that record are not available and this option is refused with the message \[lqpresets for
+applications that record are not available on Windows\[rq; an input rule already in
+.I apps.toml
+is kept and never used there.
 .TP
 .B \-\-list\-apps
 Print the applications CrossFX remembers and exit: the ones playing or
@@ -653,7 +689,11 @@ spells them:
 .BR output_preset " and " input_preset
 (empty while the application follows the lane),
 .BR routed.output " and " routed.input
-(the preset CrossFX runs it through now, empty on the lane's own). With
+(the preset CrossFX runs it through now, empty on the lane's own; on Windows
+.B routed.output
+is the application's rule preset while its rule is in force, even during a hand pick, and
+.B input
+is always empty). With
 .BR \-\-json ,
 one object:
 .B schema
@@ -913,7 +953,10 @@ at most once a second while they change;
 .B app_routed
 says where an application's streams went
 .RB ( app ", " binary ", " flatpak ", " direction ", " preset ,
-the preset being empty once they are back on the lane's own chain). Plain output is
+the preset being empty once they are back on the lane's own chain). On Windows it means that this
+application's preset is in force (or was just left), and
+.B preset
+is empty once no rule of it is in force. Plain output is
 .I event key=value ...
 per line; with
 .B \-\-json
@@ -960,7 +1003,10 @@ aside. On Windows it also checks
 .B apo_registration
 (registry-only: whether the APO's COM class, DLL, AudioEngine entry, context key
 and eligible endpoint lists agree, ok with "not set up" while the APO is not set
-up). One
+up) and
+.B session_meters
+(whether the default output endpoint's playback sessions can be listed, read-only, for Preset by
+application). One
 .I name: ok|skip|fail detail
 line per check. It runs before the single-instance lock is taken,
 so it works beside a running CrossFX and forwards nothing to it; it only asks
@@ -1079,7 +1125,13 @@ its preset with
 .B *
 for unsaved changes, its device by description, the edit direction
 .RB ( output " or " input ),
-and the window's view and theme.
+and the window's view and theme. The top-level
+.B preset
+is the plain preset name with optional
+.B *
+and never carries the Windows window's
+.I " · Application"
+suffix.
 .TP
 .B effects
 .BR fidelity ", " ambience ", " surround ", " dynamic_boost " and " bass
@@ -1153,6 +1205,22 @@ adds (1.1.4)
 .BR reason ,
 why a profile that is switched on rests:
 .BR power_off ", " original_sound ", " low_rate ", " compare " or " refused .
+.B output
+adds on Windows (1.2)
+.B app_rule :
+.B null
+while no preset by application is in force, or an object of
+.B app
+(its name as the window shows it),
+.B binary
+(its program),
+.B preset
+(the rule's own preset, even while a hand pick plays over it) and
+.B own_preset
+(the user's own output preset, back when the rule gives way). The text status adds
+.IB "app rule: " preset ", for " app " (own preset: " own_preset ")"
+under
+.BR output_preset .
 .B input
 adds
 .BR noise_suppression ", " denoise_level " and " hidden ,
@@ -1324,7 +1392,13 @@ an object of
 the preset CrossFX has moved its streams onto in each lane, or
 .B null
 while they run through the lane's own chain \(en it follows the lane, it is
-not playing or recording there, or its preset could not be run.
+not playing or recording there, or its preset could not be run. On Windows,
+.B routed.output
+is the application's rule preset while its rule is in force (even during a hand pick), matching
+app_routed, and
+.B routed.input
+is
+.BR null .
 .TP
 .BR windows_parity ", " apps_hidden
 The level of \(lqLike the original FxSound LLC\(rq
@@ -2375,9 +2449,10 @@ cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq and \(lqFxSound driver
 the sound output: the effect processes the speakers or headphones you use, your
 default device stays yours, and the effect's limits (exclusive-mode sound,
 calls where Windows uses a separate communications mode, RAW and unknown modes,
-unsupported formats, the microphone still on its cable, no application presets,
-and speaker calibration, channel check and soft stop not applied in APO mode in
-this version) are in its Details dialog. The effect is unsigned, so Smart App
+unsupported formats, the microphone still on its cable, application presets
+not available in APO mode (they work in the virtual-device modes), and speaker
+calibration, channel check and soft stop not applied in APO mode in this
+version) are in its Details dialog. The effect is unsigned, so Smart App
 Control blocks it and CrossFX uses the driver or a cable. By default CrossFX
 chooses automatically: the FxSound driver before the APO, the APO before a
 virtual cable; once an entry has been picked, the link \(lqChoose
@@ -2500,6 +2575,8 @@ says them, a failure when no mode can run;
 a failure only when CrossFX's setup installed the driver and it is gone or
 broken;
 .BR original_fxsound ;
+.BR session_meters ,
+whether the playback sessions' meters can be read for Preset by application;
 and
 .BR third_party_notices ,
 the licences and notices an installed copy carries, the FxSound driver's too
@@ -2509,12 +2586,15 @@ where its installer carried it; and, after it,
 .B device_effects
 (1.1.1: the spatial sound, effects and Voice Clarity of the devices), which
 cannot fail: they say what Windows did not answer; read only). There is no D-Bus
-interface, no per-application preset
-.RB ( \-\-app\-preset
-and the other application options are accepted, but nothing is routed), no
-WirePlumber script and no compositor. Global keyboard shortcuts are recorded in
-Settings \(-> General \(-> Keyboard shortcuts and registered with Windows; none
-is set until the user sets one.
+interface, no per-application routing and no microphone rules on Windows: Preset by application
+(1.2) has Settings \(-> Applications with one output preset combo per application and switches the
+one output preset by the application in charge (see Applications above; an input rule already in
+.I apps.toml
+is kept and never used, and
+.B \-\-app\-input\-preset
+is refused there), no WirePlumber script and no compositor. Global keyboard shortcuts are
+recorded in Settings \(-> General \(-> Keyboard shortcuts and registered with Windows; none is set
+until the user sets one.
 .PP
 Settings, the applications' file and the user's own presets are in
 .IR %APPDATA%\eCrossFX ,
@@ -2563,9 +2643,10 @@ administrator beside a CrossFX that is not, or a security product that
 intercepts local connections, may therefore get no answer and play at normal
 speed, counted in
 .BR speed_mode.browser.unidentified_clients .
-Until per-application presets come to Windows, CrossFX's reverb for Slowed +
-Reverb is on the whole output lane while a slowed track needs it, and a browser
-set to play to a device CrossFX does not process may get no reverb in a tab.
+On Windows there are no per-application routes (Preset by application changes the one output preset
+instead), so CrossFX's reverb for Slowed + Reverb is on the whole output lane while a slowed track
+needs it, and a browser set to play to a device CrossFX does not process may get no reverb in a
+tab.
 .PP
 The interface language (\c
 .B \-\-language=system

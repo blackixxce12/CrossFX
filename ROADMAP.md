@@ -32,11 +32,21 @@ Some programs share your screen without its sound: Telegram Desktop does in one-
 Windows. CrossFX will be able to add what your programs play to the processed microphone, so that
 the other side hears the game or the video as well as your voice, and never themselves.
 
-### Presets for applications on Windows
+### Preset by application on Windows
 
 On Linux a game, a browser and a player can each have a preset of their own at the same time.
-Windows gives CrossFX one sound for all programs, so there it starts with one preset at a time that
-follows the program you are listening to.
+Windows gives CrossFX one sound for all programs, so CrossFX 1.2 brings **Preset by application**:
+one output preset at a time follows the application in charge and applies to everything CrossFX
+processes. Settings > Applications lists the applications heard, each with an output preset combo;
+a rule acts at once when changed, a hand pick while a rule is in force plays as an override with
+notice W4, and an automatic switch while sound plays glides for 1 second. The preset box shows
+`Gaming · Battlefield 6` with tooltip W3, the tray adds `preset · application`, and the sound mode
+selector says **One at a time** (W7) and **The application's preset applies to all the sound** (W8).
+`--app-preset`, `--list-apps`, `--status` (`output.app_rule`, `apps[].routed.output`) and
+`--watch` work on Windows; `--app-input-preset` is refused there, programs that share one executable
+are one application, and APO mode has no application presets (the virtual-device modes do). The
+chooser's timings — window in front for 3 s, established after 5 s, 0.5/10/30 s releases — are
+initial values; the live checks on a real PC (design §11) are still pending.
 
 ### More calibration
 

@@ -1077,6 +1077,7 @@ impl App {
             .chain(self.driver_deadline())
             .chain(self.effect_notice_deadline())
             .chain(self.alert_deadline())
+            .chain(self.rule_deadline(Instant::now()))
             .min()
     }
 
@@ -1141,8 +1142,11 @@ impl App {
         // borrowed: a device list and a pick call back into the whole controller.
         let messages: Vec<AudioToUi> = std::iter::from_fn(|| engine.try_recv()).collect();
         for message in messages {
-            self.receive(message);
+            self.receive_at(message, now);
         }
+        // The rule's slow glide and any automatic switch that waited for the user's hand.
+        self.advance_glide(now);
+        self.tend_app_rule(now);
 
         // Sound is playing on the shown lane only while the lane is running, as its own status
         // says. The meters come from inside the lane's process callback, so a lane whose node
@@ -1178,7 +1182,13 @@ impl App {
 
     /// Act on one thing the audio thread said. Crate-visible so the tests of what follows from a
     /// message — `--watch`'s events among them — can say it without an engine.
+    #[allow(dead_code)] // the tests' clockless entry point
     pub(crate) fn receive(&mut self, message: AudioToUi) {
+        self.receive_at(message, Instant::now());
+    }
+
+    /// [`App::receive`] at `now`: the clock the rule's waiting and glide use.
+    pub(crate) fn receive_at(&mut self, message: AudioToUi, now: Instant) {
         // What the speed modes' reverb needs to know of the output lane (design §4.5).
         match &message {
             AudioToUi::Warning {
@@ -1191,14 +1201,14 @@ impl App {
             } if status.processing => self.output_lane_processing(),
             _ => {}
         }
-        self.receive_one(message);
+        self.receive_one(message, now);
         self.refresh_speed();
         // The original FxSound's stand-aside is `audio_mode.waiting` too.
         self.note_audio_mode();
         self.note_apo();
     }
 
-    fn receive_one(&mut self, message: AudioToUi) {
+    fn receive_one(&mut self, message: AudioToUi, now: Instant) {
         match message {
             // A test sound of the calibration window that was not played: the window says why.
             AudioToUi::ProbeRefused { generation, reason } => {
@@ -1430,6 +1440,9 @@ impl App {
             // Every application playing or recording, in full: remembered in the store, matched
             // against the rules, and the routes that follow sent on (see [`per_app`]).
             AudioToUi::AppStreams(streams) => self.adopt_app_streams(streams),
+            // Who is in force on Windows (item 3.6, design S): the rule's preset loads or the
+            // user's own comes back.
+            AudioToUi::AppInForce(wanted) => self.adopt_app_in_force(wanted, now),
             // The sound mode's resolution (Windows): kept for the selector, `--status` and
             // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
@@ -1797,6 +1810,11 @@ impl App {
                 }
                 self.settings_dirty = true;
                 self.note_power();
+                if !self.state.power {
+                    // Power off: the override ends and the user's own preset is back in the window
+                    // at once ([] goes to the engine below; design S §5).
+                    self.end_rule_on_power_off(Instant::now());
+                }
                 self.sync_params_from_state();
                 // Off hands the session defaults back to the real devices, so the system's sound
                 // no longer passes through CrossFX at all; on takes them again (U12, the original's
@@ -1847,6 +1865,9 @@ impl App {
             UiAction::SavePreset => self.save_preset(None),
             UiAction::SavePresetAs(name) => self.save_preset(Some(name)),
             UiAction::UndoPresetChanges => self.undo_preset_changes(),
+            UiAction::UndoPresetChangesFor { direction, name } => {
+                self.undo_preset_changes_opened_for(direction, &name);
+            }
             UiAction::DeletePreset => self.delete_preset(),
 
             UiAction::SelectDevice(index) => {
@@ -2016,6 +2037,74 @@ impl App {
     /// autosave yet the `*` went with them. What a pick means besides the load still holds: the
     /// device playing now remembers the preset, and a device still waiting for the list keeps it.
     fn pick_preset(&mut self, index: usize) {
+        if self.apps.glide.is_some() {
+            self.finish_glide();
+        }
+        let Some(name) = self
+            .state
+            .presets
+            .get(index)
+            .map(|entry| entry.name.clone())
+        else {
+            return;
+        };
+        // On Windows a rule in force owns the output lane: a hand pick plays as an override
+        // until the application gives way, and records nothing; picking the rule's own preset
+        // ends the override (item 3.6, design S §4).
+        if self.state.direction == DeviceDirection::Output && self.apps.rule_in_force.is_some() {
+            let rule_name = self.app_rule_preset().map(str::to_owned);
+            let same_heard = self
+                .state
+                .preset()
+                .is_some_and(|preset| preset.name == name);
+            if Some(name.as_str()) == rule_name.as_deref() {
+                if same_heard {
+                    if self.apps.rule_override.is_some() {
+                        self.apps.rule_override = None;
+                        self.refresh_rule_ui();
+                    }
+                } else {
+                    match self.load_preset(index) {
+                        Ok(_) => {
+                            self.apps.rule_override = None;
+                            self.notify(Message::preset_selected(&name));
+                            self.refresh_rule_ui();
+                            self.note_presets();
+                        }
+                        Err(per_app::PresetLoadError::SaveFailed(preset)) => {
+                            self.raise_notice(tr_args("Could not save %s", &[preset.as_str()]));
+                        }
+                        Err(per_app::PresetLoadError::Load(name, err)) => {
+                            log::warn!("could not load preset {name}: {err}");
+                            self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                        }
+                    }
+                }
+            } else if self.apps.rule_override.as_deref() == Some(name.as_str()) && same_heard {
+                // Already playing this hand pick.
+            } else {
+                match self.load_preset(index) {
+                    Ok(_) => {
+                        self.apps.rule_override = Some(name.clone());
+                        self.notify(Message::preset_selected(&name));
+                        self.refresh_rule_ui();
+                        if let Some(notice) = self.rule_override_notice() {
+                            self.raise_notice(notice);
+                        }
+                        self.note_presets();
+                    }
+                    Err(per_app::PresetLoadError::SaveFailed(preset)) => {
+                        self.raise_notice(tr_args("Could not save %s", &[preset.as_str()]));
+                    }
+                    Err(per_app::PresetLoadError::Load(name, err)) => {
+                        log::warn!("could not load preset {name}: {err}");
+                        self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                    }
+                }
+            }
+            self.hold_picked_preset();
+            return;
+        }
         if self.state.selected_preset == Some(index) {
             if let Some(name) = self.state.preset().map(|p| p.name.clone()) {
                 self.remember_preset_for_selected_device(&name);
@@ -2122,6 +2211,69 @@ impl App {
         else {
             return;
         };
+        if self.apps.glide.is_some() {
+            self.finish_glide();
+        }
+        let lane = self.state.direction;
+        match self.load_preset_at(index, true) {
+            Ok(_) => {
+                // `"Preset: "` + name on every change (`FxController.cpp:1101`).
+                self.notify(Message::preset_selected(&name));
+                self.adopt_preset(lane, &name);
+            }
+            Err(per_app::PresetLoadError::SaveFailed(preset)) => {
+                self.raise_notice(tr_args("Could not save %s", &[preset.as_str()]));
+            }
+            Err(per_app::PresetLoadError::Load(name, err)) => {
+                log::warn!("could not load preset {name}: {err}");
+                self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+            }
+        }
+        self.note_presets();
+    }
+
+    /// Load the edit direction's preset `index` from its store and record it as the user's own:
+    /// what every hand pick, a device's remembered preset and the start-up do (item 3.6, design
+    /// S §4; the core uses [`App::load_preset_at`] alone and adopts only where the table says so).
+    fn adopt_preset(&mut self, lane: DeviceDirection, name: &str) {
+        // A rule never changes the user's own preset: only named user actions adopt, and for the
+        // output lane not while a rule is in force.
+        if lane == DeviceDirection::Output && self.apps.rule_in_force.is_some() {
+            return;
+        }
+        if self.state.direction == lane {
+            self.remember_preset_for_selected_device(name);
+        }
+        // Recorded against the lane rather than through the edit direction: start-up loads the
+        // lane off screen through here too, and the two are the same by now.
+        self.settings.set_preset_for_direction(lane, name);
+        self.settings_dirty = true;
+    }
+
+    /// Load the edit direction's preset `index` from its store — its autosave when it has
+    /// unsaved edits — and put it in the window and the lane's snapshot, recording nothing.
+    ///
+    /// Switching away from unsaved edits stashes them first, so nothing the user did is silently
+    /// lost; a stash that cannot be written refuses the switch with [`PresetLoadError::SaveFailed`].
+    /// The lane's filter history is cleared only when the preset brings another band count. With
+    /// `publish` false the snapshot is rebuilt but not sent (the rule's 1 s glide builds its target
+    /// this way and sends the steps itself).
+    fn load_preset_at(
+        &mut self,
+        index: usize,
+        publish: bool,
+    ) -> Result<bool, per_app::PresetLoadError> {
+        let Some(name) = self
+            .state
+            .presets
+            .get(index)
+            .map(|entry| entry.name.clone())
+        else {
+            return Err(per_app::PresetLoadError::Load(
+                String::new(),
+                "no preset selected".to_owned(),
+            ));
+        };
         // Edits whose stash cannot be written would exist nowhere once the new preset loads, while
         // the list kept the `*` that promises them: the switch is refused, and the edits stay on
         // screen for the user to save under another name or to drop with Undo.
@@ -2131,31 +2283,35 @@ impl App {
             && let Some(preset) = self.current_preset_snapshot()
             && !self.autosave_lane_preset(&preset)
         {
-            self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
-            return;
+            return Err(per_app::PresetLoadError::SaveFailed(
+                preset.name().to_owned(),
+            ));
         }
         // A solo was walking the old curve's bands; the new curve plays as it is.
         let solo_dropped = self.drop_solo_on(self.state.direction);
         let lane = self.state.direction;
-
         let bands_before = self.state.eq_bands.len();
         let loaded = match lane {
-            DeviceDirection::Output => self.presets.load(&name).map_or_else(
-                |err| Err(err.to_string()),
-                |(preset, from_autosave)| {
-                    self.apply_preset(&preset);
+            DeviceDirection::Output => match self.presets.load(&name) {
+                Ok((preset, from_autosave)) => {
+                    if publish {
+                        self.apply_preset(&preset);
+                    } else {
+                        self.apply_preset_controls(&preset);
+                    }
                     self.loaded_preset = Some(preset);
                     Ok(from_autosave)
-                },
-            ),
-            DeviceDirection::Input => self.voice_presets.load(&name).map_or_else(
-                |err| Err(err.to_string()),
-                |(preset, from_autosave)| {
+                }
+                Err(err) => Err(err.to_string()),
+            },
+            DeviceDirection::Input => match self.voice_presets.load(&name) {
+                Ok((preset, from_autosave)) => {
                     self.apply_input_preset(&preset);
                     self.loaded_voice = Some(preset);
                     Ok(from_autosave)
-                },
-            ),
+                }
+                Err(err) => Err(err.to_string()),
+            },
         };
         match loaded {
             Ok(from_autosave) => {
@@ -2163,30 +2319,29 @@ impl App {
                 if let Some(entry) = self.state.presets.get_mut(index) {
                     entry.modified = from_autosave;
                 }
-                // `"Preset: "` + name on every change (`FxController.cpp:1101`).
-                self.notify(Message::preset_selected(&name));
-                self.remember_preset_for_selected_device(&name);
-                // Recorded against the lane rather than through the edit direction: start-up
-                // loads the lane off screen through here too, and the two are the same by now.
-                self.settings.set_preset_for_direction(lane, &name);
-                self.settings_dirty = true;
-                if self.state.eq_bands.len() != bands_before
+                if publish
+                    && self.state.eq_bands.len() != bands_before
                     && let Some(engine) = &self.engine
                 {
                     engine.send_event(lane, DspEvent::ResetFilterState);
                 }
+                self.note_presets();
+                Ok(from_autosave)
             }
             Err(err) => {
-                log::warn!("could not load preset {name}: {err}");
-                self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
                 // The curve stays as it was, but the solo that was laid over it is over, and the
                 // engine still plays it: nothing else publishes on this path.
-                if solo_dropped {
+                if solo_dropped && publish {
                     self.sync_params_from_state();
                 }
+                Err(per_app::PresetLoadError::Load(name, err))
             }
         }
-        self.note_presets();
+    }
+
+    /// [`App::load_preset_at`], publishing the lane's snapshot at once.
+    fn load_preset(&mut self, index: usize) -> Result<bool, per_app::PresetLoadError> {
+        self.load_preset_at(index, true)
     }
 
     /// Record `preset` against whatever is playing, so plugging the headphones back in brings this
@@ -2230,6 +2385,17 @@ impl App {
             return;
         };
         self.in_lane(lane, |app| {
+            // While a rule is in force on Windows the device's preset still becomes the user's
+            // own if it is a preset there, but is not heard until the rule ends (design S §4).
+            if lane == DeviceDirection::Output && app.apps.rule_in_force.is_some() {
+                if app.state.presets.iter().any(|p| p.name == preset) {
+                    app.settings
+                        .set_preset_for_direction(DeviceDirection::Output, &preset);
+                    app.settings_dirty = true;
+                    app.remember_preset_for_selected_device(&preset);
+                }
+                return;
+            }
             if app.state.preset().is_some_and(|p| p.name == preset) {
                 return;
             }
@@ -2260,6 +2426,12 @@ impl App {
     /// equalizer on and flat. See [`music_controls`], which an application's route reads its
     /// preset with too.
     fn apply_preset(&mut self, preset: &Preset) {
+        self.apply_preset_controls(preset);
+        self.sync_params_from_state();
+    }
+
+    /// Put a music preset's controls in the window without publishing a snapshot yet.
+    fn apply_preset_controls(&mut self, preset: &Preset) {
         let MusicControls {
             effects,
             eq_on,
@@ -2269,7 +2441,6 @@ impl App {
         self.state.eq_on = eq_on;
         self.state.eq_bands = eq_bands;
         self.new_curve_in_the_window();
-        self.sync_params_from_state();
     }
 
     /// Tell the window the curve it shows is a preset's, read now: a band it still holds under
@@ -2458,6 +2629,7 @@ impl App {
                 self.autosave_due = Some(Instant::now() + AUTOSAVE_INTERVAL);
             }
         }
+        self.note_rule_edit(Instant::now());
         self.note_presets();
     }
 
@@ -2497,16 +2669,27 @@ impl App {
         if name.is_empty() {
             return;
         }
+        let under_rule = lane == DeviceDirection::Output && self.apps.rule_in_force.is_some();
 
         match self.save_lane_preset(preset, &name) {
             Ok(()) => {
                 self.refresh_preset_list();
                 self.state.selected_preset = self.state.presets.iter().position(|p| p.name == name);
-                self.settings.set_preset_for_direction(lane, &name);
-                // The selection moved to what was saved, so that is what the device in use brings
-                // back next time, as it would had the preset been picked.
-                self.remember_preset_for_selected_device(&name);
-                self.settings_dirty = true;
+                if under_rule {
+                    // A rule in force owns the lane: overwriting the preset heard keeps it; a
+                    // new preset plays as a hand pick (an override) and records nothing (design
+                    // S §4).
+                    if is_new {
+                        self.apps.rule_override = Some(name.clone());
+                        self.refresh_rule_ui();
+                    } else if self.apps.rule_override.as_deref() == Some(name.as_str()) {
+                        self.apps.rule_override = Some(name.clone());
+                    } else {
+                        self.apps.rule_override = None;
+                    }
+                } else {
+                    self.adopt_preset(lane, &name);
+                }
                 // An application whose rule names the preset runs what was just saved, and one
                 // whose rule named it before it existed runs it from now on.
                 self.app_presets_changed();
@@ -2519,12 +2702,35 @@ impl App {
                 self.note_presets();
                 self.raise_notice(message.body.clone());
                 self.notify(message);
+                if under_rule
+                    && is_new
+                    && let Some(notice) = self.rule_override_notice()
+                {
+                    self.raise_notice(notice);
+                }
             }
             Err(err) => {
                 log::warn!("could not save preset {name}: {err}");
                 self.raise_notice(tr_args("Could not save %s", &[name.as_str()]));
             }
         }
+    }
+
+    /// The menu's Overwrite, bound to the lane and preset it was offered for: a switch between
+    /// opening the menu and the click refuses it (item 3.6, design S §4.1). Returns whether the
+    /// overwrite went ahead.
+    pub fn overwrite_preset_opened_for(&mut self, lane: DeviceDirection, name: &str) -> bool {
+        let still_offered = self.state.direction == lane
+            && self.state.preset().is_some_and(|p| p.name == name)
+            && self
+                .preset_command_allowed(&PresetCommand::Overwrite)
+                .is_ok();
+        if !still_offered {
+            log::info!("not overwriting {name}: it is no longer the selected preset");
+            return false;
+        }
+        self.save_preset(None);
+        true
     }
 
     /// Drop the selected preset's unsaved edits and load it as saved, on either lane
@@ -2536,8 +2742,45 @@ impl App {
         let Some(name) = self.state.presets.get(index).map(|p| p.name.clone()) else {
             return;
         };
+        let lane = self.state.direction;
+        if lane == DeviceDirection::Output && self.apps.rule_in_force.is_some() {
+            // Under a rule the preset heard is acted on and adopted by nobody.
+            self.store_mut(lane).clear_autosave(&name);
+            match self.load_preset(index) {
+                Ok(_) => {
+                    // The edits that could not be stashed are gone, so a refused automatic
+                    // switch may go ahead now.
+                    self.apps.rule_stash_failed = false;
+                    self.refresh_rule_ui();
+                    self.note_presets();
+                    self.tend_app_rule(Instant::now());
+                }
+                Err(per_app::PresetLoadError::SaveFailed(preset)) => {
+                    self.raise_notice(tr_args("Could not save %s", &[preset.as_str()]));
+                }
+                Err(per_app::PresetLoadError::Load(name, err)) => {
+                    log::warn!("could not load preset {name}: {err}");
+                    self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                }
+            }
+            return;
+        }
         self.store_mut(self.state.direction).clear_autosave(&name);
         self.select_preset(index);
+    }
+
+    /// The menu's or preset box's Undo Preset Changes, bound to the lane and preset it was
+    /// offered for: a switch between the offer and the click refuses it (design S §4.1).
+    pub fn undo_preset_changes_opened_for(&mut self, lane: DeviceDirection, name: &str) -> bool {
+        let still_offered = self.state.direction == lane
+            && self.state.preset().is_some_and(|p| p.name == name)
+            && self.preset_command_allowed(&PresetCommand::Undo).is_ok();
+        if !still_offered {
+            log::info!("not undoing {name}: it is no longer the selected preset");
+            return false;
+        }
+        self.undo_preset_changes();
+        true
     }
 
     /// Delete the selected user preset from the edit direction's store; a factory preset refuses.
@@ -2554,6 +2797,10 @@ impl App {
         }
         let name = entry.name.clone();
         let lane = self.state.direction;
+        let under_rule = lane == DeviceDirection::Output && self.apps.rule_in_force.is_some();
+        let rule_was = self.app_rule_preset().map(str::to_owned);
+        let was_override = self.apps.rule_override.clone();
+        let was_own = self.settings.preset_for_direction(lane) == name;
         match self.store_mut(lane).delete(&name) {
             Ok(()) => {
                 // First, so that nothing below publishes a route still running the preset.
@@ -2568,11 +2815,74 @@ impl App {
                 let next = self
                     .device_preset_index()
                     .unwrap_or_else(|| index.min(self.state.presets.len().saturating_sub(1)));
-                if self.state.presets.is_empty() {
+                if under_rule {
+                    // Under a rule the preset deleted is the rule's own (its rules now follow)
+                    // or the hand pick: the rule's rules go back to following and the user's own
+                    // preset loads; a deleted pick resumes the rule's preset (design S §4).
+                    if was_override.as_deref() == Some(name.as_str())
+                        && rule_was.as_deref() != Some(name.as_str())
+                    {
+                        self.apps.rule_override = None;
+                        self.tend_app_rule(Instant::now());
+                        if was_own {
+                            self.adopt_next_own_after_delete(lane, index);
+                        }
+                        if self.state.selected_preset.is_none() && !self.state.presets.is_empty() {
+                            let at = self
+                                .device_preset_index()
+                                .unwrap_or_else(|| index.min(self.state.presets.len() - 1));
+                            self.state.selected_preset = Some(at);
+                        }
+                    } else {
+                        // The rule's own preset was deleted: its rules now follow, so the rule
+                        // ends and the user's own preset loads.
+                        self.apps.rule_in_force = None;
+                        self.apps.rule_override = None;
+                        self.apps.rule_stash_failed = false;
+                        self.apps.rule_load_failed = None;
+                        self.refresh_rule_ui();
+                        if self.state.presets.is_empty() {
+                            self.state.selected_preset = None;
+                        } else if was_own {
+                            // It was also the user's own: today's neighbour rule applies.
+                            let next = self
+                                .device_preset_index()
+                                .unwrap_or_else(|| index.min(self.state.presets.len() - 1));
+                            self.select_preset(next);
+                        } else if let Some(own) = self
+                            .user_own_output_preset()
+                            .and_then(|own| self.state.presets.iter().position(|p| p.name == own))
+                        {
+                            // The user's own preset loads (no adoption: it is already the own).
+                            if let Err(err) = self.load_preset(own) {
+                                match err {
+                                    per_app::PresetLoadError::SaveFailed(preset) => {
+                                        self.raise_notice(tr_args(
+                                            "Could not save %s",
+                                            &[preset.as_str()],
+                                        ));
+                                    }
+                                    per_app::PresetLoadError::Load(name, err) => {
+                                        log::warn!("could not load preset {name}: {err}");
+                                        self.raise_notice(tr_args(
+                                            "Could not load %s",
+                                            &[name.as_str()],
+                                        ));
+                                    }
+                                }
+                            } else if let Some(name) = self.state.preset().map(|p| p.name.clone()) {
+                                self.apps.last_auto_switch = Some((Instant::now(), name));
+                            }
+                        } else {
+                            self.select_preset(next);
+                        }
+                    }
+                } else if self.state.presets.is_empty() {
                     self.state.selected_preset = None;
                 } else {
                     self.select_preset(next);
                 }
+                self.refresh_rule_ui();
                 self.note_presets();
                 let message = Message::preset_deleted(&name);
                 self.raise_notice(message.body.clone());
@@ -2798,6 +3108,20 @@ impl App {
     /// what it was last given, because the window is not showing it. The power switch is the one
     /// control both share, and it reaches both.
     fn sync_params_from_state(&mut self) {
+        // Any full publish from the state ends a rule's glide at the target (an edit, a pick,
+        // another control moved while it ran, a switch to the microphone: item 3.6, design S
+        // §3.4): land the output snapshot on the target before rebuilding and publishing so no
+        // intermediate value stays behind.
+        if let Some(glide) = self.apps.glide.take() {
+            self.params = glide.target;
+        }
+        self.rebuild_params_from_state();
+        self.publish_params();
+    }
+
+    /// Rebuild both snapshots from the window's state without publishing them. The rule's slow
+    /// glide builds its target this way and then sends intermediate snapshots itself.
+    fn rebuild_params_from_state(&mut self) {
         self.params.power = self.state.power;
         self.input_params.power = self.state.power;
         // Whose DSP the music chain plays is the level's, whichever lane the window edits: the
@@ -2818,6 +3142,10 @@ impl App {
         // The speed modes follow the power, the parity level and their own settings: the server
         // first, whose gate decides the Hall in the snapshot below.
         self.refresh_speed();
+    }
+
+    /// Publish the rebuilt snapshots and the routes that follow them.
+    fn publish_params(&mut self) {
         let (params, input_params) = (self.played_params(), self.played_input_params());
         self.params_sent_reverb = params.mode_reverb;
         if let Some(engine) = self.engine.as_mut() {
@@ -2953,10 +3281,23 @@ impl App {
             let at = self.state.presets.iter().position(|e| e.name == preset)?;
             Some((at, preset))
         });
+        let rule_output = direction == DeviceDirection::Output && self.apps.rule_in_force.is_some();
         if let Some((at, preset)) = picked {
-            if self.state.selected_preset != Some(at) {
+            if rule_output {
+                self.pick_preset(at);
+            } else if self.state.selected_preset != Some(at) {
                 self.select_preset(at);
             } else {
+                self.remember_preset_for_selected_device(&preset);
+            }
+        } else if rule_output {
+            // A device that comes with its own preset changes the user's own silently; the rule
+            // stays in force and it is not heard until the rule ends (design S §5).
+            if let Some(preset) = remembered
+                && self.state.presets.iter().any(|e| e.name == preset)
+            {
+                self.settings.set_preset_for_direction(direction, &preset);
+                self.settings_dirty = true;
                 self.remember_preset_for_selected_device(&preset);
             }
         } else if let Some(preset) = remembered
@@ -2997,6 +3338,11 @@ impl App {
     /// ([`App::set_windows_parity`]: «Like the original FxSound LLC» = Everything), which keeps
     /// `input_enabled` in memory and in the file for when it is shown again.
     fn stop_lane(&mut self, direction: DeviceDirection) {
+        if direction == DeviceDirection::Output {
+            // A detached output lane is "nobody" at once (design S §3.3): the rule and override
+            // end without waiting and without a glide, and the user's own preset comes back.
+            self.end_rule_now(Instant::now(), true);
+        }
         // `Off` is the later word on the lane, wherever it was chosen — the window's list as the
         // tray's and the command line's: a device the lane was still waiting for the list with
         // must not switch it back on when the list comes.
@@ -3042,6 +3388,7 @@ impl App {
         // The window's solo was on the lane it no longer shows.
         self.end_solo();
         self.show_lane(direction);
+        self.refresh_rule_ui();
         self.note_direction();
         true
     }
@@ -3107,6 +3454,7 @@ impl App {
         self.show_lane(edit);
         self.state.eq_curve_generation = generation;
         self.notifications_armed = armed;
+        self.refresh_rule_ui();
     }
 
     /// Move one of the controls only the music chain has — the five effects, the balance, the
@@ -4065,6 +4413,18 @@ impl App {
             microphone_needs_cable: self.cable_missing,
             speed: self.tray_speed(),
             trouble: self.tray_trouble(),
+            // Whichever lane the window edits: the rule's preset heard with its application
+            // (item 3.6, design S §6); a hand pick over it is a plain label.
+            rule_app: match (self.app_rule_in_force(), self.app_rule_override()) {
+                (Some(key), None) => {
+                    let rule = self.app_rule_preset();
+                    let heard = self
+                        .lane_preset(DeviceDirection::Output)
+                        .map(|(name, _)| name);
+                    (rule.is_some() && rule == heard).then(|| key.display().to_owned())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -4442,6 +4802,11 @@ impl App {
         // Every application that ran the preset follows it to its new name.
         self.app_preset_renamed(lane, &old, new_name);
 
+        if lane == DeviceDirection::Output
+            && self.apps.rule_override.as_deref() == Some(old.as_str())
+        {
+            self.apps.rule_override = Some(new_name.to_owned());
+        }
         match lane {
             DeviceDirection::Output => {
                 if let Some(preset) = &mut self.loaded_preset {
@@ -4456,13 +4821,18 @@ impl App {
         }
         self.refresh_preset_list();
         self.state.selected_preset = self.state.presets.iter().position(|p| p.name == new_name);
-        self.settings.set_preset_for_direction(lane, new_name);
+        // The user's own preset and device entries follow the rename only where they held the
+        // old name (design S §4): a rule's preset or a hand pick never becomes the user's own.
+        if self.settings.preset_for_direction(lane) == old {
+            self.settings.set_preset_for_direction(lane, new_name);
+        }
         for config in &mut self.settings.device_configs {
             if config.direction == lane && config.preset == old {
                 new_name.clone_into(&mut config.preset);
             }
         }
         self.settings_dirty = true;
+        self.refresh_rule_ui();
         self.note_presets();
         self.raise_notice(tr_args("Renamed %s to %s", &[old.as_str(), new_name]));
         // Direct callers (the menu) do not go through `handle`, so flush here.
@@ -5464,15 +5834,33 @@ impl App {
         self.app_presets_changed();
         for lane in DeviceDirection::ALL {
             self.in_lane(lane, |app| {
+                let rule_lane = lane == DeviceDirection::Output && app.apps.rule_in_force.is_some();
                 // Rebuilt without the unsaved-changes marker the selection carried: every stash
                 // is gone, so nothing is unsaved any more, and a selection still marked would make
                 // the pick below stash the dropped edits all over again — under the preset they
                 // were dropped from, or under the one the device brings back.
-                let selected = app.state.preset().map(|p| p.name.clone());
+                let selected = if rule_lane {
+                    app.app_rule_heard_preset()
+                } else {
+                    app.state.preset().map(|p| p.name.clone())
+                };
                 app.refresh_preset_list();
                 app.state.selected_preset =
                     selected.and_then(|name| app.state.presets.iter().position(|p| p.name == name));
-                if let Some(index) = app.device_preset_index().or(app.state.selected_preset) {
+                if rule_lane {
+                    // Under a rule the preset heard is reloaded, wherever the device preference
+                    // points; the user's own is read from its file when the rule ends (its
+                    // autosave is gone). (design S §4)
+                    if let Some(index) = app
+                        .state
+                        .selected_preset
+                        .or_else(|| app.device_preset_index())
+                    {
+                        let _ = app.load_preset_at(index, true);
+                    }
+                    app.refresh_rule_ui();
+                } else if let Some(index) = app.device_preset_index().or(app.state.selected_preset)
+                {
                     app.select_preset(index);
                 }
             });
@@ -5531,6 +5919,8 @@ impl App {
         // What the window draws from Interface on (W2) follows at the next frame.
         self.state.windows_parity = self.windows_parity();
         self.state.microphone_hidden = self.microphone_hidden();
+        // The preset box shows the plain name at Interface and above (design S §5).
+        self.refresh_rule_ui();
         self.persist_settings();
         // Interface and sound brings the original's DSP to the output lane and the
         // applications' output routes, and its reading of a preset to the window; the other
@@ -6675,9 +7065,11 @@ impl App {
     }
 
     /// The window has the focus, or lost it: said with every frame.
-    pub const fn set_window_focused(&mut self, focused: bool) {
+    pub fn set_window_focused(&mut self, focused: bool) {
+        let was = self.window_focused;
         self.window_focused = focused;
-        if !focused {
+        if was && !focused {
+            self.apps.last_focus_lost = Some(Instant::now());
             self.forget_the_notices_read();
         }
     }

@@ -49,11 +49,20 @@ pub struct Platform {
     /// WirePlumber, and CrossFX's hook in it: Settings ▸ Experimental ▸ "Smooth moves in
     /// WirePlumber", the lines under it and "Restart WirePlumber".
     pub wireplumber: bool,
-    /// A preset of its own for each application, which moves the application's streams onto a
-    /// route of their own (`docs/0.4.0-apps.md`): Settings ▸ Applications. The routed
-    /// applications the preset list's tip names are the engine's to report, and an engine without
-    /// routes reports none.
+    /// Presets for applications: Settings ▸ Applications. On Linux an application with a preset
+    /// of its own gets a route of its own (`docs/0.4.0-apps.md`); on Windows, since 1.2, the one
+    /// preset in force follows the application in charge (item 3.6, design S, "one at a time").
+    /// What the interface says when either works differs in [`Self::app_presets_at_once`] and
+    /// [`Self::app_input_presets`].
     pub app_presets: bool,
+    /// Several application presets work at once, each on its own route, and an application's
+    /// preset affects only that application: Linux. Windows has one preset at a time, and an
+    /// application's preset applies to everything CrossFX processes (W1).
+    pub app_presets_at_once: bool,
+    /// Applications that record can have presets of their own: Linux. Windows has no rules for
+    /// the microphone lane (`--app-input-preset` is refused there); an input rule already in
+    /// `apps.toml` is kept and never used.
+    pub app_input_presets: bool,
     /// Global shortcuts belong to the desktop: its `GlobalShortcuts` portal asks the user for the
     /// keys, or, where there is none, the compositor's configuration binds CrossFX's commands
     /// (the table, with its note and the link to the example). Windows registers the chords the
@@ -82,6 +91,8 @@ impl Platform {
         echo_reference: false,
         wireplumber: true,
         app_presets: true,
+        app_presets_at_once: true,
+        app_input_presets: true,
         compositor_shortcuts: true,
         audio_modes: false,
         device_effects: false,
@@ -97,7 +108,9 @@ impl Platform {
         echo_cancel_by_default: true,
         echo_reference: true,
         wireplumber: false,
-        app_presets: false,
+        app_presets: true,
+        app_presets_at_once: false,
+        app_input_presets: false,
         compositor_shortcuts: false,
         audio_modes: true,
         device_effects: true,
@@ -135,11 +148,14 @@ mod tests {
             echo_reference,
             wireplumber,
             app_presets,
+            app_presets_at_once,
+            app_input_presets,
             compositor_shortcuts,
             audio_modes,
             device_effects,
         } = Platform::LINUX;
         assert!(dbus && echo_cancel && wireplumber && app_presets && compositor_shortcuts);
+        assert!(app_presets_at_once && app_input_presets);
         assert!(
             !audio_modes && !device_effects,
             "PipeWire gives CrossFX every stream: no sound modes"
@@ -158,11 +174,15 @@ mod tests {
             echo_reference,
             wireplumber,
             app_presets,
+            app_presets_at_once,
+            app_input_presets,
             compositor_shortcuts,
             audio_modes,
             device_effects,
         } = Platform::WINDOWS;
-        assert!(!(dbus || wireplumber || app_presets || compositor_shortcuts));
+        assert!(!(dbus || wireplumber || compositor_shortcuts));
+        // 1.2: presets by application on Windows too — one at a time, playback only.
+        assert!(app_presets && !app_presets_at_once && !app_input_presets);
         assert!(audio_modes, "the sound-mode selector (item 3.5)");
         assert!(device_effects);
         // Windows' own echo canceller (1.1.0), and with it the microphone as an ordinary feature,

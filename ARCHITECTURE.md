@@ -288,8 +288,13 @@ files.
 On Windows applications normally play into a virtual playback device; the **sound mode** says how
 CrossFX processes that sound. In the APO mode there is no virtual device for the output: CrossFX's
 own effect runs inside Windows' audio engine on the chosen speakers or headphones. The APO is the
-only mode that does not use a virtual playback device. `crossfx_core::audio_mode` holds the whole
-of the selector as pure code that the engine, the window, `--status` and `--self-test` share:
+only mode that does not use a virtual playback device. Application presets (Preset by
+application) work in the virtual-device modes and are not available in APO mode; the selector's
+application-presets line is captioned **Preset by application** (W0), reads **One at a time**
+(W7) and its Details long form is **The application's preset applies to all the sound** (W8) on
+those modes, while APO's Details text says they are not available in APO mode and work in the
+other sound modes. `crossfx_core::audio_mode` holds the whole of the selector as pure code that
+the engine, the window, `--status` and `--self-test` share:
 
 | Entry | `audio_mode` value | What it is |
 |---|---|---|
@@ -528,8 +533,9 @@ meters.
 **What the APO does not do in 1.2.0.** Exclusive-mode streams, calls on devices with a separate
 communications mode where Windows bypasses the effect, RAW streams and unknown playback modes play
 unprocessed; formats outside 16–192 kHz / 2–8 channels play unprocessed; the microphone is not
-processed by this object (it uses the ordinary lane and cable); there are no application presets and
-no lane calibration/soft-stop/channel-check stages in APO mode; the effect is unsigned, so Smart App
+processed by this object (it uses the ordinary lane and cable); application presets are not available
+in APO mode (they work in the virtual-device modes) and no lane calibration/soft-stop/channel-check
+stages run in APO mode; the effect is unsigned, so Smart App
 Control blocks it and the selector shows `smart_app_control` with the driver/cable fallback; a
 same-user process can write the CAPX User/Volatile values of a device it owns, which is accepted as
 bounded by the compiled-in DSP and lease and documented in the design's threat model. The release
@@ -1418,11 +1424,11 @@ factories are kept for the whole process, the process holds its multithreaded CO
 whole life (`CoIncrementMTAUsage`, once, never released), so that COM never tears the apartment down
 under a kept factory when the last audio thread in it ends.
 
-What Windows does not have is per-application presets (Settings > Applications, which are
-Linux's), the D-Bus interface and the WirePlumber hook. Without
-per-application presets, the reverb CrossFX adds for the [speed
-modes](#speed-modes-in-the-browser) cannot be kept to the browser on Windows: it is on the whole
-speakers' lane while a slowed track needs it.
+What Windows does not have is per-application routes and microphone rules (Settings > Applications
+exists on Windows since 1.2 for Preset by application, [below](#preset-by-application-on-windows-12)),
+the D-Bus interface and the WirePlumber hook. Without per-application routes, the reverb CrossFX
+adds for the [speed modes](#speed-modes-in-the-browser) cannot be kept to the browser on Windows:
+it is on the whole speakers' lane while a slowed track needs it.
 
 ## Fonts
 
@@ -1678,7 +1684,8 @@ rules and what was measured.
 CrossFX makes the virtual device the default of the playback roles while the lane runs, remembers
 what each role was first, and gives each back before the streams stop — on Exit, at the end of the
 Windows session, and when the power goes off. The volume the lane plays at is the virtual device's
-volume. There is no per-application routing on Windows. [Windows](#windows) says what it needs.
+volume. There is no per-application routing on Windows: Preset by application switches the one
+output preset by the application in charge instead. [Windows](#windows) says what it needs.
 
 ## The signal chain
 
@@ -2104,6 +2111,130 @@ one of these nodes is moved back to where its application's preset puts it — g
 instead — while a stream moved anywhere else, or a recorder pointed at such a node's monitor, stays
 where you put it.
 
+### Preset by application on Windows (1.2)
+
+Windows has no per-stream routes (its endpoint is the lane's or the default), so 1.2 brings design
+S: **one output preset at a time** follows the application in charge and applies to everything
+CrossFX processes. `Platform::app_presets` is true on Windows, `app_presets_at_once` false and
+`app_input_presets` false: the microphone has no rules there, and an input rule already in
+`apps.toml` is kept and never used. The feature's name on Windows is **Preset by application**
+(W0): the heading in the Applications tab, the sound mode selector's caption and the CHANGELOG.
+
+**The chooser (`crossfx-core/src/app_choice.rs`) is pure.** Facts observed at the 200 ms tick and
+on session events, and a logical clock in milliseconds, go in; `Option<AppKey>` comes out.
+`ChoiceInput.rules` carries every output rule the app sent in store order as `ChoiceRule { app,
+has_preset }`: `AppKey::best_match` picks the winning rule as in the store, and the application is
+eligible only when that winner has a preset, so a more specific Follow rule masks a general rule
+with a preset. A change of the list or of a flag releases or admits an application at once with no
+flapping count. An application is **sounding** while active and heard within `SOUNDING_MS` (2 s);
+one observation may count toward **established** (`ESTABLISH_MS`, 5 s) only once per 200 ms slot
+(`HEARD_SLOT_MS`), up to 25 slots, so an event storm cannot establish it early or cut its hearing
+short. Alone, an application with a rule takes over when its stream starts or it is heard; while
+something else sounds, only the application whose window has been in front for 3 s without a break
+and that is sounding itself may take over (a background application never does). Giving way:
+established applications hold through 30 s gaps and give way 30 s after the last heard tick; a
+stopped stream or gone process gives way in 0.5 s when something else sounds or 10 s in quiet; a
+ping not established and not sounding gives way at once or after 10 s quiet. Two releases caused
+by other sound within 60 s block the application for 60 s. While the lane waits (asleep,
+`RETURN_WAIT`, a vanished device, reconnecting) the choice is frozen; when the lane ends for good
+(power off, detached, stepping aside, no virtual device) it is nobody. The 3 s / 5 s / release
+thresholds are initial values: the live checks of design §11 on a real PC are still pending.
+
+**The Windows engine (`wasapi/apps.rs`, `wasapi/com.rs`, `wasapi/app_names.rs`).** The control
+thread watches the sessions of the output lane's virtual playback endpoint (the cable or FxSound
+device) on session events and the tick, and lists them read-only: active and inactive sessions are
+enumerated for the chooser's release timing and events, while `AppStreams` (direction `Output`,
+`route: None`) reports only active sessions as playing. CrossFX's own session, the system sounds'
+session, PID 0 and processes of another Windows session are left out. Every session opens the
+watch, and levels are read only while at least one rule has a preset: peak × master volume ×
+loudest channel volume (muted counts as 0), heard above −60 dBFS (`HEARD_FLOOR`); without a
+readable meter an active session counts as heard, logged once. The source test in the crate
+asserts that no session volume or mute setter appears. The names worker `crossfx-app-names` reads
+an executable's `FileDescription` off the control thread, cached by path; until it answers the key
+uses the program's name without `.exe` (`program_display_name`). The window in front is
+`GetForegroundWindow`'s PID (for `ApplicationFrameHost.exe` the hosted child window's PID),
+matched by program name, so a browser's audio process matches its window; CrossFX's own, the shell
+and unreadable windows leave the previous answer in place. A listing failure holds the last choice
+for 3 s, then means nobody. The lane is enabled only while the output lane processes with a
+virtual device and is not power-off, detached, yielded to the original FxSound, another user's
+console or APO; it is frozen while asleep, for `RETURN_WAIT`, a vanished device, held or
+reconnecting. `SetAppRoutes` keeps every output-lane entry in store order with whether its preset
+is non-empty and ignores a resend whose rules did not change (parameter changes); `AudioToUi::
+AppInForce` is sent when the choice changes, and `AppStreams` when the active set changes.
+`--self-test` adds `session_meters`, a read-only check on a thread of its own in the multithreaded
+apartment that the default output endpoint's sessions can be listed.
+
+**The controller (`crossfx-app/src/app/per_app.rs`, `app.rs`).** The app resolves the store into
+routes as on Linux (the entries naming a loadable output preset plus the Follow rules that could
+outrank one; `UiToAudio::SetAppRoutes`, `[]` with the power off). On Windows it keeps
+`rule_wanted` (the engine's last word), `rule_in_force`, `rule_override` and `last_auto_switch`.
+The preselected switch loads the rule's preset (or the override's, or the user's own when nobody
+is wanted) through a non-publishing lane load; the user's `output_preset` on disk and
+`device_configs` are never written by a rule, an automatic switch or a hand pick. Automatic
+switches wait while a control is held, a band solo is on, a preset menu, save, rename or delete
+dialog is open and for 2 s after, and after an edit while the window stays in front plus 2 s,
+ending after 60 s without any input to the window. Explicit rule changes and Forget
+(`set_app_preset`, `set_named_app_preset`, `forget_app`) take an explicit path that bypasses those
+waits, ends an override, uses the ordinary 20 ms path rather than the 1 s glide, and still
+refreshes the window, tray and status when stashing unsaved edits fails (the heard preset stays as
+it is). A switch while the output lane is sounding takes 1 s in 20 parameter steps: effects move
+straight; the equalizer moves straight when its layout is unchanged, or goes flat in the first
+half, changes layout at the midpoint and rises in the second; `ResetFilterState` is sent on a
+layout change, and the window shows the target preset at once. An edit, a pick, a switch to the
+microphone (`sync_params_from_state`), an explicit rule change or a failed load ends the glide at
+its target; the glide works whichever lane the window edits — while the microphone is shown the
+output controls are swapped in quietly and the microphone's controls and snapshot stay untouched.
+A failed stash or failed load leaves the old glide intact (the old glide lands at its target) and
+a failed load ends the rule to the user's own preset with the "Could not load %s" notice once.
+Detaching the output lane or switching the power off ends the rule and override at once without a
+glide and brings the user's own preset back; a stale `AppInForce(Some)` from before the detach is
+ignored. A hand pick while a rule is in force plays as an override until the application gives way
+or another takes over; notice W4 names the application and pointing to Settings > Applications,
+picking the rule's own preset again ends it, Save as new plays as an override, Rename follows the
+rules and the override, Delete of the override resumes the rule's preset and Delete of the rule's
+preset ends its rules and brings the own preset back, Reset reloads the heard preset, and a
+device's preset set in Output Device Preference becomes the own one silently while the rule stays
+in force. Overwrite and Undo carry the lane and preset name they were offered for in the window,
+menus and tray; `--undo` and `--overwrite` have no name to carry, are refused for 3 s after an
+automatic switch with notice W6 naming the new preset, and their reply always names the preset
+acted on. Keys are compared by application identity (`same_app`), so a name that changes from a
+provisional program name to the executable's `FileDescription` keeps the override, the rule, the
+deadline and the override's name metadata; on adoption the rule's key is renamed (or a provisional
+rule with no choice is dropped rather than shadowing a general name-only rule, which is never
+narrowed) and the store is saved and routes resolved at once. A stream replacement sends the full
+list; an application's streams share one `apps.toml` entry (500 applications, same Linux format)
+and no new `settings.toml` key is added.
+
+**Interface, status and command line.** Settings > Applications on Windows adds the heading
+**Preset by application** (W0) and the two lines W1 ("On Windows one preset works at a time: while
+an application with its own preset is in charge, that preset applies to everything CrossFX
+processes.") and W2 ("While something else is playing, only the application whose window is in
+front can switch the preset.") above the list, one output preset combo per application and no
+input combo, with the dot filled for the application in force and W5 for an empty list. The Pro
+and Lite preset box shows `Gaming · Battlefield 6` while a rule is in force (tooltip W3) and the
+plain picked preset's name with an override; the application suffix ` · Application` is drawn and
+elided separately from the preset label so the kept `*` marker is never lost, including beside the
+Undo button and at the parity levels that keep it. The tray tick stays on the preset heard and its
+tooltip adds `preset · application`. All strings W0–W8 and the APO Details sentence are in the 29
+translation tables. `--app-preset APP=PRESET` and `--list-apps` work as on Linux (by program base
+name or name in any case; an unseen name waits up to 3 s at a cold start); `--app-input-preset` is
+refused on Windows with "presets for applications that record are not available on Windows" and
+its long help says so. `--preset` while a rule is in force plays the pick and prints W4. `--status
+--json` keeps the top-level `preset` the plain preset name with optional `*` (no application
+suffix; `state.preset_label_plain`), keeps `output.preset` the preset heard, and adds
+`output.app_rule`: `null`, or `{ app, binary, preset, own_preset }` where `preset` is the rule's
+own preset even during a hand pick and `own_preset` is the user's own; the text form adds
+`app rule: Gaming, for Battlefield 6 (own preset: Music)`. On Windows `AppStream.route` stays
+`null`; `apps[].routed.output` (and `--list-apps`) is computed from the rule in force and names
+its preset while it is in force, even during a hand pick, matching `app_routed`; `--watch` keeps
+its `preset` and `app_routed` events, the latter meaning that application's preset is in force.
+Programs sharing one executable (`javaw.exe`, a browser's web apps) are one application;
+applications with their own executable are separate. Game and player cannot have different presets
+at the same time, a background application never takes over while something else sounds, and APO
+mode has no application presets. The live checks of design §11 (meters, two players, notification
+over music, volumes before and after a kill, echo-cancelled microphone during switches, owner's
+listening for clicks) have not been run on a real PC yet.
+
 ## Speed modes in the browser
 
 The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up"
@@ -2229,10 +2360,11 @@ same way, both normally or both as administrator. These refusals are counted in
 reason once.
 
 **The reverb's reach.** Where a tab cannot add the reverb itself, CrossFX's reverb is on everything
-the speakers' lane plays while such a slowed track is heard (on Windows until per-application
-presets arrive there). On Windows, if the browser is set to play to an output device that CrossFX
-does not process, a tab may get no reverb while another player in the browser has CrossFX's reverb
-on. This goes away with per-application presets.
+the speakers' lane plays while such a slowed track is heard. On Windows there are no
+per-application routes (Preset by application changes the one output preset instead), so the
+reverb is on the whole output lane while a slowed track needs it; if the browser is set to play to
+an output device that CrossFX does not process, a tab may get no reverb while another player in
+the browser has CrossFX's reverb on.
 
 **The reverb's end.** The reverb ends with the sound that fed it. In the tab, script revision 5
 fades the convolver away in 0.4 s on a pause, the end or a mute and in 60 ms on a seek or a new
@@ -2618,6 +2750,8 @@ run on Linux. On Windows the tests that open a stream on the machine's own devic
 capture, a moment of digital silence; `crossfx-audio`'s `wasapi::live`) run only with
 `CROSSFX_LIVE_TESTS=1` in the environment, as in CI, and otherwise say that they were skipped: a
 developer's machine may have a CrossFX at work. The ignored tests are live checks run by hand.
+Preset by application on Windows is covered by the fake-clock chooser tests, the engine's fake
+system tests and the controller's fake-engine tests; the live checks of design §11 are pending.
 
 Verified end to end on Linux: the window opens on Wayland at the original's exact geometry, a preset
 loads from disk and drives both the sliders and the equalizer curve, the Settings pane opens, the

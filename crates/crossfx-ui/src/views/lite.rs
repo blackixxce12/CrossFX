@@ -43,11 +43,12 @@
 
 use crate::assets::AssetCache;
 use crate::layout;
-use crate::state::{NoticeLink, UiAction, UiResponse, UiState};
+use crate::state::{NoticeLink, RULE_BY_APP_TOOLTIP, UiAction, UiResponse, UiState};
 use crate::theme::{FxColor, Palette};
 use crate::views::{self, ViewScratch, at, titlebar, window_origin, window_rect};
 use crate::widgets::{FESTIVE_FRAME_INTERVAL, festive};
 use crossfx_core::ViewMode;
+use crossfx_core::i18n::tr_args;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 
@@ -120,7 +121,7 @@ pub fn show(
 
     let mut response = titlebar::show(ui, state, scratch, palette, assets);
 
-    views::preset_combo(
+    let presets = views::preset_combo(
         ui,
         state,
         palette,
@@ -128,6 +129,13 @@ pub fn show(
         at(origin, layout::lite::preset_combo()),
         &mut response,
     );
+    // The same W3 tooltip the Pro view shows while a rule is in force (design S §6).
+    if let Some(app) = &state.rule_app
+        && !state.hide_tooltips
+    {
+        let tip = tr_args(RULE_BY_APP_TOOLTIP, &[app.as_str()]);
+        let _ = presets.on_hover_text(tip);
+    }
     views::device_combo(
         ui,
         state,

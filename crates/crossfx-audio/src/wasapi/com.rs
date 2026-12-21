@@ -38,7 +38,8 @@ use windows::Win32::Devices::FunctionDiscovery::{
     PKEY_Device_FriendlyName, PKEY_DeviceInterface_FriendlyName,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -56,10 +57,11 @@ use windows::Win32::Media::Audio::{
     ENDPOINT_HARDWARE_SUPPORT_VOLUME, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
     IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
     IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IAudioSystemEffectsPropertyStore, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEndpoint_FormFactor, PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    IAudioSessionNotification_Impl, IAudioSystemEffectsPropertyStore, IChannelAudioVolume,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    ISimpleAudioVolume, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor,
+    PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -80,6 +82,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::System::Variant::{VT_BOOL, VT_EMPTY};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetForegroundWindow, GetWindowThreadProcessId,
+};
 use windows_core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
 use super::Event;
@@ -1187,6 +1192,152 @@ impl SessionWatch {
             followed: follows && every_one,
         })
     }
+
+    /// The sessions of other processes on the playback endpoint now (item 3.6, design S §2.2):
+    /// active or inactive, this process's own, the system sounds' and processes of another
+    /// Windows session left out; expired sessions are not listed. Every session is followed
+    /// (whatever [`Device::watch_playback`] made) so its starting, stopping and going is an
+    /// [`Event::Session`]. With `meters`, each active session's meter and volumes are read too.
+    ///
+    /// # Errors
+    /// When the sessions cannot be listed: the audio service gone, above all.
+    #[allow(unsafe_code)]
+    pub(crate) fn playback(
+        &mut self,
+        meters: bool,
+    ) -> windows_core::Result<Vec<super::SessionSound>> {
+        let Self {
+            manager,
+            client,
+            events,
+            endpoint,
+            followed,
+        } = self;
+        let own = own_pid();
+        let own_session = session::session_of(own);
+        let mut listed = Vec::new();
+        let mut out = Vec::new();
+        // SAFETY: the manager is alive (owned by `self`); the enumerator and every session read
+        // from it are owned by this frame, or kept in `followed`, which unregisters them.
+        unsafe {
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                let Ok(session) = sessions.GetSession(index) else {
+                    continue;
+                };
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                // `S_OK` for the system sounds' session, `S_FALSE` for any other.
+                let system_sounds = control.IsSystemSoundsSession() == S_OK;
+                let Some(pid) = session_pid(&control) else {
+                    continue;
+                };
+                if !session_is_foreign_app(
+                    system_sounds,
+                    pid,
+                    own,
+                    own_session,
+                    session::session_of(pid),
+                ) {
+                    continue;
+                }
+                let Ok(state) = session.GetState() else {
+                    continue;
+                };
+                let active = state == AudioSessionStateActive;
+                if state != AudioSessionStateActive && state != AudioSessionStateInactive {
+                    continue;
+                }
+                if let Some(followed) = followed.as_mut()
+                    && let Ok(id) = control.GetSessionInstanceIdentifier().map(take_string)
+                {
+                    if !followed.iter().any(|known| known.id == id) {
+                        match follow(&session, events, endpoint) {
+                            Ok(client) => followed.push(Followed {
+                                id: id.clone(),
+                                session: session.clone(),
+                                client,
+                            }),
+                            Err(error) => {
+                                log::debug!("{endpoint}: a session not followed: {error}");
+                            }
+                        }
+                    }
+                    listed.push(id);
+                }
+                let meter = if meters && active {
+                    session_meter(&session)
+                } else {
+                    None
+                };
+                out.push(super::SessionSound { pid, active, meter });
+            }
+        }
+        if let Some(followed) = followed.as_mut() {
+            followed.retain(|session| listed.contains(&session.id));
+        }
+        let _ = client;
+        Ok(out)
+    }
+}
+
+/// Whether a session is one of another application of this Windows logon session, for presets by
+/// application (item 3.6, design S §2.2): not the system sounds' session, not PID 0, not
+/// CrossFX's own process, and not a process of another Windows session. A process whose session
+/// cannot be read counts as this session's, as in `running_among`.
+pub(crate) const fn session_is_foreign_app(
+    system_sounds: bool,
+    pid: u32,
+    own_pid: u32,
+    own_session: Option<u32>,
+    pid_session: Option<u32>,
+) -> bool {
+    if system_sounds || pid == 0 || pid == own_pid {
+        return false;
+    }
+    match (own_session, pid_session) {
+        (Some(ours), Some(theirs)) => ours == theirs,
+        _ => true,
+    }
+}
+
+/// A session's meter and volumes, read only (item 3.6, design S §2.2): peak, mute, the master
+/// volume and the loudest channel volume. `None` when the meter or volume interface cannot be
+/// read — the caller then counts an active session as heard, logged once.
+#[allow(unsafe_code)]
+fn session_meter(session: &IAudioSessionControl) -> Option<super::SessionMeter> {
+    let meter = session.cast::<IAudioMeterInformation>().ok()?;
+    // SAFETY: the interfaces are alive (owned by this frame); all calls only read.
+    let peak = unsafe { meter.GetPeakValue() }.ok()?;
+    let volume = session.cast::<ISimpleAudioVolume>().ok()?;
+    // SAFETY: as above.
+    let master = unsafe { volume.GetMasterVolume() }.ok()?;
+    // SAFETY: as above.
+    let muted = unsafe { volume.GetMute() }.ok()?.as_bool();
+    let channel_max = match session.cast::<IChannelAudioVolume>() {
+        Ok(channels) => {
+            // SAFETY: as above; every channel index is below the count the call returned.
+            let count = unsafe { channels.GetChannelCount() }.unwrap_or(0);
+            let mut loudest = 0.0_f32;
+            let mut read_any = false;
+            for channel in 0..count {
+                // SAFETY: as above.
+                if let Ok(level) = unsafe { channels.GetChannelVolume(channel) } {
+                    loudest = loudest.max(level);
+                    read_any = true;
+                }
+            }
+            if read_any { loudest } else { 1.0 }
+        }
+        Err(_) => 1.0,
+    };
+    Some(super::SessionMeter {
+        peak,
+        muted,
+        master,
+        channel_max,
+    })
 }
 
 /// The process a session is of: the one that created it. A session several processes share
@@ -1613,6 +1764,29 @@ impl Device {
     /// # Errors
     /// When the endpoint has no session manager.
     pub(crate) fn watch_recorders(
+        &self,
+        events: Sender<Event>,
+        endpoint: &str,
+    ) -> windows_core::Result<SessionWatch> {
+        self.watch_following(events, endpoint)
+    }
+
+    /// Watch who plays into the playback endpoint `endpoint` (item 3.6, design S §2.2): every
+    /// session another process opens, starts, stops or closes there is an [`Event::Session`],
+    /// and [`SessionWatch::playback`] lists who plays and what their meters say.
+    ///
+    /// # Errors
+    /// When the endpoint has no session manager.
+    pub(crate) fn watch_playback(
+        &self,
+        events: Sender<Event>,
+        endpoint: &str,
+    ) -> windows_core::Result<SessionWatch> {
+        self.watch_following(events, endpoint)
+    }
+
+    /// A watch that follows every session of another process's there (`followed`).
+    fn watch_following(
         &self,
         events: Sender<Event>,
         endpoint: &str,
@@ -2343,6 +2517,78 @@ pub(crate) fn processes() -> Vec<Process> {
     found
 }
 
+/// The executable's file name of `pid`, read cheaply: `QueryFullProcessImageNameW` first, then
+/// the process list.
+fn exe_name_of(pid: u32) -> Option<String> {
+    if let Some(image) = process_image(pid) {
+        let name = image.rsplit(['\\', '/']).next().unwrap_or_default().trim();
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    processes()
+        .into_iter()
+        .find(|process| process.pid == pid)
+        .map(|process| process.exe)
+}
+
+/// The process whose window is in front (item 3.6, design S §2.4): `GetForegroundWindow`'s PID;
+/// for an `ApplicationFrameHost.exe` window, the PID of its child window (the hosted application).
+/// `None` when there is no foreground window or its process cannot be read.
+#[allow(unsafe_code)]
+pub(crate) fn foreground_pid() -> Option<u32> {
+    // SAFETY: no arguments; a null handle when there is no foreground window.
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null() {
+        return None;
+    }
+    let mut pid = 0_u32;
+    // SAFETY: `window` is a window handle Windows returned; the out-pointer is a local.
+    unsafe { GetWindowThreadProcessId(window, Some(&raw mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    if exe_name_of(pid).is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe")) {
+        return child_window_pid(window, pid).or(Some(pid));
+    }
+    Some(pid)
+}
+
+/// The PID of the first child window of `parent` owned by another process: for a UWP app's window
+/// hosted by `ApplicationFrameHost.exe`, its real application process.
+#[allow(unsafe_code)]
+fn child_window_pid(parent: HWND, host_pid: u32) -> Option<u32> {
+    struct Search {
+        host_pid: u32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn visit(window: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Search` passed below, alive for the enumeration.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0_u32;
+        // SAFETY: `window` is a child window handle Windows hands over; out-pointer is a local.
+        unsafe { GetWindowThreadProcessId(window, Some(&raw mut pid)) };
+        if pid != 0 && pid != search.host_pid {
+            search.found = Some(pid);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        host_pid,
+        found: None,
+    };
+    // SAFETY: `parent` is alive; `visit` writes only into `search`, which outlives the call.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(parent),
+            Some(visit),
+            LPARAM((&raw mut search) as isize),
+        )
+    };
+    search.found
+}
+
 /// Whether `error` is a stream's device going away under it (`AUDCLNT_E_DEVICE_INVALIDATED`,
 /// `AUDCLNT_E_RESOURCES_INVALIDATED`) or not being there ([`E_NOTFOUND`]): a reason to read the
 /// endpoints again and choose afresh, not a failure to report.
@@ -2443,6 +2689,35 @@ mod tests {
             assert!(!is_device_in_use(&other));
             assert!(polls_after(&other), "{other}: polled on a second client");
         }
+    }
+
+    /// The pure filters of presets by application (item 3.6, design S §2.2): own process, PID 0,
+    /// system sounds and another Windows session are left out; an unreadable session counts as
+    /// this session's, as in `running_among`.
+    #[test]
+    fn a_session_is_considered_an_application_of_this_windows_session_only() {
+        assert!(session_is_foreign_app(false, 100, 7, Some(1), Some(1)));
+        assert!(
+            session_is_foreign_app(false, 100, 7, Some(1), None),
+            "unreadable session belongs to ours"
+        );
+        assert!(session_is_foreign_app(false, 100, 7, None, Some(2)));
+        assert!(
+            !session_is_foreign_app(true, 100, 7, Some(1), Some(1)),
+            "system sounds"
+        );
+        assert!(
+            !session_is_foreign_app(false, 0, 7, Some(1), Some(1)),
+            "PID 0"
+        );
+        assert!(
+            !session_is_foreign_app(false, 7, 7, Some(1), Some(1)),
+            "CrossFX itself"
+        );
+        assert!(
+            !session_is_foreign_app(false, 100, 7, Some(1), Some(2)),
+            "another Windows logon session"
+        );
     }
 
     #[test]

@@ -292,6 +292,7 @@ fn app_row(
         app: app(binary, name),
         name: name.to_owned(),
         running,
+        in_force: false,
         lanes: lanes
             .iter()
             .map(|&(direction, preset)| AppLane {

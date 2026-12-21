@@ -74,6 +74,13 @@
           Start now and Remove APO with confirmations and administrator prompts, and the installers
           carry the APO helper and effect.
         </p>
+        <p>
+          Preset by application on Windows: one output preset at a time follows the application in
+          charge. Settings &gt; Applications gives each remembered application a preset, the preset
+          box shows the application beside the preset heard, and a hand pick plays as an override
+          until the application gives way. The preset box names the application, the sound mode
+          selector says One at a time, and APO mode has no application presets.
+        </p>
       </description>
       <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
     </release>
