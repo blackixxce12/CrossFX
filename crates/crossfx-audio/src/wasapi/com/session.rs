@@ -1,5 +1,6 @@
-//! Which session this CrossFX runs in, and the hand-over mutex of a lane's virtual endpoint (the
-//! driver design §4.7, D17, K7): the Windows calls behind the engine's console rule.
+//! Which session this CrossFX runs in, which session each process runs in, and the hand-over mutex
+//! of a lane's virtual endpoint (the driver design §4.7, D17, K7): the Windows calls behind the
+//! engine's console rule and the stand-aside for a program.
 //!
 //! - **The console rule.** A lane renders only while this process's session is the active console
 //!   session (`ProcessIdToSessionId` of this process against `WTSGetActiveConsoleSessionId`).
@@ -7,6 +8,10 @@
 //!   `crossfx-console`, registered with `WTSRegisterSessionNotification` — the one session handler
 //!   of the engine — sends [`Event::Console`] for every `WM_WTSSESSION_CHANGE`; the engine reads
 //!   the rule again then.
+//! - **Processes' sessions.** `WTSEnumerateProcessesW` lists every running process's executable
+//!   name and session ID without opening the process ([`processes`]), so an ordinary user's own
+//!   processes are told from another user's of the same name; this process's own session comes
+//!   from `ProcessIdToSessionId` of itself ([`own_session`]).
 //! - **The hand-over mutex** `Global\CrossFX.Lane.<hash>`
 //!   ([`super::super::coexist::lane_mutex_name`]): created with an explicit DACL — SYSTEM and the
 //!   creating user full access, interactive users `SYNCHRONIZE` only — so that another session's
@@ -20,6 +25,7 @@
 //! Nothing here changes system state but the mutex this process creates and holds.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -36,7 +42,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+    WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::{
@@ -75,15 +82,73 @@ pub(crate) fn is_console_session() -> bool {
     }
 }
 
-/// The session process `pid` runs in, `None` when it cannot be read: a process gone meanwhile, or
-/// one this user may not query (another user's, unless CrossFX runs elevated). What tells a
-/// program of this user's from another user's of the same name (fast user switching; `coexist`).
-pub(crate) fn session_of(pid: u32) -> Option<u32> {
+/// This process's session, `None` when it cannot be read: the session [`processes`]'s callers
+/// keep processes in. `ProcessIdToSessionId` of this process's own id opens no other process.
+pub(crate) fn own_session() -> Option<u32> {
     let mut session = 0_u32;
-    // SAFETY: a process id and an out-pointer to a local; a failure is only an error.
-    unsafe { ProcessIdToSessionId(pid, &raw mut session) }
+    // SAFETY: this process's own id and an out-pointer to a local; a failure is only an error.
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) }
         .ok()
         .map(|()| session)
+}
+
+/// One running process as `WTSEnumerateProcessesW` lists it: its executable's file name and the
+/// session it runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionProcess {
+    pub(crate) exe: String,
+    pub(crate) session: u32,
+}
+
+/// The running processes' executable file names and sessions, from `WTSEnumerateProcessesW`:
+/// unlike a Toolhelp snapshot with `ProcessIdToSessionId` per process, this opens no process, so
+/// an ordinary user's own processes are told from another user's of the same name (fast user
+/// switching; `coexist`). `None` when the list cannot be read or names no process: the caller
+/// treats every process of a requested name as running then (fail closed).
+pub(crate) fn processes() -> Option<Vec<SessionProcess>> {
+    let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+    let mut count = 0_u32;
+    // SAFETY: out-pointers to locals; the list is the call's, freed once below.
+    let listed = unsafe {
+        WTSEnumerateProcessesW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            0,
+            1,
+            &raw mut list,
+            &raw mut count,
+        )
+    };
+    if let Err(error) = listed {
+        log::debug!("the process list cannot be read ({error}); take every name as running");
+        return None;
+    }
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: `count` entries the call allocated, read before they are freed below.
+    let entries = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let mut processes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.pProcessName.is_null() {
+            continue;
+        }
+        // SAFETY: a NUL-terminated string the call allocated, valid until it is freed below.
+        let path = unsafe { entry.pProcessName.to_string() }.unwrap_or_default();
+        let Some(exe) = Path::new(&path).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        processes.push(SessionProcess {
+            exe: exe.to_owned(),
+            session: entry.SessionId,
+        });
+    }
+    // SAFETY: allocated by `WTSEnumerateProcessesW`, freed once.
+    unsafe { WTSFreeMemory(list.cast()) };
+    if processes.is_empty() {
+        log::debug!("the process list names no process; take every name as running");
+        return None;
+    }
+    Some(processes)
 }
 
 /// The SID of the account this process runs as (`S-1-5-21-…`), from its token: what the record's

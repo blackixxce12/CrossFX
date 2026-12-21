@@ -53,8 +53,10 @@
 //!   program that holds its stream open there and plays nothing (a game's menu, a voice chat). The
 //!   user's "Process in CrossFX again" ([`UiToAudio::ProcessAgain`]) ends it too, and the program
 //!   is then not asked about until it has closed. Only programs of this session count as running
-//!   ([`System::running`]): another user's of the same name keeps nothing up — where its session
-//!   can be read, which without elevation it may not be; one that cannot counts as running.
+//!   ([`System::running`]): the process list (`WTSEnumerateProcessesW`) gives each process's name
+//!   and session without opening it, so another user's of the same name keeps nothing up for an
+//!   ordinary user either. A process whose session cannot be read counts as running, as does every
+//!   one when this process's own session cannot.
 //! - **What ends it without a word**: the output lane switched off (the user's word), or the lane
 //!   leaving the FxSound device it was for (another endpoint, the cable). CrossFX processes nothing
 //!   there either, and once it processes on an FxSound device again the program may be asked about
@@ -586,8 +588,9 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The programs the user took the processing back from that no longer run, among `running`:
-    /// asked about afresh when they come back, the count of the run begun anew.
+    /// The programs the user took the processing back from that no longer run in this session,
+    /// among `running`: asked about afresh when they come back, the count of the run begun anew.
+    /// Another session's process of the same name is none of this session's, so it forgets them too.
     fn forget_the_closed(&mut self, running: &[String]) {
         let (gone, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut self.declined)
             .into_iter()

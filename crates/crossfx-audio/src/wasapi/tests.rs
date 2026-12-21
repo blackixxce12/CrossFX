@@ -141,6 +141,9 @@ struct Fake {
     /// The processes' executable names ([`System::process_name`]): the processes that run
     /// ([`System::running`]).
     names: HashMap<u32, String>,
+    /// The session each process of `names` runs in ([`System::running`]): one not named here runs
+    /// in this session's (`Some(1)`); `None` is a session that cannot be read.
+    sessions: HashMap<u32, Option<u32>>,
     /// The process list cannot be read ([`System::running`] `None`).
     processes_unknown: bool,
     /// The endpoints' master volume scalars ([`System::endpoint_scalar`]): none read by default.
@@ -656,9 +659,13 @@ impl System for Fake {
         (!self.processes_unknown).then(|| {
             super::running_among(
                 names,
-                self.names.iter().map(|(pid, exe)| (exe.as_str(), *pid)),
+                self.names.iter().map(|(pid, exe)| {
+                    (
+                        exe.as_str(),
+                        self.sessions.get(pid).copied().unwrap_or(Some(1)),
+                    )
+                }),
                 Some(1),
-                |_| Some(1),
             )
         })
     }
@@ -874,6 +881,7 @@ fn harness_kept(
         user_sid: Some(OWNER_SID.to_owned()),
         done: None,
         names: HashMap::new(),
+        sessions: HashMap::new(),
         processes_unknown: false,
         scalars: HashMap::new(),
         scalar_writes: Vec::new(),

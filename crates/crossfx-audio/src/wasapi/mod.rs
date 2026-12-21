@@ -840,9 +840,12 @@ pub(crate) trait System {
     fn process_name(&mut self, pid: u32) -> Option<String>;
     /// Those of `names` (executables' file names, compared without regard to case) that a process
     /// of this session runs as, `None` when the process list cannot be read: how long a stand-aside
-    /// for a program the user chose lasts ([`coexist`]). Another user's process of that name — fast
-    /// user switching — does not count; one whose session cannot be read does ([`running_among`]),
-    /// as another user's may be without elevation (`ProcessIdToSessionId` needs query access).
+    /// for a program the user chose lasts ([`coexist`]). The list comes from `WTSEnumerateProcessesW`,
+    /// which reads each process's name and session without opening the process, so another user's
+    /// process of that name (fast user switching) does not count for an ordinary user either. A
+    /// process whose session is unknown counts, as does every one when this process's own session
+    /// cannot be read ([`running_among`]): a stand-aside lasts rather than ends on what is not
+    /// known.
     fn running(&mut self, names: &[String]) -> Option<Vec<String>>;
     /// The executable of `pid` with its path, or `None` as above.
     fn process_path(&mut self, pid: u32) -> Option<String>;
@@ -1082,22 +1085,21 @@ impl Windows {
     }
 }
 
-/// Those of `names` that one of `processes` (executable's file name, ID) runs as, in the session
-/// `own` ([`System::running`]); names compared without regard to case. Only a process whose name
-/// matches has its session read (`session_of`), and one whose session cannot be read counts, as
-/// does every one when `own` cannot: a stand-aside lasts rather than ends on what is not known.
+/// Those of `names` that one of `processes` (executable's file name, session ID) runs as, in the
+/// session `own` ([`System::running`]); names compared without regard to case. Only a process whose
+/// name matches is looked at. A process whose session is `None` counts, as does every one when
+/// `own` cannot be read: a stand-aside lasts rather than ends on what is not known.
 pub(crate) fn running_among<'a>(
     names: &[String],
-    processes: impl Iterator<Item = (&'a str, u32)> + Clone,
+    processes: impl Iterator<Item = (&'a str, Option<u32>)> + Clone,
     own: Option<u32>,
-    mut session_of: impl FnMut(u32) -> Option<u32>,
 ) -> Vec<String> {
     names
         .iter()
         .filter(|name| {
-            processes.clone().any(|(exe, pid)| {
+            processes.clone().any(|(exe, session)| {
                 exe.eq_ignore_ascii_case(name)
-                    && own.is_none_or(|own| session_of(pid).is_none_or(|session| session == own))
+                    && own.is_none_or(|own| session.is_none_or(|session| session == own))
             })
         })
         .cloned()
@@ -1440,18 +1442,13 @@ impl System for Windows {
     }
 
     fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
-        // The list is never empty but when the snapshot could not be taken.
-        let processes = com::processes();
-        if processes.is_empty() {
-            return None;
-        }
+        let processes = com::session::processes()?;
         Some(running_among(
             names,
             processes
                 .iter()
-                .map(|process| (process.exe.as_str(), process.pid)),
-            com::session::session_of(std::process::id()),
-            com::session::session_of,
+                .map(|process| (process.exe.as_str(), Some(process.session))),
+            com::session::own_session(),
         ))
     }
 
