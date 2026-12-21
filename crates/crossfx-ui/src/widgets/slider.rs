@@ -44,6 +44,7 @@
 
 use crate::assets::{AssetCache, FxImage};
 use crate::theme::{FxColor, Palette};
+#[cfg(test)]
 use crossfx_core::ThemeMode;
 use egui::{CornerRadius, Id, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
@@ -692,12 +693,9 @@ fn paint(
         pos2(thumb_x, rect.top() + rect.height() / 2.0),
         Vec2::splat(THUMB_RADIUS * 2.0),
     );
-    let theme = if palette.is_dark() {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    if let Some(texture) = assets.texture(ui.ctx(), thumb_image, theme, thumb_rect.size()) {
+    if let Some(texture) =
+        assets.texture_for_palette(ui.ctx(), thumb_image, palette, thumb_rect.size())
+    {
         painter.image(
             texture.id(),
             thumb_rect,

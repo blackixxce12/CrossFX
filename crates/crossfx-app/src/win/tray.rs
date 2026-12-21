@@ -500,17 +500,22 @@ pub fn menu_rows(state: &TrayState) -> Vec<Row> {
         rows.push(Row::Separator);
     }
     rows.push(Row::Item(tr("Settings"), TrayCommand::OpenSettings));
-    // Each label a literal of its own, which the translation audit reads.
-    rows.push(Row::Submenu(
-        tr("Theme"),
-        [
-            (ThemeMode::Dark, tr("Dark")),
-            (ThemeMode::Light, tr("Light")),
-        ]
-        .into_iter()
-        .map(|(mode, label)| Row::Check(label, state.theme == mode, TrayCommand::SetTheme(mode)))
-        .collect(),
-    ));
+    // Each label a literal of its own, which the translation audit reads. Hidden while a custom
+    // theme preset colours the window (Settings hides the dark/light selector there too); the
+    // tick follows the effective mode.
+    if state.shows_theme_modes() {
+        let theme = state.effective_theme_mode();
+        rows.push(Row::Submenu(
+            tr("Theme"),
+            [
+                (ThemeMode::Dark, tr("Dark")),
+                (ThemeMode::Light, tr("Light")),
+            ]
+            .into_iter()
+            .map(|(mode, label)| Row::Check(label, theme == mode, TrayCommand::SetTheme(mode)))
+            .collect(),
+        ));
+    }
     rows.push(Row::Item(tr("Exit"), TrayCommand::Exit));
     rows
 }
@@ -1412,6 +1417,38 @@ mod tests {
                 "Exit",
             ]
         );
+    }
+
+    #[test]
+    fn a_custom_preset_hides_the_theme_submenu_and_parity_restores_it_ticked_effectively() {
+        let mut state = populated();
+        state.theme = ThemeMode::Light;
+        state.theme_preset = crossfx_core::ThemePreset::Nord;
+        let rows = menu_rows(&state);
+        let shown = labels(&rows);
+        assert!(
+            !shown.contains(&"Theme".to_owned())
+                && !shown.contains(&"Dark".to_owned())
+                && !shown.contains(&"Light".to_owned()),
+            "a custom preset hides the mode rows: {shown:?}"
+        );
+
+        for level in [WindowsParity::Interface, WindowsParity::Sound] {
+            state.windows_parity = level;
+            let rows = menu_rows(&state);
+            let theme = submenu(&rows, "Theme");
+            assert_eq!(labels(theme), ["Dark", "Light"], "{level:?}");
+            assert_eq!(
+                ticked(theme),
+                ["Light"],
+                "{level:?}: the palette is the original Default, so Light is effective"
+            );
+            assert!(theme.contains(&Row::Check(
+                "Dark".to_owned(),
+                false,
+                TrayCommand::SetTheme(ThemeMode::Dark)
+            )));
+        }
     }
 
     #[test]

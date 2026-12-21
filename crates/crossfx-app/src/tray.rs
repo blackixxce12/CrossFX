@@ -82,7 +82,9 @@
 #[cfg(target_os = "linux")]
 use crate::wake::WakingSender;
 use crossfx_core::i18n::{tr, tr_args};
-use crossfx_core::{DeviceDirection, SpeedMode, ThemeMode, WindowsLook, WindowsParity};
+use crossfx_core::{
+    DeviceDirection, SpeedMode, ThemeMode, ThemePreset, WindowsLook, WindowsParity,
+};
 use crossfx_ui::speed::SpeedBadge;
 #[cfg(target_os = "linux")]
 use ksni::blocking::{Handle, TrayMethods as _};
@@ -590,7 +592,10 @@ pub struct TrayState {
     pub power: bool,
     /// `FxController::audio_process_on_`.
     pub processing: bool,
+    /// The stored dark/light mode, used when the effective preset is `Default`.
     pub theme: ThemeMode,
+    /// The chosen global theme preset ([`TrayState::effective_theme_preset`] applies parity).
+    pub theme_preset: ThemePreset,
     /// The speakers' lane.
     pub output: TrayLane,
     /// The microphone's lane.
@@ -625,6 +630,7 @@ impl Default for TrayState {
             power: true,
             processing: false,
             theme: ThemeMode::default(),
+            theme_preset: ThemePreset::default(),
             output: TrayLane::default(),
             input: TrayLane::default(),
             devices: Vec::new(),
@@ -656,6 +662,37 @@ impl TrayState {
             .device
             .and_then(|at| self.devices.get(at))
             .filter(|device| device.direction == direction)
+    }
+
+    /// The preset that colours the window: the chosen one, or `Default` at «Like the original
+    /// FxSound LLC» = Interface and above, where the palette gives it way
+    /// ([`WindowsLook::Palette`], the same rule as `App::palette`).
+    #[must_use]
+    pub const fn effective_theme_preset(&self) -> ThemePreset {
+        if self.windows_parity.windows_look(WindowsLook::Palette) {
+            ThemePreset::Default
+        } else {
+            self.theme_preset
+        }
+    }
+
+    /// The mode the window is actually drawn in: every custom preset is dark-only, so the
+    /// stored dark/light mode only counts while the effective preset is `Default`.
+    #[must_use]
+    pub const fn effective_theme_mode(&self) -> ThemeMode {
+        if self.effective_theme_preset().is_default() {
+            self.theme
+        } else {
+            ThemeMode::Dark
+        }
+    }
+
+    /// Whether the tray offers the Dark and Light theme rows. They are hidden while a custom
+    /// preset colours the window, as Settings hides the dark/light selector, and shown again
+    /// when the preset gives way to the original's look at Interface and above.
+    #[must_use]
+    pub const fn shows_theme_modes(&self) -> bool {
+        self.effective_theme_preset().is_default()
     }
 
     /// Which icon the item should be showing.
@@ -1122,41 +1159,48 @@ impl FxTray {
         )
     }
 
-    /// `Theme ▸ Dark | Light` (`FxSystemTrayView.cpp:289-290`, `:319`).
-    fn theme_menu(&self) -> MenuItem<Self> {
+    /// `Theme ▸ Dark | Light` (`FxSystemTrayView.cpp:289-290`, `:319`), hidden while a custom
+    /// theme preset colours the window (as Settings hides the dark/light selector there). Ticks
+    /// the effective mode, so the tick always matches the palette the window is drawn in.
+    fn theme_menu(&self) -> Option<MenuItem<Self>> {
+        if !self.state.shows_theme_modes() {
+            return None;
+        }
         // `FxThemeMode { Dark = 0, Light }` (`FxTheme.h:28`); keep that order so the radio index
         // and the enum agree.
         let modes = [ThemeMode::Dark, ThemeMode::Light];
         let selected = modes
             .iter()
-            .position(|&mode| mode == self.state.theme)
+            .position(|&mode| mode == self.state.effective_theme_mode())
             .unwrap_or(0);
-        SubMenu {
-            label: tr("Theme"),
-            submenu: vec![
-                RadioGroup {
-                    selected,
-                    select: Box::new(move |tray: &mut Self, index| {
-                        if let Some(&mode) = modes.get(index) {
-                            tray.send(TrayCommand::SetTheme(mode));
-                        }
-                    }),
-                    options: vec![
-                        RadioItem {
-                            label: tr("Dark"),
-                            ..Default::default()
-                        },
-                        RadioItem {
-                            label: tr("Light"),
-                            ..Default::default()
-                        },
-                    ],
-                }
-                .into(),
-            ],
-            ..Default::default()
-        }
-        .into()
+        Some(
+            SubMenu {
+                label: tr("Theme"),
+                submenu: vec![
+                    RadioGroup {
+                        selected,
+                        select: Box::new(move |tray: &mut Self, index| {
+                            if let Some(&mode) = modes.get(index) {
+                                tray.send(TrayCommand::SetTheme(mode));
+                            }
+                        }),
+                        options: vec![
+                            RadioItem {
+                                label: tr("Dark"),
+                                ..Default::default()
+                            },
+                            RadioItem {
+                                label: tr("Light"),
+                                ..Default::default()
+                            },
+                        ],
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+        )
     }
 }
 
@@ -1271,7 +1315,9 @@ impl Tray for FxTray {
             }
             .into(),
         );
-        menu.push(self.theme_menu());
+        if let Some(theme) = self.theme_menu() {
+            menu.push(theme);
+        }
         // No Always On Top here: departure 5 in the module docs.
         menu.push(
             StandardItem {
@@ -2234,6 +2280,34 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_preset_hides_theme_submenu_and_interface_restores_it_with_the_effective_tick() {
+        let (tray, _rx) = with_state(TrayState {
+            theme: ThemeMode::Light,
+            theme_preset: ThemePreset::Nord,
+            ..populated()
+        });
+        let labels = labels(&tray.menu());
+        assert!(
+            !labels.contains(&tr("Theme")),
+            "a custom preset hides Dark/Light: {labels:?}"
+        );
+
+        // At Interface the palette falls back to Default, where the stored Light mode shows.
+        for level in [WindowsParity::Interface, WindowsParity::Sound] {
+            let (tray, _rx) = with_state(TrayState {
+                theme: ThemeMode::Light,
+                theme_preset: ThemePreset::Nord,
+                windows_parity: level,
+                ..populated()
+            });
+            let menu = tray.menu();
+            let group = radio_groups(submenu_of(&menu, &tr("Theme")))[0];
+            assert_eq!(options(group), vec!["Dark", "Light"], "{level:?}");
+            assert_eq!(group.selected, 1, "{level:?}: Light is effective");
+        }
+    }
+
+    #[test]
     fn every_clickable_item_reports_a_command_and_changes_nothing_itself() {
         let (mut tray, rx) = with_state(populated());
         let menu = tray.menu();
@@ -2709,6 +2783,51 @@ mod tests {
             == 1));
         tray.shutdown();
         println!("tray child ran");
+    }
+}
+
+// The theme rows' visibility and effective mode: both systems' trays use the same mirror.
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_preset_hides_the_mode_rows_and_parity_gives_way_to_the_default_palette() {
+        let mut state = TrayState {
+            theme: ThemeMode::Light,
+            theme_preset: ThemePreset::Nord,
+            ..TrayState::default()
+        };
+        assert!(!state.shows_theme_modes());
+        assert_eq!(state.effective_theme_preset(), ThemePreset::Nord);
+        assert_eq!(
+            state.effective_theme_mode(),
+            ThemeMode::Dark,
+            "a custom preset is dark-only, whatever the stored mode says"
+        );
+
+        for level in [WindowsParity::Interface, WindowsParity::Sound] {
+            state.windows_parity = level;
+            assert!(
+                state.shows_theme_modes(),
+                "{level:?}: the palette gives way to Default, so the rows come back"
+            );
+            assert_eq!(state.effective_theme_preset(), ThemePreset::Default);
+            assert_eq!(
+                state.effective_theme_mode(),
+                ThemeMode::Light,
+                "{level:?}: the stored Light is visible again"
+            );
+        }
+
+        // With the Default preset the stored mode counts at every level.
+        let default = TrayState {
+            theme: ThemeMode::Light,
+            theme_preset: ThemePreset::Default,
+            ..TrayState::default()
+        };
+        assert!(default.shows_theme_modes());
+        assert_eq!(default.effective_theme_mode(), ThemeMode::Light);
     }
 }
 

@@ -141,11 +141,11 @@ impl<'a> PowerButton<'a> {
             FxImage::PowerOffButton
         };
         let opacity = if enabled { 1.0 } else { DISABLED_OPACITY };
-        icon_button::paint_image(
+        icon_button::paint_image_palette(
             ui,
             image_rect(rect, image_width),
             image,
-            palette.mode(),
+            palette,
             assets,
             opacity,
         );

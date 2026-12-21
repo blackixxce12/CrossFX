@@ -78,8 +78,8 @@ use crossfx_core::audio_mode::Entry;
 use crossfx_core::enhancers::Finding;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
-    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode,
-    WindowsLook, WindowsParity,
+    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode, ThemeMode,
+    ThemePreset, VisualizerStyle, WindowsLook, WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -155,9 +155,10 @@ pub fn divider_x(content: Rect) -> f32 {
     pane_rect(content).left() - 1.0
 }
 
-/// One of the six tab buttons: `(20, 50, 150, 40)`, `(20, 110, …)`, `(20, 170, …)`
-/// (`FxSettingsDialog.cpp:121-123`), and CrossFX's Microphone at `(20, 230, …)`, Applications
-/// at `(20, 290, …)` and Experimental at `(20, 350, …)` — the next rows of the same grid.
+/// One of the eight tab buttons: `(20, 50, 150, 40)`, `(20, 110, …)`, `(20, 170, …)`
+/// (`FxSettingsDialog.cpp:121-123`), and CrossFX's five next rows of the same grid — Microphone
+/// at `(20, 230, …)`, Applications at `(20, 290, …)`, Browser at `(20, 350, …)`, Appearance at
+/// `(20, 410, …)` and Experimental at `(20, 470, …)`.
 #[must_use]
 pub fn nav_button_rect(content: Rect, index: usize) -> Rect {
     Rect::from_min_size(
@@ -387,20 +388,26 @@ pub enum SettingsTab {
     /// (item 3.10, `speed-modes/design.md` §5.2). Shown to everyone, and hidden only at «Like the
     /// original FxSound LLC» = Everything; it holds the switch that hides the speed modes.
     Browser,
-    /// CrossFX's seventh, and always the last: «Как в оригинальном FxSound LLC» / "Like the
+    /// CrossFX's seventh: «Оформление» / "Appearance", the global theme presets, visualizer
+    /// styles and festive effects (item 3.10's appearance wave). At «Like the original FxSound
+    /// LLC» = Interface and Interface and sound the pane is one line disabling the themes plus
+    /// the less-motion switch, and it is hidden at Everything.
+    Appearance,
+    /// CrossFX's eighth, and always the last: «Как в оригинальном FxSound LLC» / "Like the
     /// original FxSound LLC" (`docs/0.5.0-windows-parity.md`).
     Experimental,
 }
 
 impl SettingsTab {
     /// In nav order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Audio,
         Self::General,
         Self::Help,
         Self::Microphone,
         Self::Applications,
         Self::Browser,
+        Self::Appearance,
         Self::Experimental,
     ];
 
@@ -415,6 +422,7 @@ impl SettingsTab {
             Self::Microphone => "Microphone",
             Self::Applications => "Applications",
             Self::Browser => "Browser",
+            Self::Appearance => "Appearance",
             Self::Experimental => "Experimental",
         }
     }
@@ -430,6 +438,7 @@ impl SettingsTab {
             Self::Microphone => "Microphone",
             Self::Applications => "Applications",
             Self::Browser => "Browser",
+            Self::Appearance => "Appearance",
             Self::Experimental => "Experimental",
         }
     }
@@ -444,6 +453,7 @@ impl SettingsTab {
             Self::Microphone => NavIcon::Microphone,
             Self::Applications => NavIcon::Applications,
             Self::Browser => NavIcon::Browser,
+            Self::Appearance => NavIcon::Appearance,
             Self::Experimental => NavIcon::Experimental,
         }
     }
@@ -457,7 +467,8 @@ impl SettingsTab {
             Self::Microphone => 3,
             Self::Applications => 4,
             Self::Browser => 5,
-            Self::Experimental => 6,
+            Self::Appearance => 6,
+            Self::Experimental => 7,
         }
     }
 
@@ -478,6 +489,7 @@ impl SettingsTab {
             | Self::Help
             | Self::Microphone
             | Self::Browser
+            | Self::Appearance
             | Self::Experimental => true,
         }
     }
@@ -493,6 +505,7 @@ impl SettingsTab {
         self.offered_on(platform)
             && !(self == Self::Microphone && settings.microphone_hidden(platform))
             && !(self == Self::Browser && settings.windows_parity.speed_modes_hidden())
+            && !(self == Self::Appearance && settings.windows_parity.offered_or_below().full())
     }
 
     /// The row of the nav the tab's button takes on `platform` with `settings`: its place among
@@ -512,29 +525,31 @@ impl SettingsTab {
     /// does not compile until its level is decided.
     ///
     /// The original's three keep their place at every level — what changes inside them is
-    /// classified with the things themselves. CrossFX's Microphone, Applications and Browser panes
-    /// are hidden at Everything. Experimental never is: it is the way back.
+    /// classified with the things themselves. CrossFX's Microphone, Applications, Browser and
+    /// Appearance panes are hidden at Everything. Experimental never is: it is the way back.
     #[must_use]
     pub const fn parity_class(self) -> ParityClass {
         match self {
             Self::Audio | Self::General | Self::Help | Self::Experimental => ParityClass::Never,
-            Self::Microphone | Self::Applications | Self::Browser => ParityClass::Full,
+            Self::Microphone | Self::Applications | Self::Browser | Self::Appearance => {
+                ParityClass::Full
+            }
         }
     }
 }
 
 // =============================================================================================
-// The seven nav icons
+// The eight nav icons
 // =============================================================================================
 
 /// The side-nav artwork.
 ///
 /// The original's three are the only images in the app that `FxTheme`'s table does not hold: the
 /// dialog loads them straight from `BinaryData` (`FxSettingsDialog.cpp:92-105`), and they have no
-/// per-theme variant — they are drawn in the same neutral grey in both palettes. The other four,
-/// `microphone.svg`, `applications.svg`, `experimental.svg` and `browser.svg`, are CrossFX's
-/// own, drawn to match: a 24-point grid, one `#7E7E7E` fill and 1.5-point strokes, like
-/// `speaker.svg`.
+/// per-theme variant - they are drawn in the same neutral grey in both palettes. The other five,
+/// `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg` and
+/// `customization.svg`, are CrossFX's own, drawn to match: a 24-point grid, one `#7E7E7E` fill
+/// and 1.5-point strokes, like `speaker.svg`.
 /// [`crate::AssetCache`] is keyed by [`FxImage`] and has nowhere to put them, so [`NavIcons`] is
 /// the same rasterise-once-and-keep-the-texture cache with its own key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -553,9 +568,11 @@ pub enum NavIcon {
     Experimental,
     /// `browser.svg`: a browser window with a play mark: the speed modes' tab.
     Browser,
+    /// `customization.svg`: a painter's palette, for the appearance tab.
+    Appearance,
 }
 
-const NAV_SVGS: [&[u8]; 7] = [
+const NAV_SVGS: [&[u8]; 8] = [
     include_bytes!("../../../../assets/images/speaker.svg"),
     include_bytes!("../../../../assets/images/settings.svg"),
     include_bytes!("../../../../assets/images/question.svg"),
@@ -563,6 +580,7 @@ const NAV_SVGS: [&[u8]; 7] = [
     include_bytes!("../../../../assets/images/applications.svg"),
     include_bytes!("../../../../assets/images/experimental.svg"),
     include_bytes!("../../../../assets/images/browser.svg"),
+    include_bytes!("../../../../assets/images/customization.svg"),
 ];
 
 impl NavIcon {
@@ -573,7 +591,7 @@ impl NavIcon {
     }
 }
 
-/// Textures for the seven nav icons, one per physical size.
+/// Textures for the eight nav icons, one per physical size.
 ///
 /// Held by the application next to its [`crate::AssetCache`]; `load_texture` must never run per
 /// frame.
@@ -1460,6 +1478,22 @@ pub enum SettingsAction {
     /// Forget an application: its presets, and its row unless it is running (the ✕).
     ForgetApp(AppKey),
 
+    // ---- appearance pane ----------------------------------------------------------------------
+    /// A theme card: the global theme preset (`ThemePreset::Default` is the dark/light pair).
+    SetThemePreset(ThemePreset),
+    /// The dark/light base mode while the default preset is selected.
+    SetThemeMode(ThemeMode),
+    /// A visualizer card: the animation style of the Pro spectrum strip.
+    SetVisualizerStyle(VisualizerStyle),
+    /// The snowfall overlay switch.
+    SetSnowAnimation(bool),
+    /// The festive garland overlay switch.
+    SetGarlandAnimation(bool),
+    /// The rainbow wordmark switch.
+    SetRainbowWordmark(bool),
+    /// «Меньше движения» / "Less motion".
+    SetReducedMotion(bool),
+
     // ---- experimental pane --------------------------------------------------------------------
     /// «Как в оригинальном FxSound LLC» / "Like the original FxSound LLC" moved to this level: a
     /// click on a position or its label, an arrow key, a wheel notch, a right-click (back to Off),
@@ -1729,6 +1763,9 @@ impl<'a> SettingsDialog<'a> {
                 applications_pane(ui, pane, self.state, palette, assets, id, response);
             }
             SettingsTab::Browser => browser_pane(ui, pane, self.state, palette, id, response),
+            SettingsTab::Appearance => {
+                appearance_pane(ui, pane, self.state, palette, id, response);
+            }
             SettingsTab::Experimental => {
                 experimental_pane(ui, pane, self.state, palette, assets, id, response);
             }
@@ -5779,7 +5816,7 @@ fn browser_item(
                     painter.rect_filled(
                         segment.shrink(2.0),
                         CornerRadius::same(5),
-                        palette.color(FxColor::ImageButton),
+                        palette.selection_fill(),
                     );
                 } else if hit.hovered() {
                     painter.rect_filled(
@@ -5819,7 +5856,7 @@ fn browser_item(
                 let on = current == Some(hundredths);
                 let hit = ui.interact(cell, id.with(("speed-quick", hundredths)), Sense::click());
                 let fill = if on {
-                    palette.color(FxColor::ImageButton)
+                    palette.selection_fill()
                 } else if hit.hovered() {
                     palette.color(FxColor::MenuHighlightBackground)
                 } else {
@@ -6352,6 +6389,641 @@ fn toggle(
     response.clicked()
 }
 
+// =============================================================================================
+// Appearance pane (`SettingsTab::Appearance`)
+// =============================================================================================
+
+const APPEARANCE_SECTION_GAP: f32 = 14.0;
+const APPEARANCE_ITEM_GAP: f32 = 8.0;
+const THEME_CARD_HEIGHT: f32 = 48.0;
+const THEME_CARD_GAP: f32 = 8.0;
+const VIS_CARD_HEIGHT: f32 = 60.0;
+const VIS_CARD_GAP: f32 = 8.0;
+const APPEARANCE_SWITCH_GAP: f32 = 6.0;
+
+fn measure_wrapped_height(ctx: &Context, text: &str, font: egui::FontId, width: f32) -> f32 {
+    ctx.fonts_mut(|fonts| fonts.layout(text.to_owned(), font, Color32::PLACEHOLDER, width))
+        .size()
+        .y
+        .max(16.0)
+}
+
+fn appearance_theme_name(preset: ThemePreset) -> String {
+    if preset.translatable() {
+        match preset {
+            ThemePreset::Default => tr("Default"),
+            ThemePreset::Christmas => tr("Christmas"),
+            _ => preset.name().to_owned(),
+        }
+    } else {
+        preset.name().to_owned()
+    }
+}
+
+fn appearance_visualizer_name(style: VisualizerStyle) -> String {
+    match style {
+        VisualizerStyle::Classic => tr("Classic"),
+        VisualizerStyle::Wave => tr("Wave"),
+        VisualizerStyle::Bars => tr("Spectrum bars"),
+        VisualizerStyle::Pulse => tr("Mirror pulse"),
+        VisualizerStyle::Dots => tr("LED matrix"),
+        VisualizerStyle::Aurora => tr("Aurora"),
+    }
+}
+
+/// The text of the line disabling the appearance choices under «Like the original FxSound LLC».
+fn appearance_disabled_line() -> String {
+    tr("Disabled by «%s»").replacen("%s", &tr("Like the original FxSound LLC"), 1)
+}
+
+#[allow(clippy::too_many_lines)]
+fn appearance_pane(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let body = browser_body_rect(pane);
+    let width = browser_column_width(body);
+    let text_colour = palette.color(FxColor::DefaultText);
+    let strong = palette.color(FxColor::HighlightedText);
+    let accent = palette.color(FxColor::ImageButton);
+
+    // «Like the original FxSound LLC» = Interface and above: the themes, visualizers and
+    // festive effects give way to the original's look, and the tab is one line saying so plus
+    // the less-motion switch, as the parity contract has it (not the whole pane with inert
+    // cards, and never moving the nav buttons).
+    if state.settings.windows_parity.offered_or_below().interface() {
+        let note = appearance_disabled_line();
+        let note_h = measure_wrapped_height(ui.ctx(), &note, small_font(), width);
+        let origin = pos2(body.left(), body.top() + APPEARANCE_ITEM_GAP);
+        draw_wrapped(
+            ui.painter(),
+            &note,
+            small_font(),
+            palette.color(FxColor::HintText),
+            Rect::from_min_size(origin, vec2(width, note_h)),
+        );
+        let y = origin.y + note_h + APPEARANCE_ITEM_GAP;
+        let less_on = state.settings.reduced_motion;
+        let less_label = tr("Less motion");
+        let switch_h = measure_wrapped_height(ui.ctx(), &less_label, normal_font(), width - 28.0);
+        if toggle(
+            ui,
+            Rect::from_min_size(
+                pos2(origin.x, y),
+                vec2(width, switch_h.max(BROWSER_SWITCH_HEIGHT)),
+            ),
+            &less_label,
+            less_on,
+            true,
+            palette,
+            id.with("appearance-less-motion"),
+        ) {
+            response.push(SettingsAction::SetReducedMotion(!less_on));
+        }
+        return;
+    }
+
+    let reduced = state.settings.reduced_motion;
+    let theme_cols = 2usize;
+    let theme_rows = ThemePreset::ALL.len().div_ceil(theme_cols);
+    let vis_cols = 2usize;
+    let vis_rows = VisualizerStyle::ALL.len().div_ceil(vis_cols);
+    let card_w = ((width - THEME_CARD_GAP) / theme_cols as f32).floor();
+    let vis_w = ((width - VIS_CARD_GAP) / vis_cols as f32).floor();
+
+    let christmas_note =
+        tr("Christmas turns snowfall and garland on automatically unless you change them.");
+    let less_note = tr(
+        "Less motion turns off snow, garland and the rainbow wordmark, and uses the classic \
+         visualizer.",
+    );
+    let christmas_note_h = measure_wrapped_height(ui.ctx(), &christmas_note, small_font(), width);
+    let less_note_h = measure_wrapped_height(ui.ctx(), &less_note, small_font(), width);
+    let switches = 4usize;
+    let mut total_h = 20.0 + APPEARANCE_ITEM_GAP; // "Theme" heading
+    total_h += theme_rows as f32 * THEME_CARD_HEIGHT
+        + (theme_rows.saturating_sub(1)) as f32 * THEME_CARD_GAP;
+    if state.settings.theme_preset.is_default() {
+        total_h += APPEARANCE_ITEM_GAP + 28.0;
+    }
+    total_h += APPEARANCE_SECTION_GAP;
+    total_h += 20.0 + APPEARANCE_ITEM_GAP; // "Audio visualizer" heading
+    total_h +=
+        vis_rows as f32 * VIS_CARD_HEIGHT + (vis_rows.saturating_sub(1)) as f32 * VIS_CARD_GAP;
+    total_h += APPEARANCE_SECTION_GAP;
+    total_h += 20.0 + APPEARANCE_ITEM_GAP; // "Effects & animations" heading
+    total_h += switches as f32 * BROWSER_SWITCH_HEIGHT
+        + (switches.saturating_sub(1)) as f32 * APPEARANCE_SWITCH_GAP;
+    total_h += APPEARANCE_ITEM_GAP + christmas_note_h;
+    if reduced {
+        total_h += APPEARANCE_ITEM_GAP + less_note_h;
+    }
+    total_h += APPEARANCE_ITEM_GAP;
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(body)
+            .id_salt(id.with("appearance")),
+        |ui| {
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::thin();
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("appearance-scroll"))
+                .auto_shrink([false, false])
+                .max_height(body.height())
+                .show(ui, |ui| {
+                    let origin = ui.cursor().min;
+                    ui.allocate_rect(
+                        Rect::from_min_size(origin, vec2(width, total_h)),
+                        Sense::hover(),
+                    );
+                    let mut y = origin.y;
+
+                    // Section 1: Theme
+                    draw_truncated(
+                        ui.painter(),
+                        &tr("Theme"),
+                        normal_font(),
+                        strong,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, 20.0)),
+                        Align2::LEFT_CENTER,
+                    );
+                    y += 20.0 + APPEARANCE_ITEM_GAP;
+
+                    for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
+                        let col = idx % theme_cols;
+                        let row = idx / theme_cols;
+                        let card = Rect::from_min_size(
+                            pos2(
+                                origin.x + col as f32 * (card_w + THEME_CARD_GAP),
+                                y + row as f32 * (THEME_CARD_HEIGHT + THEME_CARD_GAP),
+                            ),
+                            vec2(card_w, THEME_CARD_HEIGHT),
+                        );
+                        let selected = state.settings.theme_preset == preset;
+                        let label = appearance_theme_name(preset);
+                        let hit = ui.interact(
+                            card,
+                            id.with(("theme-preset", preset.key())),
+                            Sense::click(),
+                        );
+                        hit.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                true,
+                                selected,
+                                &label,
+                            )
+                        });
+                        let fill = if hit.hovered() && !selected {
+                            palette.color(FxColor::MenuHighlightBackground)
+                        } else {
+                            palette.color(FxColor::ControlBackground)
+                        };
+                        let border = if selected {
+                            Stroke::new(2.0, accent)
+                        } else {
+                            Stroke::new(1.0, palette.divider())
+                        };
+                        ui.painter().rect_filled(card, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(
+                            card,
+                            CornerRadius::same(7),
+                            border,
+                            StrokeKind::Inside,
+                        );
+                        if hit.has_focus() {
+                            ui.painter().rect_stroke(
+                                card.expand(1.0),
+                                CornerRadius::same(7),
+                                Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+                                StrokeKind::Outside,
+                            );
+                        }
+
+                        let sw = Palette::preview_swatches(preset, state.settings.theme_mode);
+                        let p = Palette::new(state.settings.theme_mode).with_preset(preset);
+                        let swatches = [sw[0], sw[1], sw[2], p.color(FxColor::HighlightedText)];
+                        let sw_gap = 4.0;
+                        let sw_w = ((card.width() - 16.0 - 3.0 * sw_gap) / 4.0).max(8.0);
+                        let sw_y = card.top() + 6.0;
+                        for (s_idx, colour) in swatches.into_iter().enumerate() {
+                            let sw_rect = Rect::from_min_size(
+                                pos2(card.left() + 8.0 + s_idx as f32 * (sw_w + sw_gap), sw_y),
+                                vec2(sw_w, 12.0),
+                            );
+                            ui.painter()
+                                .rect_filled(sw_rect, CornerRadius::same(3), colour);
+                        }
+
+                        let label_rect = Rect::from_min_max(
+                            pos2(card.left() + 5.0, card.top() + 22.0),
+                            pos2(card.right() - 5.0, card.bottom() - 4.0),
+                        );
+                        draw_fitted(
+                            ui.painter(),
+                            &label,
+                            crate::theme::semibold(12.5),
+                            if selected { strong } else { text_colour },
+                            label_rect,
+                            Align2::CENTER_CENTER,
+                        );
+
+                        if hit.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if hit.clicked() && !selected {
+                            response.push(SettingsAction::SetThemePreset(preset));
+                        }
+                    }
+                    y += theme_rows as f32 * THEME_CARD_HEIGHT
+                        + (theme_rows.saturating_sub(1)) as f32 * THEME_CARD_GAP;
+
+                    if state.settings.theme_preset.is_default() {
+                        y += APPEARANCE_ITEM_GAP;
+                        let pill_w = (width - 8.0) / 2.0;
+                        for (idx, (mode, label)) in [
+                            (ThemeMode::Dark, tr("Dark")),
+                            (ThemeMode::Light, tr("Light")),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let pill = Rect::from_min_size(
+                                pos2(origin.x + idx as f32 * (pill_w + 8.0), y),
+                                vec2(pill_w, 28.0),
+                            );
+                            let selected = state.settings.theme_mode == mode;
+                            let hit = ui.interact(
+                                pill,
+                                id.with(("theme-mode", idx as u8)),
+                                Sense::click(),
+                            );
+                            hit.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::RadioButton,
+                                    true,
+                                    selected,
+                                    &label,
+                                )
+                            });
+                            let fill = if selected {
+                                palette.selection_fill()
+                            } else if hit.hovered() {
+                                palette.color(FxColor::MenuHighlightBackground)
+                            } else {
+                                palette.color(FxColor::ControlBackground)
+                            };
+                            ui.painter().rect_filled(pill, CornerRadius::same(6), fill);
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    pill,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.5, accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if hit.has_focus() {
+                                ui.painter().rect_stroke(
+                                    pill.expand(1.0),
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            draw_fitted(
+                                ui.painter(),
+                                &label,
+                                crate::theme::semibold(12.5),
+                                if selected {
+                                    palette.selection_text()
+                                } else {
+                                    text_colour
+                                },
+                                pill.shrink2(vec2(6.0, 0.0)),
+                                Align2::CENTER_CENTER,
+                            );
+                            if hit.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if hit.clicked() && !selected {
+                                response.push(SettingsAction::SetThemeMode(mode));
+                            }
+                        }
+                        y += 28.0;
+                    }
+                    y += APPEARANCE_SECTION_GAP;
+
+                    // Section 2: Audio visualizer
+                    draw_truncated(
+                        ui.painter(),
+                        &tr("Audio visualizer"),
+                        normal_font(),
+                        strong,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, 20.0)),
+                        Align2::LEFT_CENTER,
+                    );
+                    y += 20.0 + APPEARANCE_ITEM_GAP;
+
+                    let shown_style = if reduced {
+                        VisualizerStyle::Classic
+                    } else {
+                        state.settings.visualizer_style
+                    };
+                    let cards_enabled = !reduced;
+                    for (idx, style) in VisualizerStyle::ALL.into_iter().enumerate() {
+                        let col = idx % vis_cols;
+                        let row = idx / vis_cols;
+                        let card = Rect::from_min_size(
+                            pos2(
+                                origin.x + col as f32 * (vis_w + VIS_CARD_GAP),
+                                y + row as f32 * (VIS_CARD_HEIGHT + VIS_CARD_GAP),
+                            ),
+                            vec2(vis_w, VIS_CARD_HEIGHT),
+                        );
+                        let selected = shown_style == style;
+                        let label = appearance_visualizer_name(style);
+                        let hit = ui.interact(
+                            card,
+                            id.with(("vis-style", style.key())),
+                            if cards_enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        hit.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                cards_enabled,
+                                selected,
+                                &label,
+                            )
+                        });
+                        let fill = if hit.hovered() && !selected && cards_enabled {
+                            palette.color(FxColor::MenuHighlightBackground)
+                        } else {
+                            palette.color(FxColor::ControlBackground)
+                        };
+                        let border = if selected {
+                            Stroke::new(2.0, accent)
+                        } else {
+                            Stroke::new(1.0, palette.divider())
+                        };
+                        ui.painter().rect_filled(card, CornerRadius::same(7), fill);
+                        ui.painter().rect_stroke(
+                            card,
+                            CornerRadius::same(7),
+                            border,
+                            StrokeKind::Inside,
+                        );
+                        if hit.has_focus() {
+                            ui.painter().rect_stroke(
+                                card.expand(1.0),
+                                CornerRadius::same(7),
+                                Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+                                StrokeKind::Outside,
+                            );
+                        }
+
+                        let preview = Rect::from_min_max(
+                            pos2(card.left() + 10.0, card.top() + 7.0),
+                            pos2(card.right() - 10.0, card.top() + 33.0),
+                        );
+                        let preview_accent = if cards_enabled {
+                            accent
+                        } else {
+                            palette.color(FxColor::HintText)
+                        };
+                        paint_visualizer_mini_preview(ui.painter(), preview, style, preview_accent);
+
+                        let label_rect = Rect::from_min_max(
+                            pos2(card.left() + 5.0, card.top() + 36.0),
+                            pos2(card.right() - 5.0, card.bottom() - 4.0),
+                        );
+                        draw_fitted(
+                            ui.painter(),
+                            &label,
+                            crate::theme::semibold(12.0),
+                            if selected {
+                                strong
+                            } else if cards_enabled {
+                                text_colour
+                            } else {
+                                palette.color(FxColor::HintText)
+                            },
+                            label_rect,
+                            Align2::CENTER_CENTER,
+                        );
+
+                        if cards_enabled && hit.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if cards_enabled && hit.clicked() && !selected {
+                            response.push(SettingsAction::SetVisualizerStyle(style));
+                        }
+                    }
+                    y += vis_rows as f32 * VIS_CARD_HEIGHT
+                        + (vis_rows.saturating_sub(1)) as f32 * VIS_CARD_GAP
+                        + APPEARANCE_SECTION_GAP;
+
+                    // Section 3: Effects & animations
+                    draw_truncated(
+                        ui.painter(),
+                        &tr("Effects & animations"),
+                        normal_font(),
+                        strong,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, 20.0)),
+                        Align2::LEFT_CENTER,
+                    );
+                    y += 20.0 + APPEARANCE_ITEM_GAP;
+
+                    let less_on = state.settings.reduced_motion;
+                    if toggle(
+                        ui,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
+                        &tr("Less motion"),
+                        less_on,
+                        true,
+                        palette,
+                        id.with("appearance-less-motion"),
+                    ) {
+                        response.push(SettingsAction::SetReducedMotion(!less_on));
+                    }
+                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
+
+                    let snow_on = state.settings.snow_active() && !reduced;
+                    if toggle(
+                        ui,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
+                        &tr("Snowfall animation"),
+                        snow_on,
+                        !reduced,
+                        palette,
+                        id.with("appearance-snow"),
+                    ) {
+                        response.push(SettingsAction::SetSnowAnimation(!snow_on));
+                    }
+                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
+
+                    let garland_on = state.settings.garland_active() && !reduced;
+                    if toggle(
+                        ui,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
+                        &tr("Festive garland"),
+                        garland_on,
+                        !reduced,
+                        palette,
+                        id.with("appearance-garland"),
+                    ) {
+                        response.push(SettingsAction::SetGarlandAnimation(!garland_on));
+                    }
+                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
+
+                    let rainbow_on = state.settings.rainbow_wordmark && !reduced;
+                    if toggle(
+                        ui,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
+                        &tr("Rainbow wordmark"),
+                        rainbow_on,
+                        !reduced,
+                        palette,
+                        id.with("appearance-rainbow"),
+                    ) {
+                        response.push(SettingsAction::SetRainbowWordmark(!rainbow_on));
+                    }
+                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_ITEM_GAP;
+
+                    draw_wrapped(
+                        ui.painter(),
+                        &christmas_note,
+                        small_font(),
+                        palette.color(FxColor::HintText),
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, christmas_note_h)),
+                    );
+                    y += christmas_note_h;
+                    if reduced {
+                        y += APPEARANCE_ITEM_GAP;
+                        draw_wrapped(
+                            ui.painter(),
+                            &less_note,
+                            small_font(),
+                            palette.color(FxColor::HintText),
+                            Rect::from_min_size(pos2(origin.x, y), vec2(width, less_note_h)),
+                        );
+                    }
+                });
+        },
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn paint_visualizer_mini_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: VisualizerStyle,
+    accent: Color32,
+) {
+    let mid_y = rect.center().y;
+    let soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
+    match style {
+        VisualizerStyle::Classic => {
+            let samples = [0.25_f32, 0.55, 0.85, 0.45, 0.95, 0.65, 0.4, 0.75, 0.35];
+            let step = rect.width() / samples.len() as f32;
+            for (i, amp) in samples.into_iter().enumerate() {
+                let x = rect.left() + step * (i as f32 + 0.5);
+                let h = rect.height() * 0.46 * amp;
+                painter.line_segment(
+                    [pos2(x, mid_y - h), pos2(x, mid_y + h)],
+                    Stroke::new(2.0, accent),
+                );
+            }
+        }
+        VisualizerStyle::Wave => {
+            let mut top = Vec::with_capacity(17);
+            for i in 0..=16 {
+                let t = i as f32 / 16.0;
+                let amp = (t * std::f32::consts::TAU * 1.5).sin().abs() * 0.42 + 0.08;
+                top.push(pos2(
+                    rect.left() + t * rect.width(),
+                    mid_y - amp * rect.height(),
+                ));
+            }
+            painter.add(egui::Shape::line(top, Stroke::new(2.0, accent)));
+            painter.line_segment(
+                [pos2(rect.left(), mid_y), pos2(rect.right(), mid_y)],
+                Stroke::new(1.0, soft),
+            );
+        }
+        VisualizerStyle::Bars => {
+            let bars = [0.35_f32, 0.7, 0.95, 0.55, 0.82, 0.48, 0.65];
+            let gap = 3.0;
+            let bar_w = (rect.width() - gap * (bars.len() - 1) as f32) / bars.len() as f32;
+            for (i, amp) in bars.into_iter().enumerate() {
+                let h = rect.height() * amp;
+                let r = Rect::from_min_size(
+                    pos2(rect.left() + i as f32 * (bar_w + gap), rect.bottom() - h),
+                    vec2(bar_w.max(2.0), h),
+                );
+                painter.rect_filled(r, CornerRadius::same(2), accent);
+            }
+        }
+        VisualizerStyle::Pulse => {
+            let amps = [0.3_f32, 0.75, 1.0, 0.65, 0.9, 0.5];
+            let gap = 4.0;
+            let bar_w = (rect.width() - gap * (amps.len() - 1) as f32) / amps.len() as f32;
+            for (i, amp) in amps.into_iter().enumerate() {
+                let h = (rect.height() * amp).max(4.0);
+                let r = Rect::from_center_size(
+                    pos2(rect.left() + bar_w * 0.5 + i as f32 * (bar_w + gap), mid_y),
+                    vec2(bar_w.max(3.0), h),
+                );
+                painter.rect_filled(r, CornerRadius::same(4), accent);
+            }
+        }
+        VisualizerStyle::Dots => {
+            let heights = [2_usize, 3, 2, 3, 2, 1];
+            let cols = heights.len();
+            let rows = 3_usize;
+            let dx = rect.width() / cols as f32;
+            let dy = rect.height() / rows as f32;
+            for (c, &h) in heights.iter().enumerate() {
+                for r in 0..rows {
+                    let lit = rows - 1 - r < h;
+                    let col = if lit {
+                        accent
+                    } else {
+                        soft.gamma_multiply(0.45)
+                    };
+                    painter.circle_filled(
+                        pos2(
+                            rect.left() + dx * (c as f32 + 0.5),
+                            rect.top() + dy * (r as f32 + 0.5),
+                        ),
+                        2.3,
+                        col,
+                    );
+                }
+            }
+        }
+        VisualizerStyle::Aurora => {
+            for (layer, phase) in [(soft, 0.0_f32), (accent, 1.3_f32)] {
+                let mut pts = Vec::with_capacity(17);
+                for i in 0..=16 {
+                    let t = i as f32 / 16.0;
+                    let y =
+                        mid_y + (t * std::f32::consts::TAU + phase).sin() * rect.height() * 0.28;
+                    pts.push(pos2(rect.left() + t * rect.width(), y));
+                }
+                painter.add(egui::Shape::line(pts, Stroke::new(2.0, layer)));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{every_translation, frame, test_context};
@@ -6416,8 +7088,9 @@ mod tests {
     #[test]
     fn the_original_three_tab_buttons_keep_their_rows_and_crossfx_four_take_the_next() {
         // FxSettingsDialog.cpp:121-123, in content-local coordinates, and CrossFX's fourth to
-        // seventh on the same sixty-point pitch: Browser at (20, 350, 150, 40), Experimental at
-        // (20, 410, 150, 40).
+        // eighth on the same sixty-point pitch: Browser at (20, 350, 150, 40), Appearance at
+        // (20, 410, 150, 40), Experimental at (20, 470, 150, 40). The pitch stays the original's
+        // at every Windows-parity level, so the original's own three buttons never move.
         let content = content();
         for (index, top) in [
             (0, 50.0),
@@ -6427,6 +7100,7 @@ mod tests {
             (4, 290.0),
             (5, 350.0),
             (6, 410.0),
+            (7, 470.0),
         ] {
             let button = local(content, nav_button_rect(content, index));
             assert!((button.min - pos2(20.0, top)).length() < 1e-4, "{button:?}");
@@ -6434,7 +7108,7 @@ mod tests {
         }
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::index),
-            [0, 1, 2, 3, 4, 5, 6],
+            [0, 1, 2, 3, 4, 5, 6, 7],
             "the nav order is the index order"
         );
         assert_eq!(SettingsTab::ALL[3], SettingsTab::Microphone);
@@ -6447,15 +7121,22 @@ mod tests {
         assert_eq!(SettingsTab::Browser.icon(), NavIcon::Browser);
         assert_eq!(SettingsTab::Browser.nav_label(), "Browser");
         assert_eq!(SettingsTab::Browser.pane_title(), "Browser");
-        assert_eq!(SettingsTab::ALL[6], SettingsTab::Experimental);
+        assert_eq!(SettingsTab::ALL[6], SettingsTab::Appearance);
+        assert_eq!(SettingsTab::Appearance.icon(), NavIcon::Appearance);
+        assert_eq!(SettingsTab::Appearance.nav_label(), "Appearance");
+        assert_eq!(SettingsTab::Appearance.pane_title(), "Appearance");
+        assert_eq!(SettingsTab::ALL[7], SettingsTab::Experimental);
         assert_eq!(SettingsTab::Experimental.icon(), NavIcon::Experimental);
         assert_eq!(SettingsTab::Experimental.nav_label(), "Experimental");
         assert_eq!(SettingsTab::Experimental.pane_title(), "Experimental");
-        // The seventh button, Experimental, ends at 450 of the content's 510, in the same column.
-        let last = nav_button_rect(content, 6);
-        assert!((local(content, last).bottom() - 450.0).abs() < 1e-4);
-        assert!(last.bottom() < content.bottom());
+        // The eighth button, Experimental, ends at 510 of the content's 510, in the same column:
+        // the original pitch and size still fit, with no change to the original's rows.
+        let last = nav_button_rect(content, 7);
+        assert!((local(content, last).bottom() - 510.0).abs() < 1e-4);
+        assert!(last.bottom() <= content.bottom() + 1e-4);
         assert!((last.left() - nav_button_rect(content, 0).left()).abs() < 1e-4);
+        assert_eq!(BUTTON_Y, 50.0);
+        assert_eq!(BUTTON_GAP, 20.0);
     }
 
     #[test]
@@ -7298,12 +7979,12 @@ mod tests {
                 });
             }
         }
-        // The six nav icons were rasterised exactly once each per size.
+        // The eight nav icons were rasterised exactly once each per size.
         assert!(!icons.is_empty());
         let cached = icons.len();
         icons.clear();
         assert!(icons.is_empty());
-        assert_eq!(cached, 7);
+        assert_eq!(cached, 8);
     }
 
     #[test]
@@ -7326,7 +8007,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seven_nav_icons_rasterise() {
+    fn the_eight_nav_icons_rasterise() {
         for icon in [
             NavIcon::Speaker,
             NavIcon::Settings,
@@ -7335,6 +8016,7 @@ mod tests {
             NavIcon::Applications,
             NavIcon::Experimental,
             NavIcon::Browser,
+            NavIcon::Appearance,
         ] {
             let raster = rasterise(icon.svg_bytes(), 20, 20)
                 .unwrap_or_else(|| panic!("{icon:?} failed to render"));
@@ -7355,6 +8037,7 @@ mod tests {
             NavIcon::Applications,
             NavIcon::Experimental,
             NavIcon::Browser,
+            NavIcon::Appearance,
         ] {
             let raster = rasterise(icon.svg_bytes(), 48, 48).expect("renders");
             let mut inked = 0;
@@ -8451,7 +9134,8 @@ mod tests {
     #[test]
     fn a_caption_that_fits_keeps_the_normal_font_and_only_a_long_one_is_set_smaller() {
         // In English the original's three captions keep getNormalFont(); CrossFX's Microphone,
-        // Applications and Experimental, about 93, 98 and 90 points in it, come down to fit 81.
+        // Applications, Appearance and Experimental, about 93, 98, 92 and 90 points in it, come
+        // down to fit 81.
         let ctx = test_context();
         let content = content();
         let room = nav_label_rect(nav_button_rect(content, 0)).width();
@@ -8463,7 +9147,10 @@ mod tests {
                 assert_eq!(caption.lines.len(), 1, "{text}");
                 let long = matches!(
                     tab,
-                    SettingsTab::Microphone | SettingsTab::Applications | SettingsTab::Experimental
+                    SettingsTab::Microphone
+                        | SettingsTab::Applications
+                        | SettingsTab::Appearance
+                        | SettingsTab::Experimental
                 );
                 assert_eq!(
                     caption.size < super::super::NORMAL_FONT,
@@ -9472,12 +10159,16 @@ mod tests {
         for tab in SettingsTab::ALL {
             let row = nav_button_rect(content, tab.index()).center().y;
             assert!(app_list_rect(pane).y_range().contains(row), "{tab:?}");
-            // The Audio pane's list starts below the first row and ends above the sixth, Browser.
+            // The Audio pane's list starts below the first row and ends above the sixth, Browser;
+            // Appearance and Experimental sit below it too.
             assert_eq!(
                 output_list_rect(pane).y_range().contains(row),
                 !matches!(
                     tab,
-                    SettingsTab::Audio | SettingsTab::Browser | SettingsTab::Experimental
+                    SettingsTab::Audio
+                        | SettingsTab::Browser
+                        | SettingsTab::Appearance
+                        | SettingsTab::Experimental
                 ),
                 "{tab:?}"
             );
@@ -9552,13 +10243,332 @@ mod tests {
     }
 
     #[test]
+    fn appearance_pane_offers_the_theme_cards_visualizer_cards_and_less_motion() {
+        let content = content();
+        let pane = pane_rect(content);
+        let body = browser_body_rect(pane);
+        let width = browser_column_width(body);
+        let card_w = ((width - THEME_CARD_GAP) / 2.0).floor();
+        let vis_w = ((width - VIS_CARD_GAP) / 2.0).floor();
+
+        let mut state = populated();
+        state.tab = SettingsTab::Appearance;
+        state.settings.theme_preset = ThemePreset::Default;
+        let (actions, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(actions.is_empty());
+        let texts: Vec<String> = crate::views::testing::texts(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        for preset in ThemePreset::ALL {
+            let name = appearance_theme_name(preset);
+            assert!(texts.iter().any(|text| text == &name), "{name}: {texts:?}");
+        }
+        for style in VisualizerStyle::ALL {
+            let name = appearance_visualizer_name(style);
+            assert!(texts.iter().any(|text| text == &name), "{name}: {texts:?}");
+        }
+        assert!(
+            texts.iter().any(|text| text == &tr("Less motion")),
+            "{texts:?}"
+        );
+
+        // A theme card click emits the preset; the second card in the top row is Nord.
+        let nord = pos2(
+            body.left() + card_w + THEME_CARD_GAP + card_w / 2.0,
+            body.top() + 20.0 + APPEARANCE_ITEM_GAP + THEME_CARD_HEIGHT / 2.0,
+        );
+        assert_eq!(
+            Window::new(ThemeMode::Dark).click(&state, nord),
+            [SettingsAction::SetThemePreset(ThemePreset::Nord)]
+        );
+
+        // A visualizer card click emits the style; Wave is the second card of the first row.
+        let theme_block = 5.0 * THEME_CARD_HEIGHT + 4.0 * THEME_CARD_GAP;
+        let default_pills = APPEARANCE_ITEM_GAP + 28.0;
+        let vis_top = body.top()
+            + 20.0
+            + APPEARANCE_ITEM_GAP
+            + theme_block
+            + default_pills
+            + APPEARANCE_SECTION_GAP
+            + 20.0
+            + APPEARANCE_ITEM_GAP;
+        let wave = pos2(
+            body.left() + vis_w + VIS_CARD_GAP + vis_w / 2.0,
+            vis_top + VIS_CARD_HEIGHT / 2.0,
+        );
+        assert_eq!(
+            Window::new(ThemeMode::Dark).click(&state, wave),
+            [SettingsAction::SetVisualizerStyle(VisualizerStyle::Wave)]
+        );
+    }
+
+    #[test]
+    fn appearance_pills_draw_readable_selection_colours_in_both_default_modes() {
+        use crate::theme::contrast_ratio;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::new(mode);
+            let mut state = populated();
+            state.tab = SettingsTab::Appearance;
+            state.settings.theme_preset = ThemePreset::Default;
+            state.settings.theme_mode = mode;
+            let (_, shapes) = Window::new(mode).frame(&state, Vec::new());
+            assert!(
+                shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.fill == palette.selection_fill()
+                )),
+                "{mode:?}: the selected pill is not painted in the selection fill"
+            );
+            let texts = crate::views::testing::texts(&shapes);
+            let selected = if mode == ThemeMode::Dark {
+                "Dark"
+            } else {
+                "Light"
+            };
+            let other = if mode == ThemeMode::Dark {
+                "Light"
+            } else {
+                "Dark"
+            };
+            let selected_colour = texts
+                .iter()
+                .find(|(text, _, _)| text == selected)
+                .map(|(_, _, colour)| *colour)
+                .unwrap_or_else(|| panic!("{mode:?}: no {selected:?} pill"));
+            let other_colour = texts
+                .iter()
+                .find(|(text, _, _)| text == other)
+                .map(|(_, _, colour)| *colour)
+                .unwrap_or_else(|| panic!("{mode:?}: no {other:?} pill"));
+            assert_eq!(selected_colour, palette.selection_text(), "{mode:?}");
+            assert_eq!(
+                other_colour,
+                palette.color(FxColor::DefaultText),
+                "{mode:?}"
+            );
+            let ratio = contrast_ratio(selected_colour, palette.selection_fill());
+            assert!(
+                ratio >= 4.5,
+                "{mode:?}: selected pill contrast is {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_cards_and_pills_focus_and_are_radio_buttons_for_accesskit() {
+        let content = content();
+        let body = browser_body_rect(pane_rect(content));
+        let width = browser_column_width(body);
+        let card_w = ((width - THEME_CARD_GAP) / 2.0).floor();
+        let vis_w = ((width - VIS_CARD_GAP) / 2.0).floor();
+
+        let mut state = populated();
+        state.tab = SettingsTab::Appearance;
+        state.settings.theme_preset = ThemePreset::Default;
+        state.settings.theme_mode = ThemeMode::Dark;
+        state.settings.visualizer_style = VisualizerStyle::Classic;
+
+        let theme_top = body.top() + 20.0 + APPEARANCE_ITEM_GAP;
+        let nord = Rect::from_min_size(
+            pos2(body.left() + card_w + THEME_CARD_GAP, theme_top),
+            vec2(card_w, THEME_CARD_HEIGHT),
+        );
+        let theme_block = 5.0 * THEME_CARD_HEIGHT + 4.0 * THEME_CARD_GAP;
+        let pill_y = theme_top + theme_block + APPEARANCE_ITEM_GAP;
+        let pill_w = (width - 8.0) / 2.0;
+        let pill = Rect::from_min_size(pos2(body.left(), pill_y), vec2(pill_w, 28.0));
+        let vis_top = pill_y + 28.0 + APPEARANCE_SECTION_GAP + 20.0 + APPEARANCE_ITEM_GAP;
+        let classic = Rect::from_min_size(pos2(body.left(), vis_top), vec2(vis_w, VIS_CARD_HEIGHT));
+
+        let root = Id::unique("fx_settings_dialog");
+        let palette = Palette::new(ThemeMode::Dark);
+        for (projected, id) in [
+            (nord, root.with(("theme-preset", ThemePreset::Nord.key()))),
+            (pill, root.with(("theme-mode", 0_u8))),
+            (
+                classic,
+                root.with(("vis-style", VisualizerStyle::Classic.key())),
+            ),
+        ] {
+            let mut window = Window::new(ThemeMode::Dark);
+            window.ctx.memory_mut(|memory| memory.request_focus(id));
+            let (_, shapes) = window.frame(&state, Vec::new());
+            let expected = projected.expand(1.0);
+            assert!(
+                shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(shape)
+                        if shape.stroke.width == 1.5
+                            && shape.stroke.color == palette.color(FxColor::SelectedRowOutline)
+                            && (shape.rect.min - expected.min).length() < 1e-3
+                            && (shape.rect.max - expected.max).length() < 1e-3
+                )),
+                "no focus ring around {projected:?}"
+            );
+        }
+
+        // AccessKit sees the theme cards, the Dark/Light pills and the visualizer cards as radio
+        // buttons with their labels and selected state.
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut assets = AssetCache::new();
+        let mut icons = NavIcons::new();
+        let outer = Rect::from_min_size(pos2(0.0, 0.0), WINDOW_SIZE);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(outer),
+                ..Default::default()
+            },
+            |ui| {
+                let response = SettingsDialog::new(&state).show(
+                    ui,
+                    outer,
+                    Palette::new(ThemeMode::Dark),
+                    &mut assets,
+                    &mut icons,
+                );
+                assert!(response.actions.is_empty());
+            },
+        );
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("accesskit tree update");
+        output.drop_without_applying_deltas();
+        let mut radios = std::collections::BTreeMap::new();
+        for (_, node) in update.nodes {
+            if node.role() == egui::accesskit::Role::RadioButton
+                && let Some(label) = node.label()
+            {
+                radios.insert(
+                    label.to_owned(),
+                    node.toggled() == Some(egui::accesskit::Toggled::True),
+                );
+            }
+        }
+        let expect =
+            |label: String, selected: bool, radios: &std::collections::BTreeMap<String, bool>| {
+                assert_eq!(
+                    radios.get(&label),
+                    Some(&selected),
+                    "{label:?} should be a RadioButton selected={selected}: {radios:?}"
+                );
+            };
+        for preset in ThemePreset::ALL {
+            expect(
+                appearance_theme_name(preset),
+                preset == ThemePreset::Default,
+                &radios,
+            );
+        }
+        expect("Dark".to_owned(), true, &radios);
+        expect("Light".to_owned(), false, &radios);
+        for style in VisualizerStyle::ALL {
+            expect(
+                appearance_visualizer_name(style),
+                style == VisualizerStyle::Classic,
+                &radios,
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_pane_at_interface_is_one_line_and_less_motion_and_never_moves_the_nav() {
+        let content = content();
+        let pane = pane_rect(content);
+        let body = browser_body_rect(pane);
+        let width = browser_column_width(body);
+        let mut state = populated();
+        state.tab = SettingsTab::Appearance;
+        state.settings.windows_parity = WindowsParity::Interface;
+        let mut window = Window::new(ThemeMode::Dark);
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let texts: Vec<String> = crate::views::testing::texts(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == &appearance_disabled_line()),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == &tr("Less motion")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == &appearance_theme_name(ThemePreset::Nord)),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == &tr("Audio visualizer")),
+            "{texts:?}"
+        );
+        // The Less motion switch still works at Interface; it does not depend on the themes.
+        let note = appearance_disabled_line();
+        let note_h = measure_wrapped_height(&window.ctx, &note, small_font(), width);
+        let switch_h =
+            measure_wrapped_height(&window.ctx, &tr("Less motion"), normal_font(), width - 28.0)
+                .max(BROWSER_SWITCH_HEIGHT);
+        let less = pos2(
+            body.left() + width / 2.0,
+            body.top() + APPEARANCE_ITEM_GAP + note_h + APPEARANCE_ITEM_GAP + switch_h / 2.0,
+        );
+        assert_eq!(
+            window.click(&state, less),
+            [SettingsAction::SetReducedMotion(true)]
+        );
+        // The nav buttons stay where the original puts them at every parity level.
+        for (tab, index) in [
+            (SettingsTab::Audio, 0usize),
+            (SettingsTab::General, 1),
+            (SettingsTab::Help, 2),
+            (SettingsTab::Experimental, 7),
+        ] {
+            let expected = nav_button_rect(content, tab.row(Platform::LINUX, &state.settings));
+            assert_eq!(expected, nav_button_rect(content, index), "{tab:?}");
+        }
+
+        // At Off, with less motion on, the snow, garland and rainbow switches are disabled and
+        // the visualizer cards are greyed; clicking them asks for nothing.
+        state.settings.windows_parity = WindowsParity::Off;
+        state.settings.reduced_motion = true;
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        let texts: Vec<String> = crate::views::testing::texts(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &appearance_visualizer_name(VisualizerStyle::Classic)),
+            "{texts:?}"
+        );
+        let actions = Window::new(ThemeMode::Dark).click(
+            &state,
+            pos2(body.left() + 10.0, body.top() + body.height() - 10.0),
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
     fn the_experimental_tab_button_selects_the_experimental_pane() {
         let outer = Rect::from_min_size(pos2(0.0, 0.0), WINDOW_SIZE);
         let content = super::super::content_rect(outer);
-        let actions = click_settings(&populated(), nav_button_rect(content, 6).center());
+        let actions = click_settings(&populated(), nav_button_rect(content, 7).center());
         assert_eq!(
             actions,
             [SettingsAction::SelectTab(SettingsTab::Experimental)]
+        );
+        let actions = click_settings(&populated(), nav_button_rect(content, 6).center());
+        assert_eq!(
+            actions,
+            [SettingsAction::SelectTab(SettingsTab::Appearance)]
         );
         let actions = click_settings(&populated(), nav_button_rect(content, 5).center());
         assert_eq!(actions, [SettingsAction::SelectTab(SettingsTab::Browser)]);
@@ -9574,9 +10584,10 @@ mod tests {
                 | SettingsTab::General
                 | SettingsTab::Help
                 | SettingsTab::Experimental => ParityClass::Never,
-                SettingsTab::Microphone | SettingsTab::Applications | SettingsTab::Browser => {
-                    ParityClass::Full
-                }
+                SettingsTab::Microphone
+                | SettingsTab::Applications
+                | SettingsTab::Browser
+                | SettingsTab::Appearance => ParityClass::Full,
             };
             assert_eq!(tab.parity_class(), expected, "{tab:?}");
         }
@@ -11300,8 +12311,13 @@ mod tests {
             assert!(SettingsTab::Browser.shown(platform, &settings));
             assert_eq!(
                 SettingsTab::Experimental.row(platform, &settings),
-                SettingsTab::Browser.row(platform, &settings) + 1,
+                SettingsTab::Appearance.row(platform, &settings) + 1,
                 "Experimental stays last"
+            );
+            assert_eq!(
+                SettingsTab::Appearance.row(platform, &settings),
+                SettingsTab::Browser.row(platform, &settings) + 1,
+                "Appearance sits between Browser and Experimental"
             );
             // Hidden exactly where «Like the original FxSound LLC» hides the speed modes.
             for level in WindowsParity::ALL {

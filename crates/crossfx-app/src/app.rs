@@ -15,8 +15,8 @@
 
 use crossfx_audio::EngineHandle;
 use crossfx_core::{
-    AudioDevice, DeviceDirection, DspCompat, Effect, EqBand, Preset, Settings, ThemeMode, ViewMode,
-    WindowsParity,
+    AudioDevice, DeviceDirection, DspCompat, Effect, EqBand, Preset, Settings, ThemeMode,
+    ThemePreset, ViewMode, WindowsParity,
     messages::{AudioToUi, DspEvent, DspParams, InputDspParams, Meters, UiToAudio},
     scale,
 };
@@ -828,6 +828,12 @@ impl App {
             state: UiState {
                 power: settings.power,
                 theme: settings.theme_mode,
+                theme_preset: settings.theme_preset,
+                visualizer_style: settings.visualizer_style,
+                snow_animation: settings.snow_active(),
+                garland_animation: settings.garland_active(),
+                rainbow_wordmark: settings.rainbow_wordmark,
+                reduced_motion: settings.reduced_motion,
                 view: settings.view,
                 filter_q: settings.filter_q,
                 master_gain_db: settings.master_gain,
@@ -1018,10 +1024,12 @@ impl App {
     /// FxSound LLC» = Interface on the original's own ([`Palette::windows`]).
     #[must_use]
     pub fn palette(&self) -> Palette {
-        Palette::new(self.state.theme).windows(
-            self.windows_parity()
-                .windows_look(crossfx_core::WindowsLook::Palette),
-        )
+        Palette::new(self.state.theme)
+            .with_preset(self.state.theme_preset)
+            .windows(
+                self.windows_parity()
+                    .windows_look(crossfx_core::WindowsLook::Palette),
+            )
     }
 
     /// `true` when the audio engine is running.
@@ -4020,6 +4028,7 @@ impl App {
             // stays `processing` while a paused stream keeps the device running on silence.
             processing: self.state.audio_active,
             theme: self.state.theme,
+            theme_preset: self.state.theme_preset,
             output,
             input,
             devices: shown
@@ -4120,6 +4129,18 @@ impl App {
                 self.handle(&[UiAction::detach(direction)]);
             }
             TrayCommand::SetTheme(theme) => {
+                // Rows are hidden while a custom preset colours the window, but a stale row (or
+                // a client holding one) can still arrive: make the pick visible by returning to
+                // the Default preset, then apply the mode if it differs.
+                if !self.palette().preset().is_default() {
+                    self.settings.theme_preset = ThemePreset::Default;
+                    self.state.theme_preset = ThemePreset::Default;
+                    self.state.snow_animation = self.settings.snow_active();
+                    self.state.garland_animation = self.settings.garland_active();
+                    self.assets.clear();
+                    self.tray_stale = true;
+                    self.persist_settings();
+                }
                 if theme != self.state.theme {
                     self.handle(&[UiAction::ToggleTheme]);
                 }
@@ -5766,6 +5787,56 @@ impl App {
         match action {
             A::SelectTab(tab) => state.tab = *tab,
 
+            A::SetThemePreset(preset) => {
+                self.settings.theme_preset = *preset;
+                self.state.theme_preset = *preset;
+                self.state.snow_animation = self.settings.snow_active();
+                self.state.garland_animation = self.settings.garland_active();
+                state.settings.theme_preset = *preset;
+                // Artwork is tinted per preset, so the old textures will never be used again.
+                self.assets.clear();
+                self.tray_stale = true;
+                self.persist_settings();
+            }
+            A::SetThemeMode(mode) => {
+                self.settings.theme_mode = *mode;
+                self.state.theme = *mode;
+                state.settings.theme_mode = *mode;
+                self.assets.clear();
+                self.tray_stale = true;
+                self.persist_settings();
+            }
+            A::SetVisualizerStyle(style) => {
+                self.settings.visualizer_style = *style;
+                self.state.visualizer_style = *style;
+                state.settings.visualizer_style = *style;
+                self.persist_settings();
+            }
+            A::SetSnowAnimation(on) => {
+                self.settings.snow_animation = Some(*on);
+                self.state.snow_animation = self.settings.snow_active();
+                state.settings.snow_animation = self.settings.snow_animation;
+                self.persist_settings();
+            }
+            A::SetGarlandAnimation(on) => {
+                self.settings.garland_animation = Some(*on);
+                self.state.garland_animation = self.settings.garland_active();
+                state.settings.garland_animation = self.settings.garland_animation;
+                self.persist_settings();
+            }
+            A::SetRainbowWordmark(on) => {
+                self.settings.rainbow_wordmark = *on;
+                self.state.rainbow_wordmark = *on;
+                state.settings.rainbow_wordmark = *on;
+                self.persist_settings();
+            }
+            A::SetReducedMotion(on) => {
+                self.settings.reduced_motion = *on;
+                self.state.reduced_motion = *on;
+                state.settings.reduced_motion = *on;
+                self.persist_settings();
+            }
+
             A::SetPrioritizeNewOutput(on) => {
                 self.settings.prioritize_new_output = *on;
                 state.settings.prioritize_new_output = *on;
@@ -7146,6 +7217,128 @@ mod tests {
         assert_eq!(app.state.theme, ThemeMode::Light);
         assert_eq!(app.settings.theme_mode, ThemeMode::Light);
         assert!(app.palette().mode() == ThemeMode::Light);
+    }
+
+    #[test]
+    fn appearance_settings_update_state_palette_and_survive_the_pane() {
+        use crossfx_ui::dialogs::settings::SettingsAction;
+        let mut app = headless();
+        let mut pane = app.settings_state();
+
+        app.handle_settings(
+            &SettingsAction::SetThemePreset(crossfx_core::ThemePreset::Nord),
+            &mut pane,
+        );
+        assert_eq!(app.state.theme_preset, crossfx_core::ThemePreset::Nord);
+        assert_eq!(app.settings.theme_preset, crossfx_core::ThemePreset::Nord);
+        assert_eq!(pane.settings.theme_preset, crossfx_core::ThemePreset::Nord);
+        assert_eq!(app.palette().preset(), crossfx_core::ThemePreset::Nord);
+        assert!(!app.state.snow_active());
+
+        app.handle_settings(
+            &SettingsAction::SetThemePreset(crossfx_core::ThemePreset::Christmas),
+            &mut pane,
+        );
+        assert_eq!(app.palette().preset(), crossfx_core::ThemePreset::Christmas);
+        assert!(app.state.snow_active() && app.state.garland_active());
+
+        app.handle_settings(&SettingsAction::SetSnowAnimation(false), &mut pane);
+        assert!(!app.state.snow_active());
+        assert_eq!(app.settings.snow_animation, Some(false));
+        assert_eq!(pane.settings.snow_animation, Some(false));
+        assert!(app.state.garland_active());
+        app.handle_settings(&SettingsAction::SetGarlandAnimation(false), &mut pane);
+        assert!(!app.state.garland_active());
+
+        app.handle_settings(
+            &SettingsAction::SetVisualizerStyle(crossfx_core::VisualizerStyle::Aurora),
+            &mut pane,
+        );
+        assert_eq!(
+            app.state.visualizer_style,
+            crossfx_core::VisualizerStyle::Aurora
+        );
+        assert_eq!(
+            app.state.effective_visualizer_style(),
+            crossfx_core::VisualizerStyle::Aurora
+        );
+
+        app.handle_settings(&SettingsAction::SetReducedMotion(true), &mut pane);
+        assert!(app.state.reduced_motion && app.settings.reduced_motion);
+        assert_eq!(
+            app.state.effective_visualizer_style(),
+            crossfx_core::VisualizerStyle::Classic
+        );
+        assert!(!app.state.ambient_effects_wanted());
+
+        app.handle_settings(&SettingsAction::SetRainbowWordmark(true), &mut pane);
+        assert!(app.settings.rainbow_wordmark);
+        assert!(pane.settings.rainbow_wordmark);
+
+        app.handle_settings(&SettingsAction::SetThemeMode(ThemeMode::Light), &mut pane);
+        assert_eq!(app.state.theme, ThemeMode::Light);
+        assert_eq!(app.settings.theme_mode, ThemeMode::Light);
+        assert_eq!(pane.settings.theme_mode, ThemeMode::Light);
+
+        app.set_windows_parity(WindowsParity::Interface, false)
+            .expect("interface is offered");
+        assert_eq!(
+            app.palette().preset(),
+            crossfx_core::ThemePreset::Default,
+            "the original's look gives the preset way"
+        );
+        assert_eq!(
+            app.palette().raw_preset(),
+            crossfx_core::ThemePreset::Christmas,
+            "the chosen preset is kept for returning to Off"
+        );
+    }
+
+    #[test]
+    fn a_preset_colours_the_tray_and_status_and_parity_brings_the_mode_rows_back() {
+        use crossfx_ui::dialogs::settings::SettingsAction;
+        let mut app = headless();
+        let mut pane = app.settings_state();
+        app.handle_settings(
+            &SettingsAction::SetThemePreset(ThemePreset::Nord),
+            &mut pane,
+        );
+        app.handle_settings(&SettingsAction::SetThemeMode(ThemeMode::Light), &mut pane);
+        assert_eq!(app.palette().preset(), ThemePreset::Nord);
+        assert!(app.palette().is_dark(), "custom presets are dark-only");
+        // The tray reads the preset and hides its Dark/Light rows; its effective mode is dark,
+        // not the hidden stored Light.
+        let tray = app.tray_state();
+        assert_eq!(tray.theme_preset, ThemePreset::Nord);
+        assert!(!tray.shows_theme_modes());
+        assert_eq!(tray.effective_theme_mode(), ThemeMode::Dark);
+        // `--status` reports what is drawn, not the hidden stored mode.
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.theme, "dark");
+        assert_eq!(doc.theme_preset, "nord");
+
+        // At Interface the palette gives the preset way to Default, so the stored Light is in
+        // force again and the Dark/Light rows come back.
+        app.set_windows_parity(WindowsParity::Interface, false)
+            .expect("interface is offered");
+        let tray = app.tray_state();
+        assert!(tray.shows_theme_modes());
+        assert_eq!(tray.effective_theme_preset(), ThemePreset::Default);
+        assert_eq!(tray.effective_theme_mode(), ThemeMode::Light);
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.theme, "light");
+        assert_eq!(doc.theme_preset, "default");
+
+        // Back at Off, a stale tray pick while the preset is in force returns to Default so the
+        // pick has a visible effect.
+        app.set_windows_parity(WindowsParity::Off, false)
+            .expect("off is offered");
+        app.handle_tray(crate::tray::TrayCommand::SetTheme(ThemeMode::Dark));
+        assert_eq!(app.state.theme_preset, ThemePreset::Default);
+        assert_eq!(app.state.theme, ThemeMode::Dark);
+        assert_eq!(app.palette().preset(), ThemePreset::Default);
+        assert!(app.palette().is_dark());
+        assert_eq!(app.tray_state().theme_preset, ThemePreset::Default);
     }
 
     #[test]

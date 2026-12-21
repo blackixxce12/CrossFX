@@ -20,9 +20,7 @@ use crate::cli::{
 };
 use crossfx_core::i18n::tr;
 use crossfx_core::messages::AppStream;
-use crossfx_core::{
-    AppRules, AudioDevice, DeviceDirection, Effect, ParityClass, ThemeMode, ViewMode, eq,
-};
+use crossfx_core::{AppRules, AudioDevice, DeviceDirection, Effect, ParityClass, ViewMode, eq};
 use crossfx_ui::{
     UiAction,
     state::{MICROPHONE_NEEDS_CABLE, UiState},
@@ -1129,7 +1127,13 @@ pub struct StatusDocument {
     /// The edit direction, `output` or `input`: the lane the window shows.
     pub edit_direction: &'static str,
     pub view: &'static str,
+    /// The theme the window is actually drawn in: `dark` or `light`. A custom theme preset is
+    /// dark-only, so `theme` stays `dark` even when the stored dark/light mode is light.
     pub theme: &'static str,
+    /// The theme preset actually drawn, by its key (`default`, `nord`, …). Gives way to
+    /// `default` at «Like the original FxSound LLC» = Interface and above, as the palette does;
+    /// the stored choice is kept in `settings.toml`. Additive under schema 1.
+    pub theme_preset: &'static str,
     pub effects: EffectLevels,
     pub master_gain_db: i64,
     pub balance_db: i64,
@@ -2454,6 +2458,7 @@ pub fn status_document(app: &App) -> StatusDocument {
     let output_device_list = device_list(app, DeviceDirection::Output);
     let input_device_list = device_list(app, DeviceDirection::Input);
     let parity = app.windows_parity();
+    let palette = app.palette();
 
     StatusDocument {
         schema: STATUS_SCHEMA,
@@ -2473,10 +2478,8 @@ pub fn status_document(app: &App) -> StatusDocument {
             ViewMode::Pro => "pro",
             ViewMode::Lite => "lite",
         },
-        theme: match state.theme {
-            ThemeMode::Dark => "dark",
-            ThemeMode::Light => "light",
-        },
+        theme: if palette.is_dark() { "dark" } else { "light" },
+        theme_preset: palette.preset().key(),
         effects: EffectLevels {
             fidelity: effect(Effect::Fidelity),
             ambience: effect(Effect::Ambience),
@@ -2736,6 +2739,7 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
     let _ = writeln!(out, "direction: {}", doc.edit_direction);
     let _ = writeln!(out, "view: {}", doc.view);
     let _ = writeln!(out, "theme: {}", doc.theme);
+    let _ = writeln!(out, "theme_preset: {}", doc.theme_preset);
     let _ = writeln!(out, "windows_parity: {}", doc.windows_parity);
     // The sound mode (Windows, item 3.5): the entry CrossFX runs and the choice, the APO's state
     // word (rev 4 R4-D42). Linux has neither.
@@ -3404,6 +3408,7 @@ mod tests {
         "selected_output",
         "selected_preset",
         "theme",
+        "theme_preset",
         "version",
         "view",
         "volume_leveling",

@@ -364,7 +364,21 @@ fn paint_logo(ui: &Ui, state: &UiState, scratch: &mut ViewScratch, palette: Pale
     scratch.logo_fade = logo_fade(scratch.logo_fade, state.audio_active && state.power, dt);
     let fade = scratch.logo_fade;
 
-    wordmark::paint(ui.painter(), rect, logo_colour(palette, fade));
+    let colour = if state.rainbow_wordmark_active() {
+        // The phase comes from the shared ambient clock, which advances only while sound flows
+        // or the fade tail is settling, so the hue stops moving at rest and resumes smoothly.
+        let hue = (scratch.festive.elapsed() * 0.18) % 1.0;
+        let rainbow = Color32::from(egui::ecolor::Hsva::new(
+            hue,
+            if fade > 0.1 { 0.85 } else { 0.45 },
+            if palette.is_dark() { 0.96 } else { 0.72 },
+            1.0,
+        ));
+        logo_colour(palette, fade).lerp_to_gamma(rainbow, 0.35 + 0.65 * fade)
+    } else {
+        logo_colour(palette, fade)
+    };
+    wordmark::paint(ui.painter(), rect, colour);
     if fade > 0.0 && fade < 1.0 {
         // Paced, not immediate: the window runs without vsync (the compositor withholds frame
         // callbacks from a hidden surface, and a blocking swap would hang the event loop), so an

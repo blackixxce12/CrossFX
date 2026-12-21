@@ -1894,6 +1894,11 @@ impl<'a> Shell<'a> {
             tr("Overwrite Existing Preset")
         };
         let dark = palette.is_dark();
+        // With a custom theme preset in force (and not given way at Interface and above) the
+        // Dark/Light rows would toggle a hidden mode and change nothing; hide them as Settings
+        // hides its Dark/Light selector. At Interface and above `palette.preset()` is Default, so
+        // the rows come back and tint the original's palette.
+        let theme_modes = palette.preset().is_default();
         let presets = &app.state.presets;
         let speed = (app.state.view == ViewMode::Lite && !app.state.speed_modes_hidden)
             .then(|| speed_menu_rows(&app.state));
@@ -1906,10 +1911,14 @@ impl<'a> Shell<'a> {
             (tr("Delete Preset"), false),
             (tr("Export Presets"), false),
             (tr("Import Presets"), false),
-            (tr("Theme"), false),
-            (tr("Dark"), false),
-            (tr("Light"), false),
         ];
+        if theme_modes {
+            measured.extend([
+                (tr("Theme"), false),
+                (tr("Dark"), false),
+                (tr("Light"), false),
+            ]);
+        }
         if let Some(speed) = &speed {
             measured.push((tr("Speed mode"), false));
             measured.extend(speed.iter().map(|row| (row.label.clone(), false)));
@@ -2097,14 +2106,17 @@ impl<'a> Shell<'a> {
                             }
                             menu_separator(ui, palette, width);
 
-                            // `Theme ▸ Dark / Light`, ticked by the current mode, flattened into the
-                            // menu under a heading.
-                            menu_row(ui, &tr("Theme"), false, Mark::None, palette, width);
-                            if menu_row(ui, &tr("Dark"), true, tick(dark), palette, width) {
-                                chosen = Some(MenuChoice::Theme(ThemeMode::Dark));
-                            }
-                            if menu_row(ui, &tr("Light"), true, tick(!dark), palette, width) {
-                                chosen = Some(MenuChoice::Theme(ThemeMode::Light));
+                            // `Theme ▸ Dark / Light`, ticked by the effective palette, flattened
+                            // into the menu under a heading; hidden while a custom preset colours
+                            // the window.
+                            if theme_modes {
+                                menu_row(ui, &tr("Theme"), false, Mark::None, palette, width);
+                                if menu_row(ui, &tr("Dark"), true, tick(dark), palette, width) {
+                                    chosen = Some(MenuChoice::Theme(ThemeMode::Dark));
+                                }
+                                if menu_row(ui, &tr("Light"), true, tick(!dark), palette, width) {
+                                    chosen = Some(MenuChoice::Theme(ThemeMode::Light));
+                                }
                             }
                         });
                     });
@@ -5580,6 +5592,66 @@ mod popup_tests {
             walk(&clipped.shape, clipped.clip_rect, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn the_menu_hides_dark_and_light_under_a_custom_preset_and_shows_them_at_interface() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        rt.app.state.theme = ThemeMode::Light;
+        rt.app.state.theme_preset = crossfx_core::ThemePreset::Nord;
+        rt.app.state.view = ViewMode::Pro;
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        let pro = layout::pro::WINDOW_SIZE;
+        let ctx = context();
+        let _ = sized_frame(&mut shell, &ctx, pro);
+        settle(&mut shell);
+        shell.menu.toggle();
+
+        let painted = |shell: &mut Shell<'_>| -> Vec<String> {
+            let mut texts = Vec::new();
+            for frame in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, pro)),
+                    ..RawInput::default()
+                };
+                let palette = shell.rt.app.palette();
+                let mut output = ctx.run_ui(input, |ui| {
+                    shell.sync_view_size(ui.ctx());
+                    let _ = shell.show_menu(ui.ctx(), palette);
+                });
+                let shapes = std::mem::take(&mut output.shapes);
+                output.drop_without_applying_deltas();
+                if frame == 2 {
+                    texts = visible_texts(&shapes)
+                        .into_iter()
+                        .map(|(text, _, _)| text)
+                        .collect();
+                }
+            }
+            texts
+        };
+
+        let texts = painted(&mut shell);
+        for hidden in ["Theme", "Dark", "Light"] {
+            assert!(
+                !texts.iter().any(|text| text == hidden),
+                "a custom preset hides {hidden:?}: {texts:?}"
+            );
+        }
+
+        shell
+            .rt
+            .app
+            .set_windows_parity(crossfx_core::WindowsParity::Interface, false)
+            .expect("interface is offered");
+        let texts = painted(&mut shell);
+        for shown in ["Theme", "Dark", "Light"] {
+            assert!(
+                texts.iter().any(|text| text == shown),
+                "at Interface the palette is Default and {shown:?} is back: {texts:?}"
+            );
+        }
     }
 
     #[test]

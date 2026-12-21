@@ -12,7 +12,8 @@
 //! the exact size a control needs — including the compositor's fractional scale — costs nothing
 //! extra and looks correct at any scale, which a bundled PNG would not.
 
-use crossfx_core::ThemeMode;
+use crate::theme::{FxColor, Palette};
+use crossfx_core::{ThemeMode, ThemePreset};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
@@ -234,13 +235,88 @@ pub fn tinted(image: &ColorImage, colour: Color32) -> ColorImage {
     ColorImage::new(image.resolution(), pixels)
 }
 
-/// Key for one rasterised variant: the image, the theme and the physical size it was drawn at.
+/// Key for one rasterised variant: the image, the theme, the preset and the physical size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
     image: FxImage,
     theme: ThemeMode,
+    preset: ThemePreset,
     width_px: u32,
     height_px: u32,
+}
+
+/// Recolour a dark-theme `SliderThumb` image so its glowing ring follows `accent`, keeping the
+/// dark centre dot intact.
+fn recolour_slider_thumb(image: &ColorImage, accent: Color32) -> ColorImage {
+    let pixels = image
+        .pixels()
+        .iter()
+        .map(|p| {
+            let a = p.a();
+            if a == 0 {
+                return Color32::TRANSPARENT;
+            }
+            // `Color32` stores premultiplied channels: classify and scale the straight
+            // (unmultiplied) colour, then convert back once at the output.
+            let [r, g, b, _] = p.to_srgba_unmultiplied();
+            let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+            if r > g + 25 && r > b + 15 {
+                let scale = (f32::from(r) / 220.0).clamp(0.35, 1.15);
+                let nr = (f32::from(accent.r()) * scale).round().clamp(0.0, 255.0) as u8;
+                let ng = (f32::from(accent.g()) * scale).round().clamp(0.0, 255.0) as u8;
+                let nb = (f32::from(accent.b()) * scale).round().clamp(0.0, 255.0) as u8;
+                Color32::from_rgba_unmultiplied(nr, ng, nb, a)
+            } else {
+                *p
+            }
+        })
+        .collect();
+    ColorImage::new(image.resolution(), pixels)
+}
+
+/// Rasterise `image` for `palette` at physical pixel size `width_px` × `height_px`.
+fn rasterise_for_palette(
+    image: FxImage,
+    palette: Palette,
+    width_px: u32,
+    height_px: u32,
+) -> Option<ColorImage> {
+    let preset = palette.preset();
+    if preset == ThemePreset::Default {
+        return rasterise_image(image, palette.mode(), width_px, height_px);
+    }
+    let base = rasterise_image(image, ThemeMode::Dark, width_px, height_px)?;
+    Some(match image {
+        FxImage::SliderThumb => recolour_slider_thumb(&base, palette.color(FxColor::ImageButton)),
+        FxImage::PowerOnButton
+        | FxImage::DonateButton
+        | FxImage::DonateButtonHover
+        | FxImage::MenuButtonHover
+        | FxImage::MinimizeButtonHover
+        | FxImage::MaximizeButtonHover
+        | FxImage::MinimizeWindowButtonHover
+        | FxImage::FlipButtonHover
+        | FxImage::RestoreDefaultsButtonHover
+        | FxImage::ArrowNext
+        | FxImage::ArrowPrev
+        | FxImage::ArrowUpSelected
+        | FxImage::ArrowDownSelected
+        | FxImage::DropDownArrowHover => tinted(&base, palette.color(FxColor::ImageButton)),
+        FxImage::PowerOffButton
+        | FxImage::MenuButton
+        | FxImage::MinimizeButton
+        | FxImage::MaximizeButton
+        | FxImage::MinimizeWindowButton
+        | FxImage::FlipButton
+        | FxImage::RestoreDefaultsButton
+        | FxImage::ArrowUp
+        | FxImage::ArrowDown => tinted(&base, palette.color(FxColor::HighlightedText)),
+        FxImage::RemoveButton
+        | FxImage::ArrowNextBW
+        | FxImage::ArrowPrevBW
+        | FxImage::DropDownArrow
+        | FxImage::SliderThumbBW => tinted(&base, palette.color(FxColor::DefaultText)),
+    })
 }
 
 /// Lazily rasterises artwork and holds the resulting GPU textures.
@@ -282,6 +358,7 @@ impl AssetCache {
         let key = CacheKey {
             image,
             theme,
+            preset: ThemePreset::Default,
             width_px,
             height_px,
         };
@@ -289,6 +366,38 @@ impl AssetCache {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.textures.entry(key) {
             let colour_image = rasterise_image(image, theme, width_px, height_px)?;
             let name = format!("{image:?}-{theme:?}-{width_px}x{height_px}");
+            let handle = ctx.load_texture(name, colour_image, TextureOptions::LINEAR);
+            slot.insert(handle);
+        }
+        self.textures.get(&key)
+    }
+
+    /// A texture for `image` styled for `palette` (tinting the artwork for custom theme presets)
+    /// and sized to `size_points` at the context's current scale.
+    pub fn texture_for_palette(
+        &mut self,
+        ctx: &Context,
+        image: FxImage,
+        palette: Palette,
+        size_points: egui::Vec2,
+    ) -> Option<&TextureHandle> {
+        let preset = palette.preset();
+        if preset == ThemePreset::Default {
+            return self.texture(ctx, image, palette.mode(), size_points);
+        }
+        let scale = ctx.pixels_per_point().max(0.1);
+        let width_px = (size_points.x * scale).round().max(1.0) as u32;
+        let height_px = (size_points.y * scale).round().max(1.0) as u32;
+        let key = CacheKey {
+            image,
+            theme: palette.mode(),
+            preset,
+            width_px,
+            height_px,
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.textures.entry(key) {
+            let colour_image = rasterise_for_palette(image, palette, width_px, height_px)?;
+            let name = format!("{image:?}-{preset:?}-{width_px}x{height_px}");
             let handle = ctx.load_texture(name, colour_image, TextureOptions::LINEAR);
             slot.insert(handle);
         }
@@ -496,5 +605,118 @@ mod tests {
                 .any(|p| p.r() > 0 && p.g() == 0 && p.b() == 0),
             "the tint colour never appeared"
         );
+    }
+
+    fn expected_premult(straight: u8, scale: f32, alpha: u8) -> u8 {
+        let channel = (f32::from(straight) * scale).round().clamp(0.0, 255.0) as u16;
+        ((channel * u16::from(alpha) + 127) / 255) as u8
+    }
+
+    fn expected_straight(straight: u8, scale: f32) -> u8 {
+        (f32::from(straight) * scale).round().clamp(0.0, 255.0) as u8
+    }
+
+    #[test]
+    fn recolouring_the_slider_thumb_uses_straight_alpha_and_leaves_no_red_fringe() {
+        // A semi-transparent red pixel used to have its straight red halved (and its scale)
+        // before the output was premultiplied again, leaving a dark red fringe.
+        let red_half = Color32::from_rgba_unmultiplied(255, 30, 20, 128);
+        let red_low = Color32::from_rgba_unmultiplied(255, 20, 10, 8);
+        let centre = Color32::from_rgba_unmultiplied(40, 40, 40, 255);
+        let clear = Color32::TRANSPARENT;
+        let image = ColorImage::new([4, 1], vec![red_half, red_low, centre, clear]);
+        let scale = (255.0_f32 / 220.0).clamp(0.35, 1.15);
+
+        for preset in ThemePreset::ALL {
+            if preset == ThemePreset::Default {
+                continue;
+            }
+            let palette = Palette::new(ThemeMode::Dark).with_preset(preset);
+            let accent = palette.color(FxColor::ImageButton);
+            let out = recolour_slider_thumb(&image, accent);
+            assert_eq!(out.resolution(), [4, 1], "{preset:?}");
+            let pixels = out.pixels();
+            for (index, alpha) in [(0_usize, 128_u8), (1, 8)] {
+                let pixel = pixels[index];
+                assert_eq!(pixel.a(), alpha, "{preset:?} pixel {index} alpha");
+                let channels = [pixel.r(), pixel.g(), pixel.b()];
+                let expected = [
+                    expected_premult(accent.r(), scale, alpha),
+                    expected_premult(accent.g(), scale, alpha),
+                    expected_premult(accent.b(), scale, alpha),
+                ];
+                for (channel, expected) in channels.into_iter().zip(expected) {
+                    assert!(
+                        channel.abs_diff(expected) <= 1,
+                        "{preset:?} pixel {index} alpha {alpha}: {channel} != {expected} in {pixel:?}"
+                    );
+                }
+                if alpha == 128 {
+                    // Straight (unmultiplied) output must follow the accent, not the old
+                    // premultiplied red of the source: no dark red fringe.
+                    let [sr, sg, sb, _] = pixel.to_srgba_unmultiplied();
+                    for (channel, accent_channel) in
+                        [sr, sg, sb]
+                            .into_iter()
+                            .zip([accent.r(), accent.g(), accent.b()])
+                    {
+                        let expected = expected_straight(accent_channel, scale);
+                        assert!(
+                            channel.abs_diff(expected) <= 1,
+                            "{preset:?}: straight {channel} != {expected}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(pixels[2], centre, "{preset:?}: the dark centre stays");
+            assert_eq!(
+                pixels[3], clear,
+                "{preset:?}: transparency stays transparent"
+            );
+        }
+    }
+
+    #[test]
+    fn rasterise_for_palette_preserves_alpha_and_recolours_every_red_pixel() {
+        let base = rasterise_image(FxImage::SliderThumb, ThemeMode::Dark, 48, 48)
+            .expect("the dark thumb rasterises");
+        for preset in ThemePreset::ALL {
+            if preset == ThemePreset::Default {
+                continue;
+            }
+            let palette = Palette::new(ThemeMode::Dark).with_preset(preset);
+            let accent = palette.color(FxColor::ImageButton);
+            let styled = rasterise_for_palette(FxImage::SliderThumb, palette, 48, 48)
+                .unwrap_or_else(|| panic!("{preset:?} thumb rasterises"));
+            assert_eq!(styled.resolution(), base.resolution(), "{preset:?}");
+            assert_eq!(styled.pixels().len(), base.pixels().len(), "{preset:?}");
+            let mut recoloured = 0_usize;
+            for (index, (before, after)) in base.pixels().iter().zip(styled.pixels()).enumerate() {
+                assert_eq!(before.a(), after.a(), "{preset:?} pixel {index} alpha");
+                let [br, bg, bb, ba] = before.to_srgba_unmultiplied();
+                if ba == 0 || !(br > bg.saturating_add(25) && br > bb.saturating_add(15)) {
+                    assert_eq!(before, after, "{preset:?} non-red pixel {index} changed");
+                    continue;
+                }
+                recoloured += 1;
+                let scale = (f32::from(br) / 220.0).clamp(0.35, 1.15);
+                let expected = [
+                    expected_premult(accent.r(), scale, ba),
+                    expected_premult(accent.g(), scale, ba),
+                    expected_premult(accent.b(), scale, ba),
+                ];
+                let channels = [after.r(), after.g(), after.b()];
+                for (channel, expected) in channels.into_iter().zip(expected) {
+                    assert!(
+                        channel.abs_diff(expected) <= 2,
+                        "{preset:?} pixel {index}: {channel} != {expected} in {after:?} (from {before:?})"
+                    );
+                }
+            }
+            assert!(
+                recoloured > 10,
+                "{preset:?}: only {recoloured} pixels recoloured"
+            );
+        }
     }
 }

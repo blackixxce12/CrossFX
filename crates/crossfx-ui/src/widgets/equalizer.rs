@@ -83,8 +83,10 @@ use crate::assets::{AssetCache, FxImage};
 use crate::state::{EqSolo, UiAction, UiResponse, UiState};
 use crate::theme::{self, FxColor, Palette};
 use crate::widgets::slider;
+#[cfg(test)]
+use crossfx_core::ThemeMode;
+use crossfx_core::WindowsLook;
 use crossfx_core::i18n::{tr, tr_args};
-use crossfx_core::{ThemeMode, WindowsLook};
 use egui::{
     Align2, Color32, CornerRadius, Id, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
 };
@@ -1461,10 +1463,6 @@ impl PaintCtx {
     fn band_lit(&self, band: usize) -> bool {
         self.lit && self.solo.is_none_or(|soloed| soloed == band)
     }
-
-    fn theme_mode(&self) -> ThemeMode {
-        self.palette.mode()
-    }
 }
 
 fn translate(rect: Rect, origin: Vec2) -> Rect {
@@ -1575,13 +1573,12 @@ pub const LIGHT_SOLO_REST: u8 = 0x96;
 #[must_use]
 pub fn solo_rest_colour(palette: Palette, colour: Color32) -> Color32 {
     let grey = palette.greyed(colour);
-    match palette.mode() {
-        ThemeMode::Dark => grey,
-        ThemeMode::Light => {
-            let [level, _, _, alpha] = grey.to_srgba_unmultiplied();
-            let level = level.max(LIGHT_SOLO_REST);
-            Color32::from_rgba_unmultiplied(level, level, level, alpha)
-        }
+    if palette.is_dark() {
+        grey
+    } else {
+        let [level, _, _, alpha] = grey.to_srgba_unmultiplied();
+        let level = level.max(LIGHT_SOLO_REST);
+        Color32::from_rgba_unmultiplied(level, level, level, alpha)
     }
 }
 
@@ -1651,7 +1648,7 @@ fn paint_thumb(
     } else {
         FxImage::SliderThumbBW
     };
-    draw_image(painter, ui, assets, image, ctx.theme_mode(), rect);
+    draw_image(painter, ui, assets, image, ctx.palette, rect);
 }
 
 /// The floating gain caption, which `FxProView` keeps visible at all times since v2.0
@@ -1689,9 +1686,10 @@ pub fn gain_label_colour(palette: Palette, powered: bool) -> Color32 {
     if powered {
         return palette.color(FxColor::DefaultText);
     }
-    match palette.mode() {
-        ThemeMode::Dark => palette.color_alpha(FxColor::DefaultText, DISABLED_LABEL_ALPHA),
-        ThemeMode::Light => Color32::from_gray(theme::LIGHT_GREY_LIMIT),
+    if palette.is_dark() {
+        palette.color_alpha(FxColor::DefaultText, DISABLED_LABEL_ALPHA)
+    } else {
+        Color32::from_gray(theme::LIGHT_GREY_LIMIT)
     }
 }
 
@@ -1883,7 +1881,7 @@ fn wheel(
     } else {
         FxImage::SliderThumbBW
     };
-    draw_image(painter, ui, assets, image, ctx.theme_mode(), thumb_rect);
+    draw_image(painter, ui, assets, image, ctx.palette, thumb_rect);
 }
 
 /// A polyline approximating a circular arc; epaint has no arc primitive.
@@ -1903,10 +1901,10 @@ fn draw_image(
     ui: &Ui,
     assets: &mut AssetCache,
     image: FxImage,
-    theme_mode: ThemeMode,
+    palette: Palette,
     rect: Rect,
 ) {
-    if let Some(texture) = assets.texture(ui.ctx(), image, theme_mode, rect.size()) {
+    if let Some(texture) = assets.texture_for_palette(ui.ctx(), image, palette, rect.size()) {
         painter.image(
             texture.id(),
             rect,
