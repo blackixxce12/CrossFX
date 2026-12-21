@@ -781,6 +781,22 @@ fn the_windows_engines_warning_about_the_original_fxsound_is_among_the_keys_audi
 }
 
 #[test]
+fn the_apo_original_warning_a1_and_calls_notice_a10_are_among_the_keys_audited() {
+    let keys = scan().keys;
+    let a1 = "The original FxSound is running and already processes the sound. CrossFX has paused \
+              its effect so the sound is not processed twice.";
+    let a10 = "In APO mode calls are processed too, except on devices with a separate \
+               communications mode. For calls on speakers, turn on CrossFX's microphone \
+               processing.";
+    assert!(keys.contains(a1), "the scan sees the audio crate's A1 call");
+    assert!(keys.contains(a10), "the scan sees the app's A10 call");
+    assert_all_translated(
+        "APO notices A1 and A10",
+        &untranslated(&tables(), [a1, a10]),
+    );
+}
+
+#[test]
 fn every_argument_the_scan_cannot_read_is_listed_with_its_strings() {
     // A `tr(name)` whose `name` the scan cannot follow is a string no test looks at, which is the
     // hole the 0.3.0 microphone strings fell through. So the list is exact both ways: a new one
@@ -1237,7 +1253,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 55] = [
+const MEAN_THE_ORIGINAL: [&str; 56] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The calibration of speakers and headphones is off in that mode (AGENTS.md 3.13,
@@ -1247,6 +1263,10 @@ const MEAN_THE_ORIGINAL: [&str; 55] = [
     "Reverb unavailable: the original FxSound is running",
     "The original FxSound is running and is using the virtual device: quit it so that CrossFX can \
      process the sound",
+    // A1: the original FxSound running in APO mode (rev 4 R4-D40/D42). The APO's own effect is
+    // paused so the sound the original processes is not processed twice.
+    "The original FxSound is running and already processes the sound. CrossFX has paused its \
+     effect so the sound is not processed twice.",
     // FxSound LLC's driver, by the sound mode's entries 3 and 4, their reasons and notice E3
     // (item 3.5, `crossfx-ui/src/modes.rs`): the driver is FxSound's, whoever installed it.
     "FxSound driver (installed by CrossFX)",

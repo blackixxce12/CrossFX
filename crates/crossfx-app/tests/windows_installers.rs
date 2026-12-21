@@ -849,13 +849,16 @@ fn the_packages_driver_steps_are_1_1_0s() {
     // 1.2.0 carries the APO actions in every form (R4-D43); the dedicated test below checks them.
     for id in [
         "ApoRunInit",
-        "ApoOutcomeInit",
         "ApoRegister",
         "ApoRegisterRollback",
         "ApoUnhook",
     ] {
         assert!(wxs.contains(&format!("Id=\"{id}\"")), "{id}");
     }
+    assert!(
+        !wxs.contains("ApoOutcomeInit"),
+        "the immediate ApoOutcomeInit action is gone (SEC-A1)"
+    );
     // The upgrade (section 3.5 item 6): every later version replaces every earlier one and the
     // same one itself, early (WiX's default schedule), the features' states carried over.
     let upgrade = tags(&wxs, "MajorUpgrade");
@@ -1194,11 +1197,15 @@ fn the_setup_programs_texts_are_1_2_0s() {
 /// 1.2.0's APO in both installers and the custom-action DLL (R4-D43, R4-D41; T-A13): the files
 /// are staged for both x64 installers and never in the stage/.zip; the Inno step registers with
 /// `--from-installer --driver-outcome=... --record-id=...` right after the driver step and
-/// unhooks with `--restart-audio` first on uninstall, removing its files only after a successful
-/// unhook with RestartReplace for a mapped DLL; the .msi has the matching permanent x64-only
-/// components, ApoRunInit/ApoOutcomeInit/ApoRegister/ApoRegisterRollback/ApoUnhook actions, the
-/// same ARM64 exclusion, WixQuietExec commands for register and rollback, and no `--dll`; no
-/// installer script names `--dll`.
+/// unhooks with `--restart-audio` first on uninstall, removing its files only after a finished
+/// unhook (exit 0/2) with RestartReplace for a mapped DLL and leaving them loadable with a pending
+/// message on exit 3; the .msi has the matching permanent x64-only components,
+/// ApoRunInit/ApoRegister/ApoRegisterRollback/ApoUnhook actions (no immediate ApoOutcomeInit:
+/// deferred ApoRegister passes `--run-start=[APORUNSTART]` and the helper reads the deferred
+/// driver step's outcome at execution time, or `--driver-outcome=not_run` without the driver),
+/// runs deferred ApoRegister after FxvadOutcomeEnsure, has the same ARM64 exclusion,
+/// WixQuietExec commands for register and rollback, and no `--dll`; no installer script names
+/// `--dll`.
 #[test]
 fn the_installers_carry_the_apo_files_and_actions() {
     use crossfx_core::apo;
@@ -1218,6 +1225,10 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "' --record-id=' + RunId;",
         "procedure ApoUninstallStep;",
         "RunApoHelper('unhook --restart-audio', Code, Lines)",
+        "if Code = 3 then",
+        "ApoUninstallNote := CustomMessage('ApoPendingFinish');",
+        "english.ApoPendingFinish=",
+        "russian.ApoPendingFinish=",
         "RestartReplace(Path, '');",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.new'));",
@@ -1226,6 +1237,18 @@ fn the_installers_carry_the_apo_files_and_actions() {
     ] {
         assert!(iss.contains(wanted), "crossfx.iss lacks {wanted}");
     }
+    // Exit 3 (pending removal) never removes the helper or DLL; only 0/2 do (SEC-A2).
+    let uninstall_routine = routine(&iss, "procedure ApoUninstallStep;");
+    assert!(uninstall_routine.contains("Success := (Code = 0) or (Code = 2);"));
+    let code3 = uninstall_routine
+        .find("if Code = 3 then")
+        .expect("pending branch");
+    let files = uninstall_routine
+        .find("RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll'));")
+        .expect("file removal");
+    assert!(code3 < files);
+    assert!(uninstall_routine[..files].contains("ApoPendingFinish"));
+    assert!(uninstall_routine[..files].contains("UninstallRestart := True;"));
     assert!(
         iss.contains("else\n    Result := 'not_run';\n#endif")
             || iss.contains("Result := 'not_run';"),
@@ -1267,16 +1290,51 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "Name=\"crossfx_apo.dll.new\"",
         "WIX_NATIVE_MACHINE &lt;&gt; 43620",
         "DllEntry=\"ApoRunInit\"",
-        "DllEntry=\"ApoOutcomeInit\"",
         "DllEntry=\"ApoUnhook\"",
-        "register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]",
+        "register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID]",
+        "register --from-installer --driver-outcome=not_run --record-id [APORUNID]",
         "unhook --record-id [APORUNID]",
         "unhook --restart-audio",
-        "After=\"FxvadOutcomeEnsure\"",
     ] {
         assert!(wxs.contains(wanted), "crossfx.wxs lacks {wanted}");
     }
-    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 16);
+    assert!(!wxs.contains("ApoOutcomeInit"));
+    assert!(!wxs.contains("APODRIVEROUTCOME"));
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 14);
+    // The deferred ApoRegister runs after the deferred FxvadOutcomeEnsure in the execution script,
+    // not only after a SetProperty (SEC-A1); its SetProperty is before the action.
+    let deferred_register = tags(&wxs, "Custom")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("ApoRegister"))
+        .expect("ApoRegister sequence entry");
+    assert_eq!(
+        attribute(deferred_register, "After"),
+        Some("FxvadOutcomeEnsure")
+    );
+    assert_eq!(
+        attribute(deferred_register, "Condition"),
+        Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620")
+    );
+    let set_registers: Vec<&str> = tags(&wxs, "SetProperty")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Action") == Some("SetApoRegister"))
+        .collect();
+    assert_eq!(set_registers.len(), 2, "driver and non-driver forms");
+    for tag in &set_registers {
+        assert_eq!(attribute(tag, "Before"), Some("ApoRegister"));
+    }
+    assert_eq!(
+        attribute(set_registers[0], "Value"),
+        Some(
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID]"
+        )
+    );
+    assert_eq!(
+        attribute(set_registers[1], "Value"),
+        Some(
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=not_run --record-id [APORUNID]"
+        )
+    );
     let apo_helper = tag_with(&wxs, "Component", "Id", "ApoHelper");
     assert_eq!(attribute(apo_helper, "Permanent"), Some("yes"));
     assert_eq!(
@@ -1285,20 +1343,12 @@ fn the_installers_carry_the_apo_files_and_actions() {
     );
     let apo_dll = tag_with(&wxs, "Component", "Id", "ApoDll");
     assert_eq!(attribute(apo_dll, "Permanent"), Some("yes"));
-    let registered = tags(&wxs, "SetProperty")
-        .into_iter()
-        .find(|tag| attribute(tag, "Action") == Some("SetApoRegister"))
-        .expect("SetApoRegister");
-    assert_eq!(
-        attribute(registered, "Condition"),
-        Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID")
-    );
-    assert_eq!(
-        attribute(registered, "Value"),
-        Some(
-            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]"
-        )
-    );
+    for tag in &set_registers {
+        assert_eq!(
+            attribute(tag, "Condition"),
+            Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID")
+        );
+    }
     let rollback_cmd = tags(&wxs, "SetProperty")
         .into_iter()
         .find(|tag| attribute(tag, "Action") == Some("SetApoRegisterRollback"))
@@ -1317,7 +1367,6 @@ fn the_installers_carry_the_apo_files_and_actions() {
     );
     for (id, execute, impersonate) in [
         ("ApoRunInit", "immediate", None),
-        ("ApoOutcomeInit", "immediate", None),
         ("ApoRegister", "deferred", Some("no")),
         ("ApoRegisterRollback", "rollback", Some("no")),
         ("ApoUnhook", "deferred", Some("no")),
@@ -1344,7 +1393,9 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "DllEntry=\"WixQuietExec\" Execute=\"deferred\" Impersonate=\"no\" Return=\"ignore\" />"
     ));
     assert!(actions.contains("ApoRunInit"));
-    assert!(actions.contains("ApoOutcomeInit"));
+    assert!(!actions.contains("ApoOutcomeInit"));
+    assert!(actions.contains("APO_EXIT_PENDING_REMOVAL"));
+    assert!(actions.contains("removal finishes after Windows restart"));
     assert!(actions.contains("ApoUnhook"));
     assert!(actions.contains("MOVEFILE_DELAY_UNTIL_REBOOT"));
     assert!(actions.contains(apo::APO_DLL_NAME));
@@ -2306,9 +2357,9 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
     }
     let default_on = default_on.ok_or("release-gate.toml has no default_on")?;
     let evidence_root = evidence_root.ok_or("release-gate.toml has no evidence_root")?;
-    if !evidence_root.starts_with("crossfx-research\\v1.2\\e1b") {
+    if evidence_root != "crossfx-research\\v1.2\\e1b" {
         return Err(format!(
-            "evidence_root '{evidence_root}' is not under crossfx-research\\v1.2\\e1b"
+            "evidence_root '{evidence_root}' is not the exact crossfx-research\\v1.2\\e1b"
         ));
     }
     if checks.len() != 7 {
@@ -2339,9 +2390,25 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
                 row.id, row.evidence
             ));
         }
+        let remainder = &row.evidence[evidence_root.len() + 1..];
+        if remainder.is_empty()
+            || row.evidence.contains(':')
+            || row.evidence.contains('/')
+            || remainder
+                .split('\\')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return Err(format!(
+                "{} evidence '{}' is not a plain relative path below {evidence_root}",
+                row.id, row.evidence
+            ));
+        }
         if row.id == "P10'" {
             if row.attempts.is_none() || row.credited.is_none() || row.failures.is_none() {
                 return Err("P10' lacks attempts, credited or failures".into());
+            }
+            if row.max_attempts.is_none() {
+                return Err("P10' lacks max_attempts".into());
             }
             if row.max_attempts.is_some_and(|v| v != 3) {
                 return Err("P10' max_attempts is not 3".into());
@@ -2417,7 +2484,9 @@ fn apo_gate_release_refusals(gate: &ApoGate, shipped: bool, build_default_on: bo
         other => problems.push(format!("L11 is {other}, not passed or failed")),
     }
     if !shipped {
-        problems.push("APO_SHIPPED is false; this candidate build carries the APO files".into());
+        problems.push(
+            "APO_SHIPPED is false; this packaging cannot build a release without the APO files (every x64 installer requires them, R4-D43)".into(),
+        );
     }
     if build_default_on != gate.default_on {
         problems.push(format!(
@@ -2471,6 +2540,45 @@ fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
         "elsewhere\\P1",
     );
     assert!(parse_apo_gate(&bad_evidence).is_err());
+    // SEC-A11: the evidence root is exact, evidence paths may not traverse or escape, and P10'
+    // requires max_attempts = 3.
+    for (from, to, why) in [
+        (
+            "evidence_root = 'crossfx-research\\v1.2\\e1b'",
+            "evidence_root = 'crossfx-research\\v1.2\\e1b_other'",
+            "prefixed evidence_root",
+        ),
+        (
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+            "crossfx-research\\v1.2\\e1b\\..\\..\\elsewhere",
+            ".. traversal",
+        ),
+        (
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+            "crossfx-research\\v1.2\\e1b\\\\P1-load-and-process",
+            "duplicate separator",
+        ),
+        (
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process\\",
+            "trailing separator",
+        ),
+        (
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+            "crossfx-research\\v1.2\\e1b/P1-load-and-process",
+            "forward slash",
+        ),
+        (
+            "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+            "crossfx-research\\v1.2\\e1b\\C:\\P1-load-and-process",
+            "drive colon",
+        ),
+        ("max_attempts = 3", "", "missing max_attempts"),
+    ] {
+        let broken = text.replace(from, to);
+        assert_ne!(broken, text, "{why}: fixture did not change");
+        assert!(parse_apo_gate(&broken).is_err(), "{why} accepted");
+    }
 }
 
 #[test]

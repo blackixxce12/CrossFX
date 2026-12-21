@@ -20,14 +20,19 @@ pub enum Command {
         /// Print the JSON document.
         json: bool,
     },
-    /// `register [--from-installer] [--driver-outcome=<code|not_run>] [--record-id=<GUID>]
-    /// [--restart-audio] [--no-restart]` (the app's explicit set-up uses it without
-    /// `--from-installer`).
+    /// `register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>]
+    /// [--record-id=<GUID>] [--restart-audio] [--no-restart]` (the app's explicit set-up uses it
+    /// without `--from-installer`).
     Register {
         /// Called by the installer after the driver step.
         from_installer: bool,
         /// The driver step's outcome of this run.
         driver_outcome: DriverOutcome,
+        /// When set (`--run-start`), the helper reads this run's driver outcome from the compiled
+        /// `HKLM\SOFTWARE\CrossFX` values at deferred-action execution time: `FxvadOutcome` when
+        /// `FxvadOutcomeTime >= run_start`, else `not_run` (the `.msi` deferred action cannot rely
+        /// on an immediate property computed before the deferred driver step). Takes no path.
+        run_start: Option<u64>,
         /// The run id to record (`register --record-id` is the app's own set-up run id).
         record_id: Option<String>,
         /// The user confirmed the brief sound stop (never passed by installers).
@@ -64,6 +69,14 @@ pub enum Command {
     },
     /// `--version`: prints `crossfx-apo-setup <version>`.
     Version,
+    /// Hidden one-time finalizer scheduled by the helper for a pending removal (the startup task
+    /// runs `crossfx-apo-setup.exe finalize` as LocalSystem). Takes no arguments; never advertised
+    /// in the usage text; requires elevation, placement and the lock, checks `EngineState` pending
+    /// removal and the boot marker, verifies the render lists are clean, deletes COM/AudioEngine,
+    /// context keys, journal and `EngineState`, drops the scheduled task, and for an
+    /// uninstaller-created pending removal schedules the fixed file cleanup after this process
+    /// exits.
+    Finalize,
 }
 
 impl Command {
@@ -72,7 +85,11 @@ impl Command {
     pub const fn is_mutating(&self) -> bool {
         matches!(
             self,
-            Self::Register { .. } | Self::Repair { .. } | Self::Remove { .. } | Self::Unhook { .. }
+            Self::Register { .. }
+                | Self::Repair { .. }
+                | Self::Remove { .. }
+                | Self::Unhook { .. }
+                | Self::Finalize
         )
     }
 
@@ -87,6 +104,7 @@ impl Command {
             Self::Remove { .. } => "remove",
             Self::Unhook { .. } => "unhook",
             Self::Version => "--version",
+            Self::Finalize => "finalize",
         }
     }
 }
@@ -94,7 +112,7 @@ impl Command {
 /// The usage text.
 pub const USAGE: &str = "usage: crossfx-apo-setup plan [--json]
        crossfx-apo-setup status [--json]
-       crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--record-id=<GUID>] [--restart-audio] [--no-restart]
+       crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart]
        crossfx-apo-setup repair [--record-id=<GUID>] [--restart-audio] [--no-restart]
        crossfx-apo-setup remove [--restart-audio] [--no-restart]
        crossfx-apo-setup unhook [--record-id=<GUID>] [--restart-audio] [--no-restart]
@@ -124,6 +142,24 @@ pub fn parse_record_id(text: &str) -> Result<String, String> {
         return Err("--record-id may contain only ASCII hex digits and hyphens".into());
     }
     Ok(inner.to_owned())
+}
+
+/// A FILETIME in decimal (the installer's `FXVADRUNSTART`): digits only, bounded, non-empty.
+///
+/// # Errors
+/// Why the text is not a FILETIME.
+pub fn parse_run_start(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "--run-start wants a decimal FILETIME, not {text:?}"
+        ));
+    }
+    if text.len() > 20 {
+        return Err("--run-start is too large".into());
+    }
+    text.parse()
+        .map_err(|_| format!("--run-start: {text:?} is not a FILETIME"))
 }
 
 fn parse_driver_outcome(text: &str) -> Result<DriverOutcome, String> {
@@ -185,10 +221,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "plan" | "status" => &["--json"],
         "register" => &["--from-installer", "--restart-audio", "--no-restart"],
         "repair" | "remove" | "unhook" => &["--restart-audio", "--no-restart"],
+        "finalize" => &[],
         other => return Err(format!("unknown verb {other:?}")),
     };
     let allowed_values: &[&str] = match verb.as_str() {
-        "register" => &["--driver-outcome", "--record-id"],
+        "register" => &["--driver-outcome", "--run-start", "--record-id"],
         "repair" | "unhook" => &["--record-id"],
         _ => &[],
     };
@@ -250,6 +287,17 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         Some(text) => parse_driver_outcome(text)?,
         None => DriverOutcome::NotRun,
     };
+    let run_start = switches
+        .value("--run-start")
+        .map(parse_run_start)
+        .transpose()?;
+    if run_start.is_some() && switches.value("--driver-outcome").is_some() {
+        return Err("--run-start and --driver-outcome are mutually exclusive".into());
+    }
+    let from_installer = switches.has("--from-installer");
+    if run_start.is_some() && !from_installer {
+        return Err("--run-start is only for register --from-installer".into());
+    }
     let restart_audio = switches.has("--restart-audio");
     let no_restart = switches.has("--no-restart");
     let json = switches.has("--json");
@@ -257,8 +305,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "plan" => Ok(Command::Plan { json }),
         "status" => Ok(Command::Status { json }),
         "register" => Ok(Command::Register {
-            from_installer: switches.has("--from-installer"),
+            from_installer,
             driver_outcome,
+            run_start,
             record_id,
             restart_audio,
             no_restart,
@@ -277,6 +326,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             restart_audio,
             no_restart,
         }),
+        "finalize" => Ok(Command::Finalize),
         other => Err(format!("unknown verb {other:?}")),
     }
 }
@@ -317,6 +367,7 @@ mod tests {
             Ok(Command::Register {
                 from_installer: true,
                 driver_outcome: DriverOutcome::Code(30),
+                run_start: None,
                 record_id: Some("2B1F0C7E-1111-4A2B-8C3D-000000000001".into()),
                 restart_audio: true,
                 no_restart: true,
@@ -327,11 +378,27 @@ mod tests {
             Ok(Command::Register {
                 from_installer: false,
                 driver_outcome: DriverOutcome::NotRun,
+                run_start: None,
                 record_id: None,
                 restart_audio: false,
                 no_restart: false,
             })
         );
+        assert_eq!(
+            line(
+                "register --from-installer --run-start=133000000000000000 --record-id={2B1F0C7E-1111-4A2B-8C3D-000000000001}"
+            ),
+            Ok(Command::Register {
+                from_installer: true,
+                driver_outcome: DriverOutcome::NotRun,
+                run_start: Some(133_000_000_000_000_000),
+                record_id: Some("2B1F0C7E-1111-4A2B-8C3D-000000000001".into()),
+                restart_audio: false,
+                no_restart: false,
+            })
+        );
+        assert_eq!(line("finalize"), Ok(Command::Finalize));
+        assert!(Command::Finalize.is_mutating());
         assert_eq!(
             line(&format!("repair --record-id {ID} --restart-audio")),
             Ok(Command::Repair {
@@ -379,6 +446,17 @@ mod tests {
             "status --from-installer",
             "register --json",
             "register --from-installer --from-installer",
+            "register --run-start",
+            "register --from-installer --run-start=",
+            "register --from-installer --run-start=abc",
+            "register --from-installer --run-start=18446744073709551616",
+            "register --from-installer --run-start=1 --run-start=2",
+            "register --from-installer --driver-outcome=0 --run-start=1",
+            "register --run-start=1",
+            "finalize --json",
+            "finalize --restart-audio",
+            "finalize extra",
+            "finalize --dll=x",
             "register --driver-outcome=-1",
             "register --driver-outcome=0x1e",
             "register --driver-outcome=abc",
@@ -399,6 +477,29 @@ mod tests {
         ] {
             let result = line(bad);
             assert!(result.is_err(), "{bad:?} was accepted: {result:?}");
+        }
+    }
+
+    #[test]
+    fn run_starts_are_decimal_filetimes_only() {
+        assert_eq!(
+            parse_run_start("133000000000000000"),
+            Ok(133_000_000_000_000_000)
+        );
+        assert_eq!(parse_run_start(" 42 "), Ok(42));
+        for bad in [
+            "",
+            " ",
+            "-1",
+            "+1",
+            "0x10",
+            "1e5",
+            "12 34",
+            "18446744073709551616",
+            "123456789012345678901",
+            "abc",
+        ] {
+            assert!(parse_run_start(bad).is_err(), "{bad:?}");
         }
     }
 

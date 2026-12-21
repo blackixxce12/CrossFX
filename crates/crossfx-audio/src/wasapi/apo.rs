@@ -28,19 +28,19 @@
 //! is added to it); the output lane's calibration, soft stop and channel-check probe stages are
 //! lane-mode features and do not run in APO mode. The microphone lane is unchanged (a cable).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
     APO_BLOB_MAX_LEN, APO_BLOB_MINOR, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON,
-    APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM,
-    APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN,
-    APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128,
-    APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoControlBlob,
-    ApoHeartbeat, ApoMeters, CLSID_RENDER_APO, HARDWARE_ENUMERATORS, PKEY_COMPOSITE_FX_ENDPOINT,
-    PKEY_DISABLE_SYSFX, PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat,
-    decode_apo_meters, encode_apo_blob,
+    APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME,
+    APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED,
+    APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN,
+    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED,
+    APO_STATE_KEY, ApoAckState, ApoControlBlob, ApoHeartbeat, ApoMeters, CLSID_RENDER_APO,
+    HARDWARE_ENUMERATORS, PKEY_COMPOSITE_FX_ENDPOINT, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES,
+    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
 };
 use crossfx_core::audio_mode::{ApoFacts, Edition};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
@@ -123,6 +123,102 @@ struct ProbeEndpointState {
     effect_pack: bool,
 }
 
+/// Accumulated probe results over the eligible endpoints: runnable endpoints listing our CLSID
+/// with their context key (targets), every listed endpoint (path U / residue), and those listed
+/// without a context key. Kept pure so the mixed disabled/effect-pack and unlisted-runnable cases
+/// can be tested without the registry.
+#[derive(Debug, Default)]
+struct ProbeSummary {
+    eligible_endpoints: u32,
+    disabled_endpoints: u32,
+    pack_endpoints: u32,
+    registered: Vec<String>,
+    listed: Vec<String>,
+    missing_context: Vec<String>,
+    any_context_key: bool,
+}
+
+impl ProbeSummary {
+    fn add(&mut self, id: &str, state: ProbeEndpointState) {
+        self.eligible_endpoints = self.eligible_endpoints.saturating_add(1);
+        if state.enhancements_off {
+            self.disabled_endpoints = self.disabled_endpoints.saturating_add(1);
+        }
+        if state.effect_pack {
+            self.pack_endpoints = self.pack_endpoints.saturating_add(1);
+        }
+        if state.context {
+            self.any_context_key = true;
+        }
+        if state.lists_clsid {
+            self.listed.push(id.to_owned());
+            if !state.context {
+                self.missing_context.push(id.to_owned());
+            }
+        }
+        let runnable = !state.enhancements_off && !state.effect_pack;
+        if state.lists_clsid && state.context && runnable {
+            self.registered.push(id.to_owned());
+        }
+    }
+
+    fn finish(mut self, env: ProbeEnvironment) -> ApoProbe {
+        self.registered.sort();
+        self.listed.sort();
+        self.missing_context.sort();
+        let enhancements_off =
+            self.eligible_endpoints > 0 && self.disabled_endpoints == self.eligible_endpoints;
+        let effect_pack =
+            self.eligible_endpoints > 0 && self.pack_endpoints == self.eligible_endpoints;
+        let facts = ApoFacts {
+            shipped: APO_SHIPPED,
+            windows_11: env.windows_11,
+            arm64: env.arm64,
+            installed: env.installed,
+            smart_app_control: env.smart_app_control,
+            outside_console: !env.console,
+            eligible_endpoints: self.eligible_endpoints,
+            // Usable registration requires at least one runnable (enhancements on, no effect
+            // pack) eligible endpoint listing our CLSID with its context key and COM/DLL ok.
+            // Disabled or effect-pack endpoints still count in `registration_present` below.
+            registered: env.com_ok && !self.registered.is_empty(),
+            registration_present: env.com_residue
+                || env.com_ok
+                || !self.listed.is_empty()
+                || !self.missing_context.is_empty()
+                || self.any_context_key
+                || env.state_registered,
+            enhancements_off,
+            effect_pack,
+            removed_by_user: env.removed_by_user,
+            restart_pending: env.restart_pending,
+            load_failed: false,
+            default_on: APO_DEFAULT_ON,
+        };
+        ApoProbe {
+            facts,
+            registered: self.registered,
+            listed: self.listed,
+            missing_context: self.missing_context,
+            com_ok: env.com_ok,
+        }
+    }
+}
+
+/// Machine-wide facts the probe reads once for [`ProbeSummary::finish`].
+struct ProbeEnvironment {
+    windows_11: bool,
+    arm64: bool,
+    installed: bool,
+    smart_app_control: bool,
+    console: bool,
+    com_ok: bool,
+    com_residue: bool,
+    removed_by_user: bool,
+    restart_pending: bool,
+    state_registered: bool,
+}
+
 /// The facts probe's answer (plain data).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ApoProbe {
@@ -132,8 +228,15 @@ pub(crate) struct ApoProbe {
     /// key; sorted. The engine targets one of these.
     pub(crate) registered: Vec<String>,
     /// Eligible render endpoints that list our CLSID in composite EFX `,15`, with or without the
-    /// context key; sorted. Path U removes our CLSID from all of these.
+    /// context key (enhancements off or an effect pack included); sorted. Path U removes our
+    /// CLSID from all of these.
     pub(crate) listed: Vec<String>,
+    /// Listed endpoints that lack the CAPX context key (their registration is broken); sorted.
+    pub(crate) missing_context: Vec<String>,
+    /// The COM class, `AudioEngine` entry and compiled x64 DLL check passed for this probe:
+    /// false means the COM/DLL registration itself is missing or wrong, not merely that no
+    /// runnable endpoint lists the CLSID.
+    pub(crate) com_ok: bool,
 }
 
 /// Current UTC wall-clock FILETIME (100 ns ticks since 1601).
@@ -499,11 +602,20 @@ fn probe_endpoint(
         FxValue::Absent => false,
     };
     let enhancements_off = disable == 1;
+    // Read the composite list even when enhancements are off or an effect pack is active: the
+    // helper reports those states before judging the lists, but the selector still has to know
+    // that our CLSID is listed (residue for «Удалить APO…» and path U).
+    let listed_early = normalized_list(&data.composite_efx)
+        .ok()
+        .flatten()
+        .is_some_and(|list| {
+            list.iter()
+                .any(|entry| entry.eq_ignore_ascii_case(CLSID_RENDER_APO))
+        });
     if enhancements_off || pack {
-        // The helper reports these states before it judges the lists: counted as an eligible
-        // endpoint in that state, never registered or targetable.
+        // Counted as an eligible endpoint in that state, never targetable.
         return Some(ProbeEndpointState {
-            lists_clsid: false,
+            lists_clsid: listed_early,
             context: data.context_key,
             enhancements_off,
             effect_pack: pack,
@@ -548,23 +660,75 @@ fn probe_endpoint(
     })
 }
 
-/// Whether the COM class, its DLL and the `AudioEngine` registration are present.
+/// The compiled-in DLL location: `<Program Files>\CrossFX\crossfx_apo.dll`, from the known-folder
+/// API (never an environment variable an unelevated caller could set).
+fn installed_dll_path() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows_core::PWSTR;
+    // SAFETY: a known folder id and no token; the returned string is ours to free once copied.
+    let path: PWSTR =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    // SAFETY: a NUL-terminated wide string the call allocated; freed once on every path.
+    let text = unsafe { path.to_string() };
+    // SAFETY: allocated by the shell with the COM allocator, freed once.
+    unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
+    let text = text.ok()?;
+    Some(
+        PathBuf::from(text)
+            .join(crossfx_core::identity::PRODUCT)
+            .join(APO_DLL_NAME),
+    )
+}
+
+/// Pure seam of [`com_registration_ok`]: the recorded `InprocServer32` default must name the
+/// compiled DLL case-insensitively, the DLL check must pass (present, PE x64) and the
+/// `AudioEngine` key must exist. Anything missing fails closed.
+fn com_registration_ok_with(
+    recorded: Option<&str>,
+    compiled: &Path,
+    audio_engine_present: bool,
+    dll_ok: impl FnOnce(&Path) -> bool,
+) -> bool {
+    audio_engine_present
+        && recorded
+            .is_some_and(|recorded| crossfx_core::apo::inproc_matches_compiled(recorded, compiled))
+        && dll_ok(compiled)
+}
+
+/// Whether the COM class, its recorded DLL (the compiled `crossfx_apo.dll` of the x64 PE
+/// machine) and the `AudioEngine` registration are present.
 fn com_registration_ok() -> bool {
     let inproc_key = format!(r"SOFTWARE\Classes\CLSID\{CLSID_RENDER_APO}\InprocServer32");
-    let dll_present = match com::registry_value(&inproc_key, "") {
-        Some(RegValue::Sz(path)) => {
-            let path = path.trim().trim_matches('"');
-            !path.is_empty() && Path::new(path).is_file()
-        }
-        _ => false,
+    let recorded = match com::registry_value(&inproc_key, "") {
+        Some(RegValue::Sz(path)) => Some(path),
+        _ => None,
     };
     let audio_engine =
         format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_RENDER_APO}");
-    dll_present && registry_key_exists(&audio_engine)
+    let audio_engine_present = registry_key_exists(&audio_engine);
+    let Some(compiled) = installed_dll_path() else {
+        return false;
+    };
+    com_registration_ok_with(
+        recorded.as_deref(),
+        &compiled,
+        audio_engine_present,
+        crossfx_core::apo::dll_is_native_x64,
+    )
 }
 
-/// The helper's readable state: `(removed_by_user, restart_pending)`.
-fn engine_state_facts() -> (bool, bool) {
+/// Whether any COM class or `AudioEngine` key for our CLSID is still present: registration
+/// residue kept for the selector's «Удалить APO…» when no endpoint is currently runnable.
+fn com_registration_residue() -> bool {
+    registry_key_exists(&format!(r"SOFTWARE\Classes\CLSID\{CLSID_RENDER_APO}"))
+        || registry_key_exists(&format!(
+            r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_RENDER_APO}"
+        ))
+}
+
+/// The helper's readable state: `(removed_by_user, restart_pending, registered)`.
+fn engine_state_facts() -> (bool, bool, bool) {
     let key = APO_STATE_KEY;
     let flag = |name: &str| {
         matches!(
@@ -588,7 +752,7 @@ fn engine_state_facts() -> (bool, bool) {
             _ => true,
         }
     };
-    (removed_by_user, restart_pending)
+    (removed_by_user, restart_pending, registered)
 }
 
 /// Probe the APO's facts, read only (module docs).
@@ -601,11 +765,21 @@ pub(crate) fn probe_apo_facts(
     let installed = matches!(install.edition, Edition::Setup | Edition::Msi);
     let smart_app_control = smart_app_control_enforcing();
     let com_ok = com_registration_ok();
-    let mut eligible_endpoints = 0_u32;
-    let mut disabled_endpoints = 0_u32;
-    let mut pack_endpoints = 0_u32;
-    let mut registered = Vec::new();
-    let mut listed = Vec::new();
+    let com_residue = com_registration_residue();
+    let (removed_by_user, restart_pending, state_registered) = engine_state_facts();
+    let env = ProbeEnvironment {
+        windows_11,
+        arm64: install.arm64,
+        installed,
+        smart_app_control,
+        console,
+        com_ok,
+        com_residue,
+        removed_by_user,
+        restart_pending,
+        state_registered,
+    };
+    let mut summary = ProbeSummary::default();
     let mut machine_registered = |clsid: &str| machine_clsid_registered(clsid);
     for endpoint in endpoints
         .iter()
@@ -617,47 +791,9 @@ pub(crate) fn probe_apo_facts(
         let Some(state) = probe_endpoint(endpoint, &data, &mut machine_registered) else {
             continue;
         };
-        eligible_endpoints = eligible_endpoints.saturating_add(1);
-        if state.enhancements_off {
-            disabled_endpoints = disabled_endpoints.saturating_add(1);
-        }
-        if state.effect_pack {
-            pack_endpoints = pack_endpoints.saturating_add(1);
-        }
-        if state.lists_clsid {
-            listed.push(endpoint.id.clone());
-        }
-        let runnable = !state.enhancements_off && !state.effect_pack;
-        if state.lists_clsid && state.context && runnable {
-            registered.push(endpoint.id.clone());
-        }
+        summary.add(&endpoint.id, state);
     }
-    registered.sort();
-    listed.sort();
-    let enhancements_off = eligible_endpoints > 0 && disabled_endpoints == eligible_endpoints;
-    let effect_pack = eligible_endpoints > 0 && pack_endpoints == eligible_endpoints;
-    let (removed_by_user, restart_pending) = engine_state_facts();
-    let facts = ApoFacts {
-        shipped: APO_SHIPPED,
-        windows_11,
-        arm64: install.arm64,
-        installed,
-        smart_app_control,
-        outside_console: !console,
-        eligible_endpoints,
-        registered: com_ok && !registered.is_empty(),
-        enhancements_off,
-        effect_pack,
-        removed_by_user,
-        restart_pending,
-        load_failed: false,
-        default_on: APO_DEFAULT_ON,
-    };
-    ApoProbe {
-        facts,
-        registered,
-        listed,
-    }
+    summary.finish(env)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1113,6 +1249,18 @@ pub(crate) fn heartbeat_processing(heartbeat: &ApoHeartbeat, now_ft: u64) -> boo
     heartbeat_fresh(heartbeat, now_ft)
         && heartbeat.mode == 0
         && heartbeat.state == ApoAckState::Processing
+}
+
+/// Whether a heartbeat reports a terminal loaded state rather than a missing effect: the lock
+/// was accepted outside the processing scope (`unsupported_format`), allocation inside audiodg
+/// failed and the lock is pass-through (`out_of_memory`), or the obsolete FxSound-endpoint
+/// classification passed the object through. The effect is loaded and deliberately not
+/// processing, so these are never negative load evidence (rev 4 R4-D39; SEC-1).
+pub(crate) fn heartbeat_terminal(heartbeat: &ApoHeartbeat) -> bool {
+    matches!(
+        heartbeat.state,
+        ApoAckState::UnsupportedFormat | ApoAckState::OutOfMemory | ApoAckState::FxSoundEndpoint
+    )
 }
 
 /// Whether a heartbeat proves the effect left processing after the disengage blob of
@@ -1613,6 +1761,66 @@ mod tests {
     }
 
     #[test]
+    fn com_registration_requires_the_compiled_x64_dll_and_audio_engine_key() {
+        let compiled = Path::new(r"C:\Program Files\CrossFX\crossfx_apo.dll");
+        let ok = |_: &Path| true;
+        assert!(com_registration_ok_with(
+            Some(r"C:\Program Files\CrossFX\crossfx_apo.dll"),
+            compiled,
+            true,
+            ok
+        ));
+        assert!(com_registration_ok_with(
+            Some("  \"c:\\program files\\crossfx\\CROSSFX_APO.DLL\"  "),
+            compiled,
+            true,
+            ok
+        ));
+        // A foreign existing file named by a stale/hijacked value is broken registration.
+        assert!(!com_registration_ok_with(
+            Some(r"C:\Windows\System32\other.dll"),
+            compiled,
+            true,
+            ok
+        ));
+        // Missing value, missing AudioEngine key and a failed DLL check (non-PE/ARM64/x86)
+        // all fail closed.
+        assert!(!com_registration_ok_with(None, compiled, true, ok));
+        assert!(!com_registration_ok_with(
+            Some(r"C:\Program Files\CrossFX\crossfx_apo.dll"),
+            compiled,
+            false,
+            ok
+        ));
+        assert!(!com_registration_ok_with(
+            Some(r"C:\Program Files\CrossFX\crossfx_apo.dll"),
+            compiled,
+            true,
+            |_| false
+        ));
+        // The real DLL check needs the file to exist and be an x64 PE; a non-existent path fails.
+        assert!(!crossfx_core::apo::dll_is_native_x64(compiled));
+    }
+
+    #[test]
+    fn terminal_heartbeat_states_are_loaded_and_not_negative_load_evidence() {
+        for (state, terminal) in [
+            (ApoAckState::Processing, false),
+            (ApoAckState::PassThrough, false),
+            (ApoAckState::Disengaged, false),
+            (ApoAckState::UnsupportedFormat, true),
+            (ApoAckState::OutOfMemory, true),
+            (ApoAckState::FxSoundEndpoint, true),
+        ] {
+            let hb = ApoHeartbeat {
+                state,
+                ..ApoHeartbeat::default()
+            };
+            assert_eq!(heartbeat_terminal(&hb), terminal, "{state:?}");
+        }
+    }
+
+    #[test]
     fn disable_sysfx_falls_back_to_endpoint_properties_and_states_are_reported() {
         let dword = |value: u32| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
             Ok(Some((REG_DWORD, value.to_le_bytes().to_vec())))
@@ -1633,12 +1841,22 @@ mod tests {
         let mut disabled = good_reg_data();
         disabled.disable_sysfx = FxValue::Present(1);
         let state = probe_endpoint(&ep, &disabled, &mut machine).expect("state counted");
-        assert!(state.enhancements_off && !state.effect_pack && !state.lists_clsid);
+        assert!(
+            state.enhancements_off && !state.effect_pack && state.lists_clsid,
+            "enhancements off still reports a listed CLSID (residue for path U and Remove APO)"
+        );
 
         let mut pack = good_reg_data();
         pack.effect_pack_active = FxValue::Present(true);
         let state = probe_endpoint(&ep, &pack, &mut machine).expect("state counted");
-        assert!(state.effect_pack && !state.enhancements_off && !state.lists_clsid);
+        assert!(state.effect_pack && !state.enhancements_off && state.lists_clsid);
+
+        // A disabled endpoint with no composite list is not listed.
+        let mut disabled_unlisted = good_reg_data();
+        disabled_unlisted.disable_sysfx = FxValue::Present(1);
+        disabled_unlisted.composite_efx = FxValue::Absent;
+        let state = probe_endpoint(&ep, &disabled_unlisted, &mut machine).expect("state counted");
+        assert!(state.enhancements_off && !state.lists_clsid);
 
         // Effect pack: name present + enabled 1 -> active; name present + enabled absent -> off;
         // name absent -> absent; wrong type -> malformed.
@@ -1659,5 +1877,127 @@ mod tests {
             read_effect_pack(name_present, Ok(Some((REG_SZ, Vec::new())))),
             FxValue::Malformed
         );
+    }
+
+    fn probe_env(com_ok: bool) -> ProbeEnvironment {
+        ProbeEnvironment {
+            windows_11: true,
+            arm64: false,
+            installed: true,
+            smart_app_control: false,
+            console: true,
+            com_ok,
+            com_residue: true,
+            removed_by_user: false,
+            restart_pending: false,
+            state_registered: true,
+        }
+    }
+
+    #[test]
+    fn mixed_disabled_or_pack_listed_endpoint_does_not_make_a_runnable_unlisted_endpoint_usable() {
+        use crossfx_core::audio_mode::Reason;
+        let listed_ep = speakers();
+        let unlisted_ep = endpoint(
+            "{0.0.0.00000000}.{22222222-3333-4444-5555-555555555555}",
+            OUT,
+            "Headphones (Realtek(R) Audio)",
+            "Headphones",
+            "Realtek(R) Audio",
+        );
+        let mut machine = |_: &str| false;
+        for disabled in [true, false] {
+            let mut listed_data = good_reg_data();
+            if disabled {
+                listed_data.disable_sysfx = FxValue::Present(1);
+            } else {
+                listed_data.effect_pack_active = FxValue::Present(true);
+            }
+            let mut runnable_unlisted = good_reg_data();
+            runnable_unlisted.composite_efx = FxValue::Absent;
+            let listed_state =
+                probe_endpoint(&listed_ep, &listed_data, &mut machine).expect("listed eligible");
+            let unlisted_state = probe_endpoint(&unlisted_ep, &runnable_unlisted, &mut machine)
+                .expect("unlisted runnable eligible");
+            assert!(listed_state.lists_clsid && listed_state.context);
+            assert!(
+                !unlisted_state.lists_clsid
+                    && !unlisted_state.enhancements_off
+                    && !unlisted_state.effect_pack
+            );
+            assert!(
+                listed_state.enhancements_off != listed_state.effect_pack,
+                "one listed endpoint is disabled or effect-pack"
+            );
+            let mut summary = ProbeSummary::default();
+            summary.add(&listed_ep.id, listed_state);
+            summary.add(&unlisted_ep.id, unlisted_state);
+            let probe = summary.finish(probe_env(true));
+            assert!(
+                !probe.facts.registered,
+                "disabled={disabled}: a healthy disabled/pack listing is not a runnable target"
+            );
+            assert_eq!(
+                probe.facts.reason(),
+                Some(Reason::ApoNotSetUp),
+                "disabled={disabled}: not falsely usable"
+            );
+            assert!(
+                probe.facts.registration_present,
+                "disabled={disabled}: Remove APO stays available for the listed residue"
+            );
+            assert!(
+                probe.registered.is_empty(),
+                "disabled={disabled}: no target"
+            );
+            assert_eq!(probe.listed, vec![listed_ep.id.clone()]);
+            assert!(probe.missing_context.is_empty());
+            assert!(probe.com_ok, "disabled={disabled}: healthy COM/DLL");
+            assert!(
+                !probe.facts.enhancements_off && !probe.facts.effect_pack,
+                "disabled={disabled}: mixed endpoints are not all one blocked state"
+            );
+            // With only the registered endpoint in that state, the specific blocked reason is
+            // shown (never usable), registration residue remains, and no target is listed.
+            let mut lonely = ProbeSummary::default();
+            lonely.add(&listed_ep.id, listed_state);
+            let probe = lonely.finish(probe_env(true));
+            assert!(!probe.facts.registered);
+            assert_eq!(
+                probe.facts.reason(),
+                Some(if disabled {
+                    Reason::EnhancementsDisabled
+                } else {
+                    Reason::EffectPack
+                }),
+                "disabled={disabled}"
+            );
+            assert!(probe.facts.registration_present);
+            assert!(probe.registered.is_empty());
+            assert_eq!(probe.listed, vec![listed_ep.id.clone()]);
+        }
+
+        // A runnable listed endpoint with healthy COM/DLL is a usable target...
+        let runnable = probe_endpoint(&listed_ep, &good_reg_data(), &mut machine).expect("listed");
+        let mut summary = ProbeSummary::default();
+        summary.add(&listed_ep.id, runnable);
+        let probe = summary.finish(probe_env(true));
+        assert!(probe.facts.registered);
+        assert_eq!(probe.facts.reason(), None);
+        assert_eq!(probe.registered, vec![listed_ep.id.clone()]);
+        // ...but with COM/DLL broken it is not usable, while the listed residue still shows
+        // itself so the engine's broken-registration path U can clean it.
+        let mut summary = ProbeSummary::default();
+        summary.add(&listed_ep.id, runnable);
+        let broken = summary.finish(ProbeEnvironment {
+            com_residue: false,
+            state_registered: false,
+            ..probe_env(false)
+        });
+        assert!(!broken.facts.registered);
+        assert_eq!(broken.facts.reason(), Some(Reason::ApoNotSetUp));
+        assert!(broken.facts.registration_present);
+        assert!(!broken.com_ok);
+        assert!(broken.missing_context.is_empty());
     }
 }

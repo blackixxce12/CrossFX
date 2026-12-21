@@ -5,6 +5,7 @@
 //! original FxSound.
 
 use super::*;
+use crate::APO_ORIGINAL_FXSOUND_RUNNING;
 use crate::wasapi::apo;
 use crate::wasapi::endpoints::{FarChoice, FarRule};
 use crossfx_core::apo::{
@@ -23,6 +24,7 @@ fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
             outside_console: false,
             eligible_endpoints: u32::try_from(registered.len()).unwrap_or(0),
             registered: !registered.is_empty(),
+            registration_present: !registered.is_empty(),
             enhancements_off: false,
             effect_pack: false,
             removed_by_user: false,
@@ -32,6 +34,8 @@ fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
         },
         registered: registered.iter().map(|id| (*id).to_owned()).collect(),
         listed: registered.iter().map(|id| (*id).to_owned()).collect(),
+        missing_context: Vec::new(),
+        com_ok: true,
     }
 }
 
@@ -266,6 +270,7 @@ fn heartbeat_and_meters_drive_the_apo_status_output_status_and_visualizer() {
                     engaged: true,
                     target: Some(speakers().id.clone()),
                     load_failed: false,
+                    applied_change_generation: 1,
                 }
         )),
         "{messages:?}"
@@ -294,20 +299,32 @@ fn heartbeat_and_meters_drive_the_apo_status_output_status_and_visualizer() {
     h.tick(apo::APO_HEARTBEAT_POLL);
     let _ = h.messages();
     let future = ApoHeartbeat {
-        written_at: h.fake().filetime + 10_000_000,
+        written_at: h.fake().filetime + 20_000_000,
         ..hb
     };
     h.fake()
         .apo_heartbeats
         .insert(speakers().id.clone(), future);
     h.tick(apo::APO_HEARTBEAT_POLL);
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::ApoStatus(_))),
+        "a changed stale/future written_at is coalesced, not sent at once"
+    );
+    h.tick(Duration::from_millis(800));
     let messages = h.messages();
     assert!(
         messages.iter().any(|message| matches!(
             message,
-            AudioToUi::ApoStatus(status) if !status.fresh && !status.processing
+            AudioToUi::ApoStatus(status)
+                if !status.fresh
+                    && !status.processing
+                    && status
+                        .heartbeat
+                        .is_some_and(|hb| hb.written_at == future.written_at)
         )),
-        "{messages:?}"
+        "the coalesced snapshot carries the new stale/future stamp: {messages:?}"
     );
 }
 
@@ -755,16 +772,34 @@ fn power_off_detach_sleep_shutdown_and_the_original_fxsound_disengage_at_once() 
     assert_eq!(off.len(), 1);
     assert!(!off[0].1.engaged);
 
-    // The original FxSound starting disengages (its check is armed in APO mode); quitting
-    // engages again.
+    // The original FxSound starting disengages (its check is armed in APO mode) and shows A1
+    // instead of the lane's virtual-device warning; quitting engages again.
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();
     let _ = std::mem::take(&mut h.fake().apo_writes);
+    let _ = h.messages();
     h.fake().original = Some(r"C:\Program Files\FxSound LLC\FxSound\FxSound.exe".to_owned());
     h.tick(ORIGINAL_EVERY);
     let off = std::mem::take(&mut h.fake().apo_writes);
     assert_eq!(off.len(), 1);
     assert!(!off[0].1.engaged);
+    let messages = h.messages();
+    let warnings: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| match message {
+            AudioToUi::Warning {
+                direction: Some(DeviceDirection::Output),
+                message,
+            } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected_a1 = crossfx_core::i18n::tr(APO_ORIGINAL_FXSOUND_RUNNING);
+    assert_eq!(
+        warnings,
+        [expected_a1.as_str()],
+        "APO mode sends notice A1, never the lane's ORIGINAL_FXSOUND_RUNNING text"
+    );
     h.fake().original = None;
     h.tick(ORIGINAL_EVERY);
     let on = std::mem::take(&mut h.fake().apo_writes);
@@ -811,7 +846,7 @@ fn negative_load_verdict_runs_path_u_falls_back_and_shows_not_loaded() {
     let _ = std::mem::take(&mut h.fake().apo_writes);
     h.forget();
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    h.tick(Duration::ZERO); // starts the watchdog timer
+    h.tick(apo::APO_HEARTBEAT_POLL); // the throttled playing check sees playback and starts the timer
     h.tick(apo::APO_LOAD_TIMEOUT);
     assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
     assert!(h.engine.apo_load_failed);
@@ -947,7 +982,7 @@ fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    h.tick(Duration::ZERO);
+    h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
     assert!(h.engine.apo_load_failed);
     assert!(!h.engine.apo_session.engaged);
@@ -974,4 +1009,673 @@ fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
             .any(|(id, blob)| *id == speakers().id && blob.engaged),
         "engages again after RefreshApo: {writes:?}"
     );
+}
+
+#[test]
+fn broken_registration_probe_runs_path_u_without_playback_then_shows_not_loaded_and_not_set_up() {
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![speakers(), microphone(), cable_in, cable_out],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    );
+    // A fresh probe shows the registration broken (e.g. the DLL replaced by a wrong-arch PE,
+    // the COM class or context key missing, or Smart App Control enforcing): our CLSID stays
+    // listed while the COM/DLL check fails. No playback is needed for path U.
+    h.fake().apo_probe.facts.registered = false;
+    h.fake().apo_probe.facts.registration_present = true;
+    h.fake().apo_probe.com_ok = false;
+    h.start();
+    assert_eq!(
+        h.fake().apo_removed_clsid,
+        [speakers().id.clone()],
+        "path U removes our CLSID from the listed endpoint at once"
+    );
+    assert!(h.engine.apo_load_failed);
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::ApoNotLoaded),
+        "the verdict holds while refresh has not cleared it"
+    );
+    assert_ne!(resolution.effective, Some(Entry::Apo));
+    // RefreshApo clears the verdict; nothing lists our CLSID any more: not_set_up.
+    h.send(UiToAudio::RefreshApo);
+    assert!(!h.engine.apo_load_failed);
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::ApoNotSetUp)
+    );
+}
+
+#[test]
+fn broken_probe_removal_is_always_reported_as_not_loaded_even_for_wrong_pe_and_sac() {
+    // Wrong PE / missing context / missing COM all reach the engine as COM/DLL unhealthy or
+    // context missing with the endpoint still listed: path U runs and the reason is not_loaded.
+    for mutate in [
+        (|probe: &mut apo::ApoProbe| {
+            probe.facts.registered = false;
+            probe.com_ok = false;
+        }) as fn(&mut apo::ApoProbe),
+        |probe: &mut apo::ApoProbe| {
+            probe.facts.registered = true;
+            let listed = probe.listed.clone();
+            probe.missing_context = listed;
+        },
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        mutate(&mut h.fake().apo_probe);
+        h.start();
+        assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
+        assert!(h.engine.apo_load_failed);
+        let resolution = h.engine.mode.clone().expect("resolved");
+        assert_eq!(
+            resolution.status(Entry::Apo).reason,
+            Some(Reason::ApoNotLoaded),
+            "{resolution:?}"
+        );
+    }
+    // Smart App Control enforcing with the CLSID listed removes it too; the reason stays
+    // SmartAppControl (higher priority than the negative load verdict).
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake().apo_probe.facts.smart_app_control = true;
+    h.start();
+    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::SmartAppControl)
+    );
+}
+
+#[test]
+fn pending_restart_never_removes_and_broken_removal_is_not_retried_every_second() {
+    // D32: a registration waiting for its restart stays untouched even if the probe looks
+    // broken; the resolver reads RestartPending before the load verdict.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake().apo_probe.facts.registered = false;
+    h.fake().apo_probe.facts.restart_pending = true;
+    h.fake().apo_probe.facts.registration_present = true;
+    h.fake().apo_probe.com_ok = false;
+    h.start();
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::RestartPending)
+    );
+    // A failed path U attempt is not retried on every 1 s probe; RefreshApo allows one new
+    // attempt, and after a successful removal + RefreshApo the reason becomes not_set_up.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake().apo_probe.facts.registered = false;
+    h.fake().apo_probe.facts.registration_present = true;
+    h.fake().apo_probe.com_ok = false;
+    h.fake().apo_remove_succeeds = false;
+    h.start();
+    assert_eq!(h.fake().apo_removed_clsid.len(), 1);
+    for _ in 0..3 {
+        h.tick(apo::APO_PROBE_PERIOD + Duration::from_millis(1));
+    }
+    assert_eq!(
+        h.fake().apo_removed_clsid.len(),
+        1,
+        "a failed removal is attempted once per episode, not every probe"
+    );
+    assert!(h.engine.apo_load_failed);
+    h.fake().apo_remove_succeeds = true;
+    h.send(UiToAudio::RefreshApo);
+    assert_eq!(h.fake().apo_removed_clsid.len(), 2);
+    assert_eq!(
+        h.engine
+            .mode
+            .as_ref()
+            .and_then(|mode| mode.status(Entry::Apo).reason),
+        Some(Reason::ApoNotLoaded)
+    );
+    h.send(UiToAudio::RefreshApo);
+    assert_eq!(
+        h.engine
+            .mode
+            .as_ref()
+            .and_then(|mode| mode.status(Entry::Apo).reason),
+        Some(Reason::ApoNotSetUp)
+    );
+}
+
+#[test]
+fn unsupported_format_and_out_of_memory_heartbeats_are_not_negative_load_evidence() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    h.fake().playing.insert(speakers().id.clone(), vec![42]);
+    // Fresh unsupported_format, then stale (dead watcher): still loaded, no path U.
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::UnsupportedFormat, 1, now_ft),
+    );
+    h.tick(Duration::from_secs(1));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    assert!(h.engine.apo_session.engaged);
+    h.tick(Duration::from_secs(10));
+    assert!(
+        h.fake().apo_removed_clsid.is_empty(),
+        "a stale terminal heartbeat is still proof the effect loaded"
+    );
+    assert!(h.engine.apo_session.engaged);
+    // Out of memory: fresh and stale, likewise not negative evidence.
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::OutOfMemory, 1, now_ft),
+    );
+    h.tick(Duration::from_secs(1));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    h.tick(Duration::from_secs(10));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    assert!(h.engine.apo_session.engaged);
+
+    // A fresh pass_through while the target plays is negative after the 5 s timeout.
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::PassThrough, 1, now_ft),
+    );
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.tick(apo::APO_LOAD_TIMEOUT);
+    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
+    assert!(h.engine.apo_load_failed);
+}
+
+#[test]
+fn fresh_disengaged_heartbeat_is_negative_load_evidence_too() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    h.fake().playing.insert(speakers().id.clone(), vec![42]);
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::Disengaged, 1, now_ft),
+    );
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.tick(apo::APO_LOAD_TIMEOUT);
+    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
+    assert!(h.engine.apo_load_failed);
+}
+
+#[test]
+fn watchdog_skips_com_while_processing_and_throttles_the_playing_check() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    h.fake().sessions_asked = 0;
+    for _ in 0..3 {
+        let now_ft = h.fake().filetime;
+        h.fake().apo_heartbeats.insert(
+            speakers().id.clone(),
+            heartbeat(ApoAckState::Processing, 1, now_ft),
+        );
+        h.tick(Duration::from_secs(1));
+    }
+    assert_eq!(
+        h.fake().sessions_asked,
+        0,
+        "a healthy Processing heartbeat must return before any COM session enumeration"
+    );
+    // Not processing while playing: the playing check runs at most every 200 ms, one session
+    // enumeration each time.
+    h.fake().playing.insert(speakers().id.clone(), vec![42]);
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::PassThrough, 1, now_ft),
+    );
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let first = h.fake().sessions_asked;
+    assert_eq!(first, 1);
+    for _ in 0..5 {
+        h.tick(Duration::from_millis(33));
+    }
+    assert_eq!(
+        h.fake().sessions_asked,
+        1,
+        "33 ms beats do not enumerate sessions faster than the 200 ms watchdog poll"
+    );
+    h.tick(Duration::from_millis(200));
+    assert_eq!(h.fake().sessions_asked, 2);
+}
+
+#[test]
+fn apo_status_publish_coalesces_frames_and_sends_meaningful_changes_at_once() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    let _ = h.messages();
+    let mut hb = heartbeat(ApoAckState::Processing, 1, h.fake().filetime);
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let statuses = |h: &Harness| -> usize {
+        h.messages()
+            .into_iter()
+            .filter(|message| matches!(message, AudioToUi::ApoStatus(_)))
+            .count()
+    };
+    // The processing transition is meaningful: one status right away.
+    assert_eq!(statuses(&mut h), 1);
+    // Frames-only / written_at / renewal changes over the next 800 ms are coalesced.
+    for _ in 0..4 {
+        hb.frames_total += 960;
+        hb.processed_frames += 960;
+        hb.applied_generation += 1;
+        hb.written_at = h.fake().filetime;
+        h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+    }
+    assert_eq!(
+        statuses(&mut h),
+        0,
+        "frames-only changes wait for the 1 s gate"
+    );
+    hb.frames_total += 960;
+    hb.written_at = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL); // now 1 s after the last emission
+    assert_eq!(statuses(&mut h), 1);
+    // Another frames-only change inside the next second sends nothing...
+    hb.frames_total += 960;
+    hb.written_at = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(statuses(&mut h), 0);
+    // ...but force bypasses the gate when something really changed.
+    let _ = h.messages();
+    hb.frames_total += 960;
+    hb.written_at = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(statuses(&mut h), 0, "still inside the 1 s gate");
+    let now = h.now;
+    h.engine.publish_apo_status(now, true);
+    assert!(
+        h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::ApoStatus(_)))
+    );
+}
+
+#[test]
+fn zero_or_stale_apo_meters_are_ignored_and_silenced_once() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    let processing = heartbeat(ApoAckState::Processing, 1, h.fake().filetime);
+    h.fake()
+        .apo_heartbeats
+        .insert(speakers().id.clone(), processing);
+    // Zero timestamp meters are not fresh: nothing reaches the visualizer.
+    h.fake().apo_meters.insert(
+        speakers().id.clone(),
+        ApoMeters {
+            frames_processed: 48_000,
+            written_at: 0,
+            sample_rate: 48_000,
+            active: true,
+            peak_left: 0.9,
+            peak_right: 0.8,
+            spectrum: [0.5; 10],
+        },
+    );
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(h.meters.output.read().peak_left, 0.0);
+    // Fresh meters are shown...
+    let now_ft = h.fake().filetime;
+    h.fake().apo_meters.insert(
+        speakers().id.clone(),
+        ApoMeters {
+            frames_processed: 48_000,
+            written_at: now_ft,
+            sample_rate: 48_000,
+            active: true,
+            peak_left: 0.75,
+            peak_right: 0.5,
+            spectrum: [0.5; 10],
+        },
+    );
+    h.tick(apo::APO_METER_POLL);
+    assert_eq!(h.meters.output.read().peak_left, 0.75);
+    // ...and stale meters zero the synthetic meters once, so the visualizer falls silent.
+    let stale_at = h.fake().filetime.saturating_sub(6 * 10_000_000);
+    h.fake().apo_meters.insert(
+        speakers().id.clone(),
+        ApoMeters {
+            written_at: stale_at,
+            peak_left: 0.75,
+            peak_right: 0.5,
+            active: true,
+            ..ApoMeters::default()
+        },
+    );
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::Processing, 1, now_ft),
+    );
+    h.tick(apo::APO_METER_POLL);
+    let meters = *h.meters.output.read();
+    assert_eq!((meters.peak_left, meters.peak_right), (0.0, 0.0));
+    assert!(!meters.active);
+    // A stopped effect (non-processing heartbeat) silences fresh meters too.
+    let now_ft = h.fake().filetime;
+    h.fake().apo_meters.insert(
+        speakers().id.clone(),
+        ApoMeters {
+            frames_processed: 48_000,
+            written_at: now_ft,
+            sample_rate: 48_000,
+            active: true,
+            peak_left: 0.75,
+            peak_right: 0.5,
+            spectrum: [0.5; 10],
+        },
+    );
+    h.tick(apo::APO_METER_POLL);
+    assert_eq!(h.meters.output.read().peak_left, 0.75);
+    let stale_ft = h.fake().filetime.saturating_sub(6 * 10_000_000);
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::PassThrough, 1, stale_ft),
+    );
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let meters = *h.meters.output.read();
+    assert_eq!(meters.peak_left, 0.0);
+    assert!(!meters.active);
+}
+
+#[test]
+fn capx_write_failure_is_retried_after_200_ms_and_clears_the_error() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake().apo_write_error = Some("access denied".to_owned());
+    h.start();
+    assert!(
+        !h.engine.apo_session.engaged,
+        "no engaged claim after failed write"
+    );
+    assert_eq!(
+        h.engine.apo_session.last_write_error.as_deref(),
+        Some("access denied")
+    );
+    assert_eq!(
+        h.engine.apo_write_warn_count, 1,
+        "a failed write is logged once, not per beat"
+    );
+    assert!(
+        h.engine.mode.as_ref().and_then(|mode| mode.effective) == Some(Entry::Apo),
+        "the mode stays APO while the write is retried"
+    );
+    let attempts = h.fake().apo_write_attempts;
+    assert!(attempts >= 1);
+    h.tick(Duration::from_millis(100));
+    assert_eq!(
+        h.fake().apo_write_attempts,
+        attempts,
+        "retry is throttled to 200 ms"
+    );
+    h.tick(Duration::from_millis(100));
+    assert_eq!(h.fake().apo_write_attempts, attempts + 1);
+    assert_eq!(
+        h.engine.apo_session.last_write_error.as_deref(),
+        Some("access denied")
+    );
+    assert_eq!(
+        h.engine.apo_write_warn_count, 1,
+        "the same error on every retry beat is not logged again"
+    );
+    for beat in 0..3 {
+        h.tick(Duration::from_millis(200));
+        assert_eq!(
+            h.engine.apo_write_warn_count, 1,
+            "retry beat {beat} must not log the unchanged error again"
+        );
+    }
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    assert!(
+        h.engine.apo_session.engaged,
+        "retry engages once writes succeed"
+    );
+    assert_eq!(h.engine.apo_session.last_write_error, None);
+    assert!(
+        take_writes(&mut h)
+            .iter()
+            .any(|(id, blob)| *id == speakers().id && blob.engaged)
+    );
+    // A renewal write failure is logged once, retried after 200 ms and cleared on success.
+    h.fake().apo_write_error = Some("renewal failed".to_owned());
+    h.tick(Duration::from_millis(2000 + 1));
+    assert_eq!(
+        h.engine.apo_session.last_write_error.as_deref(),
+        Some("renewal failed")
+    );
+    assert_eq!(h.engine.apo_write_warn_count, 2);
+    let failed_attempts = h.fake().apo_write_attempts;
+    h.tick(Duration::from_millis(100));
+    assert_eq!(h.fake().apo_write_attempts, failed_attempts);
+    h.tick(Duration::from_millis(100));
+    assert_eq!(h.fake().apo_write_attempts, failed_attempts + 1);
+    assert_eq!(
+        h.engine.apo_write_warn_count, 2,
+        "the renewal retry with the same error stays unlogged"
+    );
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    assert_eq!(h.engine.apo_session.last_write_error, None);
+    assert!(h.engine.apo_session.engaged);
+    // After a success the same error string is a new episode and is logged again.
+    h.fake().apo_write_error = Some("renewal failed".to_owned());
+    h.tick(Duration::from_millis(2001));
+    assert_eq!(
+        h.engine.apo_session.last_write_error.as_deref(),
+        Some("renewal failed")
+    );
+    assert_eq!(
+        h.engine.apo_write_warn_count, 3,
+        "a success reset the log-once state"
+    );
+}
+
+#[test]
+fn mixed_healthy_disabled_or_pack_listing_and_runnable_unlisted_endpoint_is_not_usable_nor_removed()
+{
+    let mut h = apo_harness(
+        vec![speakers(), headphones(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[],
+    );
+    // Endpoint A is disabled (or under an effect pack) and lists our CLSID with its context
+    // key; endpoint B is runnable but does not list our CLSID. COM/DLL are healthy: neither
+    // path U nor a target may follow from A's residue.
+    let mut probe = usable_probe(&[]);
+    probe.facts.eligible_endpoints = 2;
+    probe.facts.registration_present = true;
+    probe.listed = vec![speakers().id.clone()];
+    h.fake().apo_probe = probe;
+    h.start();
+    assert!(
+        h.fake().apo_removed_clsid.is_empty(),
+        "a healthy disabled/effect-pack listing is not broken registration: no path U"
+    );
+    assert!(
+        h.fake().apo_writes.is_empty(),
+        "no target is engaged when only the unlisted runnable endpoint exists"
+    );
+    assert_eq!(h.engine.lanes.output.target, None);
+    assert!(
+        !h.engine.apo_load_failed,
+        "a healthy disabled/pack listing is not negative load evidence"
+    );
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::ApoNotSetUp),
+        "the mode is not falsely usable"
+    );
+    assert_ne!(resolution.effective, Some(Entry::Apo));
+    assert!(!resolution.facts.apo.registered);
+    assert!(
+        resolution.facts.apo.registration_present,
+        "the residue keeps Remove APO available"
+    );
+    // Periodic re-probing still leaves the healthy disabled/pack endpoint untouched.
+    h.tick(apo::APO_PROBE_PERIOD + Duration::from_millis(1));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    assert_eq!(h.engine.lanes.output.target, None);
+    assert!(!h.engine.apo_load_failed);
+}
+
+#[test]
+fn watchdog_does_not_repeat_the_session_check_on_the_same_instant() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake().playing.insert(speakers().id.clone(), vec![42]);
+    let now_ft = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id.clone(),
+        heartbeat(ApoAckState::PassThrough, 1, now_ft),
+    );
+    h.fake().sessions_asked = 0;
+    h.start();
+    assert_eq!(
+        h.fake().sessions_asked,
+        1,
+        "the start beat enumerates sessions once"
+    );
+    h.fake().sessions_asked = 0;
+    let now = h.now;
+    // Elapsed zero must use the cached playing answer, not repeat the COM enumeration.
+    h.engine.sync_apo(now);
+    assert_eq!(h.fake().sessions_asked, 0);
+    h.engine.sync_apo(now + Duration::from_millis(199));
+    assert_eq!(h.fake().sessions_asked, 0);
+    h.engine.sync_apo(now + Duration::from_millis(200));
+    assert_eq!(h.fake().sessions_asked, 1);
+}
+
+#[test]
+fn changed_stale_or_future_stamps_are_coalesced_and_the_snapshot_catches_up() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    let _ = h.messages();
+    let statuses = |h: &mut Harness| -> Vec<ApoStatusSnapshot> {
+        h.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AudioToUi::ApoStatus(status) => Some(status),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut hb = heartbeat(
+        ApoAckState::PassThrough,
+        1,
+        h.fake().filetime.saturating_sub(6 * 10_000_000),
+    );
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(
+        statuses(&mut h).len(),
+        1,
+        "the first stale heartbeat is a meaningful snapshot change"
+    );
+    // A changed stamp on a stale heartbeat is not itself meaningful: the snapshot field moves,
+    // but the wire stays quiet inside the 1 s gate.
+    hb.written_at = h.fake().filetime.saturating_sub(10 * 10_000_000);
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(statuses(&mut h).len(), 0, "changed stale stamp coalesced");
+    assert_eq!(
+        h.engine
+            .apo_last_heartbeat
+            .map(|heartbeat| heartbeat.written_at),
+        Some(hb.written_at),
+        "the snapshot field tracks the new stale stamp"
+    );
+    // The same holds for a changed future stamp.
+    hb.written_at = h.fake().filetime + 20_000_000;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(statuses(&mut h).len(), 0, "changed future stamp coalesced");
+    assert_eq!(
+        h.engine
+            .apo_last_heartbeat
+            .map(|heartbeat| heartbeat.written_at),
+        Some(hb.written_at),
+        "the snapshot field tracks the new future stamp"
+    );
+    // Once the 1 s gate is due, the coalesced snapshot carries the updated stamp.
+    h.tick(Duration::from_millis(600));
+    let messages = statuses(&mut h);
+    assert_eq!(messages.len(), 1);
+    let status = messages.into_iter().next().expect("one status");
+    assert!(!status.fresh && !status.processing);
+    assert_eq!(
+        status.heartbeat.map(|heartbeat| heartbeat.written_at),
+        Some(hb.written_at)
+    );
+}
+
+#[test]
+fn applied_change_generation_advances_on_parameter_change_but_not_on_lease_renewal() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    let _ = h.messages();
+    let mut hb = heartbeat(ApoAckState::Processing, 1, h.fake().filetime);
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(h.engine.apo_last_change_generation, 1);
+    assert_eq!(h.engine.apo_applied_change_generation, 1);
+    assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 1);
+    // The 2 s lease renewal bumps the wire generation, but it is not an applied change.
+    h.tick(Duration::from_millis(1_800));
+    let renewal = take_writes(&mut h);
+    assert_eq!(renewal.len(), 1);
+    assert_eq!(renewal[0].1.generation, 2);
+    assert_eq!(h.engine.apo_last_change_generation, 1);
+    hb.applied_generation = 2;
+    hb.written_at = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(
+        h.engine.apo_applied_change_generation, 1,
+        "acknowledging a renewal does not advance the applied change generation"
+    );
+    assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 1);
+    // A real parameter change advances the change generation once written, and the heartbeat
+    // advances the applied one only when it acknowledges that generation.
+    h.params.write(DspParams {
+        master_gain_db: 3.0,
+        ..DspParams::default()
+    });
+    h.tick(Duration::from_millis(33));
+    let changed = take_writes(&mut h);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].1.generation, 3);
+    assert_eq!(changed[0].1.params.master_gain_db, 3.0);
+    assert_eq!(h.engine.apo_last_change_generation, 3);
+    assert_eq!(
+        h.engine.apo_applied_change_generation, 1,
+        "not acknowledged yet"
+    );
+    hb.applied_generation = 3;
+    hb.written_at = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(speakers().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert_eq!(h.engine.apo_applied_change_generation, 3);
+    assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 3);
 }

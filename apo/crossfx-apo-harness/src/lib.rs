@@ -15,19 +15,20 @@ mod tests {
 
     use crossfx_apo::{
         CLSID_CROSSFX_RENDER_APO, DllCanUnloadNow, DllGetClassObject, crossfx_apo_arm_fault,
-        crossfx_apo_live_objects, crossfx_apo_thread_allocs,
+        crossfx_apo_context_key_add, crossfx_apo_context_keys_clear,
+        crossfx_apo_context_keys_reset, crossfx_apo_disable_watcher, crossfx_apo_live_objects,
+        crossfx_apo_thread_allocs,
     };
     use crossfx_core::apo::{
-        APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID,
-        APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState,
-        ApoControlBlob, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128,
-        MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
+        APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS,
+        APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoControlBlob,
+        MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128,
+        MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
     };
     use crossfx_core::messages::{DspParams, ModeReverb};
     use crossfx_dsp::Engine;
     use windows::Win32::Foundation::{
-        CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, ERROR_SUCCESS, HANDLE, PROPERTYKEY,
-        S_FALSE, S_OK,
+        CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, HANDLE, PROPERTYKEY, S_FALSE, S_OK,
     };
     use windows::Win32::Media::Audio::Apo::{
         APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_ALLOCATED, APO_CONNECTION_DESCRIPTOR,
@@ -48,15 +49,9 @@ mod tests {
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CLSCTX, CoTaskMemAlloc, CoTaskMemFree, IClassFactory, STGM};
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE,
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-    };
     use windows::Win32::System::Variant::{VT_BLOB, VT_CLSID};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore_Impl};
-    use windows_core::{
-        BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, implement,
-    };
+    use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, implement};
 
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
@@ -470,9 +465,82 @@ mod tests {
         rt: IAudioProcessingObjectRT,
         notif: IAudioProcessingObjectNotifications,
         store_state: Arc<Mutex<StoreState>>,
+        endpoint_id: &'static str,
         fmt: IAudioMediaType,
         in_desc: APO_CONNECTION_DESCRIPTOR,
         out_desc: APO_CONNECTION_DESCRIPTOR,
+    }
+
+    /// Test-only hook guard: restores the watcher switch or clears the in-memory context-key set
+    /// even on panic.
+    struct HooksGuard {
+        watcher: bool,
+        keys: bool,
+    }
+    impl HooksGuard {
+        fn watcher_disabled() -> Self {
+            crossfx_apo_disable_watcher(true);
+            Self {
+                watcher: true,
+                keys: false,
+            }
+        }
+        fn context_keys(keys: &[&str]) -> Self {
+            crossfx_apo_context_keys_reset();
+            for key in keys {
+                let units: Vec<u16> = key.encode_utf16().collect();
+                assert!(unsafe { crossfx_apo_context_key_add(units.as_ptr(), units.len()) });
+            }
+            Self {
+                watcher: false,
+                keys: true,
+            }
+        }
+    }
+    impl Drop for HooksGuard {
+        fn drop(&mut self) {
+            if self.watcher {
+                crossfx_apo_disable_watcher(false);
+            }
+            if self.keys {
+                crossfx_apo_context_keys_clear();
+            }
+        }
+    }
+
+    /// Publish a fresh user blob to the object through `HandleNotification` (the watcher's
+    /// registry notification path, deterministic without polling).
+    fn notify_refresh(f: &Fixture) {
+        let dev: IMMDevice = FakeDevice {
+            id: f.endpoint_id,
+            store: Arc::clone(&f.store_state),
+        }
+        .into();
+        let user_store: IPropertyStore = FakePropertyStore {
+            volatile: false,
+            state: Arc::clone(&f.store_state),
+        }
+        .into();
+        let mut notif_msg = APO_NOTIFICATION {
+            r#type: APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE,
+            ..Default::default()
+        };
+        notif_msg.Anonymous.audioSystemEffectsPropertyChange =
+            ManuallyDrop::new(AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_NOTIFICATION {
+                propertyStore: ManuallyDrop::new(Some(user_store)),
+                propertyStoreContext: CONTEXT_GUID,
+                propertyStoreType: AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER,
+                endpoint: ManuallyDrop::new(Some(dev.clone())),
+                propertyKey: PROPERTYKEY {
+                    fmtid: PARAMS_FMTID,
+                    pid: APO_PARAMS_PID,
+                },
+            });
+        unsafe { f.notif.HandleNotification(&raw const notif_msg) };
+        unsafe {
+            core::ptr::drop_in_place(&mut notif_msg.Anonymous.audioSystemEffectsPropertyChange);
+        }
+        drop(dev);
     }
 
     #[derive(Clone, Copy)]
@@ -602,6 +670,7 @@ mod tests {
             rt,
             notif,
             store_state,
+            endpoint_id: ep_id,
             fmt,
             in_desc,
             out_desc,
@@ -913,12 +982,30 @@ mod tests {
         );
         assert_eq!(flags, BUFFER_SILENT);
 
-        // A caught panic falls back to a bit-exact copy.
+        // A caught panic falls back to a bit-exact copy; after the fault has been taken,
+        // APOProcess keeps processing allocation-free.
         let fresh_in = vec![0.25_f32; frames * 2];
         output_buf.fill(0.0);
         crossfx_apo_arm_fault();
         run_block(&f, &fresh_in, &mut output_buf, frames as u32, BUFFER_VALID);
         assert_eq!(output_buf, fresh_in, "caught panic must bypass bit-exact");
+        // After the panic backstop, the next block processes normally and allocates nothing
+        // (the induced panic itself runs the runtime's one payload allocation; APO code does not
+        // allocate on the bypass or on the resumed hot path).
+        let before = crossfx_apo_thread_allocs();
+        let flags = run_block(&f, &fresh_in, &mut output_buf, frames as u32, BUFFER_VALID);
+        let after = crossfx_apo_thread_allocs();
+        assert_eq!(
+            after, before,
+            "APOProcess allocated after the panic backstop"
+        );
+        assert_eq!(flags, BUFFER_VALID);
+        let out_rms: f32 = output_buf.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let in_rms: f32 = fresh_in.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            out_rms > in_rms * 1.5,
+            "processing resumes after the panic backstop: in={in_rms} out={out_rms}"
+        );
 
         unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
         drop((
@@ -1274,48 +1361,6 @@ mod tests {
         assert_eq!(DllCanUnloadNow(), S_OK);
     }
 
-    fn ensure_test_key(path: &str) -> bool {
-        let mut current = String::new();
-        for part in path.split('\\') {
-            if !current.is_empty() {
-                current.push('\\');
-            }
-            current.push_str(part);
-            let wide: Vec<u16> = current.encode_utf16().chain(core::iter::once(0)).collect();
-            let mut hkey = HKEY::default();
-            let err = unsafe {
-                RegCreateKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    PCWSTR(wide.as_ptr()),
-                    Some(0),
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_ALL_ACCESS | KEY_WOW64_64KEY,
-                    None,
-                    &raw mut hkey,
-                    None,
-                )
-            };
-            if err != ERROR_SUCCESS {
-                return false;
-            }
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
-        }
-        true
-    }
-
-    struct RegTree(String);
-    impl Drop for RegTree {
-        fn drop(&mut self) {
-            let wide: Vec<u16> = self.0.encode_utf16().chain(core::iter::once(0)).collect();
-            unsafe {
-                let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wide.as_ptr()));
-            }
-        }
-    }
-
     #[test]
     fn invalid_endpoint_id_stays_pass_through_without_heartbeat() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1351,13 +1396,9 @@ mod tests {
         const FIRST_ID: &str = "{0.0.0.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
         const MIDDLE_ID: &str = "{0.0.0.00000000}.{bbbbbbbb-1111-2222-3333-444444444444}";
         const LAST_ID: &str = "{0.0.0.00000000}.{cccccccc-1111-2222-3333-444444444444}";
-        let tree = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{bbbbbbbb-1111-2222-3333-444444444444}";
-        let guard = RegTree(tree.to_owned());
-        let user_key = format!(r"{tree}\FxProperties\{APO_CONTEXT_GUID}\User");
-        if !ensure_test_key(&user_key) {
-            eprintln!("skipping context-keyed identity test: cannot create HKLM test key");
-            return;
-        }
+        // The context-key predicate is the in-memory test hook: no HKLM write, no skip, always
+        // runs unelevated.
+        let guard = HooksGuard::context_keys(&[MIDDLE_ID]);
         let stores: Vec<Arc<Mutex<StoreState>>> = (0..3)
             .map(|_| Arc::new(Mutex::new(StoreState::default())))
             .collect();
@@ -1443,6 +1484,13 @@ mod tests {
             let mut op = [&raw mut out_prop];
             unsafe { rt.APOProcess(1, ip.as_ptr(), 1, op.as_mut_ptr()) };
         }
+        // The watcher polls (no real registry key here) and exports meters on its own thread.
+        let meter_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while stores[1].lock().unwrap().volatile_meters.is_none()
+            && std::time::Instant::now() < meter_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(stores[1].lock().unwrap().volatile_meters.is_some());
         assert!(stores[0].lock().unwrap().volatile_heartbeat.is_none());
         assert!(stores[2].lock().unwrap().volatile_heartbeat.is_none());
@@ -1455,5 +1503,216 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn higher_minor_blob_reports_only_the_known_applied_minor() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blob = ApoControlBlob {
+            engaged: true,
+            generation: 3,
+            renewed_at: now_ft(),
+            lease_ms: APO_LEASE_MS,
+            params: DspParams {
+                master_gain_db: 6.0,
+                ..DspParams::default()
+            },
+            minor: 7,
+            ..ApoControlBlob::default()
+        };
+        // A future minor's extra tail must be ignored by the v1.0 prefix decoder.
+        blob.params.mode_reverb = ModeReverb::Off;
+        let mut bytes = encode_apo_blob(&blob);
+        bytes.extend_from_slice(&[0x5A; 12]);
+        bytes[8..12].copy_from_slice(
+            &((crossfx_core::apo::APO_BLOB_BODY_LEN_V1_0 + 12) as u32).to_le_bytes(),
+        );
+        let f = make_fixture(
+            "{0.0.0.00000000}.{66666666-7777-8888-9999-aaaaaaaaaaaa}",
+            MODE_DEFAULT,
+            Some(bytes),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+        assert_eq!(hb.applied_major, 1);
+        assert_eq!(
+            hb.applied_minor, 0,
+            "the heartbeat reports the minor actually applied, not the writer's header minor"
+        );
+        assert_eq!(hb.applied_generation, 3);
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+    }
+
+    #[test]
+    fn frame_budget_lease_expires_without_watcher_and_renewal_resumes_processing() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _hooks = HooksGuard::watcher_disabled();
+        // A lease with about 2 s of audio frames left at lock time; no watcher thread will
+        // refresh it, so only the frame budget can stop processing.
+        let mut blob = ApoControlBlob {
+            engaged: true,
+            generation: 1,
+            renewed_at: now_ft().saturating_sub((APO_LEASE_MS as u64 - 2_000) * 10_000),
+            lease_ms: APO_LEASE_MS,
+            params: DspParams {
+                master_gain_db: 6.0,
+                ..DspParams::default()
+            },
+            ..ApoControlBlob::default()
+        };
+        let f = make_fixture(
+            "{0.0.0.00000000}.{77777777-8888-9999-aaaa-bbbbbbbbbbbb}",
+            MODE_DEFAULT,
+            Some(encode_apo_blob(&blob)),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+        assert!(hb.budget_left_frames > 0);
+        assert_eq!(hb.applied_minor, 0);
+        let latency_100ns = unsafe { f.apo.GetLatency() }.expect("latency");
+        let latency_frames = ((latency_100ns as f64 * 48_000.0 / 10_000_000.0).round()) as usize;
+        assert!(latency_frames > 0);
+        let frames = 480_usize;
+        let mut output = vec![0.0_f32; frames * 2];
+        // Feed more frames than the remaining lease budget plus the 10 ms fade-out.
+        let blocks_before_expiry = 220;
+        for _ in 0..blocks_before_expiry {
+            // Constant input makes delayed bit-exact pass-through easy to assert: after the
+            // latency has elapsed every output sample equals the input sample.
+            let input = vec![0.125_f32; frames * 2];
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+        assert!(
+            output.iter().all(|&sample| sample == 0.125),
+            "expired frame budget must be delayed bit-exact pass-through"
+        );
+        // Renewal (generation and renewed_at change) resets the frame budget and processing
+        // returns, including the fade-in, with the +6 dB gain.
+        blob.generation = 2;
+        blob.renewed_at = now_ft();
+        f.store_state.lock().unwrap().user_blob = Some(encode_apo_blob(&blob));
+        notify_refresh(&f);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.applied_generation == 2 && hb.state == ApoAckState::Processing
+        });
+        assert!(hb.budget_left_frames > 0);
+        let input = vec![0.125_f32; frames * 2];
+        for _ in 0..40 {
+            output.fill(0.0);
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+        let peak = output.iter().fold(0.0_f32, |peak, &s| peak.max(s.abs()));
+        assert!(
+            peak > 0.2,
+            "renewal must resume processed output (+6 dB of 0.125 is about 0.25): peak {peak}"
+        );
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+    }
+
+    #[test]
+    fn heavy_effects_hall_events_and_silent_tail_allocate_nothing_in_process() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let heavy = DspParams {
+            master_gain_db: -3.0,
+            eq_on: true,
+            effects: [0.8, 0.6, 0.5, 0.4, 0.9],
+            mode_reverb: ModeReverb::Hall { strength: 90 },
+            ..DspParams::default()
+        };
+        let f = make_fixture(
+            "{0.0.0.00000000}.{88888888-9999-aaaa-bbbb-cccccccccccc}",
+            MODE_DEFAULT,
+            Some(blob_bytes(true, 1, heavy)),
+        );
+        lock(&f, &f.fmt);
+        wait_heartbeat(&f.store_state, |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 1
+        });
+        let frames = 480_usize;
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i as f32) * 0.043).sin() * 0.3)
+            .collect();
+        let mut output = vec![0.0_f32; frames * 2];
+        // Settle into the processed phase before counting.
+        for _ in 0..12 {
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+        // Events through a refreshed blob with the heavy effects and Hall still active.
+        let mut evented = ApoControlBlob {
+            engaged: true,
+            generation: 2,
+            renewed_at: now_ft(),
+            lease_ms: APO_LEASE_MS,
+            reset_filter_seq: 1,
+            params: heavy,
+            ..ApoControlBlob::default()
+        };
+        evented.events[crossfx_core::apo::APO_EVENT_RESET_FILTER_STATE] = 1;
+        evented.events[crossfx_core::apo::APO_EVENT_RESET_SPECTRUM] = 1;
+        evented.events[crossfx_core::apo::APO_EVENT_RESET_PROCESSED_TIME] = 1;
+        f.store_state.lock().unwrap().user_blob = Some(encode_apo_blob(&evented));
+        notify_refresh(&f);
+        wait_heartbeat(&f.store_state, |hb| {
+            hb.applied_generation == 2 && hb.state == ApoAckState::Processing
+        });
+        for block in 0..16 {
+            let before = crossfx_apo_thread_allocs();
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+            let after = crossfx_apo_thread_allocs();
+            assert_eq!(after, before, "heavy APOProcess allocated at block {block}");
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        // Silent input with a live Hall tail and delayed audio: still allocation-free.
+        let silence = vec![0.0_f32; frames * 2];
+        for block in 0..8 {
+            let before = crossfx_apo_thread_allocs();
+            run_block(&f, &silence, &mut output, frames as u32, BUFFER_SILENT);
+            let after = crossfx_apo_thread_allocs();
+            assert_eq!(
+                after, before,
+                "silent tail APOProcess allocated at block {block}"
+            );
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn repeated_lock_unlock_cycles_leave_no_watcher_or_live_object() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for cycle in 0..4 {
+            let f = make_fixture(
+                "{0.0.0.00000000}.{99999999-aaaa-bbbb-cccc-dddddddddddd}",
+                MODE_DEFAULT,
+                Some(blob_bytes(true, 1, DspParams::default())),
+            );
+            for _ in 0..2 {
+                lock(&f, &f.fmt);
+                let input = vec![0.1_f32; 480 * 2];
+                let mut output = vec![0.0_f32; 480 * 2];
+                for _ in 0..4 {
+                    run_block(&f, &input, &mut output, 480, BUFFER_VALID);
+                }
+                unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+            }
+            drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+            unsafe { outer_release(f.outer.cast::<c_void>()) };
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(DllCanUnloadNow(), S_OK, "cycle {cycle}");
+        }
     }
 }

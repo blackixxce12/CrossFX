@@ -735,8 +735,8 @@ function Read-MsiFacts([string]$msi) {
 #          it), WiX's Util actions once; CI-only actions (Ci*) in CI's server build and nowhere
 #          else; FxvadBundled #1 with the driver, #0 without (D18);
 #   T-B7   1.2.0's APO files in every x64 form (crossfx_apo.dll.new and crossfx-apo-setup.exe),
-#          carrying the APO custom actions (ApoRunInit, ApoOutcomeInit, ApoRegister,
-#          ApoRegisterRollback, ApoUnhook) in every form; no old 1.1.0 "no APO" rule (R4-D43).
+#          carrying the APO custom actions (ApoRunInit, ApoRegister, ApoRegisterRollback,
+#          ApoUnhook) in every form; no old 1.1.0 "no APO" rule (R4-D43).
 function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, [switch]$WithDriver, [switch]$CiServer) {
     foreach ($required in @('crossfx-apo-setup.exe', 'crossfx_apo.dll.new')) {
         if (-not $expected.ContainsKey($required)) {
@@ -758,7 +758,7 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     if (@($binaries | Where-Object { $_ -like 'Wix4UtilCA_*' }).Count -ne 1) {
         throw "T-B4m: $name does not carry WiX's Util custom actions once: $($binaries -join ', ')"
     }
-    foreach ($requiredAction in @('ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
+    foreach ($requiredAction in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
         if ($actions -cnotcontains $requiredAction) {
             throw "T-B7: $name has no $requiredAction custom action; every 1.2.0 x64 .msi carries the APO actions"
         }
@@ -994,8 +994,8 @@ function Read-ApoReleaseGate([string]$path) {
         throw "release-gate.toml default_on is not true or false"
     }
     $root = [string]$top['evidence_root']
-    if ($root -notmatch '^crossfx-research\\v1\.2\\e1b') {
-        throw "release-gate.toml evidence_root '$root' is not under crossfx-research\v1.2\e1b"
+    if ($root -cne 'crossfx-research\v1.2\e1b') {
+        throw "release-gate.toml evidence_root '$root' is not the exact crossfx-research\v1.2\e1b"
     }
     if ($checks.Count -ne 7) {
         throw "release-gate.toml has $($checks.Count) [[check]] rows, not the 7 of 1.2.0 (P1', P4', P5', P10', P11', P12', L11)"
@@ -1020,8 +1020,18 @@ function Read-ApoReleaseGate([string]$path) {
         if ($results -notcontains [string]$check['result']) {
             throw "release-gate.toml: $id has result '$($check['result'])', not pending, passed, failed or not_performed"
         }
-        if (-not ([string]$check['evidence']).StartsWith($root + '\', [System.StringComparison]::Ordinal)) {
-            throw "release-gate.toml: $id evidence '$($check['evidence'])' is not under $root\"
+        $evidence = [string]$check['evidence']
+        if (-not $evidence.StartsWith($root + '\', [System.StringComparison]::Ordinal)) {
+            throw "release-gate.toml: $id evidence '$evidence' is not under $root\"
+        }
+        $remainder = $evidence.Substring($root.Length + 1)
+        if ($remainder.Length -eq 0 -or $remainder.Contains('/') -or $evidence.Contains('/') -or $evidence.Contains(':')) {
+            throw "release-gate.toml: $id evidence '$evidence' is not a plain relative path below $root\"
+        }
+        foreach ($segment in $remainder.Split([char]92)) {
+            if ($segment -eq '' -or $segment -eq '.' -or $segment -eq '..') {
+                throw "release-gate.toml: $id evidence '$evidence' has an empty, '.' or '..' path segment"
+            }
         }
         if ($check.ContainsKey('notes') -and -not ($check['notes'] -is [string])) {
             throw "release-gate.toml: $id notes is not a string"
@@ -1032,7 +1042,10 @@ function Read-ApoReleaseGate([string]$path) {
                     throw "release-gate.toml: P10' $key is not a non-negative whole number"
                 }
             }
-            if ($check.ContainsKey('max_attempts') -and (-not ($check['max_attempts'] -is [int64]) -or $check['max_attempts'] -ne 3)) {
+            if (-not $check.ContainsKey('max_attempts')) {
+                throw "release-gate.toml: P10' lacks max_attempts"
+            }
+            if (-not ($check['max_attempts'] -is [int64]) -or $check['max_attempts'] -ne 3) {
                 throw "release-gate.toml: P10' max_attempts is not 3"
             }
         } else {
@@ -1123,7 +1136,7 @@ function Get-ApoGateRefusal([string]$gatePath, [string]$root, [switch]$ReleaseBu
     }
     $constants = Get-ApoBuildConstants $root
     if (-not $constants['APO_SHIPPED']) {
-        return 'CROSSFX_RELEASE_BUILD=1 with APO_SHIPPED = false: a release without APO must be built with APO_SHIPPED = false and no APO files (R4-D43); this candidate build carries them'
+        return 'CROSSFX_RELEASE_BUILD=1 refused: APO_SHIPPED is false, but this packaging cannot build a release without the APO files (every x64 installer requires them, R4-D43); a release never omits them silently. Set APO_SHIPPED = true and pass the release gate.'
     }
     if ($constants['APO_DEFAULT_ON'] -ne $gate.DefaultOn) {
         return "APO_DEFAULT_ON is $($constants['APO_DEFAULT_ON'].ToString().ToLowerInvariant()) but release-gate.toml default_on is $($gate.DefaultOn.ToString().ToLowerInvariant())"

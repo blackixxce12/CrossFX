@@ -273,7 +273,7 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "apo/crossfx-apo-harness/src/lib.rs",
         Rule::Forbidden,
-        2,
+        1,
         "the COM/DSP harness's fake endpoint store and comment (tests only, never audiodg)",
     ),
     (
@@ -315,8 +315,11 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Place,
-        1,
-        "the read-only check that %ProgramFiles%\\FxSound LLC exists, for D18",
+        11,
+        "the read-only check that %ProgramFiles%\\FxSound LLC exists (D18), and the helper's own \
+         fixed one-time CrossFXApoFinalize startup task scheduled with schtasks.exe from System32 \
+         (/SC ONSTART /RU SYSTEM, action only the compiled-in helper `finalize`; never FxSound's \
+         task or any path from the command line)",
     ),
     (
         "crates/crossfx-app/src/win/apo_state.rs",

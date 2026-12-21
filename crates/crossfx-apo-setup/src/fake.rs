@@ -11,7 +11,7 @@ use crossfx_hardening::Refusal;
 
 use crate::os::{
     AudiosrvStatus, ComState, ContextResult, DllFinalize, DllStatus, EndpointSnapshot, EngineState,
-    FxValue, HostFacts, Journal, JournalRead, NativeArch, Os, OsError, desired_com_state,
+    FxList, FxValue, HostFacts, Journal, JournalRead, NativeArch, Os, OsError, desired_com_state,
 };
 
 /// The fake system of the helper's tests. All fields are public so tests can arrange a state or a
@@ -102,6 +102,11 @@ pub struct FakeOs {
     pub fail_remove_com: bool,
     /// Fail `read_endpoint` for this GUID.
     pub fail_read_endpoint: Option<String>,
+    /// The endpoint disappears the first time `read_endpoint` is called (the no-endpoint race
+    /// between the eligibility precheck and the registration loop): the list becomes empty.
+    pub disappear_on_first_read: bool,
+    /// Fail `set_fx_list`/`delete_fx_list` for this `(guid, list)`.
+    pub fail_fx_list_for: Option<(String, FxList)>,
     /// Fail `set_composite` for this GUID.
     pub fail_composite_write_for: Option<String>,
     /// Write a composite without our CLSID (read-back mismatch), one-shot for this GUID.
@@ -120,6 +125,24 @@ pub struct FakeOs {
     pub fail_delete_context_for: Option<String>,
     /// Fail `restart_audiosrv`.
     pub fail_restart_audio: bool,
+    /// Fixed `HKLM\SOFTWARE\CrossFX` outcome values returned by `fxvad_outcome`.
+    pub fxvad_outcome: Option<u32>,
+    /// Fixed `HKLM\SOFTWARE\CrossFX` outcome time returned by `fxvad_outcome`.
+    pub fxvad_outcome_time: Option<u64>,
+    /// Fail `fxvad_outcome`.
+    pub fail_fxvad_outcome: bool,
+    /// Fail `remove_old_dll`.
+    pub fail_remove_old_dll: bool,
+    /// The scheduled finalize task is present.
+    pub finalize_task_present: bool,
+    /// Fail `schedule_finalize_task`.
+    pub fail_schedule_finalize: bool,
+    /// Fail `delete_finalize_task` while the task is present.
+    pub fail_delete_finalize: bool,
+    /// Whether `schedule_file_cleanup_after_exit` spawned the fixed cleanup wrapper.
+    pub file_cleanup_spawned: bool,
+    /// Fail `schedule_file_cleanup_after_exit`.
+    pub fail_file_cleanup: bool,
 }
 
 impl Default for FakeOs {
@@ -179,6 +202,8 @@ impl Default for FakeOs {
             fail_restore_com: false,
             fail_remove_com: false,
             fail_read_endpoint: None,
+            disappear_on_first_read: false,
+            fail_fx_list_for: None,
             fail_composite_write_for: None,
             drop_clsid_on_composite_write: None,
             fail_delete_composite_for: None,
@@ -188,6 +213,15 @@ impl Default for FakeOs {
             fail_context_for: None,
             fail_delete_context_for: None,
             fail_restart_audio: false,
+            fxvad_outcome: None,
+            fxvad_outcome_time: None,
+            fail_fxvad_outcome: false,
+            fail_remove_old_dll: false,
+            finalize_task_present: false,
+            fail_schedule_finalize: false,
+            fail_delete_finalize: false,
+            file_cleanup_spawned: false,
+            fail_file_cleanup: false,
         }
     }
 }
@@ -230,6 +264,8 @@ impl FakeOs {
         self.fail_restore_com = false;
         self.fail_remove_com = false;
         self.fail_read_endpoint = None;
+        self.disappear_on_first_read = false;
+        self.fail_fx_list_for = None;
         self.fail_composite_write_for = None;
         self.drop_clsid_on_composite_write = None;
         self.fail_delete_composite_for = None;
@@ -241,6 +277,11 @@ impl FakeOs {
         self.fail_restart_audio = false;
         self.fail_begin_change = None;
         self.fail_read_state = false;
+        self.fail_fxvad_outcome = false;
+        self.fail_remove_old_dll = false;
+        self.fail_schedule_finalize = false;
+        self.fail_delete_finalize = false;
+        self.fail_file_cleanup = false;
     }
 
     /// Whether every logged call is read-only (no mutating or precondition method).
@@ -309,6 +350,11 @@ impl Os for FakeOs {
         if self.fail_read_endpoint.as_deref() == Some(guid) {
             return Err(OsError::new("read_endpoint", 5));
         }
+        if self.disappear_on_first_read {
+            self.disappear_on_first_read = false;
+            self.endpoints.clear();
+            return Ok(None);
+        }
         Ok(self.find_ep(guid).cloned())
     }
 
@@ -335,10 +381,18 @@ impl Os for FakeOs {
     fn active_render_sessions(&mut self, guids: &[String]) -> bool {
         self.log("active_render_sessions");
         self.active_check_calls.push(guids.to_vec());
-        if self.active_check_error {
+        if self.active_check_error || guids.is_empty() {
             return true;
         }
         guids.iter().any(|guid| self.active_sessions.contains(guid))
+    }
+
+    fn fxvad_outcome(&mut self) -> Result<(Option<u32>, Option<u64>), OsError> {
+        self.log("fxvad_outcome");
+        if self.fail_fxvad_outcome {
+            return Err(OsError::new("fxvad_outcome", 5));
+        }
+        Ok((self.fxvad_outcome, self.fxvad_outcome_time))
     }
 
     fn now_filetime(&mut self) -> u64 {
@@ -539,6 +593,47 @@ impl Os for FakeOs {
         Ok(())
     }
 
+    fn set_fx_list(&mut self, guid: &str, list: FxList, values: &[String]) -> Result<(), OsError> {
+        self.log(format!("set_fx_list:{guid}"));
+        if self
+            .fail_fx_list_for
+            .as_ref()
+            .is_some_and(|(g, l)| g.as_str() == guid && *l == list)
+        {
+            return Err(OsError::new("set_fx_list", 5));
+        }
+        let Some(ep) = self.find_ep_mut(guid) else {
+            return Err(OsError::new("set_fx_list", 2));
+        };
+        *match list {
+            FxList::CompositeEfx => &mut ep.composite_efx,
+            FxList::SingleEfx => &mut ep.single_efx,
+            FxList::CompositeMfx => &mut ep.composite_mfx,
+            FxList::SingleMfx => &mut ep.single_mfx,
+        } = FxValue::Present(values.to_vec());
+        Ok(())
+    }
+
+    fn delete_fx_list(&mut self, guid: &str, list: FxList) -> Result<(), OsError> {
+        self.log(format!("delete_fx_list:{guid}"));
+        if self
+            .fail_fx_list_for
+            .as_ref()
+            .is_some_and(|(g, l)| g.as_str() == guid && *l == list)
+        {
+            return Err(OsError::new("delete_fx_list", 5));
+        }
+        if let Some(ep) = self.find_ep_mut(guid) {
+            *match list {
+                FxList::CompositeEfx => &mut ep.composite_efx,
+                FxList::SingleEfx => &mut ep.single_efx,
+                FxList::CompositeMfx => &mut ep.composite_mfx,
+                FxList::SingleMfx => &mut ep.single_mfx,
+            } = FxValue::Absent;
+        }
+        Ok(())
+    }
+
     fn ensure_context_keys(&mut self, guid: &str, sid: &str) -> Result<ContextResult, OsError> {
         self.log(format!("ensure_context_keys:{guid}"));
         if self.fail_context_for.as_deref() == Some(guid) {
@@ -579,6 +674,52 @@ impl Os for FakeOs {
         self.audiosrv.running = true;
         self.audiosrv.pid = self.audiosrv.pid.saturating_add(1);
         Ok(self.audiosrv)
+    }
+
+    fn remove_old_dll(&mut self, _dll_path: &Path) -> Result<bool, OsError> {
+        self.log("remove_old_dll");
+        if self.fail_remove_old_dll {
+            return Err(OsError::new("remove_old_dll", 5));
+        }
+        if self.dll_old_present {
+            self.dll_old_present = false;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn schedule_finalize_task(&mut self) -> Result<(), OsError> {
+        self.log("schedule_finalize_task");
+        if self.fail_schedule_finalize {
+            return Err(OsError::new("schedule_finalize_task", 5));
+        }
+        self.finalize_task_present = true;
+        Ok(())
+    }
+
+    fn delete_finalize_task(&mut self) -> Result<(), OsError> {
+        self.log("delete_finalize_task");
+        if !self.finalize_task_present {
+            return Ok(());
+        }
+        if self.fail_delete_finalize {
+            return Err(OsError::new("delete_finalize_task", 5));
+        }
+        self.finalize_task_present = false;
+        Ok(())
+    }
+
+    fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
+        self.log("schedule_file_cleanup_after_exit");
+        if self.fail_file_cleanup {
+            return Err(OsError::new("schedule_file_cleanup_after_exit", 5));
+        }
+        self.file_cleanup_spawned = true;
+        self.dll_final_present = false;
+        self.dll_staged_present = false;
+        self.dll_old_present = false;
+        Ok(())
     }
 }
 

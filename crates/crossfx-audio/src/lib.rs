@@ -484,6 +484,19 @@ pub const ORIGINAL_FXSOUND_RUNNING: &str = "The original FxSound is running and 
                                             virtual device: quit it so that CrossFX can process \
                                             the sound";
 
+/// What the Windows engine tells the user, translated, while the original FxSound runs in APO
+/// mode (rev 4 R4-D40/D42; notice A1): the original already processes the sound itself, and
+/// CrossFX has disengaged its effect so the sound is not processed twice. It replaces
+/// [`ORIGINAL_FXSOUND_RUNNING`] in APO mode; the app recognizes it as the original-running
+/// warning for the waiting status and does not wrap it in the lane's N6 hint.
+///
+/// Public for the reason [`ONE_HEADSET_ON_BOTH_LANES`] is: the app's translation tables and their
+/// audit name it, and this string reaches the screen from here. Defined on every platform so that
+/// the audit reads it wherever it runs; only the Windows engine sends it.
+pub const APO_ORIGINAL_FXSOUND_RUNNING: &str = "The original FxSound is running and already \
+                                                  processes the sound. CrossFX has paused its \
+                                                  effect so the sound is not processed twice.";
+
 /// The `node.name` of CrossFX's virtual device for a direction — the value written into that
 /// direction's `default.configured.audio.*` key.
 #[must_use]

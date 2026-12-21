@@ -11,7 +11,7 @@
 
 use super::{ChromeResponse, DialogChrome, DialogResponse, TextButton, frame_rect};
 use crate::AssetCache;
-use crate::modes::{APO_REMOVE, ModeDetails};
+use crate::modes::{APO_BUSY_TIP, APO_REMOVE, ModeDetails};
 use crate::theme::{self, FxColor, Palette};
 use crossfx_core::i18n::tr;
 use egui::{
@@ -136,9 +136,16 @@ impl<'a> ModeDetailsPane<'a> {
                 pos2(inner.right() - width, inner.bottom() - button_height),
                 vec2(width, button_height),
             );
-            let button = TextButton::new(&label).show(ui, rect, palette, id.with("remove"));
-            if button.clicked() {
+            let busy = self.details.apo_busy;
+            let button =
+                TextButton::new(&label)
+                    .enabled(!busy)
+                    .show(ui, rect, palette, id.with("remove"));
+            if button.clicked() && !busy {
                 response.push(ModeDetailsAction::RemoveApo);
+            }
+            if busy {
+                let _ = button.on_hover_text(tr(APO_BUSY_TIP));
             }
             text_bottom = rect.top() - 8.0;
         }

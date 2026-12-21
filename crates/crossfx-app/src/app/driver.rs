@@ -50,6 +50,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{DriverState, Entry, Reason, Resolution, UpgradeNotice};
 use crossfx_core::i18n::{tr, tr_args};
@@ -814,6 +815,16 @@ impl App {
             self.persist_settings();
             self.notify(Message::alert(words.text()));
         }
+        self.raise_notice(words);
+        self.tray_stale = true;
+    }
+
+    /// The engine's notice A1 in APO mode: the original FxSound is running and already processes
+    /// the sound, so CrossFX paused its effect (no virtual device, no double processing). The
+    /// text is shown as it stands — never wrapped in N6's lane hint — and the waiting status and
+    /// the speed modes' original-running flag were set when the message arrived.
+    pub(super) fn original_fxsound_notice_apo(&mut self) {
+        let words = Words::new(|| tr(APO_ORIGINAL_FXSOUND_RUNNING));
         self.raise_notice(words);
         self.tray_stale = true;
     }

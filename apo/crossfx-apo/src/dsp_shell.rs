@@ -616,6 +616,177 @@ mod tests {
     }
 
     #[test]
+    fn supported_format_boundaries_16k_192k_and_2_to_8_channels_are_in_scope() {
+        let mut shell = DspShell::try_new().expect("shell");
+        for (rate, channels) in [
+            (16_000.0_f32, 2_usize),
+            (16_000.0, 8),
+            (192_000.0, 2),
+            (192_000.0, 8),
+        ] {
+            shell.lock_format(rate, channels, 0);
+            assert_eq!(
+                shell.format_state(),
+                FormatState::InScope,
+                "{rate} {channels}"
+            );
+            assert!(shell.latency_100ns() > 0);
+            let blob = test_blob(
+                true,
+                DspParams {
+                    master_gain_db: -6.0,
+                    ..DspParams::default()
+                },
+            );
+            let frames = 64;
+            let mut buf = vec![0.25_f32; frames * channels];
+            for _ in 0..6 {
+                buf.fill(0.25);
+                let _ = shell.process_block(&mut buf, frames, true, &blob);
+            }
+            assert!(buf.iter().all(|sample| sample.is_finite()));
+        }
+        // Just outside either boundary is still unsupported pass-through with latency 0.
+        for (rate, channels) in [
+            (15_999.5_f32, 2_usize),
+            (192_000.5, 2),
+            (48_000.0, 1),
+            (48_000.0, 9),
+        ] {
+            shell.lock_format(rate, channels, 0);
+            assert_eq!(
+                shell.format_state(),
+                FormatState::Unsupported,
+                "{rate} {channels}"
+            );
+            assert_eq!(shell.latency_100ns(), 0);
+        }
+    }
+
+    #[test]
+    fn processed_output_matches_direct_engine_including_parameter_changes_and_dip_return() {
+        let mut shell = DspShell::try_new().expect("shell");
+        shell.lock_format(48_000.0, 2, 0x3);
+        let mut reference = Engine::new(48_000.0, MAX_QUANTUM_FRAMES, 2);
+        reference.set_format(48_000.0, 2);
+        apply_channel_mask(&mut reference, 2, 0x3);
+        let frames = 512_usize;
+        let render_input = |block: usize| -> Vec<f32> {
+            (0..frames * 2)
+                .map(|i| {
+                    let n = (block * frames * 2 + i) as f32;
+                    (n * 0.031).sin() * 0.3 + (n * 0.007).cos() * 0.1
+                })
+                .collect()
+        };
+        let mut blob = test_blob(
+            true,
+            DspParams {
+                master_gain_db: -6.0,
+                effects: [0.4, 0.3, 0.2, 0.1, 0.8],
+                mode_reverb: ModeReverb::Hall { strength: 55 },
+                ..DspParams::default()
+            },
+        );
+        // Warm both into the processed phase: the shell fades out bypass, switches, resets the
+        // engine at the switch; the reference is reset at that same point and fed the same
+        // fade-in blocks so both engines' state stays identical once the fade-in reaches unity.
+        let mut block = 0;
+        while !shell.is_processing() {
+            let input = render_input(block);
+            let mut out = input.clone();
+            shell.process_block(&mut out, frames, true, &blob);
+            block += 1;
+            assert!(block < 64, "the shell must enter processing");
+        }
+        reference.reset();
+        while shell.gain < 1.0 {
+            let input = render_input(block);
+            let mut shell_out = input.clone();
+            let mut ref_out = input.clone();
+            shell.process_block(&mut shell_out, frames, true, &blob);
+            reference.apply(&blob.params);
+            reference.process(&mut ref_out, 2);
+            block += 1;
+            assert!(block < 64, "the fade-in must reach unity");
+        }
+        for _ in 0..8 {
+            let input = render_input(block);
+            let mut shell_out = input.clone();
+            let mut ref_out = input.clone();
+            shell.process_block(&mut shell_out, frames, true, &blob);
+            reference.apply(&blob.params);
+            reference.process(&mut ref_out, 2);
+            assert_eq!(
+                shell_out, ref_out,
+                "steady processed parity at block {block}"
+            );
+            block += 1;
+        }
+        // A parameter change mid-stream stays bit-identical to the direct engine.
+        blob.generation += 1;
+        blob.params.master_gain_db = 3.0;
+        blob.params.balance = -2.0;
+        blob.params.mode_reverb = ModeReverb::Hall { strength: 80 };
+        for _ in 0..8 {
+            let input = render_input(block);
+            let mut shell_out = input.clone();
+            let mut ref_out = input.clone();
+            shell.process_block(&mut shell_out, frames, true, &blob);
+            reference.apply(&blob.params);
+            reference.process(&mut ref_out, 2);
+            assert_eq!(
+                shell_out, ref_out,
+                "parameter change parity at block {block}"
+            );
+            block += 1;
+        }
+        // Switch off: the dip passes through silence and returns to delayed bit-exact bypass.
+        let mut saw_dip = false;
+        let bypass_blob = test_blob(false, blob.params);
+        for _ in 0..16 {
+            let input = render_input(block);
+            let mut out = input.clone();
+            shell.process_block(&mut out, frames, false, &bypass_blob);
+            if shell.gain < 0.05 {
+                saw_dip = true;
+            }
+            block += 1;
+        }
+        assert!(saw_dip, "switching to pass-through dips to silence");
+        assert!(!shell.is_processing());
+        // Back to processing: after the fade-in the output again matches the direct engine.
+        while !shell.is_processing() {
+            let input = render_input(block);
+            let mut out = input.clone();
+            shell.process_block(&mut out, frames, true, &blob);
+            block += 1;
+            assert!(block < 128, "the shell must re-enter processing");
+        }
+        reference.reset();
+        while shell.gain < 1.0 {
+            let input = render_input(block);
+            let mut shell_out = input.clone();
+            let mut ref_out = input.clone();
+            shell.process_block(&mut shell_out, frames, true, &blob);
+            reference.apply(&blob.params);
+            reference.process(&mut ref_out, 2);
+            block += 1;
+            assert!(block < 160, "the return fade-in must reach unity");
+        }
+        for _ in 0..6 {
+            let input = render_input(block);
+            let mut shell_out = input.clone();
+            let mut ref_out = input.clone();
+            shell.process_block(&mut shell_out, frames, true, &blob);
+            reference.apply(&blob.params);
+            reference.process(&mut ref_out, 2);
+            assert_eq!(shell_out, ref_out, "parity after return at block {block}");
+            block += 1;
+        }
+    }
+
+    #[test]
     fn out_of_scope_formats_are_pass_through_with_zero_latency() {
         let mut shell = DspShell::try_new().expect("shell");
         for (rate, channels) in [(8_000.0, 2), (44_100.0, 1), (48_000.0, 9), (384_000.0, 2)] {

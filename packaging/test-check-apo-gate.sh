@@ -76,6 +76,21 @@ sed -e 's/^default_on = yes$//' -e 's/^default_on = true$/default_on = yes/' "$r
 expect 'a non-boolean default_on is refused by the schema' refuse --schema-only "$base/bad-default.toml"
 sed -e "s|'crossfx-research\\\\v1.2\\\\e1b\\\\P1-load-and-process'|'elsewhere'|" "$record" > "$base/bad-evidence.toml"
 expect 'evidence outside the evidence_root is refused by the schema' refuse --schema-only "$base/bad-evidence.toml"
+# SEC-A11: exact evidence root, no traversal/escape in evidence paths, P10' max_attempts required.
+sed -e 's|^evidence_root = .*$|evidence_root = '\''crossfx-research\\v1.2\\e1b_other'\''|' "$record" > "$base/prefixed-root.toml"
+expect 'a prefixed evidence_root (e1b_other) is refused by the schema' refuse --schema-only "$base/prefixed-root.toml"
+sed -e 's|P1-load-and-process|..\\..\\elsewhere|' "$record" > "$base/traversal-evidence.toml"
+expect 'evidence with .. traversal is refused by the schema' refuse --schema-only "$base/traversal-evidence.toml"
+sed -e 's|P1-load-and-process|\\P1-load-and-process|' "$record" > "$base/duplicate-separator.toml"
+expect 'evidence with a duplicate separator is refused by the schema' refuse --schema-only "$base/duplicate-separator.toml"
+sed -e 's|P1-load-and-process|P1-load-and-process\\|' "$record" > "$base/trailing-separator.toml"
+expect 'evidence with a trailing separator is refused by the schema' refuse --schema-only "$base/trailing-separator.toml"
+sed -e 's|P1-load-and-process|P1/load|' "$record" > "$base/slash-evidence.toml"
+expect 'evidence with a forward slash is refused by the schema' refuse --schema-only "$base/slash-evidence.toml"
+sed -e 's|P1-load-and-process|P1:C|' "$record" > "$base/colon-evidence.toml"
+expect 'evidence with a colon is refused by the schema' refuse --schema-only "$base/colon-evidence.toml"
+sed -e '/^max_attempts = 3$/d' "$passed" > "$base/missing-max.toml"
+expect 'P10 without max_attempts is refused by the schema' refuse --schema-only "$base/missing-max.toml"
 
 echo "passed $pass, failed $failn"
 [[ $failn -eq 0 ]]

@@ -302,21 +302,33 @@ const APO_UNPROCESSED: &str = "Exclusive sound, some devices";
 const APO_MICROPHONE: &str = "Via a cable, echo cancelled";
 const APO_DEFAULT_DEVICE: &str = "Stays your device";
 const APO_ORIGINAL: &str = "CrossFX pauses while it runs";
+/// Notice A10 (rev 4 R4-D42; §7.9): once per run when APO mode is effective and the
+/// microphone processing is off. The caveat matches what the EFX actually does on an endpoint
+/// with a separate communications mode (Windows' explicit communications stream is pass-through).
+pub const APO_CALLS_NOTICE: &str = "In APO mode calls are processed too, except on devices with a \
+                                     separate communications mode. For calls on speakers, turn on \
+                                     CrossFX's microphone processing.";
+
 /// Entry 1's Details dialog, first paragraph: what it is, what it needs, and its limits in this
-/// version.
+/// version. Qualified to what the effect actually processes: applications that play in the
+/// ordinary mode; explicit other stream modes pass through.
 pub const APO_DETAILS: &str = "CrossFX's own effect in Windows' audio engine (APO): it runs on \
                                Windows 11 x64 with an installed copy of CrossFX and works for \
-                               every app without a separate driver or a virtual cable. It needs \
-                               CrossFX's setup.exe or .msi; Smart App Control may block it. \
-                               Application presets are not available in this version.";
+                               applications that play in the ordinary mode without a separate \
+                               driver or a virtual cable. It needs CrossFX's setup.exe or .msi; \
+                               Smart App Control may block it. Application presets are not \
+                               available in this version.";
 const APO_DETAILS_SWITCHING: &str = "While it runs, Windows applies CrossFX to the chosen \
-                                     playback device for all apps and the device stays your \
-                                     default. Switching between processed and unprocessed sound \
-                                     dips briefly to silence. When CrossFX exits the device plays \
-                                     unprocessed again.";
-const APO_DETAILS_SCOPE: &str = "It processes 16-192 kHz and 2-8 channels. Exclusive-mode sound, \
-                                 some devices and protected content may play unprocessed. The \
-                                 effect is unsigned.";
+                                     playback device for applications that play in the ordinary \
+                                     mode and the device stays your default. Calls on devices with \
+                                     a separate communications mode, RAW streams, exclusive-mode \
+                                     sound and protected content can play unprocessed. Switching \
+                                     between processed and unprocessed sound dips briefly to \
+                                     silence. When CrossFX exits the device plays unprocessed \
+                                     again.";
+const APO_DETAILS_SCOPE: &str = "It processes 16-192 kHz and 2-8 channels. RAW and unknown \
+                                 playback modes, exclusive-mode sound, some devices and protected \
+                                 content may play unprocessed. The effect is unsigned.";
 const APO_DETAILS_MICROPHONE: &str = "The microphone is not processed by this effect. In this \
                                       mode the microphone goes through the ordinary lane and a \
                                       virtual cable with echo cancellation, as in other modes.";
@@ -880,16 +892,18 @@ impl ModesPane {
         }
     }
 
-    /// Whether entry 1's secondary «Удалить APO…» action is shown: anything is registered or a
-    /// removal is pending (which includes the usable and the loaded-pending reasons).
+    /// Whether entry 1's secondary «Удалить APO…» action is shown: any registration or residue
+    /// exists (COM/DLL/`AudioEngine`, a listed CLSID even with enhancements off or an effect pack,
+    /// or `EngineState\Registered`) or a removal is pending, independently of whether an endpoint
+    /// is currently runnable (rev 4 R4-D42: always present in the pane and Details when anything
+    /// is registered/pending).
     #[must_use]
     pub fn remove_available(&self, entry: Entry) -> bool {
         entry == Entry::Apo
             && (self.apo_pending_removal
-                || self
-                    .resolution
-                    .as_ref()
-                    .is_some_and(|resolution| resolution.facts.apo.registered)
+                || self.resolution.as_ref().is_some_and(|resolution| {
+                    resolution.facts.apo.registered || resolution.facts.apo.registration_present
+                })
                 || matches!(
                     self.reason(entry),
                     None | Some(Reason::ApoNotLoaded | Reason::RestartPending)
@@ -1053,6 +1067,9 @@ pub struct ModeDetails {
     pub blocks: Vec<DetailsBlock>,
     /// Entry 1's secondary «Удалить APO…» button while anything is registered or pending.
     pub remove_apo: bool,
+    /// Whether the elevated helper is running now: the Details «Удалить APO…» button is
+    /// disabled with its busy tooltip (rev 4 R4-D42: every APO action is disabled while busy).
+    pub apo_busy: bool,
 }
 
 /// In the Details dialogs of entries 2 to 4: there are two devices then, and spatial sound belongs
@@ -1106,6 +1123,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 heading,
                 blocks,
                 remove_apo: pane.remove_available(Entry::Apo),
+                apo_busy: pane.remove_disabled(),
             }
         }
         Entry::Cable => {
@@ -1135,6 +1153,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 heading,
                 blocks,
                 remove_apo: false,
+                apo_busy: false,
             }
         }
         Entry::FxsoundCrossfx | Entry::FxsoundOther => driver_details(entry, pane),
@@ -1198,13 +1217,14 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
         heading: Some(entry_label(entry)),
         blocks,
         remove_apo: false,
+        apo_busy: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossfx_core::audio_mode::{CrossfxDriverFacts, Entry, Reason, Unavailable};
+    use crossfx_core::audio_mode::{ApoFacts, CrossfxDriverFacts, Entry, Reason, Unavailable};
 
     #[test]
     fn n7_quotes_both_entries_and_ends_with_the_reason_as_a_sentence() {
@@ -1677,8 +1697,27 @@ mod tests {
         assert!(apo.blocks[0].text.contains("Windows 11 x64"));
         assert!(!apo.blocks[0].text.contains("in development"));
         assert!(!apo.blocks[0].text.contains("CrossFX 1.2"));
+        // A15: no absolute "every app"/"for all apps" claim; ordinary mode and the detailed
+        // pass-through cases (separate communications mode, RAW/unknown modes, exclusive,
+        // protected) are named.
+        assert!(
+            apo.blocks[0].text.contains("ordinary mode")
+                && !apo.blocks[0].text.contains("every app")
+                && !apo.blocks[0].text.contains("for all apps"),
+            "{}",
+            apo.blocks[0].text
+        );
         assert_eq!(apo.blocks[1].text, APO_DETAILS_SWITCHING);
+        assert!(
+            apo.blocks[1].text.contains("separate communications mode")
+                && apo.blocks[1].text.contains("RAW")
+                && !apo.blocks[1].text.contains("for all apps")
+                && !apo.blocks[1].text.contains("every app"),
+            "{}",
+            apo.blocks[1].text
+        );
         assert_eq!(apo.blocks[2].text, APO_DETAILS_SCOPE);
+        assert!(apo.blocks[2].text.contains("RAW") && apo.blocks[2].text.contains("unknown"));
         assert_eq!(apo.blocks[3].text, APO_DETAILS_MICROPHONE_NO_CABLE);
         assert!(!apo.remove_apo, "nothing is registered yet");
         // Entry 2: the five long forms and where spatial sound goes, each under its caption.
@@ -2168,6 +2207,121 @@ mod tests {
             let gone = DriverNotice::Gone.text(edition);
             assert!(!gone.contains(".msi"), "{edition:?}: {gone}");
         }
+    }
+
+    #[test]
+    fn remove_apo_stays_available_for_registration_residue_under_disabled_pack_or_no_device() {
+        let base = ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        };
+        for (facts, expected) in [
+            (
+                ApoFacts {
+                    enhancements_off: true,
+                    ..base
+                },
+                Reason::EnhancementsDisabled,
+            ),
+            (
+                ApoFacts {
+                    effect_pack: true,
+                    ..base
+                },
+                Reason::EffectPack,
+            ),
+            (
+                ApoFacts {
+                    eligible_endpoints: 0,
+                    ..base
+                },
+                Reason::NoEligibleDevice,
+            ),
+            (
+                ApoFacts {
+                    registered: false,
+                    ..base
+                },
+                Reason::ApoNotSetUp,
+            ),
+        ] {
+            let mode_facts = ModeFacts {
+                apo: facts,
+                cable: true,
+                ..ModeFacts::default()
+            };
+            let pane_ = pane(&AudioMode::Auto, &mode_facts, None);
+            assert_eq!(pane_.reason(Entry::Apo), Some(expected));
+            assert!(
+                pane_.remove_available(Entry::Apo),
+                "{expected}: Remove APO must stay available while a registration/residue exists"
+            );
+            assert!(details(Entry::Apo, &pane_).remove_apo);
+        }
+        // Mixed endpoints: one healthy disabled/pack listing (residue) and one runnable endpoint
+        // without our CLSID: the reason is not_set_up, not usable, and Remove APO stays available.
+        let mixed = ModeFacts {
+            apo: ApoFacts {
+                eligible_endpoints: 2,
+                registered: false,
+                registration_present: true,
+                ..base
+            },
+            cable: true,
+            ..ModeFacts::default()
+        };
+        let mixed_pane = pane(&AudioMode::Auto, &mixed, None);
+        assert_eq!(mixed_pane.reason(Entry::Apo), Some(Reason::ApoNotSetUp));
+        assert!(mixed_pane.remove_available(Entry::Apo));
+        assert!(details(Entry::Apo, &mixed_pane).remove_apo);
+        // With nothing registered/residue at all, the button stays hidden.
+        let clean = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            cable: true,
+            ..ModeFacts::default()
+        };
+        let clean_pane = pane(&AudioMode::Auto, &clean, None);
+        assert!(!clean_pane.remove_available(Entry::Apo));
+        assert!(!details(Entry::Apo, &clean_pane).remove_apo);
+    }
+
+    #[test]
+    fn apo_calls_notice_and_details_carry_the_efx_limits() {
+        assert!(APO_CALLS_NOTICE.contains("CrossFX"));
+        assert!(APO_CALLS_NOTICE.contains("separate communications mode"));
+        // Busy helper: Details carries apo_busy so its Remove button is disabled.
+        let base = ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        };
+        let mode_facts = ModeFacts {
+            apo: base,
+            ..ModeFacts::default()
+        };
+        let mut busy = pane(&AudioMode::Apo, &mode_facts, None);
+        assert!(!details(Entry::Apo, &busy).apo_busy);
+        busy.apo_busy = true;
+        assert!(busy.remove_disabled());
+        assert!(details(Entry::Apo, &busy).apo_busy);
     }
 
     #[test]

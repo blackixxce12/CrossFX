@@ -270,6 +270,7 @@ fn plan_reports_endpoint_states_and_engine_state_fields() {
         last_outcome: OUTCOME_PENDING_REMOVAL.into(),
         last_error: String::new(),
         pending_removal: true,
+        pending_remove_files: false,
     });
     let doc = plan(&mut fake).expect("plan");
     assert_eq!(doc.endpoints[0].reason, Some("enhancements_off"));
@@ -359,6 +360,8 @@ fn cli_refuses_every_argument_that_could_name_a_dll_key_or_endpoint() {
 fn exit_codes_table_and_helpers() {
     assert_eq!(Exit::Changed.code(), 0);
     assert_eq!(Exit::Nothing.code(), 2);
+    assert_eq!(Exit::PendingRemoval.code(), 3);
+    assert!(Exit::PendingRemoval.to_string().starts_with("3 ("));
     assert_eq!(Exit::Refused.code(), 10);
     assert_eq!(Exit::WrongArchOrDll.code(), 11);
     assert_eq!(Exit::JournalTampered.code(), 12);
@@ -748,17 +751,20 @@ fn existing_composite_containing_crossfx_not_first_is_reordered_and_prior_kept_f
 
 #[test]
 fn single_only_endpoint_copies_under_the_copy_bound_and_never_modifies_single_list() {
-    // Unregistered vendor CLSID fails the copy bound; nothing is written for the endpoint but
-    // COM and EngineState are still registered when it is the only endpoint.
+    // Unregistered vendor CLSID fails the copy bound; with no eligible endpoint nothing is
+    // written at all: no COM, no journal and EngineState stays Registered=0/nothing (SEC-A3).
     let mut fake = one_endpoint_fake();
     fake.endpoints[0].single_efx = FxValue::Present(vec![VENDOR.to_owned()]);
     let report = register(&mut fake, &reg_opts());
-    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert_eq!(fake.endpoints[0].efx_modes, FxValue::Absent);
     assert!(!fake.endpoints[0].context_key_present);
-    assert!(fake.journal.as_ref().unwrap().endpoints.is_empty());
-    assert!(fake.state.as_ref().unwrap().registered);
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.registered);
+    assert_eq!(state.last_outcome, OUTCOME_NOTHING);
     let doc = plan(&mut fake).expect("plan");
     assert_eq!(doc.endpoints[0].reason, Some("copy_bound"));
     assert!(!doc.registered);
@@ -839,7 +845,12 @@ fn skipped_endpoints_are_recognized_states_not_registered_and_reported() {
         let mut fake = one_endpoint_fake();
         mutate(&mut fake.endpoints[0]);
         let report = register(&mut fake, &reg_opts());
-        assert_eq!(report.exit, Exit::Changed, "{reason}");
+        assert_eq!(report.exit, Exit::Nothing, "{reason}: {:?}", report.lines);
+        assert_eq!(fake.com, ComState::default(), "{reason}");
+        assert!(fake.journal.is_none(), "{reason}");
+        let state = fake.state.as_ref().expect("state");
+        assert!(!state.registered, "{reason}");
+        assert_eq!(state.last_outcome, OUTCOME_NOTHING, "{reason}");
         let ep = &fake.endpoints[0];
         match reason {
             "enhancements_off" => {
@@ -869,10 +880,7 @@ fn skipped_endpoints_are_recognized_states_not_registered_and_reported() {
         let doc = plan(&mut fake).expect("plan");
         assert_eq!(doc.endpoints[0].reason, Some(reason));
         assert!(!doc.endpoints[0].eligible);
-        assert!(
-            fake.journal.as_ref().unwrap().endpoints.is_empty(),
-            "{reason}"
-        );
+        assert!(!doc.registered);
     }
 }
 
@@ -1199,6 +1207,7 @@ fn from_installer_removed_by_user_is_a_noop_preserving_the_flag() {
         last_outcome: OUTCOME_REMOVED.into(),
         last_error: String::new(),
         pending_removal: false,
+        pending_remove_files: false,
     });
     let report = register(
         &mut fake,
@@ -1226,16 +1235,22 @@ fn from_installer_pnp_fxsound_working_devnode_skips_registration() {
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert!(!fake.state.as_ref().unwrap().registered);
     assert_eq!(fake.state.as_ref().unwrap().last_outcome, OUTCOME_NOTHING);
-    // A failed FxSound devnode does not count as present.
+    // A failed FxSound devnode does not count as present; with another eligible endpoint the
+    // from-installer run registers when due.
     let mut fake = one_endpoint_fake();
     fake.endpoints[0].service = Some("fxvad".into());
     fake.endpoints[0].devnode_working = false;
+    fake.endpoints.push(bare_endpoint(GUID_B));
     let report = register(
         &mut fake,
         &from_installer_options(DriverOutcome::NotRun, true),
     );
-    assert_eq!(report.exit, Exit::Changed);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
     assert!(fake.state.as_ref().unwrap().registered);
+    assert_eq!(
+        fake.endpoints[1].composite_efx,
+        FxValue::Present(vec![CLSID.to_owned()])
+    );
 }
 
 #[test]
@@ -1361,7 +1376,7 @@ fn repair_after_remove_pending_re_registers_and_clears_removed_by_user() {
     let mut fake = one_endpoint_fake();
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     let report = remove(&mut fake, &opts_remove(false, false));
-    assert_eq!(report.exit, Exit::Changed);
+    assert_eq!(report.exit, Exit::PendingRemoval);
     assert!(fake.state.as_ref().unwrap().removed_by_user);
     assert!(!fake.state.as_ref().unwrap().registered);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
@@ -1497,7 +1512,7 @@ fn remove_without_restart_clears_lists_keeps_com_and_context_pending() {
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     fake.clear_log();
     let report = remove(&mut fake, &opts_remove(false, false));
-    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert_eq!(fake.endpoints[0].efx_modes, FxValue::Absent);
     // Phase 2 deferred: COM, context key and journal kept; DLL untouched.
@@ -1586,7 +1601,12 @@ fn remove_d18_blockers_and_no_restart_leave_pending_without_restarting() {
         fake.endpoints[0].context_key_present = true;
         block(&mut fake);
         let report = remove(&mut fake, &opts_remove(true, false));
-        assert_eq!(report.exit, Exit::Changed, "{label}: {:?}", report.lines);
+        assert_eq!(
+            report.exit,
+            Exit::PendingRemoval,
+            "{label}: {:?}",
+            report.lines
+        );
         assert_eq!(log_count(&fake, "restart_audiosrv"), 0, "{label}");
         assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent, "{label}");
         assert!(
@@ -1607,7 +1627,7 @@ fn remove_d18_blockers_and_no_restart_leave_pending_without_restarting() {
     let mut fake = one_endpoint_fake();
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     let report = remove(&mut fake, &opts_remove(true, true));
-    assert_eq!(report.exit, Exit::Changed);
+    assert_eq!(report.exit, Exit::PendingRemoval);
     assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
     assert!(fake.state.as_ref().unwrap().pending_removal);
 }
@@ -1755,28 +1775,34 @@ fn remove_with_tampered_or_missing_journal_rescans_removes_only_clsid_and_never_
 }
 
 #[test]
-fn remove_with_missing_journal_but_clean_list_residue_cleans_com_and_state() {
-    // Only an external single-list reference remains: residue must block COM deletion (exit 20).
+fn remove_rescan_cleans_clsid_from_all_four_lists_preserving_foreign() {
+    // Missing journal, tampered/stray entries: our CLSID is removed from all four FX lists
+    // (composite/single EFX and MFX) while every foreign CLSID and its order is preserved.
     let mut fake = one_endpoint_fake();
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     fake.journal = None;
-    fake.endpoints[0].single_efx = FxValue::Present(vec![CLSID.to_owned()]);
-    let report = remove(&mut fake, &opts_remove(true, false));
-    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
-    assert!(com_matches(
-        &fake.com,
-        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
-    ));
-    assert!(fake.endpoints[0].context_key_present);
-    let state = fake.state.as_ref().unwrap();
-    assert_eq!(state.last_outcome, OUTCOME_FAILED);
-    assert_eq!(state.last_error, "residue");
-    // After the external reference goes away, a later remove --restart-audio finishes.
-    fake.endpoints[0].single_efx = FxValue::Absent;
-    fake.clear_faults();
+    fake.endpoints[0].composite_efx =
+        FxValue::Present(vec![VENDOR.to_owned(), CLSID.to_owned(), OTHER.to_owned()]);
+    fake.endpoints[0].single_efx = FxValue::Present(vec![CLSID.to_owned(), VENDOR.to_owned()]);
+    fake.endpoints[0].composite_mfx = FxValue::Present(vec![OTHER.to_owned(), CLSID.to_owned()]);
+    fake.endpoints[0].single_mfx = FxValue::Present(vec![CLSID.to_owned()]);
     let report = remove(&mut fake, &opts_remove(true, false));
     assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(
+        fake.endpoints[0].composite_efx,
+        FxValue::Present(vec![VENDOR.to_owned(), OTHER.to_owned()])
+    );
+    assert_eq!(
+        fake.endpoints[0].single_efx,
+        FxValue::Present(vec![VENDOR.to_owned()])
+    );
+    assert_eq!(
+        fake.endpoints[0].composite_mfx,
+        FxValue::Present(vec![OTHER.to_owned()])
+    );
+    assert_eq!(fake.endpoints[0].single_mfx, FxValue::Absent);
     assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
     assert_eq!(fake.state.as_ref().unwrap().last_outcome, OUTCOME_REMOVED);
 }
 
@@ -1843,7 +1869,7 @@ fn unhook_without_restart_is_pending_then_a_later_restart_run_completes() {
     let mut fake = one_endpoint_fake();
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     let report = unhook(&mut fake, &opts_unhook(None, false, false));
-    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert!(com_matches(
         &fake.com,
@@ -1890,7 +1916,7 @@ fn unhook_with_blockers_stays_pending_and_respects_no_restart() {
             _ => fake.active_check_error = true,
         }
         let report = unhook(&mut fake, &opts_unhook(None, true, false));
-        assert_eq!(report.exit, Exit::Changed, "blocker {blocker}");
+        assert_eq!(report.exit, Exit::PendingRemoval, "blocker {blocker}");
         assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
         let state = fake.state.as_ref().unwrap();
         assert!(state.pending_removal && state.restart_pending);
@@ -1899,7 +1925,7 @@ fn unhook_with_blockers_stays_pending_and_respects_no_restart() {
     let mut fake = one_endpoint_fake();
     assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
     let report = unhook(&mut fake, &opts_unhook(None, true, true));
-    assert_eq!(report.exit, Exit::Changed);
+    assert_eq!(report.exit, Exit::PendingRemoval);
     assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
     assert!(fake.state.as_ref().unwrap().pending_removal);
 }
@@ -1909,7 +1935,7 @@ fn unhook_with_blockers_stays_pending_and_respects_no_restart() {
 // -------------------------------------------------------------------------------------------------
 
 #[test]
-fn rollback_of_a_successful_register_undone_without_restart_then_finalized_by_restart_unhook() {
+fn rollback_of_a_successful_register_is_a_complete_immediate_undo_then_noop_install_is_clean() {
     let mut fake = one_endpoint_fake();
     let opts = Options {
         record_id: Some(RUN_A.into()),
@@ -1921,30 +1947,37 @@ fn rollback_of_a_successful_register_undone_without_restart_then_finalized_by_re
     fake.clear_log();
     let report = unhook(&mut fake, &opts_unhook(Some(RUN_A), false, false));
     assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
-    // Lists are restored; no restart happened; COM, context key and journal stay pending.
+    // SEC-A5: the rollback is a complete immediate undo, without a restart and without
+    // PendingRemoval: lists restored, COM/AudioEngine prior restored, created context key
+    // deleted, the run's journal and EngineState gone.
     assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
     assert_eq!(fake.audiosrv.pid, 1000);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert_eq!(fake.endpoints[0].efx_modes, FxValue::Absent);
-    assert!(fake.endpoints[0].context_key_present);
-    assert!(com_matches(
-        &fake.com,
-        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
-    ));
-    let state = fake.state.as_ref().unwrap();
-    assert!(!state.registered);
-    assert!(state.restart_pending);
-    assert!(state.pending_removal);
-    assert_eq!(state.last_outcome, OUTCOME_PENDING_REMOVAL);
-    assert!(!state.removed_by_user);
-    assert!(fake.journal.as_ref().unwrap().endpoints.is_empty());
-    // A later unhook --restart-audio removes COM, context keys, journal and state.
-    let report = unhook(&mut fake, &opts_unhook(None, true, false));
-    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
-    assert_eq!(fake.com, ComState::default());
     assert!(!fake.endpoints[0].context_key_present);
+    assert_eq!(fake.com, ComState::default());
     assert!(fake.journal.is_none());
     assert!(fake.state.is_none());
+    assert_eq!(log_count(&fake, "delete_state"), 1);
+    assert_eq!(log_count(&fake, "delete_journal"), 1);
+    // A subsequent installer no-op on the clean host leaves a clean EngineState (Registered=0,
+    // nothing) with no stale PendingRemoval and no journal.
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    let state = fake.state.as_ref().expect("no-op state");
+    assert!(!state.registered);
+    assert!(!state.pending_removal);
+    assert!(!state.restart_pending);
+    assert_eq!(state.last_outcome, OUTCOME_NOTHING);
+    assert!(state.last_error.is_empty());
+    assert!(fake.journal.is_none());
+    assert_eq!(fake.com, ComState::default());
+    let doc = plan(&mut fake).expect("plan");
+    assert!(!doc.registered);
+    assert!(!doc.pending_removal);
 }
 
 #[test]
@@ -2019,6 +2052,8 @@ fn rollback_of_a_second_run_keeps_the_earlier_registration() {
     );
     assert_eq!(fake.endpoints[1].composite_efx, FxValue::Absent);
     assert_eq!(fake.endpoints[1].efx_modes, FxValue::Absent);
+    assert!(!fake.endpoints[1].context_key_present);
+    assert!(fake.endpoints[0].context_key_present);
     assert!(com_matches(
         &fake.com,
         &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
@@ -2028,6 +2063,7 @@ fn rollback_of_a_second_run_keeps_the_earlier_registration() {
     assert_eq!(journal.endpoints[0].added_by, RUN_A);
     let state = fake.state.as_ref().unwrap();
     assert!(state.registered);
+    assert!(!state.pending_removal);
     assert_eq!(state.last_outcome, OUTCOME_ROLLED_BACK);
     // Full unhook with restart then removes the earlier registration too.
     let report = unhook(&mut fake, &opts_unhook(None, true, false));
@@ -2039,7 +2075,7 @@ fn rollback_of_a_second_run_keeps_the_earlier_registration() {
 }
 
 #[test]
-fn rollback_with_restart_restores_prior_com_values_of_an_upgrade() {
+fn rollback_restores_prior_com_values_of_an_upgrade_without_restart() {
     let mut fake = one_endpoint_fake();
     let mut prior = desired_com_state(r"C:\Old\crossfx_apo.dll");
     prior.clsid_default = Some("Old CrossFX Audio Processing Object".into());
@@ -2066,12 +2102,14 @@ fn rollback_with_restart_restores_prior_com_values_of_an_upgrade() {
         &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
     ));
     assert!(fake.state.as_ref().unwrap().registered);
-    // Rollback with the user's restart confirmation restores the old COM values exactly, deletes
-    // the context keys this run created and removes its journal and EngineState.
+    // Rollback restores the old COM values exactly, deletes the context keys this run created and
+    // removes its journal and EngineState immediately; it never restarts and never leaves pending
+    // state (SEC-A5), even when --restart-audio was passed.
     let report = unhook(&mut fake, &opts_unhook(Some(RUN_A), true, false));
     assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
     assert_eq!(fake.com, prior);
-    assert_eq!(fake.audiosrv.pid, 1001);
+    assert_eq!(fake.audiosrv.pid, 1000);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert_eq!(fake.endpoints[0].efx_modes, FxValue::Absent);
     assert!(!fake.endpoints[0].context_key_present);
@@ -2100,8 +2138,12 @@ fn rollback_cas_restores_vendor_prior_when_current_equals_written() {
         fake.endpoints[0].efx_modes,
         FxValue::Present(vec![MODE_DEFAULT.to_owned()])
     );
-    // Context key was not created by this run (it existed before): it stays.
-    assert!(fake.endpoints[0].context_key_present);
+    // The context key did not exist before this run: rollback deletes what the run created
+    // (SEC-A5: a complete immediate undo of the run's additions).
+    assert!(!fake.endpoints[0].context_key_present);
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+    assert!(fake.state.is_none());
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2229,4 +2271,1238 @@ fn status_plan_function_is_deterministic_and_reports_journal_present_only_read_o
     );
     assert!(fake.only_read_only_calls());
     assert!(doc1.journal_present);
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A1: MSI deferred driver outcome via --run-start
+// -------------------------------------------------------------------------------------------------
+
+fn run_start_options(run_start: u64) -> Options {
+    Options {
+        from_installer: true,
+        run_start: Some(run_start),
+        apo_default_on: true,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn run_start_resolves_this_runs_driver_outcome_at_run_time() {
+    // Codes 30/0/2 (working driver) and 5/3 (an FxSound driver present) suppress registration.
+    for code in [30, 0, 2, 5, 3] {
+        let mut fake = one_endpoint_fake();
+        fake.fxvad_outcome = Some(code);
+        fake.fxvad_outcome_time = Some(1000);
+        let report = register(&mut fake, &run_start_options(1000));
+        assert_eq!(
+            report.exit,
+            Exit::Nothing,
+            "code {code}: {:?}",
+            report.lines
+        );
+        assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+        assert_eq!(fake.com, ComState::default());
+        assert!(fake.journal.is_none());
+        let state = fake.state.as_ref().expect("state ensured");
+        assert!(!state.registered);
+        assert_eq!(state.last_outcome, OUTCOME_NOTHING);
+    }
+    // A newer value works too; stale (time < run start), missing or absent values are not_run and
+    // therefore register when due.
+    for (outcome, time, expect_registered) in [
+        (Some(0), Some(1001), false),
+        (Some(30), Some(999), true),
+        (Some(30), None, true),
+        (None, Some(1000), true),
+        (None, None, true),
+        (Some(6), Some(1000), true),
+        (Some(20), Some(1000), true),
+    ] {
+        let mut fake = one_endpoint_fake();
+        fake.fxvad_outcome = outcome;
+        fake.fxvad_outcome_time = time;
+        let report = register(&mut fake, &run_start_options(1000));
+        assert_eq!(
+            report.exit,
+            if expect_registered {
+                Exit::Changed
+            } else {
+                Exit::Nothing
+            },
+            "{outcome:?} {time:?}: {:?}",
+            report.lines
+        );
+        assert_eq!(
+            fake.state.as_ref().unwrap().registered,
+            expect_registered,
+            "{outcome:?} {time:?}"
+        );
+    }
+    // A registry read error fails closed without mutating anything.
+    let mut fake = one_endpoint_fake();
+    fake.fail_fxvad_outcome = true;
+    let report = register(&mut fake, &run_start_options(1000));
+    assert_eq!(report.exit, Exit::Failed);
+    assert!(!mutated_system(&fake), "{:?}", fake.log);
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A3: zero eligible endpoints never register COM / a claiming journal
+// -------------------------------------------------------------------------------------------------
+
+fn assert_nothing_registered(fake: &FakeOs) {
+    assert_eq!(fake.com, ComState::default(), "no COM/AudioEngine written");
+    assert!(
+        fake.journal.is_none(),
+        "no Done journal claiming registration"
+    );
+    assert_eq!(log_count(fake, "write_com"), 0);
+    assert_eq!(log_count(fake, "write_journal"), 0);
+    assert_eq!(log_count(fake, "set_composite"), 0);
+    let state = fake.state.as_ref().expect("EngineState ensured");
+    assert!(!state.registered);
+    assert!(!state.pending_removal);
+    assert_eq!(state.last_outcome, OUTCOME_NOTHING);
+    assert!(state.last_error.is_empty());
+}
+
+#[test]
+fn fresh_zero_eligible_endpoints_is_a_noop_state_and_claims_no_registration() {
+    // No playback device at all, fresh from-installer.
+    let mut fake = FakeOs::default();
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_nothing_registered(&fake);
+    assert_eq!(log_count(&fake, "schedule_finalize_task"), 0);
+    let doc = plan(&mut fake).expect("plan");
+    assert!(!doc.registered);
+    assert!(!doc.pending_removal);
+
+    // All endpoints ineligible (enhancements off).
+    let mut fake = one_endpoint_fake();
+    fake.endpoints[0].disable_sysfx = FxValue::Present(1);
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_nothing_registered(&fake);
+
+    // Explicit register and repair on a fresh host with zero endpoints.
+    let mut fake = FakeOs::default();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Nothing);
+    assert_nothing_registered(&fake);
+    let mut fake = FakeOs::default();
+    assert_eq!(repair(&mut fake, &reg_opts()).exit, Exit::Nothing);
+    assert_nothing_registered(&fake);
+
+    // A staged DLL on a fresh host with no eligible endpoint is still a strict no-op state.
+    let mut fake = FakeOs {
+        dll_staged_present: true,
+        dll_staged_pe_ok: true,
+        ..FakeOs::default()
+    };
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_nothing_registered(&fake);
+    assert!(fake.dll_final_present);
+    assert!(!fake.dll_staged_present);
+}
+
+#[test]
+fn repair_existing_registration_with_endpoints_absent_preserves_ownership() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let prior_com = desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll");
+    assert!(com_matches(&fake.com, &prior_com));
+    let prior_journal = fake.journal.clone().expect("journal");
+    let prior_state = fake.state.clone().expect("state");
+    // The endpoint disappears (unplugged / key gone): repair keeps every prior fact.
+    fake.endpoints.clear();
+    fake.context_dacls.clear();
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(false, false));
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(com_matches(&fake.com, &prior_com));
+    assert_eq!(fake.journal.as_ref(), Some(&prior_journal));
+    assert_eq!(fake.state.as_ref(), Some(&prior_state));
+    assert_eq!(log_count(&fake, "write_com"), 0);
+    assert_eq!(log_count(&fake, "write_journal"), 0);
+    assert_eq!(log_count(&fake, "write_state"), 0);
+    assert!(fake.endpoints.is_empty());
+    // From-installer upgrade with endpoints absent is also a no-op when the DLL did not change.
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(fake.journal.as_ref(), Some(&prior_journal));
+    assert_eq!(fake.state.as_ref(), Some(&prior_state));
+    // Upgrade with a staged DLL: existing ownership preserved, replaced DLL counts as a change
+    // needing a restart (SEC-A8) even though no endpoint is currently present.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(false, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.journal.as_ref(), Some(&prior_journal));
+    assert!(com_matches(&fake.com, &prior_com));
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.registered);
+    assert!(state.restart_pending);
+    assert_eq!(state.last_outcome, OUTCOME_REGISTERED);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert_eq!(log_count(&fake, "write_journal"), 0);
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A8: DLL replacement is a change, restart-pending included, .old cleaned after restart
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn staged_dll_replacement_counts_as_change_and_old_is_removed_after_restart() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    // Settle the registration with a restart: no restart pending, no .old left.
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!fake.state.as_ref().unwrap().restart_pending);
+    assert_eq!(fake.audiosrv.pid, 1001);
+    assert!(!fake.dll_old_present);
+
+    // Upgrade: a staged .new replaces the DLL even though COM and all lists already match.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!fake.dll_staged_present);
+    assert!(
+        !fake.dll_old_present,
+        ".old deleted after the successful restart"
+    );
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1002);
+    assert_eq!(log_count(&fake, "remove_old_dll"), 1);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.registered);
+    assert!(!state.restart_pending);
+    assert_eq!(state.last_outcome, OUTCOME_REGISTERED);
+    assert!(state.last_error.is_empty());
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("removed the previous APO DLL"))
+    );
+
+    // Same replacement without --restart-audio: still Changed, RestartPending = 1, .old kept.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(false, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.dll_old_present);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.registered);
+    assert!(state.restart_pending);
+    // Blocked restart (active session): pending, .old kept.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.active_sessions.insert(GUID_A.to_owned());
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.dll_old_present);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.state.as_ref().unwrap().restart_pending);
+    fake.active_sessions.clear();
+
+    // From-installer register with a staged .new and a working driver over an existing
+    // registration: Changed (not downgraded to 2) and RestartPending = 1, never restarts.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.state.as_ref().unwrap().restart_pending);
+    assert!(fake.dll_old_present);
+
+    // A failed .old cleanup is logged best-effort and does not fail the restart.
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.fail_remove_old_dll = true;
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert!(fake.dll_old_present);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("could not remove the previous APO DLL"))
+    );
+    assert!(!fake.state.as_ref().unwrap().restart_pending);
+}
+
+#[test]
+fn failed_repair_after_dll_replacement_keeps_restart_pending() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(
+        repair(&mut fake, &opts_repair(true, false)).exit,
+        Exit::Changed
+    );
+    assert!(!fake.state.as_ref().unwrap().restart_pending);
+    // Break COM so the repair attempts a COM write, then make that write fail after finalizing
+    // the staged DLL.
+    fake.com = ComState::default();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.fail_write_com = true;
+    let report = repair(&mut fake, &opts_repair(false, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.dll_old_present);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.restart_pending, "replaced DLL still needs a restart");
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    // The failed rollback left COM at its prior (default) value; a later start-now repair
+    // finishes, restarts Audiosrv and cleans `.old`.
+    fake.clear_faults();
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(!fake.dll_old_present);
+    assert!(!fake.state.as_ref().unwrap().restart_pending);
+    assert_eq!(log_count(&fake, "remove_old_dll"), 1);
+}
+
+#[test]
+fn early_read_errors_after_dll_replacement_persist_restart_pending_and_recover() {
+    for (fail_com, expected_error) in [(true, "com_read"), (false, "audiosrv_status")] {
+        let mut fake = one_endpoint_fake();
+        assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+        assert_eq!(
+            repair(&mut fake, &opts_repair(true, false)).exit,
+            Exit::Changed
+        );
+        assert!(!fake.state.as_ref().unwrap().restart_pending);
+        assert!(!fake.dll_old_present);
+        fake.dll_staged_present = true;
+        fake.dll_staged_pe_ok = true;
+        if fail_com {
+            fake.fail_read_com = true;
+        } else {
+            fake.fail_audiosrv_status = true;
+        }
+        let report = repair(&mut fake, &opts_repair(false, false));
+        assert_eq!(
+            report.exit,
+            Exit::Failed,
+            "{expected_error}: {:?}",
+            report.lines
+        );
+        assert!(fake.dll_old_present);
+        let state = fake.state.as_ref().expect("failed state recorded");
+        assert!(state.registered, "existing registration kept");
+        assert!(
+            state.restart_pending,
+            "{expected_error}: replaced DLL needs a restart"
+        );
+        assert_eq!(state.last_outcome, OUTCOME_FAILED);
+        assert_eq!(state.last_error, expected_error);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("restart stays pending"))
+        );
+        // Clear the fault: a later start-now repair finishes and removes `.old` after restart.
+        fake.clear_faults();
+        fake.clear_log();
+        let report = repair(&mut fake, &opts_repair(true, false));
+        assert_eq!(
+            report.exit,
+            Exit::Changed,
+            "{expected_error}: {:?}",
+            report.lines
+        );
+        assert!(!fake.dll_old_present);
+        assert!(!fake.state.as_ref().unwrap().restart_pending);
+        assert_eq!(log_count(&fake, "remove_old_dll"), 1);
+    }
+}
+
+#[test]
+fn no_endpoint_race_after_precheck_rolls_back_com_and_journal() {
+    let mut fake = one_endpoint_fake();
+    fake.disappear_on_first_read = true;
+    let report = register(&mut fake, &reg_opts());
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(
+        log_count(&fake, "write_com") == 1 && log_count(&fake, "restore_com_state") == 1,
+        "{:?}",
+        fake.log
+    );
+    let journal = fake.journal.as_ref().expect("rolled-back journal kept");
+    assert_eq!(journal.stage, Stage::RolledBack);
+    assert!(journal.endpoints.is_empty());
+    assert!(!journal.com_written);
+    let state = fake.state.as_ref().expect("failed state");
+    assert!(!state.registered);
+    assert!(!state.restart_pending);
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "no_endpoint");
+    assert!(fake.endpoints.is_empty());
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A2 / SEC-A4: pending removal keeps files, schedules the finalizer, finalizer finishes
+// -------------------------------------------------------------------------------------------------
+
+fn finalize(fake: &mut FakeOs) -> engine::Report {
+    engine::finalize(fake, &deadline())
+}
+
+fn fake_after_reboot(fake: &mut FakeOs) {
+    fake.host.boot_marker = fake.host.boot_marker.saturating_add(10_000_000_000);
+}
+
+#[test]
+fn pending_unhook_schedules_finalizer_keeps_files_and_finalizes_after_reboot() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    // Fail the active-session check (as the MSI LocalSystem action in session 0 does): phase 2
+    // must be deferred, the files stay loadable, and the finalizer task is scheduled.
+    fake.active_check_error = true;
+    fake.clear_log();
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(
+        !fake.file_cleanup_spawned,
+        "installers must not delete files yet"
+    );
+    assert!(fake.finalize_task_present);
+    assert_eq!(log_count(&fake, "schedule_finalize_task"), 1);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(state.pending_remove_files);
+    assert!(state.restart_pending);
+    assert!(!state.registered);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("removal finishes after Windows restart"))
+    );
+
+    // The same boot cannot prove the old audiodg is gone: the finalizer waits and keeps everything
+    // (including when the tick-derived boot marker drifts slightly between runs).
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    assert!(fake.state.as_ref().unwrap().pending_removal);
+    assert_eq!(log_count(&fake, "remove_com"), 0);
+    assert_eq!(log_count(&fake, "delete_journal"), 0);
+    assert_eq!(log_count(&fake, "schedule_file_cleanup_after_exit"), 0);
+    let base = fake.host.boot_marker;
+    fake.host.boot_marker = base + 1_000_000;
+    assert_eq!(finalize(&mut fake).exit, Exit::PendingRemoval);
+    assert!(fake.state.as_ref().unwrap().pending_removal);
+    fake.host.boot_marker = base;
+
+    // After a Windows restart the scheduled finalizer finishes the pending removal and schedules
+    // the fixed file cleanup after its own exit (uninstaller-created pending) — but only after
+    // state and task cleanup succeeded.
+    fake_after_reboot(&mut fake);
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(fake.file_cleanup_spawned);
+    assert_eq!(log_count(&fake, "schedule_file_cleanup_after_exit"), 1);
+    assert_eq!(log_count(&fake, "delete_state"), 1);
+    assert_eq!(log_count(&fake, "delete_finalize_task"), 1);
+    let cleanup = fake
+        .log
+        .iter()
+        .position(|entry| entry == "schedule_file_cleanup_after_exit")
+        .unwrap();
+    let delete_state = fake
+        .log
+        .iter()
+        .position(|entry| entry == "delete_state")
+        .unwrap();
+    let delete_task = fake
+        .log
+        .iter()
+        .position(|entry| entry == "delete_finalize_task")
+        .unwrap();
+    assert!(
+        delete_state < cleanup && delete_task < cleanup,
+        "file cleanup is scheduled only after state and task cleanup"
+    );
+}
+
+#[test]
+fn app_remove_pending_finalizer_cleans_registry_and_state_only() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.clear_log();
+    let report = remove(&mut fake, &opts_remove(false, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(!state.pending_remove_files, "app remove leaves app files");
+    assert!(state.removed_by_user);
+
+    fake_after_reboot(&mut fake);
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned, "files stay for the app");
+    assert_eq!(log_count(&fake, "schedule_file_cleanup_after_exit"), 0);
+    let state = fake.state.as_ref().expect("remove keeps EngineState");
+    assert!(!state.registered);
+    assert!(!state.pending_removal);
+    assert!(!state.pending_remove_files);
+    assert!(!state.restart_pending);
+    assert!(state.removed_by_user);
+    assert_eq!(state.last_outcome, OUTCOME_REMOVED);
+    assert!(state.last_error.is_empty());
+}
+
+#[test]
+fn finalizer_noop_removes_a_stale_task_and_never_touches_registration() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.finalize_task_present = true;
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+    assert!(fake.state.is_some());
+    assert_eq!(log_count(&fake, "remove_com"), 0);
+    assert_eq!(log_count(&fake, "delete_journal"), 0);
+    // No EngineState at all with a stale task: also just removes the task.
+    let mut fake = FakeOs {
+        finalize_task_present: true,
+        ..FakeOs::default()
+    };
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Nothing);
+    assert!(!fake.finalize_task_present);
+}
+
+#[test]
+fn finalizer_refuses_when_not_elevated_or_busy() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, false, false)).exit,
+        Exit::PendingRemoval
+    );
+    for refusal in [
+        Refusal::NotElevated,
+        Refusal::Place(crossfx_hardening::place::PlaceRefusal::Network {
+            path: r"\\server\share\crossfx-apo-setup.exe".into(),
+        }),
+    ] {
+        fake.fail_begin_change = Some(refusal);
+        fake.clear_log();
+        let report = finalize(&mut fake);
+        assert_eq!(report.exit, Exit::Refused);
+        assert!(!mutated_system(&fake), "{:?}", fake.log);
+        assert!(fake.state.as_ref().unwrap().pending_removal);
+        assert!(fake.finalize_task_present);
+    }
+}
+
+#[test]
+fn finalizer_task_create_failure_keeps_pending_and_says_rerun_after_restart() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.fail_schedule_finalize = true;
+    let report = remove(&mut fake, &opts_remove(false, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert!(fake.state.as_ref().unwrap().pending_removal);
+    assert!(fake.journal.is_some());
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    let text = report.lines.join("\n");
+    assert!(text.contains("could not be scheduled"), "{text}");
+    assert!(text.contains("unhook --restart-audio"), "{text}");
+    assert!(text.contains("after Windows restarts"), "{text}");
+}
+
+#[test]
+fn finalizer_task_delete_failure_restores_pending_state_and_stays_recoverable() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, false, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    fake.fail_delete_finalize = true;
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    let state = fake.state.as_ref().expect("pending state restored");
+    assert!(state.pending_removal);
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "task_delete");
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("scheduled finalizer task could not be removed"))
+    );
+    // Retrying on the next start finishes cleanly with the restored state and task.
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert!(!fake.finalize_task_present);
+    // A stale task with no pending removal and a failed delete is surfaced too.
+    let mut fake = FakeOs {
+        finalize_task_present: true,
+        fail_delete_finalize: true,
+        ..FakeOs::default()
+    };
+    assert_eq!(finalize(&mut fake).exit, Exit::Failed);
+    // If the pending state cannot even be restored after the task delete failed, the state stays
+    // gone and the task removes itself cleanly at the next start.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, false, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    fake.fail_delete_finalize = true;
+    fake.fail_write_state = true;
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert!(fake.finalize_task_present);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("pending state could not be restored"))
+    );
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert!(fake.state.is_none());
+}
+
+#[test]
+fn finalizer_rescan_cleans_all_four_lists_and_fails_closed_on_unreadable() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    // Another endpoint carries our CLSID in all four lists (tampered/stray), beside foreign
+    // entries: the finalizer's bounded rescan removes only our CLSID and preserves the foreign
+    // ones, then finishes phase 2.
+    let mut other = bare_endpoint(GUID_B);
+    other.composite_efx = FxValue::Present(vec![CLSID.to_owned(), VENDOR.to_owned()]);
+    other.single_efx = FxValue::Present(vec![VENDOR.to_owned(), CLSID.to_owned()]);
+    other.composite_mfx = FxValue::Present(vec![OTHER.to_owned(), CLSID.to_owned()]);
+    other.single_mfx = FxValue::Present(vec![CLSID.to_owned()]);
+    fake.endpoints.push(other);
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(fake.file_cleanup_spawned);
+    assert_eq!(
+        fake.endpoints[1].composite_efx,
+        FxValue::Present(vec![VENDOR.to_owned()])
+    );
+    assert_eq!(
+        fake.endpoints[1].single_efx,
+        FxValue::Present(vec![VENDOR.to_owned()])
+    );
+    assert_eq!(
+        fake.endpoints[1].composite_mfx,
+        FxValue::Present(vec![OTHER.to_owned()])
+    );
+    assert_eq!(fake.endpoints[1].single_mfx, FxValue::Absent);
+
+    // A malformed list fails closed before any registry deletion, keeping pending state, COM,
+    // context keys, journal and task for the next retry.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    let mut bad = bare_endpoint(GUID_B);
+    bad.composite_mfx = FxValue::Malformed;
+    bad.single_efx = FxValue::Present(vec![CLSID.to_owned()]);
+    fake.endpoints.push(bad);
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "list_unreadable");
+    // Once fixed, the next finalizer run cleans and finishes.
+    fake.endpoints.pop();
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(fake.file_cleanup_spawned);
+
+    // A write failure on a single-list cleanup also keeps everything pending and retries.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    let mut other = bare_endpoint(GUID_B);
+    other.single_efx = FxValue::Present(vec![CLSID.to_owned(), VENDOR.to_owned()]);
+    fake.endpoints.push(other);
+    fake.fail_fx_list_for = Some((GUID_B.to_owned(), crate::os::FxList::SingleEfx));
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    assert_eq!(fake.state.as_ref().unwrap().last_error, "unhook_write");
+    assert!(fake.journal.is_some());
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.state, None);
+    assert_eq!(
+        fake.endpoints[1].single_efx,
+        FxValue::Present(vec![VENDOR.to_owned()])
+    );
+    assert!(fake.file_cleanup_spawned);
+}
+
+#[test]
+fn finalizer_file_cleanup_failure_keeps_pending_state_and_task() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    fake.fail_file_cleanup = true;
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(state.pending_remove_files);
+    assert_eq!(state.last_error, "file_cleanup");
+}
+
+#[test]
+fn reinstall_before_reboot_clears_pending_remove_files_so_the_finalizer_keeps_new_files() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_remove_files);
+    assert!(fake.finalize_task_present);
+    // A reinstall runs register --from-installer (driver working -> NoopEnsureState): the
+    // scheduled finalizer must clean registry/journal/state but leave the reinstalled files.
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(!state.pending_remove_files);
+    fake_after_reboot(&mut fake);
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned, "reinstalled files stay");
+}
+
+#[test]
+fn manual_unhook_after_scheduler_failure_cleans_files_after_completion() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_sessions.insert(GUID_A.to_owned());
+    fake.fail_schedule_finalize = true;
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(state.pending_remove_files, "uninstaller-created pending");
+    // Manual completion after the restart finishes phase 2 and schedules the same fixed
+    // post-exit file cleanup, so no dangling APO helper/DLL remain.
+    fake.active_sessions.clear();
+    fake.clear_log();
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(fake.state.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(fake.file_cleanup_spawned);
+    assert_eq!(log_count(&fake, "schedule_file_cleanup_after_exit"), 1);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| { line.contains("APO files will be removed after this process exits") })
+    );
+}
+
+#[test]
+fn manual_unhook_task_delete_failure_keeps_files_and_fails_without_cleanup() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    // Manual completion after the restart cannot delete the scheduled task: it must fail
+    // nonzero, keep the helper/DLL (no post-exit cleanup spawn) so the remaining ONSTART task
+    // can run, find no pending state and remove itself at the next start.
+    fake.active_check_error = false;
+    fake.fail_delete_finalize = true;
+    fake.clear_log();
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(fake.state.is_none());
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    assert_eq!(log_count(&fake, "schedule_file_cleanup_after_exit"), 0);
+    assert!(report.lines.iter().any(|line| {
+        line.contains("could not remove the scheduled finalizer task")
+            && line.contains("APO files stay in place")
+            && line.contains("removes itself at the next Windows start")
+    }));
+    // The remaining task runs `finalize` with no pending state and removes itself cleanly.
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert!(fake.state.is_none());
+}
+
+#[test]
+fn manual_unhook_file_cleanup_schedule_failure_reports_failed() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_sessions.insert(GUID_A.to_owned());
+    fake.fail_schedule_finalize = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::Failed
+    );
+    fake.active_sessions.clear();
+    fake.fail_schedule_finalize = false;
+    fake.fail_file_cleanup = true;
+    fake.clear_log();
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.state.is_none());
+    assert!(!fake.file_cleanup_spawned);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| { line.contains("the APO files could not be scheduled for removal") })
+    );
+}
+
+#[test]
+fn finalizer_state_delete_failure_keeps_pending_and_skips_file_cleanup() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    fake.fail_delete_state = true;
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(!fake.file_cleanup_spawned);
+    assert!(fake.finalize_task_present);
+    let state = fake.state.as_ref().expect("pending state kept");
+    assert!(state.pending_removal);
+    assert!(state.pending_remove_files);
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "state_delete");
+    // Registry cleanup already done, but files/task wait for the retry.
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert!(!fake.finalize_task_present);
+    assert!(fake.file_cleanup_spawned);
+}
+
+#[test]
+fn finalizer_file_cleanup_restore_failure_leaves_task_self_removable() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_check_error = true;
+    assert_eq!(
+        unhook(&mut fake, &opts_unhook(None, true, false)).exit,
+        Exit::PendingRemoval
+    );
+    fake_after_reboot(&mut fake);
+    fake.fail_file_cleanup = true;
+    fake.fail_write_state = true;
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(fake.state.is_none());
+    assert!(fake.finalize_task_present);
+    assert!(!fake.file_cleanup_spawned);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("state restored=false, task restored=true"))
+    );
+    fake.clear_faults();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+}
+
+#[test]
+fn later_restart_unhook_removes_the_scheduled_finalizer_task() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(
+        remove(&mut fake, &opts_remove(false, false)).exit,
+        Exit::PendingRemoval
+    );
+    assert!(fake.finalize_task_present);
+    assert_eq!(
+        remove(&mut fake, &opts_remove(true, false)).exit,
+        Exit::Changed
+    );
+    assert!(!fake.finalize_task_present);
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A6: endpoint read errors fail closed during removal
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn remove_endpoint_read_error_keeps_com_context_journal() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.fail_read_endpoint = Some(GUID_A.to_owned());
+    fake.clear_log();
+    let report = remove(&mut fake, &opts_remove(true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+    assert_ne!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert_eq!(log_count(&fake, "remove_com"), 0);
+    let state = fake.state.as_ref().unwrap();
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "residue");
+    // Clearing the fault lets a later run finish.
+    fake.clear_faults();
+    let report = remove(&mut fake, &opts_remove(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+}
+
+#[test]
+fn remove_endpoint_list_error_keeps_com_context_journal() {
+    // Rescan failure after phase 1.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.list_endpoint_calls = 0;
+    fake.fail_list_endpoints_at = Some(2);
+    let report = remove(&mut fake, &opts_remove(true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+    assert_eq!(log_count(&fake, "remove_com"), 0);
+    let state = fake.state.as_ref().unwrap();
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "scan_failed");
+    // Initial enumeration failure: nothing is written or deleted.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.list_endpoint_calls = 0;
+    fake.fail_list_endpoints_at = Some(1);
+    fake.clear_log();
+    let report = remove(&mut fake, &opts_remove(true, false));
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "remove_com"), 0);
+    assert_eq!(log_count(&fake, "delete_composite"), 0);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    assert!(fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_some());
+}
+
+#[test]
+fn register_endpoint_list_and_read_errors_fail_closed_without_claiming_registration() {
+    // Enumeration error before any write.
+    let mut fake = one_endpoint_fake();
+    fake.fail_list_endpoints_at = Some(1);
+    let report = register(&mut fake, &reg_opts());
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(!mutated_system(&fake), "{:?}", fake.log);
+    assert_eq!(fake.com, ComState::default());
+    assert!(fake.journal.is_none());
+
+    // Read error in the loop: no endpoint gets registered; COM/journal are rolled back.
+    let mut fake = one_endpoint_fake();
+    fake.fail_read_endpoint = Some(GUID_A.to_owned());
+    let report = register(&mut fake, &reg_opts());
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert_eq!(
+        fake.journal.as_ref().map(|j| j.stage),
+        Some(Stage::RolledBack)
+    );
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.registered);
+    assert_eq!(state.last_outcome, OUTCOME_FAILED);
+    assert_eq!(state.last_error, "endpoint_read");
+}
+
+#[test]
+fn active_render_sessions_with_empty_guids_is_fail_closed() {
+    use crate::os::Os as _;
+    let mut fake = FakeOs::default();
+    assert!(fake.active_render_sessions(&[]));
+    // And the removal path treats an empty affected set as uncertain rather than free.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    // Tampered journal with no listed endpoint: affected is true (tampered) while there is no
+    // GUID to inspect; the uncertain set must not allow a restart.
+    fake.endpoints[0].composite_efx = FxValue::Absent;
+    fake.endpoints[0].efx_modes = FxValue::Absent;
+    fake.journal_tampered = true;
+    let report = remove(&mut fake, &opts_remove(true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.state.as_ref().unwrap().pending_removal);
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A7: SAC cleanup rescans uncovered listed endpoints even with a Done journal
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn sac_cleanup_with_done_journal_removes_uncovered_listed_endpoint() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert_eq!(fake.journal.as_ref().unwrap().stage, Stage::Done);
+    // A second render endpoint has our CLSID without a journal entry (e.g. user-edited
+    // FxProperties): under SAC enforcing it must be removed, not wedge cleanup with exit 20.
+    let mut other = bare_endpoint(GUID_B);
+    other.composite_efx = FxValue::Present(vec![CLSID.to_owned()]);
+    other.single_efx = FxValue::Present(vec![VENDOR.to_owned(), CLSID.to_owned()]);
+    other.composite_mfx = FxValue::Present(vec![CLSID.to_owned(), OTHER.to_owned()]);
+    other.single_mfx = FxValue::Present(vec![CLSID.to_owned()]);
+    fake.endpoints.push(other);
+    fake.host.sac_enforcing = true;
+    fake.clear_log();
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert_eq!(fake.endpoints[0].efx_modes, FxValue::Absent);
+    assert_eq!(fake.endpoints[1].composite_efx, FxValue::Absent);
+    assert_eq!(
+        fake.endpoints[1].single_efx,
+        FxValue::Present(vec![VENDOR.to_owned()])
+    );
+    assert_eq!(
+        fake.endpoints[1].composite_mfx,
+        FxValue::Present(vec![OTHER.to_owned()])
+    );
+    assert_eq!(fake.endpoints[1].single_mfx, FxValue::Absent);
+    assert!(com_matches(
+        &fake.com,
+        &desired_com_state(r"C:\Program Files\CrossFX\crossfx_apo.dll")
+    ));
+    let state = fake.state.as_ref().unwrap();
+    assert!(!state.registered);
+    assert_eq!(state.last_outcome, OUTCOME_NOTHING);
+    assert_eq!(state.last_error, "smart_app_control");
+    assert!(state.restart_pending);
+    assert!(state.pending_removal);
+    assert!(!state.pending_remove_files);
+    assert!(fake.finalize_task_present);
+    assert_eq!(fake.journal.as_ref().unwrap().stage, Stage::Removing);
+    // The scheduled finalizer finishes the registry cleanup after a reboot, keeping app files.
+    fake_after_reboot(&mut fake);
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.endpoints[0].context_key_present);
+    assert!(fake.journal.is_none());
+    assert!(fake.state.is_none());
+    assert!(!fake.file_cleanup_spawned);
+}
+
+// -------------------------------------------------------------------------------------------------
+// SEC-A6/negative parsing: random CLI and journal bytes never panic
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn random_cli_and_journal_inputs_never_panic() {
+    fn next(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    for _ in 0..2000 {
+        let len = (next(&mut seed) % 48) as usize;
+        let arg: String = (0..len)
+            .map(|_| {
+                let r = next(&mut seed);
+                let choices = b"--=runstartrecordidvdll0189abcXYZ_/\\{}:' \t";
+                choices[(r as usize) % choices.len()] as char
+            })
+            .collect();
+        let args: Vec<String> = arg.split_whitespace().take(4).map(str::to_owned).collect();
+        let _ = cli::parse(&args);
+        let _ = cli::parse(&[arg.clone(), "--dll=x".to_owned()]);
+        let _ = cli::parse_record_id(&arg);
+        let _ = cli::parse_run_start(&arg);
+        let json_like: String = (0..len)
+            .map(|_| {
+                let r = next(&mut seed);
+                let choices = b"{}[]\":,truefalsn0123456789-._\\ ";
+                choices[(r as usize) % choices.len()] as char
+            })
+            .collect();
+        if let Ok(journal) = serde_json::from_str::<Journal>(&json_like) {
+            let _ = validate_journal(&journal);
+        }
+        let _ = serde_json::from_str::<EngineState>(&json_like);
+    }
 }

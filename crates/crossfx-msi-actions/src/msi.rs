@@ -27,7 +27,7 @@ use crossfx_core::fxvad::{self, RegValue};
 use crossfx_hardening::journal;
 
 use crate::{
-    APO_DRIVER_OUTCOME_PROPERTY, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
+    APO_EXIT_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
     RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
 };
 
@@ -178,9 +178,11 @@ pub extern "system" fn FxvadOutcomeEnsure(install: MSIHANDLE) -> u32 {
     DONE
 }
 
-/// Sets `APORUNID` to a new GUID, `APORUNSTART` to the current UTC FILETIME and
-/// `APODRIVEROUTCOME` to `not_run`. Scheduled before `InstallInitialize` on every x64
-/// install/repair (not on ARM64, where no APO action runs). Returns `ERROR_SUCCESS` always.
+/// Sets `APORUNID` to a new GUID and `APORUNSTART` to the current UTC FILETIME. Scheduled before
+/// `InstallInitialize` on every x64 install/repair (not on ARM64, where no APO action runs).
+/// `APORUNSTART` is passed to the deferred `ApoRegister` action as `--run-start`; the helper
+/// itself reads `FxvadOutcome`/`FxvadOutcomeTime` after the deferred driver step (SEC-A1).
+/// Returns `ERROR_SUCCESS` always.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn ApoRunInit(install: MSIHANDLE) -> u32 {
@@ -216,53 +218,18 @@ pub extern "system" fn ApoRunInit(install: MSIHANDLE) -> u32 {
             &format!("ApoRunInit: {APO_RUN_START_PROPERTY} could not be set"),
         );
     }
-    if !set_property(install, APO_DRIVER_OUTCOME_PROPERTY, "not_run") {
-        log(
-            install,
-            &format!("ApoRunInit: {APO_DRIVER_OUTCOME_PROPERTY} could not be set"),
-        );
-    }
-    DONE
-}
-
-/// Sets `APODRIVEROUTCOME` to this run's driver step outcome: `FxvadOutcome` as a decimal code
-/// when `FxvadOutcomeTime >= APORUNSTART` (the driver step of this run wrote it; exit 30 counts
-/// as working in the helper), else `not_run` (feature left out, no driver build, or an older
-/// value). Scheduled immediate before the APO register command is formed. Returns
-/// `ERROR_SUCCESS` always.
-#[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-pub extern "system" fn ApoOutcomeInit(install: MSIHANDLE) -> u32 {
-    let start =
-        get_property(install, APO_RUN_START_PROPERTY).and_then(|value| parse_run_start(&value));
-    let outcome = read_dword(fxvad::FXVAD_OUTCOME);
-    let time = read_qword(fxvad::FXVAD_OUTCOME_TIME);
-    let outcome_text = match (start, outcome, time) {
-        (Some(start), Some(code), Some(time)) if time >= start => code.to_string(),
-        _ => "not_run".to_owned(),
-    };
-    if set_property(install, APO_DRIVER_OUTCOME_PROPERTY, &outcome_text) {
-        log(
-            install,
-            &format!(
-                "ApoOutcomeInit: {APO_DRIVER_OUTCOME_PROPERTY} = {outcome_text} (outcome {outcome:?}, time {time:?}, run start {start:?})"
-            ),
-        );
-    } else {
-        log(
-            install,
-            &format!("ApoOutcomeInit: {APO_DRIVER_OUTCOME_PROPERTY} could not be set"),
-        );
-    }
     DONE
 }
 
 /// Runs the APO helper's `unhook --restart-audio` as a deferred action and then removes the
-/// APO's files only when the helper returned 0 (changed) or 2 (nothing to do): the final
-/// `crossfx_apo.dll`, the staged `.new`, the previous `.old` and `crossfx-apo-setup.exe`. A file
-/// still mapped (in audiodg) is queued for deletion at the next restart with
-/// `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`. On any other helper outcome the files stay in
-/// place so the registration remains loadable; the install still succeeds (`Return="ignore"`).
+/// APO's files only when the helper returned 0 (changed) or 2 (nothing to do), i.e. phase 2 of
+/// the removal actually finished: the final `crossfx_apo.dll`, the staged `.new`, the previous
+/// `.old` and `crossfx-apo-setup.exe`. Exit 3 means pending removal (phase 1 cleared the endpoint
+/// lists; COM, context keys and journal wait for a Windows restart, and the helper's scheduled
+/// finalizer will finish and remove the files after the restart): the files stay in place and
+/// loadable and the log says so. On any other helper outcome the files also stay loadable; the
+/// install still succeeds (`Return="ignore"`). A file still mapped (in audiodg) is queued for
+/// deletion at the next restart with `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
 /// The command line comes in `CustomActionData` (the package's `ApoUnhook` property).
 /// Returns `ERROR_SUCCESS` always.
 #[unsafe(no_mangle)]
@@ -308,6 +275,21 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
         install,
         &format!("ApoUnhook: the APO helper exited with {code:?}"),
     );
+    if code == Some(i32::try_from(APO_EXIT_PENDING_REMOVAL).unwrap_or(3)) {
+        // Not a silent success: ask Windows Installer for a restart at the end (msiexec 3010) so
+        // the scheduled finalizer finishes the removal and the uninstaller reports the pending
+        // state. The helper and DLL stay loadable until then.
+        // SAFETY: the installation's own handle; a run mode Windows Installer lets a custom action
+        // set.
+        let status = unsafe { MsiSetMode(install, MSIRUNMODE_REBOOTATEND, true) };
+        log(
+            install,
+            &format!(
+                "ApoUnhook: removal finishes after Windows restart (pending removal); the APO files stay loadable and the scheduled finalizer removes them after the restart (MsiSetMode(REBOOTATEND) returned {status})"
+            ),
+        );
+        return DONE;
+    }
     if !matches!(code, Some(0 | 2)) {
         log(
             install,

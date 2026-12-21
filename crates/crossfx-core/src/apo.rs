@@ -137,7 +137,13 @@ pub const APO_LEASE_MIN_MS: u32 = 2_000;
 pub const APO_LEASE_MAX_MS: u32 = 30_000;
 /// How often CrossFX's audio control thread renews the lease: 2 s.
 pub const APO_RENEW_MS: u64 = 2_000;
-/// Extra minor versions whose bodies this decoder ignores after the v1.0 prefix it knows.
+/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.0
+/// (`0`). A blob written with a higher minor is decoded as its v1.0 prefix and the tail is
+/// ignored; the effect's heartbeat reports `applied_minor = min(blob.minor,
+/// APO_BLOB_KNOWN_MINOR)` so writers and the UI know which minor's fields actually took effect.
+/// Fields added to the blob for a later minor (for example a future `mode_reverb` variant) must
+/// be gated on `APO_BLOB_KNOWN_MINOR >= <that minor>` (both in the decoder and in the UI that
+/// offers the feature) rather than trusted from the writer's header minor.
 pub const APO_BLOB_KNOWN_MINOR: u16 = 0;
 
 /// The fixed event counter slots of a control blob (each a monotonic counter, 0 = never sent).
@@ -331,6 +337,64 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
     out.extend_from_slice(&p.volume_leveling_db.to_le_bytes());
     debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
     out
+}
+
+/// `IMAGE_FILE_MACHINE_AMD64` from a PE COFF header (`winnt.h`).
+pub const PE_MACHINE_AMD64: u16 = 0x8664;
+
+/// The PE COFF machine field of a DOS/PE image header in `bytes`, or `None` when the bytes are
+/// not a PE image (short, no `MZ`, bad `e_lfanew`, no `PE\0\0` signature). Reads at most the
+/// header fields it needs; never panics.
+#[must_use]
+pub fn pe_machine_from_bytes(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(bytes[0x3c..0x40].try_into().ok()?) as usize;
+    let header = bytes.get(offset..offset.checked_add(6)?)?;
+    if &header[0..4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes([header[4], header[5]]))
+}
+
+/// The PE COFF machine field of the file at `path` (the first 4 KiB are read), or `None` when
+/// the file cannot be opened or is not a PE image. Best-effort read-only helper for the
+/// registration probe and the self-test.
+#[must_use]
+pub fn pe_machine_of_file(path: &std::path::Path) -> Option<u16> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = [0_u8; 4096];
+    let mut len = 0_usize;
+    while len < buffer.len() {
+        match file.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(_) => return None,
+        }
+    }
+    pe_machine_from_bytes(&buffer[..len])
+}
+
+/// Whether `recorded` (the `InprocServer32` default value, possibly quoted) names exactly the
+/// compiled-in DLL `compiled`, compared case-insensitively and without surrounding whitespace or
+/// quotes. Empty values and anything else fail closed.
+#[must_use]
+pub fn inproc_matches_compiled(recorded: &str, compiled: &std::path::Path) -> bool {
+    let recorded = recorded.trim().trim_matches('"').trim();
+    if recorded.is_empty() {
+        return false;
+    }
+    let compiled = compiled.to_string_lossy();
+    recorded.eq_ignore_ascii_case(compiled.trim().trim_matches('"'))
+}
+
+/// Whether the DLL at `path` exists, is a PE image and its machine is x64 (`AMD64`); any error
+/// fails closed.
+#[must_use]
+pub fn dll_is_native_x64(path: &std::path::Path) -> bool {
+    path.is_file() && pe_machine_of_file(path) == Some(PE_MACHINE_AMD64)
 }
 
 /// Decode and sanitise a control blob from untrusted bytes. Allocation-free, panic-free, no
@@ -548,6 +612,12 @@ pub struct ApoStatusSnapshot {
     pub target: Option<String>,
     /// The engine's negative load verdict (watchdog or broken registration).
     pub load_failed: bool,
+    /// The generation of the latest **non-renewal** blob the effect's heartbeat has acknowledged
+    /// (engage, parameter change, event or disengage; 0 before any): lease renewals bump the
+    /// writer's and heartbeat's `applied_generation` without changing this, so consumers that
+    /// must react to real applied changes can tell them from the 2 s renewal. Not part of the
+    /// heartbeat wire or status JSON (the JSON keeps the heartbeat fields 1:1).
+    pub applied_change_generation: u32,
 }
 
 /// Encode a heartbeat into its fixed 80-byte v1.0 layout:
@@ -991,6 +1061,110 @@ mod tests {
         corrupt[0] = b'X';
         assert_eq!(decode_apo_meters(&corrupt), None);
         assert_eq!(decode_apo_meters(&encoded[..APO_METERS_LEN - 1]), None);
+    }
+
+    #[test]
+    fn pe_machine_reads_only_well_formed_headers() {
+        let make = |machine: u16| {
+            let mut header = vec![0_u8; 128];
+            header[0..2].copy_from_slice(b"MZ");
+            header[0x3c..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+            header[0x40..0x44].copy_from_slice(b"PE\0\0");
+            header[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            header
+        };
+        assert_eq!(
+            pe_machine_from_bytes(&make(PE_MACHINE_AMD64)),
+            Some(PE_MACHINE_AMD64)
+        );
+        assert_eq!(pe_machine_from_bytes(&make(0xAA64)), Some(0xAA64));
+        assert_eq!(pe_machine_from_bytes(&make(0x14C)), Some(0x14C));
+        // Short, wrong DOS magic, out-of-range e_lfanew or wrong PE signature: None, no panic.
+        assert_eq!(pe_machine_from_bytes(&[]), None);
+        assert_eq!(pe_machine_from_bytes(&make(PE_MACHINE_AMD64)[..0x30]), None);
+        let mut not_mz = make(PE_MACHINE_AMD64);
+        not_mz[0] = b'X';
+        assert_eq!(pe_machine_from_bytes(&not_mz), None);
+        let mut huge = make(PE_MACHINE_AMD64);
+        huge[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_machine_from_bytes(&huge), None);
+        let mut raw = make(PE_MACHINE_AMD64);
+        raw[0x40] = b'X';
+        assert_eq!(pe_machine_from_bytes(&raw), None);
+    }
+
+    #[test]
+    fn registration_dll_check_requires_compiled_path_and_x64_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_header = |machine: u16| {
+            let mut header = vec![0_u8; 128];
+            header[0..2].copy_from_slice(b"MZ");
+            header[0x3c..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+            header[0x40..0x44].copy_from_slice(b"PE\0\0");
+            header[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            header
+        };
+        let compiled = dir.path().join("crossfx_apo.dll");
+        std::fs::write(&compiled, make_header(PE_MACHINE_AMD64)).expect("write");
+        assert!(dll_is_native_x64(&compiled));
+        let compiled_text = compiled.to_string_lossy().into_owned();
+        assert!(inproc_matches_compiled(&compiled_text, &compiled));
+        assert!(inproc_matches_compiled(
+            &format!("  \"{}\"  ", compiled_text.to_uppercase()),
+            &compiled
+        ));
+        // A foreign existing x64 file is still not our compiled DLL.
+        let foreign = dir.path().join("other.dll");
+        std::fs::write(&foreign, make_header(PE_MACHINE_AMD64)).expect("write");
+        let foreign_text = foreign.to_string_lossy().into_owned();
+        assert!(dll_is_native_x64(&foreign));
+        assert!(!inproc_matches_compiled(&foreign_text, &compiled));
+        assert!(!inproc_matches_compiled("", &compiled));
+        assert!(!inproc_matches_compiled(&compiled_text, &foreign));
+        // Non-PE, ARM64 and 32-bit images fail the x64 check even at the right path.
+        let bad = dir.path().join("bad.dll");
+        for bytes in [
+            b"not a PE file".to_vec(),
+            make_header(0xAA64),
+            make_header(0x14C),
+        ] {
+            std::fs::write(&bad, bytes).expect("write");
+            assert!(!dll_is_native_x64(&bad));
+        }
+        assert!(!dll_is_native_x64(&dir.path().join("missing.dll")));
+    }
+
+    #[test]
+    fn decoders_are_total_for_every_length_up_to_the_wire_maximum() {
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in 0..=APO_BLOB_MAX_LEN {
+            let mut bytes = vec![0_u8; len];
+            for b in &mut bytes {
+                *b = next() as u8;
+            }
+            if len >= 16 && len % 3 == 0 {
+                bytes[0..4].copy_from_slice(&APO_BLOB_MAGIC);
+                bytes[4..6].copy_from_slice(&APO_BLOB_MAJOR.to_le_bytes());
+                bytes[8..12].copy_from_slice(&((len - 16) as u32).to_le_bytes());
+            }
+            if len >= 8 && len % 5 == 0 {
+                bytes[0..4].copy_from_slice(&APO_HEARTBEAT_MAGIC);
+                bytes[4..8].copy_from_slice(&APO_HEARTBEAT_SCHEMA.to_le_bytes());
+            }
+            if len >= 8 && len % 7 == 0 {
+                bytes[0..4].copy_from_slice(&APO_METERS_MAGIC);
+                bytes[4..8].copy_from_slice(&APO_METERS_SCHEMA.to_le_bytes());
+            }
+            let _ = decode_apo_blob(&bytes);
+            let _ = decode_apo_heartbeat(&bytes);
+            let _ = decode_apo_meters(&bytes);
+        }
     }
 
     #[test]

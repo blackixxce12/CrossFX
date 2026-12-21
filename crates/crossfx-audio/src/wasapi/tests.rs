@@ -177,8 +177,14 @@ struct Fake {
     apo_meters: HashMap<String, crossfx_core::apo::ApoMeters>,
     /// Path U removals asked of the fake.
     apo_removed_clsid: Vec<String>,
+    /// Whether path U removals succeed; false simulates a failed removal (the listing stays).
+    apo_remove_succeeds: bool,
     /// When set, every APO blob write fails with this message.
     apo_write_error: Option<String>,
+    /// How often an APO blob write was attempted (successful or failed).
+    apo_write_attempts: usize,
+    /// How often the session list was read.
+    sessions_asked: usize,
     /// The fake wall clock as a UTC FILETIME.
     filetime: u64,
 }
@@ -579,6 +585,7 @@ impl System for Fake {
     }
 
     fn sessions(&mut self, id: &str) -> Vec<(u32, bool)> {
+        self.sessions_asked += 1;
         let playing = self.playing.get(id).cloned().unwrap_or_default();
         playing.into_iter().map(|pid| (pid, true)).collect()
     }
@@ -704,6 +711,7 @@ impl System for Fake {
     }
 
     fn write_apo_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
+        self.apo_write_attempts += 1;
         if let Some(error) = &self.apo_write_error {
             return Err(error.clone());
         }
@@ -723,9 +731,16 @@ impl System for Fake {
 
     fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
         self.apo_removed_clsid.push(endpoint_id.to_owned());
+        if !self.apo_remove_succeeds {
+            return false;
+        }
         self.apo_probe.listed.retain(|id| id != endpoint_id);
         self.apo_probe.registered.retain(|id| id != endpoint_id);
-        self.apo_probe.facts.registered = !self.apo_probe.registered.is_empty();
+        self.apo_probe
+            .missing_context
+            .retain(|id| id != endpoint_id);
+        self.apo_probe.facts.registered =
+            self.apo_probe.com_ok && !self.apo_probe.registered.is_empty();
         true
     }
 
@@ -877,7 +892,10 @@ fn harness_kept(
         apo_heartbeats: HashMap::new(),
         apo_meters: HashMap::new(),
         apo_removed_clsid: Vec::new(),
+        apo_remove_succeeds: true,
         apo_write_error: None,
+        apo_write_attempts: 0,
+        sessions_asked: 0,
         filetime: 134_000_000_000_000_000,
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();

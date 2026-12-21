@@ -35,11 +35,53 @@ impl ModeRecordWriter {
         }
     }
 
+    /// A writer starting from `initial` (a test's seam for a record already in HKCU, or a
+    /// restart): keeping the existing `effective`/`effective_at` lets a restart with the same
+    /// effective entry preserve when it last changed.
+    #[must_use]
+    pub fn hydrated(enabled: bool, initial: Option<ModeRecordSnapshot>) -> Self {
+        Self {
+            enabled,
+            last: initial,
+        }
+    }
+
+    /// A real Windows writer hydrated from the existing `HKCU\Software\CrossFX\Mode` record;
+    /// without an existing record the first write waits for the first resolution (no
+    /// `effective=""` is written before it).
+    #[must_use]
+    pub fn new_loaded(enabled: bool) -> Self {
+        let initial = if enabled { stored_record() } else { None };
+        Self::hydrated(enabled, initial)
+    }
+
     /// The last record written or kept, for tests.
     #[cfg(test)]
     #[must_use]
     pub const fn last(&self) -> Option<&ModeRecordSnapshot> {
         self.last.as_ref()
+    }
+
+    /// Mirror a saved choice before the engine has resolved an effective entry: an existing
+    /// record keeps its `effective`/`effective_at` and only updates `audio_mode`; without one
+    /// nothing is written yet (never `effective=""` before the first resolution).
+    pub fn mirror_choice(&mut self, audio_mode: &str) {
+        let Some(last) = self.last.as_mut() else {
+            return;
+        };
+        if last.audio_mode == audio_mode {
+            return;
+        }
+        last.audio_mode = audio_mode.to_owned();
+        let snapshot = last.clone();
+        if self.enabled
+            && let Err(code) = write(&snapshot)
+        {
+            log::warn!(
+                "could not write HKCU\\Software\\CrossFX\\Mode (Win32 error {code}): the paper \
+                 record is stale"
+            );
+        }
     }
 
     /// Update the record to `audio_mode`, the effective `entry` and the clock `now_filetime`: a
@@ -95,6 +137,16 @@ fn write(_record: &ModeRecordSnapshot) -> Result<(), u32> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn stored_record() -> Option<ModeRecordSnapshot> {
+    crate::win::apo_state::read_mode_record()
+}
+
+#[cfg(not(windows))]
+fn stored_record() -> Option<ModeRecordSnapshot> {
+    None
+}
+
 /// The current time as a UTC FILETIME (100 ns ticks since 1601-01-01), saturating at the epoch.
 #[must_use]
 pub fn now_filetime() -> u64 {
@@ -145,5 +197,44 @@ mod tests {
         // No effective entry again at another time: still the same record, no new time.
         writer.update("cable", None, 400);
         assert_eq!(writer.last().map(|record| record.effective_at), Some(300));
+    }
+
+    #[test]
+    fn a_hydrated_record_keeps_effective_at_across_a_restart_and_mirrors_before_resolution() {
+        let stored = ModeRecordSnapshot {
+            audio_mode: "auto".to_owned(),
+            effective: "cable".to_owned(),
+            effective_at: 100,
+        };
+        let mut writer = ModeRecordWriter::hydrated(false, Some(stored));
+        // A settings save before the first resolution mirrors only the choice.
+        writer.mirror_choice("cable");
+        assert_eq!(
+            writer.last(),
+            Some(&ModeRecordSnapshot {
+                audio_mode: "cable".to_owned(),
+                effective: "cable".to_owned(),
+                effective_at: 100,
+            })
+        );
+        // The first resolution with the same effective entry keeps effective_at.
+        writer.update("cable", Some(Entry::Cable), 500);
+        assert_eq!(writer.last().map(|record| record.effective_at), Some(100));
+        // A different effective entry takes the new time.
+        writer.update("auto", Some(Entry::Apo), 600);
+        assert_eq!(writer.last().map(|record| record.effective_at), Some(600));
+        // Without a stored record nothing is written before the first resolution.
+        let mut fresh = ModeRecordWriter::new(false);
+        fresh.mirror_choice("apo");
+        assert_eq!(fresh.last(), None);
+        fresh.update("apo", Some(Entry::Apo), 700);
+        assert_eq!(
+            fresh.last(),
+            Some(&ModeRecordSnapshot {
+                audio_mode: "apo".to_owned(),
+                effective: "apo".to_owned(),
+                effective_at: 700,
+            })
+        );
     }
 }

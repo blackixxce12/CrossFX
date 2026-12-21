@@ -1681,11 +1681,14 @@ impl ApoStatus {
         }
     }
 
-    /// The values compared for `--watch`: everything but `frames_total`, `processed_frames` and
-    /// the renewal-only `applied_generation`/`written_at`; the RT lease's budget is compared as
-    /// live or expired only (`budget_left_frames != 0`). The snapshot's other fields (`processing`,
-    /// `engaged`, `target`, `load_failed`) are part of the comparison too, so the stream hears
-    /// when the effect starts or stops processing even before the JSON object's fields move.
+    /// The values compared for `--watch`: exactly the serialized `apo` object's fields, except
+    /// `frames_total`, `processed_frames` and the renewal-only `applied_generation`/`written_at`
+    /// (the RT lease's budget is compared as live or expired only, `budget_left_frames != 0`).
+    /// Non-renewal applied changes are detected through the snapshot's
+    /// `applied_change_generation`, which moves only for engage/parameter/event/disengage writes
+    /// and never for a 2 s lease renewal; snapshot-only fields that are not serialized
+    /// (`processing`, `engaged`, `target`, `load_failed`) are not compared, so an event is never
+    /// emitted with a byte-identical object.
     #[must_use]
     pub(crate) fn watch_key(
         &self,
@@ -1701,6 +1704,7 @@ impl ApoStatus {
             registered: details.registered,
             removed_by_user: details.removed_by_user,
             state: details.state.clone(),
+            render_slot: details.render_slot,
             default_on: details.default_on,
             registered_by: details.registered_by.clone(),
             pending_removal: details.pending_removal,
@@ -1719,10 +1723,8 @@ impl ApoStatus {
                     channels: heartbeat.channels,
                     budget_live: heartbeat.budget_left_frames != 0,
                 }),
-            processing: snapshot.is_some_and(|snapshot| snapshot.processing),
-            engaged: snapshot.is_some_and(|snapshot| snapshot.engaged),
-            target: snapshot.and_then(|snapshot| snapshot.target.clone()),
-            load_failed: snapshot.is_some_and(|snapshot| snapshot.load_failed),
+            applied_change_generation: snapshot
+                .map_or(0, |snapshot| snapshot.applied_change_generation),
         }))
     }
 
@@ -1797,15 +1799,13 @@ pub(crate) struct ApoWatchDetails {
     registered: bool,
     removed_by_user: bool,
     state: String,
+    render_slot: &'static str,
     default_on: bool,
     registered_by: Option<String>,
     pending_removal: bool,
     fresh: bool,
     heartbeat: Option<ApoWatchHeartbeat>,
-    processing: bool,
-    engaged: bool,
-    target: Option<String>,
-    load_failed: bool,
+    applied_change_generation: u32,
 }
 
 /// The compared fields of the heartbeat: presence, identity, state, format and whether the lease

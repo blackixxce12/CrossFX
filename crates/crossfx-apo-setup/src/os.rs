@@ -72,6 +72,20 @@ pub struct AudiosrvStatus {
     pub pid: u32,
 }
 
+/// Tolerance for comparing tick-derived boot markers (each computed as `now_filetime -
+/// GetTickCount64 * 10_000`). The two queries are sampled separately and ticks are truncated to
+/// milliseconds, so the marker can drift by a few milliseconds between runs in the same boot; two
+/// seconds absorbs that without confusing a reboot (whose boot markers differ by the old boot's
+/// uptime plus the shutdown/reboot time).
+pub const BOOT_MARKER_TOLERANCE: u64 = 20_000_000;
+
+/// Whether `stored` (`EngineState.BootId`) and `current` (fresh `HostFacts.boot_marker`) name the
+/// same Windows boot, tolerating the millisecond drift of the tick-derived marker.
+#[must_use]
+pub fn boot_marker_matches(stored: u64, current: u64) -> bool {
+    stored.abs_diff(current) <= BOOT_MARKER_TOLERANCE
+}
+
 /// Host facts read without changing anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFacts {
@@ -460,6 +474,11 @@ pub struct EngineState {
     /// `PendingRemoval` (DWORD 0/1): phase 1 cleared the endpoint lists, phase 2 (COM, context
     /// keys, journal, state) waits for a successful Audiosrv restart.
     pub pending_removal: bool,
+    /// `PendingRemoveFiles` (DWORD 0/1): the pending removal was created by the uninstallers'
+    /// `unhook --restart-audio`; the scheduled finalizer also removes the APO helper and DLL files
+    /// after it exits. False for the app's `remove` (its finalizer cleans registry/journal/state
+    /// only and leaves the app's files).
+    pub pending_remove_files: bool,
 }
 
 impl EngineState {
@@ -478,6 +497,7 @@ impl EngineState {
             last_outcome: "nothing".to_owned(),
             last_error: String::new(),
             pending_removal: false,
+            pending_remove_files: false,
         }
     }
 }
@@ -496,6 +516,40 @@ pub const OUTCOME_ROLLED_BACK: &str = "rolled_back";
 pub const OUTCOME_FAILED: &str = "failed";
 /// Phase 1 cleared the endpoint lists; phase 2 waits for an Audiosrv restart.
 pub const OUTCOME_PENDING_REMOVAL: &str = "pending_removal";
+
+/// One of the four render endpoint FX lists the removal rescan may clean of our CLSID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxList {
+    /// Combined EFX composite list (`{d04e05a6-…},15`): the only list registration writes.
+    CompositeEfx,
+    /// EFX single list (`{d04e05a6-…},7`): never written by registration.
+    SingleEfx,
+    /// MFX composite list (`{d04e05a6-…},14`): read/cleaned only by bounded removal rescan.
+    CompositeMfx,
+    /// MFX single list (`{d04e05a6-…},6`): read/cleaned only by bounded removal rescan.
+    SingleMfx,
+}
+
+impl FxList {
+    /// All four lists, in the deterministic scan order.
+    pub const ALL: [Self; 4] = [
+        Self::CompositeEfx,
+        Self::SingleEfx,
+        Self::CompositeMfx,
+        Self::SingleMfx,
+    ];
+
+    /// The snapshot field of this list.
+    #[must_use]
+    pub const fn value(self, ep: &EndpointSnapshot) -> &FxValue<Vec<String>> {
+        match self {
+            Self::CompositeEfx => &ep.composite_efx,
+            Self::SingleEfx => &ep.single_efx,
+            Self::CompositeMfx => &ep.composite_mfx,
+            Self::SingleMfx => &ep.single_mfx,
+        }
+    }
+}
 
 /// The helper's view of the system.
 pub trait Os {
@@ -540,8 +594,19 @@ pub trait Os {
     /// value `audio_mode`), read once with error tolerance; `None` when absent or unreadable.
     fn saved_audio_mode(&mut self) -> Option<String>;
     /// Whether any of the endpoints `guids` has an active render session or the check cannot be
-    /// made (fail closed: `true` blocks an Audiosrv restart).
+    /// made (fail closed: `true` blocks an Audiosrv restart). Fail-closed also when `guids` is
+    /// empty (the affected set is then unknown: pending removal/tampered journal) and when the
+    /// current process is not in the active console session (e.g. the MSI's LocalSystem action in
+    /// session 0 cannot see the console user's audio sessions).
     fn active_render_sessions(&mut self, guids: &[String]) -> bool;
+    /// The fixed `HKLM\SOFTWARE\CrossFX` driver-outcome values as read (64-bit view):
+    /// `(FxvadOutcome as u32, FxvadOutcomeTime as u64)`. Errors when a value exists with the wrong
+    /// type or cannot be read (fail closed for `register --from-installer --run-start`); missing
+    /// values are `Ok((None, ...))`/`Ok((None, None))`. Reads only compiled-in names, never a path.
+    ///
+    /// # Errors
+    /// The registry read failed or a value has an unexpected type.
+    fn fxvad_outcome(&mut self) -> Result<(Option<u32>, Option<u64>), OsError>;
     /// Now as a UTC FILETIME.
     fn now_filetime(&mut self) -> u64;
     /// A fresh run id (GUID-like ASCII hex and hyphens).
@@ -636,6 +701,18 @@ pub trait Os {
     /// # Errors
     /// The delete failed.
     fn delete_modes(&mut self, guid: &str) -> Result<(), OsError>;
+    /// Write one of the three FX lists registration never writes (single EFX, composite MFX,
+    /// single MFX) as REG_MULTI_SZ; used only by the bounded removal rescan to drop our CLSID
+    /// while preserving every foreign entry. (`CompositeEfx` keeps [`Os::set_composite`].)
+    ///
+    /// # Errors
+    /// The write failed.
+    fn set_fx_list(&mut self, guid: &str, list: FxList, values: &[String]) -> Result<(), OsError>;
+    /// Delete one of the three FX lists registration never writes (absent is not an error).
+    ///
+    /// # Errors
+    /// The delete failed.
+    fn delete_fx_list(&mut self, guid: &str, list: FxList) -> Result<(), OsError>;
     /// Create or verify our CAPX context key tree (`FxProperties\{APO_CONTEXT_GUID}` and its
     /// `Default`, `User`, `Volatile` subkeys) with the exact protected SDDL for `sid`, renewing
     /// the DACL of existing keys, resetting a differing DACL and reading it back (SEC-5). Requires
@@ -655,4 +732,30 @@ pub trait Os {
     /// # Errors
     /// A step failed (the caller keeps `RestartPending = 1`).
     fn restart_audiosrv(&mut self) -> Result<AudiosrvStatus, OsError>;
+    /// Delete the previous `<dll>.old` left by `finalize_dll`, best effort after a successful
+    /// Audiosrv restart (SEC-10 / SEC-A8): `Ok(true)` removed, `Ok(false)` absent.
+    ///
+    /// # Errors
+    /// The file exists and could not be removed.
+    fn remove_old_dll(&mut self, dll_path: &Path) -> Result<bool, OsError>;
+    /// Create/replace the one-time startup task that runs `crossfx-apo-setup.exe finalize` as
+    /// SYSTEM (fixed task name, fixed compiled helper path, no arguments; no arbitrary paths or
+    /// command line). Existing task is replaced (`/F`).
+    ///
+    /// # Errors
+    /// The task scheduler call failed.
+    fn schedule_finalize_task(&mut self) -> Result<(), OsError>;
+    /// Delete the scheduled finalize task if present (absent is not an error).
+    ///
+    /// # Errors
+    /// The task exists and could not be deleted.
+    fn delete_finalize_task(&mut self) -> Result<(), OsError>;
+    /// Schedule the fixed file cleanup after this process exits (uninstaller-created pending
+    /// removal): a system command wrapper (`cmd.exe` from System32) waits briefly and
+    /// deletes the fixed APO files under `<ProgramFiles>\CrossFX` — `crossfx-apo-setup.exe`,
+    /// `crossfx_apo.dll`, `.new` and `.old`. No path or argument comes from the command line.
+    ///
+    /// # Errors
+    /// The wrapper could not be started.
+    fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError>;
 }

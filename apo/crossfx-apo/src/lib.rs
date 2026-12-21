@@ -36,7 +36,11 @@ mod watcher;
 #[cfg(feature = "test-hooks")]
 mod test_hooks;
 #[cfg(feature = "test-hooks")]
-pub use test_hooks::{crossfx_apo_arm_fault, crossfx_apo_live_objects, crossfx_apo_thread_allocs};
+pub use test_hooks::{
+    crossfx_apo_arm_fault, crossfx_apo_context_key_add, crossfx_apo_context_keys_clear,
+    crossfx_apo_context_keys_reset, crossfx_apo_disable_watcher, crossfx_apo_live_objects,
+    crossfx_apo_thread_allocs,
+};
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -606,7 +610,11 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
         Some(raw) => {
             let effective = raw.published_at(now, rate);
             nonrt.applied_major = crossfx_core::apo::APO_BLOB_MAJOR;
-            nonrt.applied_minor = raw.minor;
+            // The heartbeat reports the highest minor this APO actually applies
+            // (`APO_BLOB_KNOWN_MINOR`), never the writer's header minor: fields a later minor
+            // adds are ignored by this build (future reverb/field compatibility checks gate on
+            // `APO_BLOB_KNOWN_MINOR` / the heartbeat's applied minor).
+            nonrt.applied_minor = raw.minor.min(crossfx_core::apo::APO_BLOB_KNOWN_MINOR);
             nonrt.raw_blob = Some(raw);
             publish_blob(shared, nonrt, effective)
         }
@@ -766,6 +774,10 @@ fn on_watcher_wake(
 /// `None` when the endpoint id is malformed or the thread cannot start; the frame budget remains
 /// the stop mechanism.
 fn start_watcher(shared: &Arc<Shared>, endpoint_id: &str) -> Option<watcher::Watcher> {
+    #[cfg(feature = "test-hooks")]
+    if test_hooks::watcher_disabled() {
+        return None;
+    }
     let key = watcher::user_key_path(endpoint_id, crossfx_core::apo::APO_CONTEXT_GUID)?;
     let epoch = shared.watcher_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let cb_shared = Arc::clone(shared);
@@ -967,6 +979,10 @@ unsafe fn classify_init(cb: usize, p: *const u8) -> InitData {
 }
 
 fn user_context_key_exists(endpoint_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if let Some(found) = test_hooks::context_key_override(endpoint_id) {
+        return found;
+    }
     let Some(path) = watcher::user_key_path(endpoint_id, crossfx_core::apo::APO_CONTEXT_GUID)
     else {
         return false;

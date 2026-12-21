@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use crossfx_core::apo::{APO_CONTEXT_GUID, CLSID_RENDER_APO, PKEY_COMPOSITE_FX_ENDPOINT};
+use crossfx_core::apo::{
+    APO_CONTEXT_GUID, APO_DLL_NAME, CLSID_RENDER_APO, PKEY_COMPOSITE_FX_ENDPOINT,
+};
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
@@ -36,7 +38,9 @@ pub struct ApoRegistration {
     pub com_class: bool,
     /// `Classes\AudioEngine\AudioProcessingObjects\{CLSID}` exists.
     pub audio_engine: bool,
-    /// The DLL its `InprocServer32` default names exists.
+    /// The compiled `<Program Files>\CrossFX\crossfx_apo.dll` exists and is a native x64 PE
+    /// file, and `InprocServer32` names exactly that path (read-only, independent of the
+    /// helper).
     pub dll_present: bool,
     /// Render endpoints whose composite EFX list names CrossFX's CLSID.
     pub listed_endpoints: usize,
@@ -243,6 +247,43 @@ fn value_names_clsid(kind: u32, bytes: &[u8]) -> bool {
     false
 }
 
+/// The compiled APO DLL location: `<Program Files>\CrossFX\crossfx_apo.dll`, from the known-folder
+/// API (never an environment variable).
+#[must_use]
+pub fn installed_apo_dll_path() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::core::PWSTR;
+    // SAFETY: a known folder id and no token; the returned string is ours to free once copied.
+    let path: PWSTR =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    // SAFETY: a NUL-terminated wide string the call allocated; freed once on every path.
+    let text = unsafe { path.to_string() };
+    // SAFETY: allocated by the shell with the COM allocator, freed once.
+    unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
+    let text = text.ok()?;
+    Some(
+        std::path::PathBuf::from(text)
+            .join(crossfx_core::identity::PRODUCT)
+            .join(APO_DLL_NAME),
+    )
+}
+
+/// Pure seam of the self-test's DLL check: `InprocServer32` must name the compiled DLL
+/// case-insensitively and `dll_ok` must accept it (exists, native x64 PE); anything missing fails
+/// closed.
+fn registered_dll_ok(
+    recorded: Option<&str>,
+    compiled: Option<&Path>,
+    dll_ok: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let Some(compiled) = compiled else {
+        return false;
+    };
+    recorded.is_some_and(|recorded| crossfx_core::apo::inproc_matches_compiled(recorded, compiled))
+        && dll_ok(compiled)
+}
+
 fn flag(name: &str) -> bool {
     matches!(
         reg_get_raw(HKEY_LOCAL_MACHINE, crossfx_core::apo::APO_STATE_KEY, name),
@@ -278,13 +319,16 @@ pub fn read_registration() -> Result<ApoRegistration, u32> {
     let clsid_key = format!(r"{CLASSES_KEY}\CLSID\{CLSID_RENDER_APO}");
     let inproc_key = format!(r"{clsid_key}\InprocServer32");
     let com_class = reg_key_exists(HKEY_LOCAL_MACHINE, &clsid_key);
-    let dll_present = match reg_get_raw(HKEY_LOCAL_MACHINE, &inproc_key, "") {
-        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes).is_some_and(|path| {
-            let path = path.trim().trim_matches('"');
-            !path.is_empty() && Path::new(path).is_file()
-        }),
-        _ => false,
+    let recorded = match reg_get_raw(HKEY_LOCAL_MACHINE, &inproc_key, "") {
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes),
+        _ => None,
     };
+    let compiled = installed_apo_dll_path();
+    let dll_present = registered_dll_ok(
+        recorded.as_deref(),
+        compiled.as_deref(),
+        crossfx_core::apo::dll_is_native_x64,
+    );
     let audio_engine = reg_key_exists(
         HKEY_LOCAL_MACHINE,
         &format!(r"{CLASSES_KEY}\AudioEngine\AudioProcessingObjects\{CLSID_RENDER_APO}"),
@@ -357,6 +401,46 @@ fn set_value(handle: HKEY, name: &str, kind: REG_VALUE_TYPE, bytes: &[u8]) -> Re
     }
 }
 
+const MODE_KEY: &str = r"Software\CrossFX\Mode";
+
+fn decode_mode_record(
+    audio_mode: Option<(u32, Vec<u8>)>,
+    effective: Option<(u32, Vec<u8>)>,
+    effective_at: Option<(u32, Vec<u8>)>,
+) -> Option<ModeRecordSnapshot> {
+    let audio_mode = match audio_mode {
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)?,
+        _ => return None,
+    };
+    let effective = match effective {
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)?,
+        _ => return None,
+    };
+    let effective_at = match effective_at {
+        Some((kind, bytes)) if kind == REG_QWORD.0 && bytes.len() == 8 => {
+            u64::from_le_bytes(bytes.try_into().ok()?)
+        }
+        _ => return None,
+    };
+    Some(ModeRecordSnapshot {
+        audio_mode,
+        effective,
+        effective_at,
+    })
+}
+
+/// The existing paper record `HKCU\Software\CrossFX\Mode`, for the app's writer to hydrate at
+/// startup (so `effective_at` changes only when `effective` changes). Read-only; `None` when
+/// absent or malformed.
+#[must_use]
+pub fn read_mode_record() -> Option<ModeRecordSnapshot> {
+    decode_mode_record(
+        reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "audio_mode"),
+        reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "effective"),
+        reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "effective_at"),
+    )
+}
+
 /// Write the paper record `HKCU\Software\CrossFX\Mode`: `audio_mode` and `effective` (REG_SZ),
 /// `effective_at` (REG_QWORD, a UTC FILETIME), and flush the key.
 ///
@@ -364,7 +448,7 @@ fn set_value(handle: HKEY, name: &str, kind: REG_VALUE_TYPE, bytes: &[u8]) -> Re
 ///
 /// The Win32 error code of the first failing registry call.
 pub fn write_mode_record(record: &ModeRecordSnapshot) -> Result<(), u32> {
-    let handle = create_key(HKEY_CURRENT_USER, r"Software\CrossFX\Mode")?;
+    let handle = create_key(HKEY_CURRENT_USER, MODE_KEY)?;
     let result = (|| {
         set_value(handle, "audio_mode", REG_SZ, &encode_sz(&record.audio_mode))?;
         set_value(handle, "effective", REG_SZ, &encode_sz(&record.effective))?;
@@ -397,10 +481,11 @@ pub fn installed_helper_path() -> Option<std::path::PathBuf> {
     // SAFETY: a known folder id and no token; the returned string is ours to free once copied.
     let path: PWSTR =
         unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
-    // SAFETY: a NUL-terminated wide string the call allocated.
-    let text = unsafe { path.to_string() }.ok()?;
+    // SAFETY: a NUL-terminated wide string the call allocated; freed once on every path.
+    let text = unsafe { path.to_string() };
     // SAFETY: allocated by the shell with the COM allocator, freed once.
     unsafe { CoTaskMemFree(Some(path.0.cast_const().cast())) };
+    let text = text.ok()?;
     Some(
         std::path::PathBuf::from(text)
             .join(crossfx_core::identity::PRODUCT)
@@ -481,4 +566,138 @@ pub fn run_helper(request: crate::app::apo::ApoHelperRequest) -> crate::app::apo
         return ApoHelperResult::Failed(1);
     }
     result_from_exit_code(i32::try_from(exit).unwrap_or(i32::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossfx_core::apo::PE_MACHINE_AMD64;
+
+    fn sz_bytes(text: &str) -> Vec<u8> {
+        encode_sz(text)
+    }
+
+    #[test]
+    fn decode_sz_and_value_names_clsid_are_total() {
+        assert_eq!(decode_sz(&sz_bytes("hello")), Some("hello".to_owned()));
+        assert_eq!(decode_sz(&[0, 0]), Some(String::new()));
+        assert_eq!(decode_sz(&[]), Some(String::new()));
+        assert_eq!(decode_sz(&[1]), None);
+        assert_eq!(decode_sz(&[b'a', 0, b'b']), None);
+        assert_eq!(decode_dword(&[1, 0, 0, 0]), Some(1));
+        assert_eq!(decode_dword(&[1, 0]), None);
+
+        let sz = sz_bytes(&format!("  {}  ", CLSID_RENDER_APO.to_lowercase()));
+        assert!(value_names_clsid(REG_SZ.0, &sz));
+        assert!(!value_names_clsid(REG_DWORD.0, &[1, 0, 0, 0]));
+        let other = sz_bytes("{62dc1a93-ae24-464c-a43e-452f824c4250}");
+        assert!(!value_names_clsid(REG_SZ.0, &other));
+
+        let mut multi: Vec<u8> = Vec::new();
+        multi.extend(sz_bytes("{62dc1a93-ae24-464c-a43e-452f824c4250}"));
+        multi.extend(sz_bytes(CLSID_RENDER_APO));
+        multi.extend(0_u16.to_le_bytes()); // final empty string
+        assert!(value_names_clsid(
+            windows::Win32::System::Registry::REG_MULTI_SZ.0,
+            &multi
+        ));
+        let mut none: Vec<u8> = Vec::new();
+        none.extend(sz_bytes("{62dc1a93-ae24-464c-a43e-452f824c4250}"));
+        none.extend(0_u16.to_le_bytes());
+        assert!(!value_names_clsid(
+            windows::Win32::System::Registry::REG_MULTI_SZ.0,
+            &none
+        ));
+    }
+
+    #[test]
+    fn dll_check_requires_compiled_path_x64_and_existing_file() {
+        let compiled = Path::new(r"C:\Program Files\CrossFX\crossfx_apo.dll");
+        assert!(registered_dll_ok(
+            Some(r"C:\Program Files\CrossFX\crossfx_apo.dll"),
+            Some(compiled),
+            |_| true
+        ));
+        assert!(registered_dll_ok(
+            Some("\"c:\\program files\\crossfx\\CROSSFX_APO.DLL\""),
+            Some(compiled),
+            |_| true
+        ));
+        assert!(!registered_dll_ok(
+            Some(r"C:\Windows\System32\other.dll"),
+            Some(compiled),
+            |_| true
+        ));
+        assert!(!registered_dll_ok(
+            Some(compiled.to_str().unwrap()),
+            Some(compiled),
+            |_| false
+        ));
+        assert!(!registered_dll_ok(
+            Some(compiled.to_str().unwrap()),
+            None,
+            |_| true
+        ));
+        assert!(!registered_dll_ok(None, Some(compiled), |_| true));
+        // Real PE machine parse: a synthetic x64 header passes, ARM64/x86/non-PE fail.
+        let mut header = vec![0_u8; 128];
+        header[0..2].copy_from_slice(b"MZ");
+        header[0x3c..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+        header[0x40..0x44].copy_from_slice(b"PE\0\0");
+        header[0x44..0x46].copy_from_slice(&PE_MACHINE_AMD64.to_le_bytes());
+        assert_eq!(
+            crossfx_core::apo::pe_machine_from_bytes(&header),
+            Some(PE_MACHINE_AMD64)
+        );
+        for machine in [0xAA64_u16, 0x14C] {
+            header[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            assert_ne!(
+                crossfx_core::apo::pe_machine_from_bytes(&header),
+                Some(PE_MACHINE_AMD64)
+            );
+        }
+        header[0x40] = b'X';
+        assert_eq!(crossfx_core::apo::pe_machine_from_bytes(&header), None);
+        assert!(!crossfx_core::apo::dll_is_native_x64(compiled));
+    }
+
+    #[test]
+    fn mode_record_decoding_hydrates_only_complete_records() {
+        let at = 134_000_000_000_000_000_u64;
+        let record = decode_mode_record(
+            Some((REG_SZ.0, sz_bytes("auto"))),
+            Some((REG_SZ.0, sz_bytes("cable"))),
+            Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+        )
+        .expect("record");
+        assert_eq!(record.audio_mode, "auto");
+        assert_eq!(record.effective, "cable");
+        assert_eq!(record.effective_at, at);
+        // Missing or malformed values fail closed (None), never a half record.
+        assert_eq!(
+            decode_mode_record(
+                Some((REG_SZ.0, sz_bytes("auto"))),
+                Some((REG_SZ.0, sz_bytes("cable"))),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            decode_mode_record(
+                Some((REG_DWORD.0, vec![1, 0, 0, 0])),
+                Some((REG_SZ.0, sz_bytes("cable"))),
+                Some((REG_QWORD.0, at.to_le_bytes().to_vec()))
+            ),
+            None
+        );
+        assert_eq!(
+            decode_mode_record(
+                Some((REG_SZ.0, sz_bytes("auto"))),
+                Some((REG_SZ.0, sz_bytes(""))),
+                Some((REG_QWORD.0, at.to_le_bytes().to_vec()))
+            )
+            .map(|record| record.effective),
+            Some(String::new())
+        );
+    }
 }

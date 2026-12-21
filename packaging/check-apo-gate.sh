@@ -3,7 +3,8 @@
 # TECH-19): reads packaging/windows/apo/release-gate.toml strictly and, unless --schema-only is
 # given, enforces the R4-D45 rule for a release under CROSSFX_RELEASE_BUILD=1:
 #   - P1', P4', P5', P11', P12' passed;
-#   - P10' recorded with 1..3 attempts, at least one credited and 0 counted failures;
+#   - P10' recorded with max_attempts = 3, 1..3 attempts, at least one credited and 0 counted
+#     failures;
 #   - L11 passed or failed, and default_on matching it (passed -> true, failed -> false);
 #   - the build constants APO_SHIPPED = true and APO_DEFAULT_ON = default_on (crates/crossfx-core/
 #     src/apo.rs).
@@ -113,7 +114,7 @@ done
 [[ "${top[default_on]}" == bool:true || "${top[default_on]}" == bool:false ]] || fail "release-gate.toml default_on is not true or false"
 default_on=${top[default_on]#bool:}
 evidence_root=${top[evidence_root]#string:}
-[[ "$evidence_root" =~ ^crossfx-research\\v1\.2\\e1b ]] || fail "release-gate.toml evidence_root '$evidence_root' is not under crossfx-research\\v1.2\\e1b"
+[[ "$evidence_root" == 'crossfx-research\v1.2\e1b' ]] || fail "release-gate.toml evidence_root '$evidence_root' is not the exact crossfx-research\\v1.2\\e1b"
 [[ ${#row_id[@]} -eq 7 ]] || fail "release-gate.toml has ${#row_id[@]} [[check]] rows, not 7"
 declare -A by_id=()
 declare -A seen=()
@@ -132,15 +133,24 @@ for ((i = 0; i < 7; i++)); do
         *) fail "release-gate.toml: $id result '${row_result[$i]}' is not pending, passed, failed or not_performed" ;;
     esac
     evidence=${row_evidence[$i]}
-    remainder=${evidence#"$evidence_root"}
-    [[ "$evidence" == "$evidence_root"* && ( "$remainder" == \\* ) ]] || fail "release-gate.toml: $id evidence '$evidence' is not under $evidence_root\\"
+    [[ "$evidence" == "$evidence_root\\"* ]] || fail "release-gate.toml: $id evidence '$evidence' is not under $evidence_root\\"
+    remainder=${evidence#"$evidence_root\\"}
+    [[ -n "$remainder" ]] || fail "release-gate.toml: $id evidence '$evidence' has no path below $evidence_root"
+    [[ "$evidence" != *:* && "$evidence" != */* ]] || fail "release-gate.toml: $id evidence '$evidence' contains ':' or '/'"
+    [[ "$remainder" != \\* && "$remainder" != *\\ ]] || fail "release-gate.toml: $id evidence '$evidence' has an empty path segment"
+    [[ "$remainder" != *\\\\* ]] || fail "release-gate.toml: $id evidence '$evidence' has an empty path segment"
+    IFS='\' read -r -a evidence_segments <<< "$remainder"
+    for evidence_segment in "${evidence_segments[@]}"; do
+        case "$evidence_segment" in
+            ''|.|..) fail "release-gate.toml: $id evidence '$evidence' has an empty, '.' or '..' path segment" ;;
+        esac
+    done
     if [[ "$id" == "P10'" ]]; then
         [[ -n "${row_attempts[$i]}" ]] || fail "release-gate.toml: P10' lacks attempts"
         [[ -n "${row_credited[$i]}" ]] || fail "release-gate.toml: P10' lacks credited"
         [[ -n "${row_failures[$i]}" ]] || fail "release-gate.toml: P10' lacks failures"
-        if [[ -n "${row_max[$i]}" && "${row_max[$i]}" != 3 ]]; then
-            fail "release-gate.toml: P10' max_attempts is not 3"
-        fi
+        [[ -n "${row_max[$i]}" ]] || fail "release-gate.toml: P10' lacks max_attempts"
+        [[ "${row_max[$i]}" == 3 ]] || fail "release-gate.toml: P10' max_attempts is not 3"
     else
         [[ -z "${row_attempts[$i]}" ]] || fail "release-gate.toml: $id has attempts, which only P10' has"
         [[ -z "${row_credited[$i]}" ]] || fail "release-gate.toml: $id has credited, which only P10' has"
@@ -181,7 +191,7 @@ apo_rs="$root/crates/crossfx-core/src/apo.rs"
 shipped=$(sed -n 's/^pub const APO_SHIPPED: bool = \(true\|false\);$/\1/p' "$apo_rs" | head -1)
 build_default=$(sed -n 's/^pub const APO_DEFAULT_ON: bool = \(true\|false\);$/\1/p' "$apo_rs" | head -1)
 [[ -n "$shipped" && -n "$build_default" ]] || bad "crates/crossfx-core/src/apo.rs has no APO_SHIPPED/APO_DEFAULT_ON constants"
-[[ "$shipped" == true ]] || bad "CROSSFX_RELEASE_BUILD=1 with APO_SHIPPED = $shipped: a release without APO must be built with APO_SHIPPED = false and no APO files (R4-D43)"
+[[ "$shipped" == true ]] || bad "CROSSFX_RELEASE_BUILD=1 refused: APO_SHIPPED is $shipped, but this packaging cannot build a release without the APO files (every x64 installer requires them, R4-D43); a release never omits them silently. Set APO_SHIPPED = true and pass the release gate."
 [[ "$build_default" == "$default_on" ]] || bad "APO_DEFAULT_ON is $build_default but release-gate.toml default_on is $default_on"
 if [[ $status -ne 0 ]]; then
     echo "::error::the APO release gate record does not admit this release (R4-D45); nothing was built or published" >&2

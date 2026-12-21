@@ -6,6 +6,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::alloc::System;
+use std::sync::Mutex;
 
 struct Counting;
 
@@ -17,6 +18,73 @@ thread_local! {
 }
 
 static FAULT_ARM: AtomicBool = AtomicBool::new(false);
+static WATCHER_DISABLED: AtomicBool = AtomicBool::new(false);
+static CONTEXT_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static CONTEXT_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Test-only: whether the watcher thread must not be spawned (lease-expiry tests without a
+/// watcher refreshing the blob).
+pub(crate) fn watcher_disabled() -> bool {
+    WATCHER_DISABLED.load(Ordering::Acquire)
+}
+
+/// Test-only override of the context-key existence probe: `Some(..)` while the override is on.
+pub(crate) fn context_key_override(endpoint_id: &str) -> Option<bool> {
+    if !CONTEXT_OVERRIDE.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(
+        CONTEXT_KEYS
+            .lock()
+            .map(|keys| keys.iter().any(|key| key == endpoint_id))
+            .unwrap_or(false),
+    )
+}
+
+/// Test-only: enable/disable the watcher thread in `LockForProcess`.
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_disable_watcher(disable: bool) {
+    WATCHER_DISABLED.store(disable, Ordering::Release);
+}
+
+/// Test-only: start an empty in-memory context-key set (replaces HKLM reads in the harness).
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_context_keys_reset() {
+    if let Ok(mut keys) = CONTEXT_KEYS.lock() {
+        keys.clear();
+    }
+    CONTEXT_OVERRIDE.store(true, Ordering::Release);
+}
+
+/// Test-only: add an endpoint id (UTF-16 code units, no NUL needed) whose context key exists in
+/// the in-memory set.
+///
+/// # Safety
+/// `ptr` must point to `len` readable `u16` code units for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn crossfx_apo_context_key_add(ptr: *const u16, len: usize) -> bool {
+    if ptr.is_null() || len == 0 {
+        return false;
+    }
+    let units = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let text = String::from_utf16_lossy(units);
+    match CONTEXT_KEYS.lock() {
+        Ok(mut keys) => {
+            keys.push(text);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Test-only: turn the context-key override off and clear its set.
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_context_keys_clear() {
+    CONTEXT_OVERRIDE.store(false, Ordering::Release);
+    if let Ok(mut keys) = CONTEXT_KEYS.lock() {
+        keys.clear();
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

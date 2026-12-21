@@ -337,9 +337,17 @@ pub struct ApoFacts {
     /// helper's hardware/FxSound/combined-Bluetooth/FxProperties/list rules; endpoints in the
     /// `enhancements_off` or `effect_pack` states are counted so those reasons stay reachable).
     pub eligible_endpoints: u32,
-    /// COM class, `AudioEngine` entry and DLL are present, at least one eligible endpoint lists
-    /// our CLSID in composite EFX `,15` with the context key, and the context key exists.
+    /// COM class, `AudioEngine` entry and the compiled `crossfx_apo.dll` (x64 PE) are present,
+    /// and at least one **runnable** eligible endpoint (enhancements on, no active effect pack)
+    /// lists our CLSID in composite EFX `,15` with the context key. Disabled or effect-pack
+    /// endpoints count only in [`ApoFacts::registration_present`].
     pub registered: bool,
+    /// Any CrossFX APO registration or residue exists on the machine, whether or not an endpoint
+    /// is currently runnable: COM/DLL/`AudioEngine`, our CLSID listed on an eligible endpoint
+    /// (enhancements off or an effect pack included), or the helper's `EngineState\Registered`.
+    /// `remove_available` offers «Удалить APO…» on it even when the reason hides `registered`
+    /// (`enhancements_disabled`, `effect_pack`, `no_eligible_device`, `not_set_up`).
+    pub registration_present: bool,
     /// Every eligible endpoint has `Disable_SysFx = 1`, so none can run the effect.
     pub enhancements_off: bool,
     /// Every eligible endpoint has an active Windows effect pack.
@@ -357,10 +365,12 @@ pub struct ApoFacts {
 
 impl ApoFacts {
     /// Entry 1's reason, the first row that applies in rev 4 R4-D42's order (with the SEC-1
-    /// correction that a held negative load verdict reads `not_loaded` before "not set up yet"):
-    /// shipped, Windows 11, not ARM64, installed edition, Smart App Control, console session, an
-    /// eligible endpoint, audio enhancements on, no effect pack, loaded, set up (registered and
-    /// not removed by the user), no restart pending; `None` when usable.
+    /// correction that a held negative load verdict reads `not_loaded` before "not set up yet",
+    /// and the D32 correction that a pending restart reads `restart_pending` before either the
+    /// load verdict or "not set up yet"): shipped, Windows 11, not ARM64, installed edition,
+    /// Smart App Control, console session, an eligible endpoint, audio enhancements on, no
+    /// effect pack, restart pending, loaded, set up (registered and not removed by the user);
+    /// `None` when usable.
     #[must_use]
     pub const fn reason(self) -> Option<Reason> {
         if !self.shipped {
@@ -390,6 +400,11 @@ impl ApoFacts {
         if self.effect_pack {
             return Some(Reason::EffectPack);
         }
+        // A pending restart's registration must not be removed (D32): the selector says
+        // Windows will start it after the restart, never "did not load" or "not set up yet".
+        if self.restart_pending {
+            return Some(Reason::RestartPending);
+        }
         // The engine's negative load verdict for this run wins over a registration that path U
         // has just removed: the selector says Windows did not load the effect (not "not set up
         // yet") while `load_failed` holds (TECH-15/SEC-1 correction).
@@ -398,9 +413,6 @@ impl ApoFacts {
         }
         if !self.registered || self.removed_by_user {
             return Some(Reason::ApoNotSetUp);
-        }
-        if self.restart_pending {
-            return Some(Reason::RestartPending);
         }
         None
     }
@@ -426,11 +438,17 @@ impl ApoFacts {
             && !self.effect_pack
     }
 
-    /// The selector design's predicate `apo_offer` (notice A11): a lost driver whose place the
-    /// APO could take once set up, with the default-on constant set.
+    /// The selector design's predicate `apo_offer` (notice A11): the host can set the APO up,
+    /// the default-on constant is set, and the APO's own state is exactly "not set up yet"
+    /// (not a load failure after path U removed it, not a pending restart, and not a removal
+    /// the user asked for). **1.2.0 computes this predicate only**: the persistent A11 notice
+    /// and tray item are deferred to 1.2.1 (the existing N7 notice and entry 1's «Настроить…»
+    /// already cover set-up); UI code must not consume `Resolution.apo_offer` until that patch.
     #[must_use]
     pub const fn offer(self) -> bool {
-        self.shipped && self.can_install() && !self.registered && self.default_on
+        self.default_on
+            && !self.removed_by_user
+            && matches!(self.reason(), Some(Reason::ApoNotSetUp))
     }
 }
 
@@ -678,7 +696,9 @@ pub struct Resolution {
     pub unavailable: Option<Unavailable>,
     /// The four entries, in the selector's order.
     pub entries: [EntryStatus; 4],
-    /// The selector design's `apo_offer` (§7.5): never in 1.1.0.
+    /// The selector design's `apo_offer` (§7.5): never in 1.1.0. In 1.2.0 it is computed for
+    /// `ApoFacts::offer`/status/tests; the A11 persistent notice and tray item are deferred to
+    /// 1.2.1 and no UI consumes this field yet.
     pub apo_offer: bool,
     /// The facts it was resolved on: what notice A9's decision ([`a9`]) and the status read beside
     /// it.

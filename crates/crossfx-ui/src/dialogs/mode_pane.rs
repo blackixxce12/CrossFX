@@ -1371,4 +1371,61 @@ mod tests {
             [SettingsAction::ApoRemove]
         );
     }
+
+    #[test]
+    fn details_remove_apo_is_disabled_while_the_helper_is_busy() {
+        let mut harness = Harness::new();
+        let mut facts = facts(true, false);
+        facts.apo.registered = true;
+        facts.apo.registration_present = true;
+        let mut open = state(AudioMode::Auto, Some(facts));
+        open.mode_details = Some(Entry::Apo);
+        open.modes.apo_busy = true;
+        let frame = harness.frame(&open, vec![]);
+        assert!(
+            frame.texts.iter().any(|t| t == "Remove APO…"),
+            "{:?}",
+            frame.texts
+        );
+        let window = outer();
+        let content = crate::dialogs::content_rect(window);
+        let label = "Remove APO…";
+        let text_width = harness.ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        });
+        let width = text_width + 24.0;
+        let place = pos2(
+            content.right() - 20.0 - width / 2.0,
+            content.bottom() - 10.0 - 12.0,
+        );
+        assert!(
+            harness
+                .click(&open, place, PointerButton::Primary)
+                .is_empty(),
+            "a click on the disabled Details Remove button must not send the confirmation"
+        );
+    }
+
+    #[test]
+    fn remove_apo_shows_in_the_pane_and_details_while_enhancements_are_off_or_a_pack_is_active() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        for (enhancements_off, effect_pack) in [(true, false), (false, true)] {
+            let mut f = facts(true, false);
+            f.apo.registered = true;
+            f.apo.registration_present = true;
+            f.apo.enhancements_off = enhancements_off;
+            f.apo.effect_pack = effect_pack;
+            let mut st = state(AudioMode::Auto, Some(f));
+            harness.point(&st, rects.rows[0].center());
+            let texts = harness.frame(&st, vec![]).texts;
+            assert!(texts.iter().any(|t| t == "Remove APO…"), "{:?}", texts);
+            st.mode_details = Some(Entry::Apo);
+            let texts = harness.frame(&st, vec![]).texts;
+            assert!(texts.iter().any(|t| t == "Remove APO…"), "{texts:?}");
+        }
+    }
 }

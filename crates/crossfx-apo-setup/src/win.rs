@@ -1,17 +1,22 @@
 //! The real Windows calls behind [`crate::os::Os`] (APO design rev 4 R4-D41; review corrections).
 //!
-//! **Never called by a test** (as `crate::win` in the driver helper): every rule is tested on
-//! `crate::fake::FakeOs`; this runs only in the installed, elevated helper.
+//! **The system calls are never called by a test** (as `crate::win` in the driver helper): every
+//! rule is tested on `crate::fake::FakeOs`; this runs only in the installed, elevated helper. The
+//! pure session observation helper ([`sessions_can_observe`]) is unit-tested below.
 
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crossfx_core::apo::{APO_CONTEXT_GUID, APO_JOURNAL_KEY, APO_STATE_KEY};
-use crossfx_core::fxvad::RegValue;
+use crossfx_core::apo::{
+    APO_CONTEXT_GUID, APO_DLL_NAME, APO_JOURNAL_KEY, APO_SETUP_EXE, APO_STATE_KEY,
+};
+use crossfx_core::fxvad::{self, RegValue};
 use crossfx_hardening::Refusal;
 use crossfx_hardening::journal::{self, JournalError, JournalStore, ProtectedKey};
 use crossfx_hardening::lock::{
@@ -57,7 +62,7 @@ use windows::Win32::System::Registry::{
     RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
     WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows::Win32::System::Services::{
@@ -68,8 +73,8 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{
-    GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
-    IMAGE_FILE_MACHINE_ARM64,
+    GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentProcessId, IsWow64Process2, OpenProcessToken,
@@ -83,8 +88,8 @@ use crate::decide::{
 };
 use crate::os::{
     AudiosrvStatus, COM_AUDIO_ENGINE_VALUE_NAMES, ComState, ContextResult, DllFinalize, DllStatus,
-    EndpointSnapshot, EngineState, FxValue, HostFacts, JOURNAL_SCHEMA, Journal, JournalRead,
-    NativeArch, OUTCOME_NOTHING, Os, OsError, RegData, desired_com_state,
+    EndpointSnapshot, EngineState, FxList, FxValue, HostFacts, JOURNAL_SCHEMA, Journal,
+    JournalRead, NativeArch, OUTCOME_NOTHING, Os, OsError, RegData, desired_com_state,
 };
 
 const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -98,6 +103,10 @@ const APO_LOCK_OBJECT: &str = "Apo.Setup";
 const PKEY_DEVICE_FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
 const PKEY_DEVICE_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+const FINALIZE_TASK_NAME: &str = "CrossFXApoFinalize";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -956,13 +965,15 @@ fn endpoint_props_path(guid: &str) -> String {
     format!(r"{RENDER_ROOT}\{guid}\Properties")
 }
 
-fn read_endpoint_inner(guid: &str) -> Option<EndpointSnapshot> {
+fn read_endpoint_inner(guid: &str) -> Result<Option<EndpointSnapshot>, OsError> {
     if !decide::is_braced_guid(guid) {
-        return None;
+        return Ok(None);
     }
     let endpoint_key = format!(r"{RENDER_ROOT}\{guid}");
-    if !matches!(reg_key_exists(HKEY_LOCAL_MACHINE, &endpoint_key), Ok(true)) {
-        return None;
+    match reg_key_exists(HKEY_LOCAL_MACHINE, &endpoint_key) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(Render endpoint)", code)),
     }
     let props = endpoint_props_path(guid);
     let fx = endpoint_fx_path(guid);
@@ -978,7 +989,10 @@ fn read_endpoint_inner(guid: &str) -> Option<EndpointSnapshot> {
     let combined_bluetooth =
         reg_value_present(HKEY_LOCAL_MACHINE, &props, PKEY_COMBINED_BLUETOOTH).unwrap_or(true);
     let parent = parent_devnode_facts(guid);
-    let has_fx_properties = matches!(reg_key_exists(HKEY_LOCAL_MACHINE, &fx), Ok(true));
+    let has_fx_properties = match reg_key_exists(HKEY_LOCAL_MACHINE, &fx) {
+        Ok(present) => present,
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(FxProperties)", code)),
+    };
 
     let (
         disable_sysfx,
@@ -1053,11 +1067,12 @@ fn read_endpoint_inner(guid: &str) -> Option<EndpointSnapshot> {
             FxValue::Absent,
         )
     };
-    let context_key_present = matches!(
-        reg_key_exists(HKEY_LOCAL_MACHINE, &format!(r"{fx}\{APO_CONTEXT_GUID}"),),
-        Ok(true)
-    );
-    Some(EndpointSnapshot {
+    let context_path = format!(r"{fx}\{APO_CONTEXT_GUID}");
+    let context_key_present = match reg_key_exists(HKEY_LOCAL_MACHINE, &context_path) {
+        Ok(present) => present,
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
+    };
+    Ok(Some(EndpointSnapshot {
         guid: guid.to_owned(),
         friendly_name,
         adapter_name,
@@ -1076,7 +1091,7 @@ fn read_endpoint_inner(guid: &str) -> Option<EndpointSnapshot> {
         composite_mfx,
         single_mfx,
         context_key_present,
-    })
+    }))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1429,6 +1444,7 @@ fn read_state_handle(handle: HKEY) -> EngineState {
         },
         last_error: sz("LastError"),
         pending_removal: dword("PendingRemoval"),
+        pending_remove_files: dword("PendingRemoveFiles"),
     }
 }
 
@@ -1523,7 +1539,7 @@ impl Os for WindowsOs {
             if !decide::is_braced_guid(&guid) {
                 continue;
             }
-            if let Some(ep) = read_endpoint_inner(&guid) {
+            if let Some(ep) = read_endpoint_inner(&guid)? {
                 out.push(ep);
             }
         }
@@ -1531,7 +1547,7 @@ impl Os for WindowsOs {
     }
 
     fn read_endpoint(&mut self, guid: &str) -> Result<Option<EndpointSnapshot>, OsError> {
-        Ok(read_endpoint_inner(guid))
+        read_endpoint_inner(guid)
     }
 
     fn machine_clsid_registered(&mut self, clsid: &str) -> bool {
@@ -1590,8 +1606,29 @@ impl Os for WindowsOs {
     }
 
     fn active_render_sessions(&mut self, guids: &[String]) -> bool {
+        // Fail closed: an empty affected set means "unknown" (pending removal, tampered journal):
+        // we cannot prove no active stream, so the restart waits. Likewise a process outside the
+        // active console session (the MSI's LocalSystem action runs in session 0) cannot see the
+        // console user's audio sessions through IAudioSessionManager2, so it must not restart
+        // Audiosrv under an active stream.
         if guids.is_empty() {
-            return false;
+            return true;
+        }
+        let current = {
+            let mut session = 0_u32;
+            // SAFETY: a plain query with a local out-pointer.
+            match unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } {
+                Ok(()) => Some(session),
+                Err(_) => None,
+            }
+        };
+        let console = {
+            // SAFETY: a plain query.
+            let session = unsafe { WTSGetActiveConsoleSessionId() };
+            (session != u32::MAX).then_some(session)
+        };
+        if !sessions_can_observe(current, console) {
+            return true;
         }
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
@@ -1797,6 +1834,10 @@ impl Os for WindowsOs {
                 "PendingRemoval",
                 RegValue::Dword(u32::from(state.pending_removal)),
             ),
+            (
+                "PendingRemoveFiles",
+                RegValue::Dword(u32::from(state.pending_remove_files)),
+            ),
         ];
         for (name, value) in &values {
             key.write(name, value)
@@ -1967,6 +2008,32 @@ impl Os for WindowsOs {
         )
     }
 
+    fn set_fx_list(&mut self, guid: &str, list: FxList, values: &[String]) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("set_fx_list(guid)", 87));
+        }
+        let key = match list {
+            FxList::CompositeEfx => decide::PKEY_COMPOSITE_EFX,
+            FxList::SingleEfx => decide::PKEY_SINGLE_EFX,
+            FxList::CompositeMfx => decide::PKEY_COMPOSITE_MFX,
+            FxList::SingleMfx => decide::PKEY_SINGLE_MFX,
+        };
+        reg_set_multi(HKEY_LOCAL_MACHINE, &endpoint_fx_path(guid), key, values)
+    }
+
+    fn delete_fx_list(&mut self, guid: &str, list: FxList) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_fx_list(guid)", 87));
+        }
+        let key = match list {
+            FxList::CompositeEfx => decide::PKEY_COMPOSITE_EFX,
+            FxList::SingleEfx => decide::PKEY_SINGLE_EFX,
+            FxList::CompositeMfx => decide::PKEY_COMPOSITE_MFX,
+            FxList::SingleMfx => decide::PKEY_SINGLE_MFX,
+        };
+        reg_delete_value(HKEY_LOCAL_MACHINE, &endpoint_fx_path(guid), key)
+    }
+
     fn ensure_context_keys(&mut self, guid: &str, sid: &str) -> Result<ContextResult, OsError> {
         if !decide::is_braced_guid(guid) {
             return Err(OsError::new("ensure_context_keys(guid)", 87));
@@ -2097,6 +2164,199 @@ impl Os for WindowsOs {
             pid: info.dwProcessId,
         })
     }
+
+    fn fxvad_outcome(&mut self) -> Result<(Option<u32>, Option<u64>), OsError> {
+        let outcome =
+            match reg_get_raw_on(HKEY_LOCAL_MACHINE, fxvad::INSTALL_KEY, fxvad::FXVAD_OUTCOME) {
+                Err(code) => return Err(OsError::new("RegGetValueW(FxvadOutcome)", code)),
+                Ok(None) => None,
+                Ok(Some((kind, bytes))) if kind == REG_DWORD.0 && bytes.len() >= 4 => {
+                    Some(u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])))
+                }
+                Ok(Some(_)) => return Err(OsError::new("FxvadOutcome type", 13)),
+            };
+        let time = match reg_get_raw_on(
+            HKEY_LOCAL_MACHINE,
+            fxvad::INSTALL_KEY,
+            fxvad::FXVAD_OUTCOME_TIME,
+        ) {
+            Err(code) => return Err(OsError::new("RegGetValueW(FxvadOutcomeTime)", code)),
+            Ok(None) => None,
+            Ok(Some((kind, bytes))) if kind == REG_QWORD.0 && bytes.len() >= 8 => {
+                Some(u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8])))
+            }
+            Ok(Some(_)) => return Err(OsError::new("FxvadOutcomeTime type", 13)),
+        };
+        Ok((outcome, time))
+    }
+
+    fn remove_old_dll(&mut self, dll_path: &Path) -> Result<bool, OsError> {
+        let old = PathBuf::from(format!("{}.old", dll_path.to_string_lossy()));
+        match std::fs::remove_file(&old) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(OsError::new(
+                "remove(old)",
+                error.raw_os_error().unwrap_or(5).cast_unsigned(),
+            )),
+        }
+    }
+
+    fn schedule_finalize_task(&mut self) -> Result<(), OsError> {
+        let exe = apo_folder()?.join(APO_SETUP_EXE);
+        let action = finalize_task_action(&exe)?;
+        let schtasks = system32_dir()?.join("schtasks.exe");
+        let status = Command::new(&schtasks)
+            .args([
+                "/Create",
+                "/TN",
+                FINALIZE_TASK_NAME,
+                "/TR",
+                action.as_str(),
+                "/SC",
+                "ONSTART",
+                "/RU",
+                "SYSTEM",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| {
+                OsError::new(
+                    "schtasks /Create",
+                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                )
+            })?;
+        if status.status.success() {
+            Ok(())
+        } else {
+            Err(OsError::new(
+                "schtasks /Create",
+                status.status.code().unwrap_or(5).cast_unsigned(),
+            ))
+        }
+    }
+
+    fn delete_finalize_task(&mut self) -> Result<(), OsError> {
+        let schtasks = system32_dir()?.join("schtasks.exe");
+        let delete = run_hidden(
+            &schtasks,
+            &["/Delete", "/TN", FINALIZE_TASK_NAME, "/F"],
+            "schtasks /Delete",
+        )?;
+        if delete {
+            return Ok(());
+        }
+        // A missing task is not an error; a task that still exists after /Delete failed is.
+        let query = run_hidden(
+            &schtasks,
+            &["/Query", "/TN", FINALIZE_TASK_NAME],
+            "schtasks /Query",
+        )?;
+        if query {
+            Err(OsError::new("schtasks /Delete", 5))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
+        let folder = apo_folder()?;
+        // Fixed system wrapper: cmd.exe from System32 waits a few seconds (for this process to
+        // exit) and deletes the compiled-in APO files; no path or argument comes from the caller.
+        let raw = file_cleanup_raw_command(&folder)?;
+        let system32 = system32_dir()?;
+        let cmd = system32.join("cmd.exe");
+        Command::new(&cmd)
+            .current_dir(&system32)
+            .raw_arg(raw)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|error| {
+                OsError::new(
+                    "spawn(cmd /c file cleanup)",
+                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                )
+            })?;
+        Ok(())
+    }
+}
+
+/// The fixed task action for the scheduled finalizer: the compiled-in helper path, quoted, then
+/// the literal verb `finalize`. The path comes only from the known-folder API plus compiled-in
+/// names; quotes, CR and LF are refused (no command-line injection).
+fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
+    let text = exe.to_string_lossy();
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| matches!(c, '"' | '\r' | '\n') || c.is_control())
+    {
+        return Err(OsError::new("finalize task path", 87));
+    }
+    Ok(format!("\"{text}\" finalize"))
+}
+
+/// The fixed `cmd.exe` raw command for the post-exit file cleanup: wait briefly with `ping.exe`
+/// from System32, then `del /f /q` the four compiled-in APO files in `folder` (helper, DLL, staged
+/// `.new`, previous `.old`). The folder is known-folder + compiled-in name; quotes and cmd
+/// metacharacters are refused so the fixed wrapper cannot be injected into.
+fn file_cleanup_raw_command(folder: &Path) -> Result<String, OsError> {
+    let text = folder.to_string_lossy();
+    if text.is_empty()
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '"' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '%' | '!'
+            ) || c.is_control()
+        })
+    {
+        return Err(OsError::new("file cleanup path", 87));
+    }
+    let files = [
+        folder.join(APO_SETUP_EXE),
+        folder.join(APO_DLL_NAME),
+        folder.join("crossfx_apo.dll.new"),
+        folder.join("crossfx_apo.dll.old"),
+    ];
+    let quoted: Vec<String> = files
+        .iter()
+        .map(|path| format!("\"{}\"", path.to_string_lossy()))
+        .collect();
+    Ok(format!(
+        "/d /s /c ping -n 4 127.0.0.1 >nul & del /f /q {}",
+        quoted.join(" ")
+    ))
+}
+
+fn system32_dir() -> Result<PathBuf, OsError> {
+    let mut buffer = [0_u16; 260];
+    // SAFETY: a writable buffer of the given length; the call does not write beyond it.
+    let length = usize::try_from(unsafe { GetSystemDirectoryW(Some(&mut buffer)) }).unwrap_or(0);
+    if length == 0 || length >= buffer.len() {
+        return Err(OsError::new("GetSystemDirectoryW", 0));
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+}
+
+fn apo_folder() -> Result<PathBuf, OsError> {
+    crossfx_hardening::place::program_files()
+        .map(|program_files| program_files.join(decide::INSTALL_FOLDER))
+        .map_err(|_| OsError::new("SHGetKnownFolderPath", 5))
+}
+
+fn run_hidden(program: &Path, args: &[&str], call: &'static str) -> Result<bool, OsError> {
+    let output = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| OsError::new(call, error.raw_os_error().unwrap_or(5).cast_unsigned()))?;
+    Ok(output.status.success())
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2123,6 +2383,18 @@ pub fn terminate_now(code: u32) -> ! {
     std::process::abort()
 }
 
+/// Whether a process in session `current` can observe the active console user's audio sessions
+/// through `IAudioSessionManager2` (SEC-A4): only when both session queries succeeded, the
+/// console session is a real user session (not 0/`0xFFFFFFFF`), and the current process is in
+/// that session. Anything else is fail-closed (the caller treats the restart as blocked).
+#[must_use]
+pub const fn sessions_can_observe(current: Option<u32>, console: Option<u32>) -> bool {
+    match (current, console) {
+        (Some(current), Some(console)) => console != 0 && console != u32::MAX && current == console,
+        _ => false,
+    }
+}
+
 /// The thread's COM apartment (the multithreaded one), left when dropped.
 pub struct Apartment(bool);
 
@@ -2139,5 +2411,83 @@ impl Drop for Apartment {
         if self.0 {
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{file_cleanup_raw_command, finalize_task_action, sessions_can_observe};
+    use crate::os::{BOOT_MARKER_TOLERANCE, boot_marker_matches};
+
+    #[test]
+    fn the_finalizer_task_and_file_cleanup_strings_are_fixed_and_uninjectable() {
+        let exe = Path::new(r"C:\Program Files\CrossFX\crossfx-apo-setup.exe");
+        assert_eq!(
+            finalize_task_action(exe).expect("action"),
+            r#""C:\Program Files\CrossFX\crossfx-apo-setup.exe" finalize"#
+        );
+        for bad in [
+            "C:\\Program Files\\CrossFX\\x\"y.exe",
+            "C:\\bad\ncrossfx-apo-setup.exe",
+            "C:\\bad\rcrossfx-apo-setup.exe",
+            "",
+        ] {
+            assert!(finalize_task_action(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        let folder = Path::new(r"C:\Program Files\CrossFX");
+        let raw = file_cleanup_raw_command(folder).expect("raw command");
+        assert!(raw.starts_with("/d /s /c ping -n 4 127.0.0.1 >nul & del /f /q "));
+        for name in [
+            "crossfx-apo-setup.exe",
+            "crossfx_apo.dll",
+            "crossfx_apo.dll.new",
+            "crossfx_apo.dll.old",
+        ] {
+            assert!(
+                raw.contains(&format!("\"C:\\Program Files\\CrossFX\\{name}\"")),
+                "{name}"
+            );
+        }
+        assert!(!raw.contains("crossfx.exe") && !raw.contains("presets"));
+        for bad in [
+            "C:\\Program Files\\CrossFX&calc.exe",
+            "C:\\Program Files\\CrossFX|cmd",
+            "C:\\Program Files\\CrossFX^",
+            "C:\\Program Files\\CrossFX%TEMP%",
+            "C:\\Program Files\\CrossFX!x",
+            "C:\\Program Files\\CrossFX\"",
+            "C:\\Program Files\\CrossFX\n",
+            "",
+        ] {
+            assert!(file_cleanup_raw_command(Path::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn boot_markers_match_within_millisecond_drift_only() {
+        let boot = 134_000_000_000_000_000_u64;
+        assert!(boot_marker_matches(boot, boot));
+        assert!(boot_marker_matches(boot, boot + 1_000_000));
+        assert!(boot_marker_matches(boot + BOOT_MARKER_TOLERANCE, boot));
+        assert!(boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE));
+        assert!(!boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE + 1));
+        assert!(!boot_marker_matches(boot, boot + 10_000_000_000));
+    }
+
+    #[test]
+    fn only_the_active_console_session_may_observe_audio_sessions() {
+        assert!(sessions_can_observe(Some(1), Some(1)));
+        assert!(sessions_can_observe(Some(7), Some(7)));
+        // LocalSystem in session 0 looking at the console user's session 1: fail closed.
+        assert!(!sessions_can_observe(Some(0), Some(1)));
+        // Different user session, no console user, failed query, session 0: fail closed.
+        assert!(!sessions_can_observe(Some(2), Some(1)));
+        assert!(!sessions_can_observe(Some(0), Some(0)));
+        assert!(!sessions_can_observe(Some(1), Some(u32::MAX)));
+        assert!(!sessions_can_observe(Some(1), None));
+        assert!(!sessions_can_observe(None, Some(1)));
+        assert!(!sessions_can_observe(None, None));
     }
 }

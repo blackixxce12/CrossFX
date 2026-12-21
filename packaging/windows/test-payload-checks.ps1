@@ -152,7 +152,7 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     $features = @($goodFeatures | Where-Object { $Driver -or $_[1] -ne 'cInf' })
     $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner', 'CrossFxMsiActions')
     $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome',
-        'ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')
+        'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')
     if ($Driver) {
         $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck', 'FxvadOutcomeEnsure')
     }
@@ -197,7 +197,7 @@ Test-Case 'T-B2: the driver feature in a .msi without the driver fails' {
     Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B2:' 'features'
 }
 Test-Case 'T-B7: every x64 form carries the APO files and actions, and no old action name is accepted' {
-    foreach ($missing in @('ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
+    foreach ($missing in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
         $facts = New-Facts -Driver
         $facts.Actions = @($facts.Actions | Where-Object { $_ -ne $missing })
         Assert-Throws { Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver } 'T-B7:' $missing
@@ -1354,6 +1354,20 @@ Test-Case 'APO gate: the parser is strict about keys, ids, evidence paths and P1
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-result' ($gateText.Replace('result = "pending"', 'result = "maybe"'))) } '' 'result'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-evidence' ($gateText.Replace("crossfx-research\v1.2\e1b\P1-load-and-process", 'elsewhere\P1'))) } '' 'evidence'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-max' ($gateText.Replace('max_attempts = 3', 'max_attempts = 4'))) } '' 'max_attempts'
+    # SEC-A11: exact root, no traversal/escape/empty segments, P10' max_attempts required.
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'prefixed-root' ($gateText.Replace("evidence_root = 'crossfx-research\v1.2\e1b'", "evidence_root = 'crossfx-research\v1.2\e1b_other'"))) } '' 'evidence_root'
+    foreach ($badPath in @(
+        "crossfx-research\v1.2\e1b\..\..\elsewhere",
+        "crossfx-research\v1.2\e1b\\P1-load-and-process",
+        "crossfx-research\v1.2\e1b\P1-load-and-process\",
+        "crossfx-research\v1.2\e1b/P1-load-and-process",
+        "crossfx-research\v1.2\e1b\C:\P1-load-and-process"
+    )) {
+        Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-path' ($gateText.Replace("crossfx-research\v1.2\e1b\P1-load-and-process", $badPath))) } '' 'evidence'
+    }
+    $passedText = $gateText.Replace('result = "pending"', 'result = "passed"').Replace('attempts = 0', 'attempts = 1').Replace('credited = 0', 'credited = 1')
+    $missingMax = $passedText -replace '(?m)^max_attempts = 3\r?\n', ''
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'missing-max' $missingMax) } '' 'max_attempts'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'missing-row' ($gateText -replace '(?ms)\[\[check\]\]\r?\nid = "P4''".*?(?=\[\[check\]\])', '')) } '' 'rows'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'duplicate-row' ($gateText.Replace("[[check]]`nid = `"P5'`"", "[[check]]`nid = `"P1'`""))) } '' 'twice'
     $badDefaults = Write-GateFixture 'bad-default' ($gateText.Replace('default_on = true', 'default_on = yes'))

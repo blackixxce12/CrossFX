@@ -292,8 +292,9 @@ use crate::devices::{self, DeviceInfo, Preference, Selection, SelectionMemory};
 use crate::lane_dsp::{self, ChainHandover, LaneDsp};
 use crate::per_direction::PerDirection;
 use crate::{
-    AudioEngine, AudioError, DevicePriority, EVENT_QUEUE_LEN, EngineHandle, MAX_QUANTUM_FRAMES,
-    ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING, START_TIMEOUT, StartOptions,
+    APO_ORIGINAL_FXSOUND_RUNNING, AudioEngine, AudioError, DevicePriority, EVENT_QUEUE_LEN,
+    EngineHandle, MAX_QUANTUM_FRAMES, ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING,
+    START_TIMEOUT, StartOptions,
 };
 
 pub use apo::disengage_apo_all_registered;
@@ -2032,11 +2033,27 @@ pub(crate) struct Engine<S: System> {
     /// The engine's negative load verdict for this run (path U ran; cleared by `RefreshApo` or a
     /// fresh Processing heartbeat).
     apo_load_failed: bool,
+    /// Whether path U was already attempted in the current broken-registration episode (or since
+    /// `RefreshApo`): at most one removal attempt per episode, failed removal included, so the
+    /// 1 s probe does not retry path U every second.
+    apo_broken_removal_attempted: bool,
     /// The APO control blob writer's session state.
     apo_session: apo::ApoSession,
+    /// How many distinct CAPX write failures were logged for the current error episode (test
+    /// seam for the log-once behaviour, reset only by the test itself).
+    #[cfg(test)]
+    apo_write_warn_count: u32,
+    /// Generation of the latest non-renewal blob written (engage, parameter/event change or
+    /// disengage), or 0 before any. Renewals do not change it.
+    apo_last_change_generation: u32,
+    /// Latest non-renewal generation the effect's heartbeat has acknowledged, reported in
+    /// [`ApoStatusSnapshot::applied_change_generation`] so `--watch` can tell real applied
+    /// changes from lease renewals.
+    apo_applied_change_generation: u32,
     /// The APO status last told to the GUI.
     apo_status_told: Option<ApoStatusSnapshot>,
-    /// When the APO status was last sent (frames at most once a second).
+    /// When the APO status was last sent (frames/written_at changes coalesced to at most once a
+    /// second).
     apo_status_at: Option<Instant>,
     /// When the heartbeat and meters were last read from CAPX.
     apo_last_heartbeat_read: Option<Instant>,
@@ -2047,9 +2064,16 @@ pub(crate) struct Engine<S: System> {
     apo_heartbeat_processing: bool,
     /// The latest meters read.
     apo_last_meters: Option<ApoMeters>,
+    /// Whether the synthetic meters currently hold non-silent APO meter data (so stale/missing
+    /// meters or a stopped effect zero them once).
+    apo_meters_active: bool,
     /// Since when the APO target has played audio without a fresh Processing heartbeat: the
     /// negative load verdict's timer (rev 4 R4-D39; SEC-1).
     apo_playing_without_hb_since: Option<Instant>,
+    /// The last "is anything playing to the target?" session check: throttled to
+    /// [`apo::APO_HEARTBEAT_POLL`], reset on engage/target change.
+    apo_watchdog_playing_at: Option<Instant>,
+    apo_watchdog_playing: bool,
     /// Retry gate after a failed CAPX write.
     apo_retry_at: Option<Instant>,
     /// When the APO facts are probed again periodically.
@@ -2186,7 +2210,12 @@ impl<S: System> Engine<S> {
             apo_registered: Vec::new(),
             apo_listed: Vec::new(),
             apo_load_failed: false,
+            apo_broken_removal_attempted: false,
             apo_session: apo::ApoSession::default(),
+            #[cfg(test)]
+            apo_write_warn_count: 0,
+            apo_last_change_generation: 0,
+            apo_applied_change_generation: 0,
             apo_status_told: None,
             apo_status_at: None,
             apo_last_heartbeat_read: None,
@@ -2195,7 +2224,10 @@ impl<S: System> Engine<S> {
             apo_heartbeat_fresh: false,
             apo_heartbeat_processing: false,
             apo_last_meters: None,
+            apo_meters_active: false,
             apo_playing_without_hb_since: None,
+            apo_watchdog_playing_at: None,
+            apo_watchdog_playing: false,
             apo_retry_at: None,
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
@@ -2749,9 +2781,14 @@ impl<S: System> Engine<S> {
                 // Whatever this run saw left on an FxSound endpoint before is the original's
                 // now: a default it takes there is its own (K8, review N2).
                 self.seen_left = None;
+                let message = if self.apo_effective() {
+                    crossfx_core::i18n::tr(APO_ORIGINAL_FXSOUND_RUNNING)
+                } else {
+                    crossfx_core::i18n::tr(ORIGINAL_FXSOUND_RUNNING)
+                };
                 self.notify(AudioToUi::Warning {
                     direction: Some(DeviceDirection::Output),
-                    message: crossfx_core::i18n::tr(ORIGINAL_FXSOUND_RUNNING),
+                    message,
                 });
             }
             (Some(_), None) => {
@@ -2990,19 +3027,65 @@ impl<S: System> Engine<S> {
         facts
     }
 
-    /// Re-read the read-only APO facts (rev 4 R4-D42) and overlay the engine's dynamic verdicts:
-    /// `load_failed` and the console rule. Whether any input of the resolver changed.
-    fn reprobe_apo_facts(&mut self) -> bool {
-        let probe = self
-            .system
-            .apo_facts(&self.endpoints, &self.scan, self.console);
+    /// Read the read-only APO facts (rev 4 R4-D42) from the Windows backend.
+    fn read_apo_probe(&mut self) -> apo::ApoProbe {
+        self.system
+            .apo_facts(&self.endpoints, &self.scan, self.console)
+    }
+
+    /// Whether `probe`'s endpoint registration is broken: our CLSID is listed while the context
+    /// key is missing on an endpoint, the COM class/DLL/`AudioEngine` registration is missing
+    /// (`com_ok` false, not merely "no runnable target"), or Smart App Control enforces.
+    /// Disabled or effect-pack endpoints with a healthy COM/DLL and context key are not broken.
+    /// `restart_pending` is not broken (D32).
+    fn probe_registration_broken(probe: &apo::ApoProbe) -> bool {
+        !probe.facts.restart_pending
+            && (!probe.missing_context.is_empty()
+                || (!probe.com_ok && !probe.listed.is_empty())
+                || (probe.facts.smart_app_control && !probe.listed.is_empty()))
+    }
+
+    /// The endpoints path U must clean when a fresh registration probe is broken (SEC-1): every
+    /// listed endpoint for a broken COM/DLL/context registration or SAC enforcement, the
+    /// endpoints missing their context key, plus the active target. Empty when nothing is broken
+    /// or the console rule / a pending restart forbids removal (D32).
+    fn broken_registration_targets(probe: &apo::ApoProbe, console: bool) -> Vec<String> {
+        if !console || !Self::probe_registration_broken(probe) {
+            return Vec::new();
+        }
+        let all_listed = !probe.com_ok || probe.facts.smart_app_control;
+        if all_listed {
+            probe.listed.clone()
+        } else {
+            probe.missing_context.clone()
+        }
+    }
+
+    /// Record a failed CAPX blob write and return whether this error string is new (so the caller
+    /// logs it once, not on every retry beat). A successful write or a reset clears the record.
+    fn note_apo_write_error(&mut self, error: &str) -> bool {
+        if self.apo_session.last_write_error.as_deref() == Some(error) {
+            return false;
+        }
+        self.apo_session.last_write_error = Some(error.to_owned());
+        #[cfg(test)]
+        {
+            self.apo_write_warn_count += 1;
+        }
+        true
+    }
+
+    /// Apply one probe to the cached facts, overlaying the build constants, the console rule and
+    /// the engine's own dynamic `load_failed` verdict. Whether any input of the resolver changed.
+    fn apply_apo_probe(&mut self, probe: apo::ApoProbe) -> bool {
         let mut facts = probe.facts;
         facts.shipped = crossfx_core::apo::APO_SHIPPED;
         facts.default_on = crossfx_core::apo::APO_DEFAULT_ON;
         facts.outside_console = !self.console;
         // The engine's own negative verdict, or a registration broken between the endpoints and
-        // the COM/DLL/context keys (our CLSID listed but not usable): negative load evidence.
-        let probe_broken = !facts.registered && !probe.listed.is_empty();
+        // the COM/DLL/context keys (our CLSID listed with missing COM/DLL/context or under SAC):
+        // negative load evidence. A healthy disabled/effect-pack endpoint is not broken.
+        let probe_broken = Self::probe_registration_broken(&probe);
         facts.load_failed = self.apo_load_failed || probe_broken;
         let changed = facts != self.apo_facts
             || probe.registered != self.apo_registered
@@ -3013,12 +3096,72 @@ impl<S: System> Engine<S> {
         changed
     }
 
+    /// Remove our CLSID from `ids` (path U, SEC-1), logging each failure and the summary.
+    /// Returns whether every removal succeeded.
+    fn run_path_u(&mut self, ids: &[String], why: &str) -> bool {
+        let mut removed_all = true;
+        for id in ids {
+            if !self.system.remove_our_clsid_from_endpoint(id) {
+                removed_all = false;
+                log::warn!(
+                    "APO path U: could not remove {} from {id} ({why})",
+                    crossfx_core::apo::CLSID_RENDER_APO
+                );
+            }
+        }
+        if removed_all {
+            log::info!(
+                "APO path U: removed the CLSID from all {} endpoint(s) ({why})",
+                ids.len()
+            );
+        } else {
+            log::warn!("APO path U: removed the CLSID from some endpoints only ({why})");
+        }
+        removed_all
+    }
+
+    /// Re-read the read-only APO facts (rev 4 R4-D42) and overlay the engine's dynamic verdicts:
+    /// `load_failed` and the console rule. A fresh probe that shows the registration broken (COM/
+    /// DLL/context missing, wrong PE, SAC enforcing) triggers path U here, without waiting for
+    /// playback: one removal attempt per broken episode or `RefreshApo`, failed removal included
+    /// (SEC-1). A pending restart never removes (D32) and only the console session does. Whether
+    /// any input of the resolver changed.
+    fn reprobe_apo_facts(&mut self) -> bool {
+        let mut probe = self.read_apo_probe();
+        let affected = Self::broken_registration_targets(&probe, self.console);
+        if !affected.is_empty() && !self.apo_broken_removal_attempted {
+            self.apo_broken_removal_attempted = true;
+            self.apo_load_failed = true;
+            let mut ids = affected;
+            if let Some(active) = self.apo_session.active_endpoint.clone()
+                && !ids.iter().any(|id| id == &active)
+            {
+                ids.push(active);
+            }
+            log::warn!(
+                "APO path U: the registration probe shows a broken registration: marking the APO \
+                 not loaded and removing {CLSID} from {} endpoint(s)",
+                ids.len(),
+                CLSID = crossfx_core::apo::CLSID_RENDER_APO
+            );
+            self.run_path_u(&ids, "broken probe");
+            probe = self.read_apo_probe();
+        } else if affected.is_empty() && !probe.facts.smart_app_control && probe.facts.registered {
+            // The registration works: a later break is a new episode with its own attempt.
+            self.apo_broken_removal_attempted = false;
+        }
+        self.apply_apo_probe(probe)
+    }
+
     /// `RefreshApo` (rev 4 R4-D42): clear the load verdict, read the APO facts again and resolve.
     fn refresh_apo(&mut self, now: Instant) {
         self.last_now = now;
         self.apo_suspended = false;
         self.apo_load_failed = false;
+        self.apo_broken_removal_attempted = false;
         self.apo_playing_without_hb_since = None;
+        self.apo_watchdog_playing_at = None;
+        self.apo_watchdog_playing = false;
         self.devices_dirty = true;
         self.reprobe_apo_facts();
         self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
@@ -3220,16 +3363,13 @@ impl<S: System> Engine<S> {
     /// Read the output lane's DSP snapshot without running it, draining its queued events into
     /// the APO session's counters (the output lane has no stream in APO mode). Main loop only.
     fn drain_apo_output_events(&mut self) -> DspParams {
-        let mut events: Vec<DspEvent> = Vec::new();
+        let session = &mut self.apo_session;
         let snapshot = self
             .lanes
             .output
             .dsp
             .as_mut()
-            .and_then(|dsp| dsp.read_output_snapshot(&mut |event| events.push(event)));
-        for event in events {
-            self.apo_session.note_event(event);
-        }
+            .and_then(|dsp| dsp.read_output_snapshot(&mut |event| session.note_event(event)));
         match snapshot {
             Some(mut params) => {
                 params.sanitise();
@@ -3259,7 +3399,10 @@ impl<S: System> Engine<S> {
         self.apo_last_heartbeat_read = None;
         self.apo_last_meter_read = None;
         self.apo_last_meters = None;
+        self.apo_meters_active = false;
         self.apo_playing_without_hb_since = None;
+        self.apo_watchdog_playing_at = None;
+        self.apo_watchdog_playing = false;
         self.apo_retry_at = None;
         self.apo_session.last_write_error = None;
         self.write_silent_apo_meters();
@@ -3279,6 +3422,7 @@ impl<S: System> Engine<S> {
         let generation = blob.generation;
         self.apo_session.record_write(None, blob, now);
         self.reset_apo_runtime_status();
+        self.apo_last_change_generation = generation;
         generation
     }
 
@@ -3379,15 +3523,68 @@ impl<S: System> Engine<S> {
                 }
             }),
             load_failed: self.apo_load_failed,
+            applied_change_generation: self.apo_applied_change_generation,
         }
     }
 
-    /// Tell the GUI the APO status when it changed. The effect writes its heartbeat about once a
-    /// second, so a changed snapshot arrives at that cadence; repeated polls of the same heartbeat
-    /// send nothing.
-    fn publish_apo_status(&mut self, now: Instant, _force: bool) {
+    /// Whether two heartbeats agree on every field that makes a snapshot change meaningful
+    /// (identity, mode, applied major/minor, state, format, budget liveness), ignoring the moving
+    /// frames, renewal timestamp and generation, and the exact lease budget.
+    fn heartbeat_meaningful_eq(a: Option<&ApoHeartbeat>, b: Option<&ApoHeartbeat>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.pid == b.pid
+                    && a.lock_serial == b.lock_serial
+                    && a.mode == b.mode
+                    && a.applied_major == b.applied_major
+                    && a.applied_minor == b.applied_minor
+                    && a.state == b.state
+                    && a.sample_rate == b.sample_rate
+                    && a.channels == b.channels
+                    && (a.budget_left_frames != 0) == (b.budget_left_frames != 0)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether two snapshots agree on every field whose change must be sent at once (state,
+    /// engagement, target, load verdict, non-renewal applied change, heartbeat identity/state/
+    /// format/budget liveness), ignoring frames-only and `written_at` (fresh or stale)/renewal
+    /// moves: those are coalesced by the 1 s gate, which still updates the snapshot when due.
+    fn apo_status_meaningful_eq(a: &ApoStatusSnapshot, b: &ApoStatusSnapshot) -> bool {
+        a.fresh == b.fresh
+            && a.processing == b.processing
+            && a.engaged == b.engaged
+            && a.target == b.target
+            && a.load_failed == b.load_failed
+            && a.applied_change_generation == b.applied_change_generation
+            && Self::heartbeat_meaningful_eq(a.heartbeat.as_ref(), b.heartbeat.as_ref())
+    }
+
+    /// Tell the GUI the APO status when it changed (rev 4 R4-D42: on changes, at most once a
+    /// second, frames-only changes coalesced). A meaningful snapshot change (state, engagement,
+    /// target, load verdict, non-renewal applied generation, heartbeat identity/state/format or
+    /// budget class) is sent at once; a frames/`written_at`/renewal change is coalesced to one
+    /// emission a second; `force` bypasses the time gate (still only when the snapshot changed).
+    fn publish_apo_status(&mut self, now: Instant, force: bool) {
         let snapshot = self.apo_status_snapshot();
-        if self.apo_status_told.as_ref() != Some(&snapshot) {
+        let Some(told) = self.apo_status_told.as_ref() else {
+            self.apo_status_at = Some(now);
+            self.apo_status_told = Some(snapshot.clone());
+            self.notify(AudioToUi::ApoStatus(snapshot));
+            return;
+        };
+        if *told == snapshot {
+            return;
+        }
+        let meaningful = !Self::apo_status_meaningful_eq(told, &snapshot);
+        let due = force
+            || meaningful
+            || self
+                .apo_status_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if due {
             self.apo_status_at = Some(now);
             self.apo_status_told = Some(snapshot.clone());
             self.notify(AudioToUi::ApoStatus(snapshot));
@@ -3405,6 +3602,12 @@ impl<S: System> Engine<S> {
         }
         let now_ft = self.system.now_filetime();
         let heartbeat = self.apo_last_heartbeat;
+        if let Some(hb) = heartbeat.as_ref()
+            && self.apo_last_change_generation != 0
+            && hb.applied_generation >= self.apo_last_change_generation
+        {
+            self.apo_applied_change_generation = self.apo_last_change_generation;
+        }
         self.apo_heartbeat_fresh = heartbeat
             .as_ref()
             .is_some_and(|hb| apo::heartbeat_fresh(hb, now_ft));
@@ -3415,6 +3618,7 @@ impl<S: System> Engine<S> {
             self.apo_playing_without_hb_since = None;
             if self.apo_load_failed {
                 self.apo_load_failed = false;
+                self.apo_broken_removal_attempted = false;
                 if self.reprobe_apo_facts() && self.mode.is_some() {
                     self.resolve_mode();
                 }
@@ -3422,8 +3626,24 @@ impl<S: System> Engine<S> {
         }
     }
 
+    /// Zero the synthetic meters once (inactive) when the APO stops processing or its meters go
+    /// stale.
+    fn silence_apo_meters(&mut self) {
+        if self.apo_meters_active {
+            self.apo_meters_active = false;
+            self.write_silent_apo_meters();
+        }
+    }
+
     /// Poll the post-DSP meters on the engaged target and feed the GUI's output meters buffer.
+    /// Only fresh meters (`written_at != 0`, not in the future, at most 5 s old) of a fresh
+    /// Processing heartbeat are shown; stale, missing or non-processing meters zero the synthetic
+    /// meters once so the visualizer falls silent.
     fn poll_apo_meters(&mut self, target: &str, now: Instant) {
+        if !self.apo_heartbeat_processing {
+            self.silence_apo_meters();
+            return;
+        }
         let due = self
             .apo_last_meter_read
             .is_none_or(|at| now.saturating_duration_since(at) >= apo::APO_METER_POLL);
@@ -3432,16 +3652,19 @@ impl<S: System> Engine<S> {
         }
         self.apo_last_meter_read = Some(now);
         let Some(meters) = self.system.read_apo_meters(target) else {
+            self.silence_apo_meters();
             return;
         };
         let now_ft = self.system.now_filetime();
-        let fresh = meters.written_at == 0
-            || (now_ft >= meters.written_at
-                && now_ft - meters.written_at <= apo::APO_HEARTBEAT_FRESH_TICKS);
+        let fresh = meters.written_at != 0
+            && now_ft >= meters.written_at
+            && now_ft - meters.written_at <= apo::APO_HEARTBEAT_FRESH_TICKS;
         if !fresh {
+            self.silence_apo_meters();
             return;
         }
         self.apo_last_meters = Some(meters);
+        self.apo_meters_active = true;
         if let Some(dsp) = self.lanes.output.dsp.as_mut() {
             dsp.write_synthetic_meters(meters.to_meters());
         }
@@ -3450,14 +3673,39 @@ impl<S: System> Engine<S> {
     /// The load watchdog (rev 4 R4-D39; SEC-1): while the target really plays audio, the target
     /// must produce a fresh Processing heartbeat within [`apo::APO_LOAD_TIMEOUT`]; otherwise the
     /// verdict is negative and path U removes our CLSID from every listed endpoint.
+    ///
+    /// While the effect reports fresh Processing there is nothing to watch: return before any COM
+    /// call. A terminal heartbeat state (`unsupported_format`, `out_of_memory`, the obsolete
+    /// `fxsound_endpoint`) — fresh or stale, for this engagement — proves the effect loaded and
+    /// deliberately passes through, so it is not negative load evidence either; only a missing,
+    /// stale or `pass_through`/`disengaged` non-Processing heartbeat while the target plays for
+    /// [`apo::APO_LOAD_TIMEOUT`] is. The playing check is throttled to
+    /// [`apo::APO_HEARTBEAT_POLL`] and uses one session enumeration.
     fn tend_apo_load_watchdog(&mut self, target: &str, now: Instant) {
-        let playing = self.system.is_played_to(target) == Some(true)
-            || self
+        if self.apo_heartbeat_processing {
+            self.apo_playing_without_hb_since = None;
+            return;
+        }
+        if self
+            .apo_last_heartbeat
+            .as_ref()
+            .is_some_and(apo::heartbeat_terminal)
+        {
+            self.apo_playing_without_hb_since = None;
+            return;
+        }
+        let due = self
+            .apo_watchdog_playing_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= apo::APO_HEARTBEAT_POLL);
+        if due {
+            self.apo_watchdog_playing = self
                 .system
                 .sessions(target)
                 .iter()
                 .any(|(_, active)| *active);
-        if !playing || self.apo_heartbeat_processing {
+            self.apo_watchdog_playing_at = Some(now);
+        }
+        if !self.apo_watchdog_playing {
             self.apo_playing_without_hb_since = None;
             return;
         }
@@ -3481,28 +3729,12 @@ impl<S: System> Engine<S> {
             CLSID = crossfx_core::apo::CLSID_RENDER_APO
         );
         self.apo_load_failed = true;
+        self.apo_broken_removal_attempted = true;
         let mut ids = self.apo_listed.clone();
         if !ids.iter().any(|id| id == target) {
             ids.push(target.to_owned());
         }
-        let mut removed_all = true;
-        for id in &ids {
-            if !self.system.remove_our_clsid_from_endpoint(id) {
-                removed_all = false;
-                log::warn!(
-                    "APO path U: could not remove {} from {id}",
-                    crossfx_core::apo::CLSID_RENDER_APO
-                );
-            }
-        }
-        if removed_all {
-            log::info!(
-                "APO path U: removed the CLSID from all {} listed endpoint(s)",
-                ids.len()
-            );
-        } else {
-            log::warn!("APO path U: removed the CLSID from some endpoints only");
-        }
+        self.run_path_u(&ids, "playback without a Processing heartbeat");
         self.reprobe_apo_facts();
         self.resolve_mode();
         self.publish_apo_status(now, true);
@@ -3585,8 +3817,10 @@ impl<S: System> Engine<S> {
                 let bytes = crossfx_core::apo::encode_apo_blob(&blob);
                 match self.system.write_apo_blob(&target, &bytes) {
                     Ok(()) => {
+                        let generation = blob.generation;
                         self.apo_session
                             .record_write(Some(target.clone()), blob, now);
+                        self.apo_last_change_generation = generation;
                         self.apo_session.last_write_error = None;
                         self.apo_retry_at = None;
                         self.apo_last_heartbeat = None;
@@ -3595,16 +3829,18 @@ impl<S: System> Engine<S> {
                         self.apo_last_heartbeat_read = None;
                         self.apo_last_meter_read = None;
                         self.apo_last_meters = None;
+                        self.apo_meters_active = false;
                         self.apo_playing_without_hb_since = None;
+                        self.apo_watchdog_playing_at = None;
+                        self.apo_watchdog_playing = false;
                         log::info!("APO mode: engaged on {}", self.friendly_name(&target));
                         self.publish_apo_status(now, true);
                     }
                     Err(error) => {
-                        if self.apo_session.last_write_error.as_deref() != Some(error.as_str()) {
+                        if self.note_apo_write_error(&error) {
                             log::warn!(
                                 "APO mode: writing the engaged blob to {target} failed: {error}"
                             );
-                            self.apo_session.last_write_error = Some(error);
                         }
                         self.apo_retry_at = Some(now + Duration::from_millis(200));
                     }
@@ -3623,20 +3859,28 @@ impl<S: System> Engine<S> {
                     let now_ft = self.system.now_filetime();
                     let blob = self.apo_session.next_blob(true, params, now_ft);
                     let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+                    let applied_change = self.apo_session.last_blob.is_none_or(|last| {
+                        last.params != blob.params
+                            || last.events != blob.events
+                            || last.reset_filter_seq != blob.reset_filter_seq
+                            || last.engaged != blob.engaged
+                    });
                     match self.system.write_apo_blob(&target, &bytes) {
                         Ok(()) => {
+                            let generation = blob.generation;
                             self.apo_session
                                 .record_write(Some(target.clone()), blob, now);
+                            if applied_change {
+                                self.apo_last_change_generation = generation;
+                            }
                             self.apo_session.last_write_error = None;
                             self.apo_retry_at = None;
                         }
                         Err(error) => {
-                            if self.apo_session.last_write_error.as_deref() != Some(error.as_str())
-                            {
+                            if self.note_apo_write_error(&error) {
                                 log::warn!(
                                     "APO mode: writing the blob to {target} failed: {error}"
                                 );
-                                self.apo_session.last_write_error = Some(error);
                             }
                             self.apo_retry_at = Some(now + Duration::from_millis(200));
                         }

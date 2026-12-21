@@ -1,7 +1,9 @@
-//! `crossfx_msi_actions.dll`: the three custom actions of CrossFX's `.msi` in its build with
-//! FxSound LLC's driver (driver design rev 3 §3.5 item 5). Everything that changes the system is the
-//! helper's, `crossfx-driver-setup.exe`, which the package's deferred actions run through WiX's
-//! `WixQuietExec`; these only fill in what Windows Installer itself cannot:
+//! `crossfx_msi_actions.dll`: the custom actions of CrossFX's `.msi` (APO design rev 4 R4-D43;
+//! driver design rev 3 §3.5 item 5). Everything that changes the system is a helper's (the
+//! driver's `crossfx-driver-setup.exe` or the APO's `crossfx-apo-setup.exe`), which the package's
+//! deferred actions run through WiX's `WixQuietExec`; these only fill in what Windows Installer
+//! itself cannot (and `ApoUnhook` runs the APO helper and removes its files after a finished
+//! unhook, keeping them loadable on failure or pending removal):
 //!
 //! - [`FxvadRunInit`], before the installation script is written: `FXVADRUNID`, a GUID made for
 //!   this run (Windows Installer has no property that differs from run to run), which the deferred
@@ -19,14 +21,26 @@
 //!   it records the helper's own "failed, nothing left" (exit 20) as `FxvadOutcome`, so that
 //!   CrossFX's first start shows `install_failed` for entry 3 instead of nothing (fix round 2 of
 //!   wave 3a, R2). The write is `crossfx_hardening::journal::set_machine_value`, the one the helper
-//!   writes its own outcome with.
+//!   writes its own outcome with;
+//! - [`ApoRunInit`], before the installation script is written: `APORUNID` and `APORUNSTART` for
+//!   the APO actions (the deferred `ApoRegister` passes `--run-start=[APORUNSTART]`, and the
+//!   helper resolves this run's driver outcome from `HKLM\SOFTWARE\CrossFX` at deferred execution
+//!   time, after `FxvadOutcomeEnsure`; never an immediate property computed before the deferred
+//!   driver step, SEC-A1);
+//! - [`ApoUnhook`], deferred: runs `crossfx-apo-setup.exe unhook --restart-audio`; removes the
+//!   APO files only after exit 0 (changed) or 2 (nothing to do), i.e. phase 2 finished. Exit 3
+//!   ([`APO_EXIT_PENDING_REMOVAL`]) is pending removal: the helper and DLL stay loadable and the
+//!   helper's scheduled finalizer finishes and removes them after the next Windows start; the
+//!   same for any other failure.
 //!
-//! The first two read and write nothing else than they say; the third writes only those two values
-//! and only in that case. None can fail the installation: each logs what it did and returns
-//! success whatever happened (the package also schedules them with `Return="ignore"`). Without
-//! `FXVADRUNID` the helper makes its own `RecordId` and the rollback action is not scheduled;
-//! without the restart the helper's outcome still tells CrossFX's first start that the driver
-//! waits for one.
+//! `FxvadRunInit` and `FxvadRestartCheck` read and write nothing else than they say;
+//! `FxvadOutcomeEnsure` writes only those two values and only in that case; `ApoRunInit` sets its
+//! two properties and `ApoUnhook` invokes the helper, removes its files after a finished unhook
+//! and requests a restart when the removal is pending. None can fail the installation: each logs
+//! what it did and returns success whatever happened (the package also schedules them with
+//! `Return="ignore"`). Without `FXVADRUNID` the helper makes its own `RecordId` and the rollback
+//! action is not scheduled; without the restart the helper's outcome still tells CrossFX's first
+//! start that the driver waits for one.
 //!
 //! Windows only: on every other target this library is empty.
 
@@ -35,9 +49,7 @@
 
 mod msi;
 
-pub use msi::{
-    ApoOutcomeInit, ApoRunInit, ApoUnhook, FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit,
-};
+pub use msi::{ApoRunInit, ApoUnhook, FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit};
 
 /// The property `FxvadRunInit` sets to this run's GUID.
 pub const RUN_ID_PROPERTY: &str = "FXVADRUNID";
@@ -45,10 +57,16 @@ pub const RUN_ID_PROPERTY: &str = "FXVADRUNID";
 pub const RUN_START_PROPERTY: &str = "FXVADRUNSTART";
 /// The property `ApoRunInit` sets to this run's GUID for the APO actions and their rollback.
 pub const APO_RUN_ID_PROPERTY: &str = "APORUNID";
-/// The property `ApoRunInit` sets to this run's start, a UTC FILETIME in decimal.
+/// The property `ApoRunInit` sets to this run's start, a UTC FILETIME in decimal; the deferred
+/// `ApoRegister` action passes it as `--run-start`, so the helper resolves this run's driver
+/// outcome from `HKLM\SOFTWARE\CrossFX` at deferred execution time (never from an immediate
+/// property computed before the deferred driver step, SEC-A1).
 pub const APO_RUN_START_PROPERTY: &str = "APORUNSTART";
-/// The property `ApoRunInit`/`ApoOutcomeInit` set to this run's `--driver-outcome`.
-pub const APO_DRIVER_OUTCOME_PROPERTY: &str = "APODRIVEROUTCOME";
+/// The helper exit code meaning "pending removal": phase 1 cleared the endpoint lists, phase 2
+/// waits for a Windows restart (the helper's `Exit::PendingRemoval`). Distinct from 0/2 so
+/// `ApoUnhook` never treats it as a finished unhook and never removes the helper/DLL while the
+/// registration is still loadable.
+pub const APO_EXIT_PENDING_REMOVAL: u32 = 3;
 /// The one property a deferred action can read: what the package's `SetProperty` of the same name
 /// as the action gave it (`FxvadOutcomeEnsure` gets `[FXVADRUNSTART]`).
 pub const CUSTOM_ACTION_DATA: &str = "CustomActionData";
@@ -133,5 +151,15 @@ mod tests {
         assert!(wxs.contains("<SetProperty Id=\"FxvadOutcomeEnsure\""));
         assert!(wxs.contains(&format!("Value=\"[{RUN_START_PROPERTY}]\"")));
         assert_eq!(CUSTOM_ACTION_DATA, "CustomActionData");
+        // SEC-A1: the deferred ApoRegister passes --run-start=[APORUNSTART] (driver form) and the
+        // no-driver form passes not_run explicitly; no immediate ApoOutcomeInit action remains.
+        assert!(wxs.contains(&format!(
+            "register --from-installer --run-start=[{APO_RUN_START_PROPERTY}] --record-id [{}]",
+            crate::APO_RUN_ID_PROPERTY
+        )));
+        assert!(wxs.contains("register --from-installer --driver-outcome=not_run --record-id"));
+        assert!(!wxs.contains("ApoOutcomeInit"));
+        assert!(wxs.contains("DllEntry=\"WixQuietExec\" Execute=\"deferred\""));
+        assert!(wxs.contains("After=\"FxvadOutcomeEnsure\""));
     }
 }

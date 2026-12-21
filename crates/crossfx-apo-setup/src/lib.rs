@@ -64,12 +64,14 @@ fn options_of(command: &Command) -> Option<Options> {
         Command::Register {
             from_installer,
             driver_outcome,
+            run_start,
             record_id,
             restart_audio,
             no_restart,
         } => Some(Options {
             from_installer: *from_installer,
             driver_outcome: *driver_outcome,
+            run_start: *run_start,
             record_id: record_id.clone(),
             restart_audio: *restart_audio,
             no_restart: *no_restart,
@@ -136,6 +138,17 @@ fn run(command: Command, os: &mut win::WindowsOs) -> ExitCode {
                 ExitCode::from(Exit::Failed.code())
             }
         },
+        Command::Finalize => {
+            let deadline = Deadline::starting_now(engine::RUN_LIMIT);
+            let watchdog = Watchdog::arm(engine::RUN_LIMIT + WATCHDOG_MARGIN, || {
+                win::emergency_line(WATCHDOG_LINE);
+                win::terminate_now(u32::from(Exit::TimeLimit.code()));
+            });
+            let report = engine::finalize(os, &deadline);
+            watchdog.disarm();
+            print(&report.lines);
+            ExitCode::from(report.exit.code())
+        }
         mutating => {
             let Some(options) = options_of(&mutating) else {
                 eprintln!("crossfx-apo-setup: unexpected command");

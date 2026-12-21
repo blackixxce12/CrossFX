@@ -3,6 +3,8 @@
 //! E3 and A9 (T-A6's A9 rows at the controller, D34).
 
 #[cfg(windows)]
+use crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
+#[cfg(windows)]
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{
     ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice,
@@ -10,6 +12,8 @@ use crossfx_core::audio_mode::{
 };
 use crossfx_core::messages::{AudioToUi, UiToAudio};
 use crossfx_core::{AudioMode, PLATFORM};
+#[cfg(windows)]
+use crossfx_ui::modes::APO_CALLS_NOTICE;
 use serde_json::Value;
 
 use super::NO_AUDIO_MODES;
@@ -937,6 +941,7 @@ fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
         engaged: true,
         target: Some("Speakers".to_owned()),
         load_failed: false,
+        applied_change_generation: 10,
     }));
     let json = status(&mut a);
     assert_eq!(json["apo"]["fresh"], true);
@@ -988,6 +993,7 @@ fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
             engaged: true,
             target: Some("Speakers".to_owned()),
             load_failed: false,
+            applied_change_generation: 10,
         })
     };
     a.receive(snapshot(heartbeat, true));
@@ -1033,6 +1039,111 @@ fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
             .any(|event| matches!(event, AppEvent::Apo(_)))
     );
     assert!(a.published.unsaid(&a).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn apo_watch_ignores_snapshot_only_fields_and_renewals_but_emits_applied_changes() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Auto, registered_apo_facts()));
+    let _ = a.drain_events();
+    let mut heartbeat = hb_with(crossfx_core::apo::ApoAckState::Processing);
+    // Engaged-only and target-only snapshot changes do not move the JSON object: no event, and
+    // no byte-identical duplicate.
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: None,
+        fresh: false,
+        processing: false,
+        engaged: false,
+        target: None,
+        load_failed: false,
+        applied_change_generation: 0,
+    }));
+    let _ = a.drain_events();
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: None,
+        fresh: false,
+        processing: false,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+        applied_change_generation: 0,
+    }));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_))),
+        "engaged-only/target-only change must not emit a duplicate apo event"
+    );
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: None,
+        fresh: false,
+        processing: false,
+        engaged: true,
+        target: Some("Headphones".to_owned()),
+        load_failed: true,
+        applied_change_generation: 0,
+    }));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_))),
+        "target/load_failed snapshot-only changes are not part of the JSON object"
+    );
+    // A real parameter/event apply: heartbeat.applied_generation and the snapshot's applied
+    // change generation both move -> one event carrying the new applied_generation.
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: Some(heartbeat),
+        fresh: true,
+        processing: true,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+        applied_change_generation: 10,
+    }));
+    let _ = a.drain_events();
+    heartbeat.applied_generation = 11;
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: Some(heartbeat),
+        fresh: true,
+        processing: true,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+        applied_change_generation: 11,
+    }));
+    let events = a.drain_events();
+    let apo: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, AppEvent::Apo(_)))
+        .collect();
+    assert_eq!(apo.len(), 1, "{events:?}");
+    let json: Value = serde_json::from_str(&apo[0].to_json(1)).expect("JSON");
+    assert_eq!(json["heartbeat"]["applied_generation"], 11);
+    assert!(
+        json.get("applied_change_generation").is_none(),
+        "the snapshot helper field stays out of the status JSON"
+    );
+    // A lease renewal (generation/timestamp/frames move, applied change stays) emits nothing.
+    heartbeat.applied_generation = 12;
+    heartbeat.written_at += 2_000_000;
+    heartbeat.frames_total += 96_000;
+    heartbeat.processed_frames += 96_000;
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: Some(heartbeat),
+        fresh: true,
+        processing: true,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+        applied_change_generation: 11,
+    }));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_))),
+        "a renewal-only generation must not emit an apo event"
+    );
 }
 
 static HELPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1196,6 +1307,11 @@ fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
         crate::app::apo::ApoHelperResult::Nothing
     );
     assert_eq!(
+        crate::app::apo::result_from_exit_code(3),
+        crate::app::apo::ApoHelperResult::PendingRemoval
+    );
+    assert!(crate::app::apo::ApoHelperResult::PendingRemoval.succeeded());
+    assert_eq!(
         crate::app::apo::result_from_exit_code(1223),
         crate::app::apo::ApoHelperResult::Cancelled
     );
@@ -1209,13 +1325,10 @@ fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
 fn the_mode_record_follows_the_resolution_and_mirrors_the_saved_choice() {
     let mut a = app(Some(UpgradeNotice::Checked));
     a.set_audio_mode(AudioMode::Cable);
-    let last = a
-        .mode_record
-        .last()
-        .expect("the paper record was written")
-        .clone();
-    assert_eq!(last.audio_mode, "cable");
-    assert_eq!(last.effective, "");
+    assert!(
+        a.mode_record.last().is_none(),
+        "no effective=\"\" is written before the first resolution"
+    );
     tell(&mut a, resolved(&AudioMode::Cable, cable()));
     let after_resolution = a.mode_record.last().expect("record").clone();
     assert_eq!(after_resolution.effective, "cable");
@@ -1233,4 +1346,217 @@ fn the_mode_record_follows_the_resolution_and_mirrors_the_saved_choice() {
     assert_eq!(at_exit.effective, "cable");
     assert_eq!(at_exit.audio_mode, "auto");
     assert_eq!(at_exit.effective_at, at);
+}
+
+#[test]
+fn a_restarted_app_hydrated_from_the_stored_record_keeps_effective_at() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.mode_record = crate::app::mode_record::ModeRecordWriter::hydrated(
+        false,
+        Some(crate::app::mode_record::ModeRecordSnapshot {
+            audio_mode: "auto".to_owned(),
+            effective: "cable".to_owned(),
+            effective_at: 111,
+        }),
+    );
+    a.set_audio_mode(AudioMode::Cable);
+    assert_eq!(
+        a.mode_record.last(),
+        Some(&crate::app::mode_record::ModeRecordSnapshot {
+            audio_mode: "cable".to_owned(),
+            effective: "cable".to_owned(),
+            effective_at: 111,
+        }),
+        "a settings save before resolution mirrors only the choice"
+    );
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    assert_eq!(
+        a.mode_record.last().map(|record| record.effective_at),
+        Some(111),
+        "the same effective entry after a restart keeps its original time"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_apo_original_fxsound_warning_a1_is_recognized_and_not_wrapped_in_n6() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.engine = Some(AudioLink::Fake(FakeEngine::new()));
+    let mut facts = cable();
+    facts.apo.registered = true;
+    facts.apo.registration_present = true;
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    a.drain_events();
+    let message = crossfx_core::i18n::tr(APO_ORIGINAL_FXSOUND_RUNNING);
+    assert_ne!(
+        message,
+        crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING)
+    );
+    a.receive(AudioToUi::Warning {
+        direction: Some(DeviceDirection::Output),
+        message: message.clone(),
+    });
+    assert!(
+        a.original_fxsound_running(),
+        "A1 sets the original-running flag"
+    );
+    assert_eq!(status(&mut a)["audio_mode"]["waiting"], "original_fxsound");
+    let texts = notices(&a.drain_events());
+    assert_eq!(texts, [message], "A1 is shown as it stands");
+    assert!(
+        !texts[0].contains("To keep the original FxSound from starting with Windows"),
+        "A1 must not be wrapped in N6"
+    );
+    assert!(!a.settings.original_fxsound_toasted);
+}
+
+#[cfg(windows)]
+#[test]
+fn apo_calls_notice_a10_is_shown_once_per_run_only_when_apo_is_effective_and_input_is_off() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.settings.input_enabled = false;
+    let mut facts = cable();
+    facts.apo.registered = true;
+    facts.apo.registration_present = true;
+    a.drain_events();
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    assert_eq!(status(&mut a)["audio_mode"]["effective"], "apo");
+    let texts = notices(&a.drain_events());
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| **text == crossfx_core::i18n::tr(APO_CALLS_NOTICE))
+            .count(),
+        1,
+        "{texts:?}"
+    );
+    // A later resolution change with APO still effective does not repeat A10.
+    tell(
+        &mut a,
+        resolved(
+            &AudioMode::Apo,
+            ModeFacts {
+                apo: facts.apo,
+                cable: false,
+                ..ModeFacts::default()
+            },
+        ),
+    );
+    let texts = notices(&a.drain_events());
+    assert!(
+        !texts
+            .iter()
+            .any(|text| *text == crossfx_core::i18n::tr(APO_CALLS_NOTICE)),
+        "A10 is shown once per run: {texts:?}"
+    );
+    // With the microphone processing on, or APO not effective, A10 does not appear.
+    let mut b = app(Some(UpgradeNotice::Checked));
+    b.settings.input_enabled = true;
+    b.drain_events();
+    let mut facts_b = cable();
+    facts_b.apo.registered = true;
+    facts_b.apo.registration_present = true;
+    tell(&mut b, resolved(&AudioMode::Apo, facts_b));
+    assert!(
+        !notices(&b.drain_events())
+            .iter()
+            .any(|text| { *text == crossfx_core::i18n::tr(APO_CALLS_NOTICE) })
+    );
+    let mut c = app(Some(UpgradeNotice::Checked));
+    c.settings.input_enabled = false;
+    c.drain_events();
+    tell(&mut c, resolved(&AudioMode::Auto, cable()));
+    assert!(
+        !notices(&c.drain_events())
+            .iter()
+            .any(|text| { *text == crossfx_core::i18n::tr(APO_CALLS_NOTICE) })
+    );
+}
+
+#[test]
+fn a_build_without_the_apo_serializes_only_shipped_false_and_says_not_in_this_version() {
+    let status = crate::commands::ApoStatus {
+        shipped: false,
+        details: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&status).expect("JSON"),
+        serde_json::json!({ "shipped": false })
+    );
+    assert_eq!(status.state(), "not_in_this_version");
+    assert_eq!(status.event_fields(), vec![("shipped", Value::from(false))]);
+    assert_eq!(
+        status.watch_key(None),
+        crate::commands::ApoWatchKey::NotShipped
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_while_busy_sends_nothing_and_a_lost_or_unspawned_helper_restores_the_engine() {
+    // Busy: start_apo_remove returns before any DisengageApo or helper run.
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    a.settings.audio_mode = AudioMode::Cable;
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    let _ = engine.take_sent();
+    a.apo_busy = true;
+    a.start_apo_remove();
+    assert!(
+        engine.take_sent().is_empty(),
+        "a busy click must not send DisengageApo or refresh anything"
+    );
+    assert!(a.apo_busy());
+    // Spawn failure: no DisengageApo is sent, RefreshApo and the saved mode restore are.
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    a.settings.audio_mode = AudioMode::Cable;
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    a.drain_events();
+    a.apo_spawn = |_, _, _, _| None;
+    a.start_apo_remove();
+    assert!(!a.apo_busy());
+    let sent = engine.take_sent();
+    assert!(!sent.contains(&UiToAudio::DisengageApo), "{sent:?}");
+    assert!(sent.contains(&UiToAudio::RefreshApo), "{sent:?}");
+    assert!(
+        sent.contains(&UiToAudio::SetAudioMode(AudioMode::Cable)),
+        "the saved mode is restored after a failed removal start: {sent:?}"
+    );
+    assert!(
+        notices(&a.drain_events())
+            .iter()
+            .any(|text| text.contains("helper is missing"))
+    );
+    // A helper thread that dies without sending (Disconnected): RefreshApo and mode restore too.
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    a.settings.audio_mode = AudioMode::Cable;
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    a.drain_events();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    drop(tx);
+    a.apo_busy = true;
+    a.apo_helper = Some(rx);
+    a.apo_run = Some(crate::app::apo::ApoRun {
+        command: crate::app::apo::ApoCommand::Remove,
+        select_on_success: false,
+        restore_engine_mode: true,
+    });
+    assert!(a.poll_apo_helper());
+    assert!(!a.apo_busy());
+    let sent = engine.take_sent();
+    assert!(sent.contains(&UiToAudio::RefreshApo), "{sent:?}");
+    assert!(
+        sent.contains(&UiToAudio::SetAudioMode(AudioMode::Cable)),
+        "{sent:?}"
+    );
+    assert!(
+        notices(&a.drain_events())
+            .iter()
+            .any(|text| text.contains("could not be changed (code 1)"))
+    );
 }

@@ -88,6 +88,22 @@ impl DriverOutcome {
     }
 }
 
+/// Resolve the driver step outcome of this run at deferred-action time (MSI `--run-start`): the
+/// stored `FxvadOutcome` code when `FxvadOutcomeTime >= run_start` (written by this run's driver
+/// step), else `not_run` (no driver build, feature left out, or an older value). Pure so the due
+/// table and the resolution rows are testable without the registry.
+#[must_use]
+pub const fn resolve_driver_outcome(
+    outcome: Option<u32>,
+    time: Option<u64>,
+    run_start: u64,
+) -> DriverOutcome {
+    match (outcome, time) {
+        (Some(code), Some(written)) if written >= run_start => DriverOutcome::Code(code),
+        _ => DriverOutcome::NotRun,
+    }
+}
+
 /// What `register --from-installer` decides from the host, the driver outcome and the saved mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FromInstallerAction {
@@ -990,6 +1006,44 @@ mod tests {
             }),
             FromInstallerAction::Register
         );
+    }
+
+    #[test]
+    fn the_run_start_outcome_resolution_covers_every_driver_code() {
+        for code in [30, 0, 2, 5, 3, 6, 20] {
+            assert_eq!(
+                resolve_driver_outcome(Some(code), Some(100), 100),
+                DriverOutcome::Code(code),
+                "{code}"
+            );
+            assert_eq!(
+                resolve_driver_outcome(Some(code), Some(101), 100),
+                DriverOutcome::Code(code),
+                "{code}"
+            );
+        }
+        // A value older than this run's start, missing time or missing outcome is not_run.
+        for (outcome, time) in [
+            (Some(30), Some(99)),
+            (Some(30), None),
+            (None, Some(100)),
+            (None, None),
+            (Some(5), Some(0)),
+        ] {
+            assert_eq!(
+                resolve_driver_outcome(outcome, time, 100),
+                DriverOutcome::NotRun,
+                "{outcome:?} {time:?}"
+            );
+        }
+        // The resolved working/present outcomes make the due table take the no-op rows.
+        for code in [30, 0, 2, 5, 3] {
+            let outcome = resolve_driver_outcome(Some(code), Some(100), 100);
+            assert!(
+                outcome.is_working() || outcome.is_fxsound_present(),
+                "{code} must suppress APO registration"
+            );
+        }
     }
 
     #[test]

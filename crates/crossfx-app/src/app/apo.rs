@@ -145,13 +145,17 @@ pub fn new_record_id() -> String {
 }
 
 /// How the helper ended, mapped from its exit code (rev 4 R4-D41: 0 changed, 2 nothing to do,
-/// 10 refused, 11 DLL, 12 journal, 13 time limit, 20 failed) and from the shell's own errors.
+/// 3 pending removal deferred to after a Windows restart, 10 refused, 11 DLL, 12 journal,
+/// 13 time limit, 20 failed) and from the shell's own errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApoHelperResult {
     /// Exit 0: changed.
     Changed,
     /// Exit 2: nothing to do (already registered, or nothing registered).
     Nothing,
+    /// Exit 3: phase 1 of removal finished; the rest waits for a Windows restart. Not an error:
+    /// the engine still refreshes and the UI says removal finishes after the restart.
+    PendingRemoval,
     /// The UAC prompt was cancelled (the shell's `ERROR_CANCELLED`, 1223).
     Cancelled,
     /// Exit 10: refused (not elevated, wrong place, Windows 10/ARM64/SAC, bad arguments).
@@ -166,10 +170,11 @@ pub enum ApoHelperResult {
 }
 
 impl ApoHelperResult {
-    /// Whether the helper did what was asked (changed something or had nothing to do).
+    /// Whether the helper did what was asked (changed something, had nothing to do, or left
+    /// removal pending for the next Windows restart).
     #[must_use]
     pub const fn succeeded(&self) -> bool {
-        matches!(self, Self::Changed | Self::Nothing)
+        matches!(self, Self::Changed | Self::Nothing | Self::PendingRemoval)
     }
 }
 
@@ -179,6 +184,7 @@ pub const fn result_from_exit_code(code: i32) -> ApoHelperResult {
     match code {
         0 => ApoHelperResult::Changed,
         2 => ApoHelperResult::Nothing,
+        3 => ApoHelperResult::PendingRemoval,
         1223 => ApoHelperResult::Cancelled,
         10 => ApoHelperResult::Refused,
         other => ApoHelperResult::Failed(if other < 0 { 1 } else { other as u32 }),
@@ -208,6 +214,38 @@ pub struct ApoRunResult {
     pub result: ApoHelperResult,
 }
 
+/// How the controller spawns a helper run: the real thread spawner, or a test seam that returns
+/// `None` to exercise spawn failure.
+pub type ApoSpawn = fn(
+    ApoRun,
+    ApoHelperRequest,
+    fn(ApoHelperRequest) -> ApoHelperResult,
+    Option<Duration>,
+) -> Option<crossbeam_channel::Receiver<ApoRunResult>>;
+
+/// Spawn the helper run on its own thread: the default behind [`App::start_apo_run`], replaceable
+/// by a test seam so spawn failure is testable without exhausting system threads. `None` when
+/// the thread could not be spawned.
+#[must_use]
+pub fn spawn_apo_helper(
+    run: ApoRun,
+    request: ApoHelperRequest,
+    runner: fn(ApoHelperRequest) -> ApoHelperResult,
+    wait_before: Option<Duration>,
+) -> Option<crossbeam_channel::Receiver<ApoRunResult>> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let spawned = std::thread::Builder::new()
+        .name("crossfx-apo-helper".to_owned())
+        .spawn(move || {
+            if let Some(wait) = wait_before {
+                std::thread::sleep(wait);
+            }
+            let result = runner(request);
+            let _ = tx.send(ApoRunResult { run, result });
+        });
+    spawned.ok().map(|_| rx)
+}
+
 impl App {
     /// Whether the elevated helper is running now (the pane disables the APO actions).
     #[must_use]
@@ -222,31 +260,35 @@ impl App {
     }
 
     /// Start `request` on a background thread. The runner is the machine's own or a test's seam;
-    /// one helper runs at a time.
-    pub(super) fn start_apo_run(&mut self, run: ApoRun, request: ApoHelperRequest) {
+    /// one helper runs at a time. Returns whether the run actually started; on a thread spawn
+    /// failure the engine is refreshed (and its saved mode restored when the run was a removal
+    /// that had suspended it) so `apo_suspended` is never left behind.
+    pub(super) fn start_apo_run(&mut self, run: ApoRun, request: ApoHelperRequest) -> bool {
         if self.apo_busy {
             log::info!("an APO helper run is already in progress; not starting another");
-            return;
+            return false;
         }
         self.apo_busy = true;
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.apo_helper = Some(rx);
-        let runner = self.run_apo_helper;
         let wait_before = (run.command == ApoCommand::Remove).then_some(APO_REMOVE_DISENGAGE_WAIT);
-        let spawned = std::thread::Builder::new()
-            .name("crossfx-apo-helper".to_owned())
-            .spawn(move || {
-                if let Some(wait) = wait_before {
-                    std::thread::sleep(wait);
+        let spawned = (self.apo_spawn)(run.clone(), request, self.run_apo_helper, wait_before);
+        match spawned {
+            Some(rx) => {
+                self.apo_helper = Some(rx);
+                self.apo_run = Some(run);
+                true
+            }
+            None => {
+                log::warn!("the APO helper could not be started on a thread");
+                self.apo_helper = None;
+                self.apo_busy = false;
+                self.apo_run = None;
+                self.raise_notice(Words::new(modes::apo_missing_notice));
+                self.send(UiToAudio::RefreshApo);
+                if run.command == ApoCommand::Remove && run.restore_engine_mode {
+                    self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
                 }
-                let result = runner(request);
-                let _ = tx.send(ApoRunResult { run, result });
-            });
-        if let Err(error) = spawned {
-            log::warn!("the APO helper could not be started on a thread: {error}");
-            self.apo_helper = None;
-            self.apo_busy = false;
-            self.raise_notice(Words::new(modes::apo_missing_notice));
+                false
+            }
         }
     }
 
@@ -260,7 +302,7 @@ impl App {
             select_on_success: true,
             restore_engine_mode: false,
         };
-        self.start_apo_run(run, request);
+        let _ = self.start_apo_run(run, request);
     }
 
     /// Entry 1's «Восстановить» / «Запустить сейчас…» after the confirmation: the helper repairs
@@ -272,15 +314,19 @@ impl App {
             select_on_success: false,
             restore_engine_mode: false,
         };
-        self.start_apo_run(run, request);
+        let _ = self.start_apo_run(run, request);
     }
 
-    /// Entry 1's «Удалить APO…» after the confirmation. First the engine is told to disengage the
-    /// APO and stay disengaged (`UiToAudio::DisengageApo`; the saved setting is not changed). The
-    /// helper's `remove --restart-audio` follows; after it `RefreshApo` re-reads the facts and
-    /// resolves the saved choice again. The saved choice stays as it was.
+    /// Entry 1's «Удалить APO…» after the confirmation. While the helper runs every APO action
+    /// is disabled, so a busy click returns before anything is sent. Only when the helper run
+    /// actually started does the engine get `UiToAudio::DisengageApo` (the saved setting is not
+    /// changed); the helper's `remove --restart-audio` follows after its disengage wait, and
+    /// `RefreshApo` re-reads the facts after. The saved choice stays as it was.
     pub fn start_apo_remove(&mut self) {
-        self.send(UiToAudio::DisengageApo);
+        if self.apo_busy {
+            log::info!("an APO helper run is already in progress; ignoring the remove action");
+            return;
+        }
         let saved = self.settings.audio_mode.chosen();
         let restore_engine_mode = !saved.is_auto();
         let request = ApoHelperRequest::new(ApoCommand::Remove);
@@ -289,7 +335,9 @@ impl App {
             select_on_success: false,
             restore_engine_mode,
         };
-        self.start_apo_run(run, request);
+        if self.start_apo_run(run, request) {
+            self.send(UiToAudio::DisengageApo);
+        }
     }
 
     /// Take a finished helper run's result, when its thread has finished: notices, `RefreshApo`
@@ -303,15 +351,26 @@ impl App {
             Ok(result) => result,
             Err(crossbeam_channel::TryRecvError::Empty) => return false,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                // The thread died without sending: nothing changed.
+                // The thread died without sending: nothing changed. The engine is refreshed and
+                // its saved mode restored if the lost run was a removal that suspended it, so
+                // `apo_suspended` is never left behind.
                 self.apo_helper = None;
                 self.apo_busy = false;
+                let run = self.apo_run.take();
                 self.raise_notice(Words::new(|| modes::apo_failed_notice(1)));
+                self.send(UiToAudio::RefreshApo);
+                if run
+                    .as_ref()
+                    .is_some_and(|run| run.command == ApoCommand::Remove && run.restore_engine_mode)
+                {
+                    self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
+                }
                 return true;
             }
         };
         self.apo_helper = None;
         self.apo_busy = false;
+        self.apo_run = None;
         self.refresh_apo_record();
         log::info!(
             "APO helper {} ended: {:?}",
@@ -335,7 +394,9 @@ impl App {
                 let code = *code;
                 self.raise_notice(Words::new(move || modes::apo_failed_notice(code)));
             }
-            ApoHelperResult::Changed | ApoHelperResult::Nothing => {}
+            ApoHelperResult::Changed
+            | ApoHelperResult::Nothing
+            | ApoHelperResult::PendingRemoval => {}
         }
         // The engine re-probes the facts, clears its load verdict and resolves; the saved choice
         // goes back for `remove` when the temporary engine-only mode had replaced it.

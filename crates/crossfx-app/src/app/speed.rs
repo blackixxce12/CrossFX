@@ -319,14 +319,39 @@ impl Drop for BrowserLink {
     }
 }
 
-/// Whether `message` is the output lane's "the original FxSound is running" warning, in English
+/// Whether `message` is the output lane's "the original FxSound is running" warning (lane modes:
+/// `ORIGINAL_FXSOUND_RUNNING`; APO mode: `APO_ORIGINAL_FXSOUND_RUNNING`, notice A1), in English
 /// or in any interface language. The current language is asked first; the other tables are read
 /// once, the first time a warning matches neither, and kept (review finding N1).
 pub(super) fn is_original_fxsound_warning(message: &str) -> bool {
     static TRANSLATED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let key = crossfx_audio::ORIGINAL_FXSOUND_RUNNING;
+    let lane = crossfx_audio::ORIGINAL_FXSOUND_RUNNING;
+    let apo = crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
+    message == lane
+        || message == apo
+        || TRANSLATED
+            .get_or_init(|| {
+                let mut texts = Vec::new();
+                for language in crossfx_core::i18n::LANGUAGES.iter() {
+                    let catalogue = crossfx_core::i18n::Catalogue::for_language(language);
+                    for key in [lane, apo] {
+                        if let Some(text) = catalogue.get(key) {
+                            texts.push(text.to_owned());
+                        }
+                    }
+                }
+                texts
+            })
+            .iter()
+            .any(|translated| translated == message)
+}
+
+/// Whether `message` is specifically APO mode's notice A1 (the original FxSound already processes
+/// the sound; never wrapped in the lane's N6 hint), in English or any interface language.
+pub(super) fn is_apo_original_fxsound_warning(message: &str) -> bool {
+    static TRANSLATED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let key = crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
     message == key
-        || message == crossfx_core::i18n::tr(key)
         || TRANSLATED
             .get_or_init(|| {
                 crossfx_core::i18n::LANGUAGES

@@ -27,10 +27,11 @@
 //! and `--audio-mode` only saves the choice.
 
 use crossfx_core::audio_mode::{A9, Entry, Resolution, Unavailable, UpgradeNotice, a9};
+use crossfx_core::i18n::tr;
 use crossfx_core::messages::UiToAudio;
 use crossfx_core::{AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
-use crossfx_ui::modes::{self, Halt, ModesPane};
+use crossfx_ui::modes::{self, APO_CALLS_NOTICE, Halt, ModesPane};
 use crossfx_ui::state::NoticeLink;
 
 use super::App;
@@ -147,13 +148,18 @@ impl App {
         if !PLATFORM.audio_modes {
             return;
         }
-        let entry = self
-            .audio_mode
-            .as_ref()
-            .and_then(|resolution| resolution.effective);
         let mode = self.settings.audio_mode.key().to_owned();
-        self.mode_record
-            .update(&mode, entry, super::mode_record::now_filetime());
+        if let Some(resolution) = &self.audio_mode {
+            self.mode_record.update(
+                &mode,
+                resolution.effective,
+                super::mode_record::now_filetime(),
+            );
+        } else {
+            // Before the engine has resolved: mirror the saved choice only (never write
+            // effective="" ahead of the first resolution).
+            self.mode_record.mirror_choice(&mode);
+        }
     }
 
     /// What Settings ▸ Experimental's «Режим звука» draws: the engine's resolution and what stops
@@ -234,8 +240,26 @@ impl App {
         // paper `Mode` record follows every resolution change (rev 4 R4-D42).
         self.refresh_apo_record();
         self.note_mode_record();
+        self.maybe_apo_calls_notice();
         self.note_audio_mode();
         self.note_apo();
+    }
+
+    /// Notice A10 (rev 4 R4-D42; §7.9): once per run, when APO mode is effective and the
+    /// microphone processing is off, tell the user that calls are processed too. A window notice
+    /// only — never a startup modal.
+    pub(super) fn maybe_apo_calls_notice(&mut self) {
+        if self.apo_calls_notified || !PLATFORM.audio_modes {
+            return;
+        }
+        let apo_effective = self
+            .audio_mode
+            .as_ref()
+            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo));
+        if apo_effective && !self.settings.input_enabled {
+            self.apo_calls_notified = true;
+            self.raise_notice(Words::new(|| tr(APO_CALLS_NOTICE)));
+        }
     }
 
     /// Notice A9 (D34), at the first resolution of a run while the settings file has no record of

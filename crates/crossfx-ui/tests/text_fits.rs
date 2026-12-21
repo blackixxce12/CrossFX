@@ -1017,6 +1017,7 @@ fn apo_facts(registered: bool, restart_pending: bool, load_failed: bool) -> ApoF
         installed: true,
         eligible_endpoints: 1,
         registered,
+        registration_present: registered,
         restart_pending,
         load_failed,
         default_on: true,
@@ -1171,6 +1172,36 @@ fn mode_states() -> Vec<(&'static str, SettingsState)> {
             state.modes.original_running = true;
             state
         }),
+        (
+            "APO enhancements off with remove",
+            mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: ApoFacts {
+                        enhancements_off: true,
+                        ..apo_facts(true, false, false)
+                    },
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "APO effect pack with remove",
+            mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: ApoFacts {
+                        effect_pack: true,
+                        ..apo_facts(true, false, false)
+                    },
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            ),
+        ),
     ]
 }
 
@@ -1219,6 +1250,8 @@ fn every_language_fits_the_sound_mode_selector_in_each_of_its_states() {
                 "APO usable with remove",
                 "APO not loaded",
                 "APO restart pending, original running",
+                "APO enhancements off with remove",
+                "APO effect pack with remove",
             ]
             .contains(&what)
             {

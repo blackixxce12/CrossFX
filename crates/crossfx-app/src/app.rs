@@ -755,8 +755,15 @@ pub struct App {
     run_apo_helper: fn(apo::ApoHelperRequest) -> apo::ApoHelperResult,
     /// The helper thread's answer channel, while a run is in progress.
     apo_helper: Option<crossbeam_channel::Receiver<apo::ApoRunResult>>,
+    /// Spawns the helper run thread (a test's seam makes spawn failure testable).
+    apo_spawn: apo::ApoSpawn,
+    /// The run in progress, for the lost-thread (`Disconnected`) branch and its mode restore.
+    apo_run: Option<apo::ApoRun>,
     /// The elevated helper is running: every APO action is disabled.
     apo_busy: bool,
+    /// Notice A10 was already raised this run (once per run, APO effective with microphone
+    /// processing off).
+    apo_calls_notified: bool,
     /// The paper record `HKCU\Software\CrossFX\Mode`: written on resolution changes, settings
     /// saves and clean exit; a in-memory record in tests.
     mode_record: mode_record::ModeRecordWriter,
@@ -928,8 +935,11 @@ impl App {
             read_apo_record: apo::read_record_for(persist),
             run_apo_helper: apo::run_helper_for(persist),
             apo_helper: None,
+            apo_spawn: apo::spawn_apo_helper,
+            apo_run: None,
             apo_busy: false,
-            mode_record: mode_record::ModeRecordWriter::new(persist && cfg!(windows)),
+            apo_calls_notified: false,
+            mode_record: mode_record::ModeRecordWriter::new_loaded(persist && cfg!(windows)),
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -1330,7 +1340,11 @@ impl App {
             // lanes, which drops its music to call quality (U9). Already translated.
             AudioToUi::Warning { message, .. } => {
                 // N6: the original FxSound runs; its hint and its one toast (the driver design §4.9).
-                if speed::is_original_fxsound_warning(&message) {
+                // In APO mode the engine sends notice A1 instead; it is shown as it stands and
+                // never wrapped in N6's hint about the lane's virtual device.
+                if speed::is_apo_original_fxsound_warning(&message) {
+                    self.original_fxsound_notice_apo();
+                } else if speed::is_original_fxsound_warning(&message) {
                     self.original_fxsound_notice();
                 } else {
                     self.raise_notice(message);
@@ -3549,7 +3563,10 @@ impl App {
             read_apo_record: apo::no_apo_record,
             run_apo_helper: apo::run_helper_for(false),
             apo_helper: None,
+            apo_spawn: apo::spawn_apo_helper,
+            apo_run: None,
             apo_busy: false,
+            apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new(false),
         };
         // The guard's log of N11 (restarted_after_a_crash) in a folder of the tests, never the
@@ -6183,6 +6200,9 @@ impl App {
     fn persist_settings(&mut self) {
         // The saved choice is mirrored in the paper record at every settings save (rev 3 §4.3).
         self.note_mode_record();
+        // A10 also follows a settings save that switches the microphone processing off while
+        // APO mode is effective (once per run, never a modal).
+        self.maybe_apo_calls_notice();
         #[cfg(test)]
         if let Some(path) = self.settings_file.clone() {
             if let Err(err) = self.settings.save_to(&path) {

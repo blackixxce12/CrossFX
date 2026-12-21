@@ -157,6 +157,7 @@ fn usable_apo() -> ApoFacts {
         outside_console: false,
         eligible_endpoints: 1,
         registered: true,
+        registration_present: true,
         enhancements_off: false,
         effect_pack: false,
         removed_by_user: false,
@@ -178,6 +179,7 @@ fn apo_reasons_follow_the_rev4_order_first_row_wins() {
         outside_console: true,
         eligible_endpoints: 0,
         registered: false,
+        registration_present: false,
         enhancements_off: true,
         effect_pack: true,
         removed_by_user: true,
@@ -185,7 +187,7 @@ fn apo_reasons_follow_the_rev4_order_first_row_wins() {
         load_failed: true,
         default_on: false,
     };
-    let rows: [(ApoFacts, Option<Reason>); 12] = [
+    let rows: [(ApoFacts, Option<Reason>); 13] = [
         (base, Some(Reason::NotInThisVersion)),
         (
             ApoFacts {
@@ -282,6 +284,23 @@ fn apo_reasons_follow_the_rev4_order_first_row_wins() {
                 eligible_endpoints: 2,
                 enhancements_off: false,
                 effect_pack: false,
+                // D32: a pending restart wins over the load verdict and "not set up yet".
+                ..base
+            },
+            Some(Reason::RestartPending),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                enhancements_off: false,
+                effect_pack: false,
+                restart_pending: false,
                 ..base
             },
             Some(Reason::ApoNotLoaded),
@@ -297,6 +316,7 @@ fn apo_reasons_follow_the_rev4_order_first_row_wins() {
                 eligible_endpoints: 2,
                 enhancements_off: false,
                 effect_pack: false,
+                restart_pending: false,
                 load_failed: false,
                 ..base
             },
@@ -313,12 +333,13 @@ fn apo_reasons_follow_the_rev4_order_first_row_wins() {
                 eligible_endpoints: 2,
                 enhancements_off: false,
                 effect_pack: false,
+                restart_pending: false,
                 load_failed: false,
                 registered: true,
                 removed_by_user: false,
                 ..base
             },
-            Some(Reason::RestartPending),
+            None,
         ),
     ];
     for (facts, expected) in rows {
@@ -458,6 +479,24 @@ fn apo_default_on_and_can_install_and_offer_predicates() {
         }
         .offer()
     );
+    // A11 (deferred to 1.2.1 for the UI) holds only while entry 1 is genuinely not set up:
+    // a negative load verdict after path U, a pending restart and a user removal are not offers.
+    for facts in [
+        ApoFacts {
+            load_failed: true,
+            ..unregistered
+        },
+        ApoFacts {
+            restart_pending: true,
+            ..unregistered
+        },
+        ApoFacts {
+            removed_by_user: true,
+            ..unregistered
+        },
+    ] {
+        assert!(!facts.offer(), "{facts:?}");
+    }
     // Resolution.apo_offer carries it; the unregistered APO itself cannot run yet.
     let mut facts = without_crossfx_driver(without_other_driver(without_cable(everything())));
     facts.apo = unregistered;

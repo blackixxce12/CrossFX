@@ -36,15 +36,16 @@ use crate::decide::{
     self, DriverOutcome, EligiblePlan, FromInstallerAction, FromInstallerInput, PKEY_COMPOSITE_EFX,
     PKEY_EFX_MODES_KEY, Verdict, any_endpoint_listed, decide_from_installer,
     endpoint_composite_has_clsid, endpoints_with_reference, evaluate_endpoint,
-    fxvad_driver_present, is_windows_11, list_contains_clsid, normalized_list, scan_references,
+    fxvad_driver_present, is_windows_11, list_contains_clsid, normalized_list,
+    resolve_driver_outcome, scan_references,
 };
 use crate::exit::Exit;
 use crate::os::{
-    AudiosrvStatus, EndpointEntry, EndpointSnapshot, EngineState, FxValue, HostFacts,
-    JOURNAL_SCHEMA, Journal, JournalRead, NativeArch, OUTCOME_FAILED, OUTCOME_NOTHING,
+    AudiosrvStatus, DllFinalize, EndpointEntry, EndpointSnapshot, EngineState, FxList, FxValue,
+    HostFacts, JOURNAL_SCHEMA, Journal, JournalRead, NativeArch, OUTCOME_FAILED, OUTCOME_NOTHING,
     OUTCOME_PARTIAL, OUTCOME_PENDING_REMOVAL, OUTCOME_REGISTERED, OUTCOME_REMOVED,
-    OUTCOME_ROLLED_BACK, Os, OsError, Stage, apo_interface_iid, com_equals_prior, com_matches,
-    com_present, desired_com_state,
+    OUTCOME_ROLLED_BACK, Os, OsError, Stage, apo_interface_iid, boot_marker_matches,
+    com_equals_prior, com_matches, com_present, desired_com_state,
 };
 
 /// The helper's crate version written into `EngineState.Version` and the journal.
@@ -60,6 +61,9 @@ pub struct Options {
     pub from_installer: bool,
     /// `--driver-outcome`.
     pub driver_outcome: DriverOutcome,
+    /// `--run-start=<FILETIME>`: resolve the driver outcome from `HKLM\SOFTWARE\CrossFX` at run
+    /// time (deferred MSI `ApoRegister`), ignoring `driver_outcome`.
+    pub run_start: Option<u64>,
     /// `--record-id` (the run id; for `unhook` the rollback target).
     pub record_id: Option<String>,
     /// `--restart-audio` (the user's confirmation; installers never pass it).
@@ -75,6 +79,7 @@ impl Default for Options {
         Self {
             from_installer: false,
             driver_outcome: DriverOutcome::NotRun,
+            run_start: None,
             record_id: None,
             restart_audio: false,
             no_restart: false,
@@ -1010,40 +1015,68 @@ fn unhook_error_code(error: &UnhookError) -> &'static str {
     }
 }
 
-/// Remove only CrossFX's CLSID from an endpoint's composite EFX list (rescan recovery with no
-/// journal): never restores a prior, never touches the modes list, never touches an unreadable
-/// value. Returns whether a change was made.
-fn rescan_remove_endpoint<O: Os>(os: &mut O, guid: &str) -> Result<bool, UnhookError> {
+/// Write or delete one FX list value: composite EFX goes through the existing
+/// `set_composite`/`delete_composite` methods (the only list registration writes); the other
+/// three use `set_fx_list`/`delete_fx_list`.
+fn write_fx_list<O: Os>(
+    os: &mut O,
+    guid: &str,
+    list: FxList,
+    goal: Option<&[String]>,
+) -> Result<(), OsError> {
+    match (list, goal) {
+        (FxList::CompositeEfx, Some(values)) => os.set_composite(guid, values),
+        (FxList::CompositeEfx, None) => os.delete_composite(guid),
+        (_, Some(values)) => os.set_fx_list(guid, list, values),
+        (_, None) => os.delete_fx_list(guid, list),
+    }
+}
+
+/// Bounded rescan cleanup of one endpoint (removal, SAC cleanup and the finalizer): remove only
+/// CrossFX's compiled CLSID from ALL FOUR render effect lists (composite/single EFX and MFX),
+/// preserving every foreign entry and its order, and read back each change. An unreadable or
+/// malformed list anywhere fails closed BEFORE any write to that endpoint; the modes list is
+/// never touched and no prior value is restored here (the journal's CAS does that).
+fn rescan_clean_endpoint<O: Os>(os: &mut O, guid: &str) -> Result<bool, UnhookError> {
     let fresh = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
     let Some(ep) = fresh else {
         return Ok(false);
     };
-    let current = normalized_list(&ep.composite_efx).map_err(|_| UnhookError::Malformed)?;
-    let Some(current) = current else {
-        return Ok(false);
-    };
-    if !list_contains_clsid(&current) {
-        return Ok(false);
+    // Validate all four lists first so a malformed value fails closed without partially cleaning
+    // the endpoint.
+    for list in FxList::ALL {
+        normalized_list(list.value(&ep)).map_err(|_| UnhookError::Malformed)?;
     }
-    let filtered: Vec<String> = current
-        .into_iter()
-        .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
-        .collect();
-    let result = if filtered.is_empty() {
-        os.delete_composite(guid)
-    } else {
-        os.set_composite(guid, &filtered)
-    };
-    result.map_err(|_| UnhookError::Write)?;
-    let after = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
-    let Some(after) = after else {
-        return Ok(true);
-    };
-    let after_list = normalized_list(&after.composite_efx).map_err(|_| UnhookError::Malformed)?;
-    if after_list.is_some_and(|list| list_contains_clsid(&list)) {
-        return Err(UnhookError::Verify);
+    let mut changed = false;
+    for list in FxList::ALL {
+        let fresh = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
+        let Some(ep) = fresh else {
+            return Ok(changed);
+        };
+        let current = normalized_list(list.value(&ep)).map_err(|_| UnhookError::Malformed)?;
+        let Some(current) = current else {
+            continue;
+        };
+        if !list_contains_clsid(&current) {
+            continue;
+        }
+        let filtered: Vec<String> = current
+            .into_iter()
+            .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+            .collect();
+        let goal = (!filtered.is_empty()).then_some(filtered);
+        write_fx_list(os, guid, list, goal.as_deref()).map_err(|_| UnhookError::Write)?;
+        let after = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
+        let Some(after) = after else {
+            return Ok(true);
+        };
+        let after_list = normalized_list(list.value(&after)).map_err(|_| UnhookError::Malformed)?;
+        if after_list != goal {
+            return Err(UnhookError::Verify);
+        }
+        changed = true;
     }
-    Ok(true)
+    Ok(changed)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1061,6 +1094,7 @@ fn write_state_fields<O: Os>(
     registered_by_run: Option<&str>,
     restart_pending: bool,
     pending_removal: bool,
+    pending_remove_files: bool,
     removed_by_user: Option<bool>,
     last_outcome: &str,
     last_error: &str,
@@ -1069,6 +1103,7 @@ fn write_state_fields<O: Os>(
         s.registered == registered
             && s.restart_pending == restart_pending
             && s.pending_removal == pending_removal
+            && s.pending_remove_files == pending_remove_files
             && s.removed_by_user == removed_by_user.unwrap_or(s.removed_by_user)
             && s.last_outcome == last_outcome
             && s.last_error == last_error
@@ -1089,6 +1124,7 @@ fn write_state_fields<O: Os>(
     st.at = now;
     st.restart_pending = restart_pending;
     st.pending_removal = pending_removal;
+    st.pending_remove_files = pending_remove_files;
     if let Some(flag) = removed_by_user {
         st.removed_by_user = flag;
     }
@@ -1105,6 +1141,9 @@ fn write_state_fields<O: Os>(
 
 /// Ensure `EngineState` exists for a no-op `register --from-installer` on a supported host:
 /// `Registered = 0`, `LastOutcome = nothing`, `LastError` empty, `RemovedByUser` preserved.
+/// An installer run means the APO files were just installed again, so a pending removal's
+/// `PendingRemoveFiles` is cleared: its scheduled finalizer will still clean the registry/journal
+/// and `EngineState` after the restart but must leave the reinstalled files in place.
 fn ensure_state_noop<O: Os>(
     os: &mut O,
     host: &HostFacts,
@@ -1113,7 +1152,10 @@ fn ensure_state_noop<O: Os>(
     let now = os.now_filetime();
     let aud = os.audiosrv_status()?;
     let already_ok = state_before.is_some_and(|s| {
-        !s.registered && s.last_outcome == OUTCOME_NOTHING && s.last_error.is_empty()
+        !s.registered
+            && s.last_outcome == OUTCOME_NOTHING
+            && s.last_error.is_empty()
+            && !s.pending_remove_files
     });
     if already_ok {
         return Ok(false);
@@ -1122,6 +1164,7 @@ fn ensure_state_noop<O: Os>(
         .cloned()
         .unwrap_or_else(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
     st.registered = false;
+    st.pending_remove_files = false;
     st.last_outcome = OUTCOME_NOTHING.to_owned();
     st.last_error.clear();
     st.at = now;
@@ -1138,6 +1181,67 @@ fn ensure_state_noop<O: Os>(
     }
     os.write_state(&st)?;
     Ok(true)
+}
+
+/// A pre-mutation read failure after `finalize_dll` already replaced a staged DLL (SEC-A8): record
+/// the failed step in `EngineState` and persist `RestartPending = 1` when a DLL was replaced, so
+/// the restart (and `.old` cleanup on the next successful restart) stays recoverable instead of
+/// exiting 20 with no state.
+fn register_early_failure<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    dll_replaced: bool,
+    step: &'static str,
+    error: &OsError,
+) -> Report {
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let now = os.now_filetime();
+    let restart_pending = state_before.is_some_and(|s| s.restart_pending) || dll_replaced;
+    let state_write = write_state_fields(
+        os,
+        host,
+        state_before,
+        aud,
+        now,
+        state_before.is_some_and(|s| s.registered),
+        None,
+        restart_pending,
+        state_before.is_some_and(|s| s.pending_removal),
+        state_before.is_some_and(|s| s.pending_remove_files),
+        None,
+        OUTCOME_FAILED,
+        step,
+    );
+    let restart_note = if dll_replaced {
+        "the staged APO DLL was installed and a restart stays pending"
+    } else {
+        "nothing changed"
+    };
+    match state_write {
+        Ok(_) => Report::new(
+            Exit::Failed,
+            format!("failed: {step} ({error}); {restart_note}"),
+        ),
+        Err(state_error) => Report::new(
+            Exit::Failed,
+            format!(
+                "failed: {step} ({error}); EngineState write failed ({state_error}); {restart_note}"
+            ),
+        ),
+    }
+}
+
+fn log_old_dll_cleanup<O: Os>(os: &mut O, dll: &std::path::Path, lines: &mut Vec<String>) {
+    match os.remove_old_dll(dll) {
+        Ok(true) => lines.push("removed the previous APO DLL (.old)".to_owned()),
+        Ok(false) => {}
+        Err(error) => {
+            lines.push(format!(
+                "could not remove the previous APO DLL (.old): {error}"
+            ));
+        }
+    }
 }
 
 fn restore_prior_journal<O: Os>(
@@ -1187,10 +1291,19 @@ fn rollback_com_if_owned<O: Os>(os: &mut O, journal: &Journal, run_id: &str) -> 
 }
 
 fn collect_affected_guids(endpoints: &[EndpointSnapshot], journal: &Journal) -> Vec<String> {
+    collect_affected_guids_opt(endpoints, Some(journal))
+}
+
+fn collect_affected_guids_opt(
+    endpoints: &[EndpointSnapshot],
+    journal: Option<&Journal>,
+) -> Vec<String> {
     let mut out = endpoints_with_reference(endpoints);
-    for entry in &journal.endpoints {
-        if !out.contains(&entry.guid) {
-            out.push(entry.guid.clone());
+    if let Some(journal) = journal {
+        for entry in &journal.endpoints {
+            if !out.contains(&entry.guid) {
+                out.push(entry.guid.clone());
+            }
         }
     }
     out
@@ -1340,11 +1453,21 @@ fn register_from_installer<O: Os>(
     }
     let saved_mode = crate::decide::SavedAudioMode::from_saved(os.saved_audio_mode());
     let pnp_fxsound = fxvad_driver_present(&endpoints);
+    // MSI's deferred ApoRegister passes --run-start: read this run's driver outcome now, after the
+    // deferred driver step and FxvadOutcomeEnsure have run, instead of an immediate property that
+    // was computed before them (SEC-A1). Inno and tests pass --driver-outcome explicitly.
+    let driver_outcome = match options.run_start {
+        Some(run_start) => match os.fxvad_outcome() {
+            Ok((outcome, time)) => resolve_driver_outcome(outcome, time, run_start),
+            Err(error) => return os_failure("driver outcome read", &error),
+        },
+        None => options.driver_outcome,
+    };
     let action = decide_from_installer(FromInstallerInput {
         win11,
         x64,
         sac: false,
-        driver_outcome: options.driver_outcome,
+        driver_outcome,
         pnp_fxsound_working: pnp_fxsound,
         existing_registration: existing,
         removed_by_user: state_before.as_ref().is_some_and(|s| s.removed_by_user),
@@ -1398,12 +1521,11 @@ fn sac_cleanup<O: Os>(
     }
     let now = os.now_filetime();
     let aud = os.audiosrv_status().unwrap_or_default();
-    let (mut journal_opt, rescan_allowed) = match journal {
-        Some(j) if j.stage == Stage::Done || j.endpoints.is_empty() => (Some(j), false),
-        Some(_) => (None, true),
-        None => (None, true),
-    };
-    // Phase 1: CAS-unhook journal entries; rescan-only for endpoints not covered by a journal.
+    let mut journal_opt = journal;
+    // Phase 1: CAS-unhook journal entries, then bounded rescan every render endpoint for our
+    // CLSID in all four FX lists (always, regardless of the journal's stage: a Done or empty
+    // journal must never wedge cleanup on an endpoint it does not cover — SEC-A7; foreign
+    // CLSIDs stay untouched, unreadable lists fail closed).
     let mut failed = 0_usize;
     let mut last_error: Option<&'static str> = None;
     let mut changed_lists = false;
@@ -1418,19 +1540,12 @@ fn sac_cleanup<O: Os>(
             }
         }
     }
-    if rescan_allowed {
-        for ep in endpoints {
-            let covered = journal_opt
-                .as_ref()
-                .is_some_and(|j| find_entry(j, &ep.guid).is_some());
-            if !covered && endpoint_composite_has_clsid(ep) {
-                match rescan_remove_endpoint(os, &ep.guid) {
-                    Ok(changed) => changed_lists |= changed,
-                    Err(error) => {
-                        failed += 1;
-                        last_error = Some(unhook_error_code(&error));
-                    }
-                }
+    for ep in endpoints {
+        match rescan_clean_endpoint(os, &ep.guid) {
+            Ok(changed) => changed_lists |= changed,
+            Err(error) => {
+                failed += 1;
+                last_error = Some(unhook_error_code(&error));
             }
         }
     }
@@ -1458,6 +1573,7 @@ fn sac_cleanup<O: Os>(
             false,
             None,
             true,
+            false,
             false,
             None,
             OUTCOME_FAILED,
@@ -1492,17 +1608,28 @@ fn sac_cleanup<O: Os>(
         None,
         true,
         true,
+        false,
         None,
         OUTCOME_NOTHING,
         "smart_app_control",
     );
     match state_result {
-        Ok(_) => Report::new(
-            Exit::Nothing,
-            format!(
-                "Smart App Control enforcing: registration lists cleared (changed={changed_lists}); COM and context keys wait for an Audiosrv restart"
-            ),
-        ),
+        Ok(_) => {
+            if let Err(error) = os.schedule_finalize_task() {
+                return Report::new(
+                    Exit::Failed,
+                    format!(
+                        "sac cleanup: lists cleared (changed={changed_lists}) but the automatic finish could not be scheduled ({error}); after Windows restarts run crossfx-apo-setup.exe unhook --restart-audio"
+                    ),
+                );
+            }
+            Report::new(
+                Exit::Nothing,
+                format!(
+                    "Smart App Control enforcing: registration lists cleared (changed={changed_lists}); COM and context keys wait for an Audiosrv restart"
+                ),
+            )
+        }
         Err(error) => os_failure("EngineState write", &error),
     }
 }
@@ -1540,6 +1667,183 @@ fn register_core<O: Os>(
             "refused: the active console user SID is unavailable; nothing changed",
         );
     };
+    let dll_replaced = matches!(finalize, DllFinalize::Replaced);
+
+    // Read-only facts needed both by the no-endpoint path and by the normal registration loop.
+    // A failure after a staged DLL replacement records the failed state and RestartPending = 1
+    // (SEC-A8 early-failure persistence) so the restart and `.old` cleanup remain recoverable.
+    let current_com = match os.read_com_state() {
+        Ok(state) => state,
+        Err(error) => {
+            return register_early_failure(
+                os,
+                &host,
+                state_before.as_ref(),
+                dll_replaced,
+                "com_read",
+                &error,
+            );
+        }
+    };
+    let aud = match os.audiosrv_status() {
+        Ok(status) => status,
+        Err(error) => {
+            return register_early_failure(
+                os,
+                &host,
+                state_before.as_ref(),
+                dll_replaced,
+                "audiosrv_status",
+                &error,
+            );
+        }
+    };
+    // Is there any endpoint the registration loop could act on (eligible, or already listing our
+    // CLSID for adoption/DACL renewal)? With none, nothing must be written to COM or a new
+    // journal (SEC-A3): a fresh no-op writes/keeps EngineState `Registered=0`/`nothing` and exits
+    // 2; an existing registration keeps its prior COM/journal/state facts (upgrade with endpoints
+    // temporarily unavailable) except that a replaced DLL still needs its restart.
+    let mut endpoint_work = false;
+    for ep in &initial_endpoints {
+        if endpoint_composite_has_clsid(ep) {
+            endpoint_work = true;
+            break;
+        }
+        if matches!(
+            evaluate_endpoint(ep, &mut |cls| os.machine_clsid_registered(cls)),
+            Verdict::Eligible(_)
+        ) {
+            endpoint_work = true;
+            break;
+        }
+    }
+    let journal_entries_exist = existing_journal
+        .as_ref()
+        .is_some_and(|j| !j.endpoints.is_empty());
+    let existing_registration = state_before.as_ref().is_some_and(|s| s.registered)
+        || any_endpoint_listed(&initial_endpoints)
+        || journal_entries_exist
+        || com_present(&current_com);
+    let replacement_needs_restart = dll_replaced
+        && (state_before.as_ref().is_some_and(|s| s.registered)
+            || any_endpoint_listed(&initial_endpoints)
+            || journal_entries_exist);
+    if !endpoint_work {
+        if !existing_registration {
+            // Fresh register/repair/from-installer with zero eligible endpoints: no COM, no new
+            // journal record, no claim of registration.
+            return match ensure_state_noop(os, &host, state_before.as_ref()) {
+                Ok(_) => Report::new(
+                    Exit::Nothing,
+                    if options.from_installer {
+                        "installer no-op: no eligible endpoint; APO not registered"
+                    } else {
+                        "no eligible endpoint to register; nothing changed"
+                    },
+                ),
+                Err(error) => os_failure("EngineState write", &error),
+            };
+        }
+        if !dll_replaced {
+            // Existing registration with no endpoint available: preserve COM, context keys,
+            // journal ownership and EngineState exactly; nothing changed.
+            return Report::new(
+                Exit::Nothing,
+                "existing registration kept; no endpoint available to repair; nothing changed",
+            );
+        }
+        // Existing registration and a staged DLL replaced the final one: the old DLL may still be
+        // mapped in audiodg, so this is a change that needs a restart (SEC-A8).
+        let pending_before = state_before.as_ref().is_some_and(|s| s.restart_pending);
+        let removed_before = state_before.as_ref().is_some_and(|s| s.removed_by_user);
+        let restart_requested = options.restart_audio
+            && !options.no_restart
+            && !(mode == RegisterMode::Register && options.from_installer);
+        let mut restart_performed = false;
+        let mut restart_error: Option<&'static str> = None;
+        let mut aud_after = aud;
+        let mut lines: Vec<String> = Vec::new();
+        if restart_requested {
+            let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
+            let affected_guids =
+                collect_affected_guids_opt(&initial_endpoints, existing_journal.as_ref());
+            if !original_blocks && !os.active_render_sessions(&affected_guids) {
+                match os.restart_audiosrv() {
+                    Ok(status) => {
+                        restart_performed = true;
+                        aud_after = status;
+                    }
+                    Err(_) => restart_error = Some("audiosrv_restart"),
+                }
+            }
+        }
+        if restart_performed {
+            log_old_dll_cleanup(os, &dll, &mut lines);
+        }
+        let restart_pending = if restart_performed {
+            false
+        } else {
+            pending_before || dll_replaced || removed_before
+        };
+        let outcome = if restart_error.is_some() {
+            OUTCOME_PARTIAL
+        } else {
+            OUTCOME_REGISTERED
+        };
+        let error_final = restart_error.unwrap_or("");
+        let now = os.now_filetime();
+        let prior_registered = state_before.as_ref().map_or(
+            any_endpoint_listed(&initial_endpoints)
+                || journal_entries_exist
+                || com_present(&current_com),
+            |s| s.registered,
+        );
+        let prior_pending = state_before.as_ref().is_some_and(|s| s.pending_removal);
+        let prior_pending_files = state_before
+            .as_ref()
+            .is_some_and(|s| s.pending_remove_files);
+        let registered_by_this_run = if state_before.as_ref().is_none_or(|s| !s.registered) {
+            Some(run_id.as_str())
+        } else {
+            None
+        };
+        if let Err(error) = write_state_fields(
+            os,
+            &host,
+            state_before.as_ref(),
+            aud_after,
+            now,
+            prior_registered,
+            registered_by_this_run,
+            restart_pending,
+            prior_pending,
+            prior_pending_files,
+            None,
+            outcome,
+            error_final,
+        ) {
+            return os_failure("EngineState write", &error);
+        }
+        lines.push(format!(
+            "replaced the APO DLL{} (run {}); existing registration kept",
+            if restart_performed {
+                ", Audiosrv restarted"
+            } else if restart_pending {
+                ", restart pending"
+            } else {
+                ""
+            },
+            run_id
+        ));
+        return Report::with_lines(
+            if restart_error.is_some() {
+                Exit::Failed
+            } else {
+                Exit::Changed
+            },
+            lines,
+        );
+    }
 
     let journal_was_new = existing_journal.is_none();
     let orig_journal = existing_journal.clone();
@@ -1583,17 +1887,12 @@ fn register_core<O: Os>(
 
     // COM/AudioEngine first (before endpoint lists): write-ahead journal, write, read back.
     let desired_com = desired_com_state(&dll_str);
-    let current_com = match os.read_com_state() {
-        Ok(state) => state,
-        Err(error) => return os_failure("COM read", &error),
-    };
     let need_com_write = !com_matches(&current_com, &desired_com);
-    let aud = match os.audiosrv_status() {
-        Ok(status) => status,
-        Err(error) => return os_failure("Audiosrv status", &error),
-    };
-    let mut changed = false;
+    let mut changed = dll_replaced;
     let mut journal_persisted = false;
+    let failure_restart_pending = |before: &Option<EngineState>| {
+        before.as_ref().is_some_and(|s| s.restart_pending) || replacement_needs_restart
+    };
     let write_journal_now =
         |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
             os.write_journal(journal)?;
@@ -1619,7 +1918,8 @@ fn register_core<O: Os>(
                 now_state,
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
-                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                failure_restart_pending(&state_before),
+                false,
                 false,
                 Some(false),
                 OUTCOME_FAILED,
@@ -1648,7 +1948,8 @@ fn register_core<O: Os>(
                 now_state,
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
-                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                failure_restart_pending(&state_before),
+                false,
                 false,
                 Some(false),
                 if com_reverted && journal_reverted {
@@ -1686,7 +1987,8 @@ fn register_core<O: Os>(
                 now_state,
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
-                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                failure_restart_pending(&state_before),
+                false,
                 false,
                 Some(false),
                 OUTCOME_FAILED,
@@ -2047,6 +2349,7 @@ fn register_core<O: Os>(
             &run_id,
             last_error.unwrap_or("journal_write"),
             aud,
+            replacement_needs_restart,
         );
     }
 
@@ -2070,6 +2373,24 @@ fn register_core<O: Os>(
             &run_id,
             last_error.unwrap_or("endpoint_failed"),
             aud,
+            replacement_needs_restart,
+        );
+    }
+    // Race after the eligibility precheck: the endpoint vanished or became ineligible before any
+    // list was written. For a fresh registration roll COM and journal back instead of claiming
+    // `Registered=1` with zero endpoints (SEC-A3).
+    if !registered_any && !had_failures && !existing_registration {
+        return rollback_run_after_fatal(
+            os,
+            &host,
+            state_before.as_ref(),
+            orig_journal.as_ref(),
+            journal_was_new,
+            &journal,
+            &run_id,
+            "no_endpoint",
+            aud,
+            false,
         );
     }
 
@@ -2120,6 +2441,9 @@ fn register_core<O: Os>(
             }
         }
     }
+    if restart_performed {
+        log_old_dll_cleanup(os, &dll, &mut lines);
+    }
     let restart_pending = if restart_performed {
         false
     } else if changed || pending_before || partial || removed_before {
@@ -2151,6 +2475,7 @@ fn register_core<O: Os>(
         true,
         registered_by_this_run,
         restart_pending,
+        false,
         false,
         Some(false),
         outcome,
@@ -2218,6 +2543,7 @@ fn rollback_run_after_fatal<O: Os>(
     run_id: &str,
     last_error: &str,
     aud: AudiosrvStatus,
+    replacement_pending: bool,
 ) -> Report {
     let mut all_reverted = true;
     let orig_entries: BTreeMap<&str, &EndpointEntry> = orig_journal
@@ -2283,7 +2609,8 @@ fn rollback_run_after_fatal<O: Os>(
         now,
         false,
         None,
-        state_before.is_some_and(|s| s.restart_pending),
+        state_before.is_some_and(|s| s.restart_pending) || replacement_pending,
+        false,
         false,
         Some(false),
         outcome,
@@ -2341,6 +2668,7 @@ fn write_pending_state<O: Os>(
     verb: RemovalVerb,
     last_error: &str,
     registered: bool,
+    remove_files: bool,
 ) -> Result<(), OsError> {
     let removed = match verb {
         RemovalVerb::Remove => Some(true),
@@ -2355,6 +2683,7 @@ fn write_pending_state<O: Os>(
     st.at = now;
     st.restart_pending = true;
     st.pending_removal = true;
+    st.pending_remove_files = remove_files;
     if let Some(flag) = removed {
         st.removed_by_user = flag;
     }
@@ -2441,22 +2770,17 @@ fn removal<O: Os>(
             }
         }
     }
-    // Rescan-only removal: endpoints whose composite still lists our CLSID and that have no
-    // journal entry (missing or tampered journal, or an endpoint added outside the journal).
-    if !initial_endpoints.is_empty() {
-        for ep in &initial_endpoints {
-            let covered = journal_for_phase1
-                .as_ref()
-                .is_some_and(|j| find_entry(j, &ep.guid).is_some());
-            if covered || !endpoint_composite_has_clsid(ep) {
-                continue;
-            }
-            match rescan_remove_endpoint(os, &ep.guid) {
-                Ok(changed) => changed_lists |= changed,
-                Err(error) => {
-                    failed += 1;
-                    last_error = Some(unhook_error_code(&error));
-                }
+    // Bounded rescan cleanup of ALL FOUR FX lists (composite/single EFX and MFX) on every render
+    // endpoint: removes only our compiled CLSID (tampered/stray entries included), keeps foreign
+    // entries, and fails closed on unreadable values. Journal CAS above restored covered composite
+    // lists/modes; this pass catches anything outside the journal or in lists registration never
+    // writes.
+    for ep in &initial_endpoints {
+        match rescan_clean_endpoint(os, &ep.guid) {
+            Ok(changed) => changed_lists |= changed,
+            Err(error) => {
+                failed += 1;
+                last_error = Some(unhook_error_code(&error));
             }
         }
     }
@@ -2522,7 +2846,11 @@ fn removal<O: Os>(
             guids
         };
         let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
-        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+        // Empty guids is uncertain (pending removal/tampered journal): fail closed without asking.
+        if !original_blocks
+            && !affected_guids.is_empty()
+            && !os.active_render_sessions(&affected_guids)
+        {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -2545,6 +2873,8 @@ fn removal<O: Os>(
                 return Report::new(Exit::Failed, "failed: journal write while pending removal");
             }
         }
+        let remove_files =
+            verb == RemovalVerb::Unhook && options.restart_audio && !options.no_restart;
         let now_state = os.now_filetime();
         if let Err(error) = write_pending_state(
             os,
@@ -2555,22 +2885,35 @@ fn removal<O: Os>(
             verb,
             pending_error,
             false,
+            remove_files,
         ) {
             return os_failure("EngineState write", &error);
         }
-        let exit = if restart_error.is_some() {
+        let mut lines = Vec::new();
+        let mut exit = if restart_error.is_some() {
             Exit::Failed
         } else {
-            Exit::Changed
+            Exit::PendingRemoval
         };
-        return Report::new(
-            exit,
-            if restart_error.is_some() {
-                "failed: Audiosrv restart failed; endpoint lists are clear, removal stays pending"
-            } else {
-                "endpoint lists cleared; COM and context keys wait for an Audiosrv restart (pending removal)"
-            },
-        );
+        lines.push(if restart_error.is_some() {
+            "failed: Audiosrv restart failed; endpoint lists are clear, removal stays pending".to_owned()
+        } else if remove_files {
+            "endpoint lists cleared; removal finishes after Windows restart (the helper and DLL stay until then)".to_owned()
+        } else {
+            "endpoint lists cleared; removal finishes after Windows restart (pending removal)".to_owned()
+        });
+        match os.schedule_finalize_task() {
+            Ok(()) => {
+                lines.push("scheduled the one-time finalizer for the next Windows start".to_owned())
+            }
+            Err(error) => {
+                exit = Exit::Failed;
+                lines.push(format!(
+                    "the automatic finish could not be scheduled ({error}); after Windows restarts run crossfx-apo-setup.exe unhook --restart-audio"
+                ));
+            }
+        }
+        return Report::with_lines(exit, lines);
     }
 
     // ---- Phase 2: delete context keys, COM/AudioEngine, journal; update/delete EngineState ----
@@ -2673,7 +3016,12 @@ fn removal<O: Os>(
         || had_journal
         || pending_before
         || state_before.as_ref().is_some_and(|s| s.registered);
-    match verb {
+    let mut lines = Vec::new();
+    if restart_performed {
+        let dll = decide::dll_path(&host.program_files);
+        log_old_dll_cleanup(os, &dll, &mut lines);
+    }
+    let (mut exit, message) = match verb {
         RemovalVerb::Remove => {
             let exit = if removed_something {
                 Exit::Changed
@@ -2695,13 +3043,14 @@ fn removal<O: Os>(
                 None,
                 false,
                 false,
+                false,
                 Some(true),
                 outcome,
                 "",
             ) {
                 return os_failure("EngineState write", &error);
             }
-            Report::new(
+            (
                 exit,
                 if removed_something {
                     "removed the APO registration"
@@ -2723,7 +3072,7 @@ fn removal<O: Os>(
             } else {
                 Exit::Nothing
             };
-            Report::new(
+            (
                 exit,
                 if removed_something {
                     "unhooked the APO registration and removed EngineState"
@@ -2732,7 +3081,41 @@ fn removal<O: Os>(
                 },
             )
         }
+    };
+    lines.push(message.to_owned());
+    let mut finalizer_task_left = false;
+    if pending_before && let Err(error) = os.delete_finalize_task() {
+        // Keep the helper and DLL so the remaining ONSTART task can still run, find no pending
+        // state and remove itself at the next start; never delete its executable behind it.
+        finalizer_task_left = true;
+        exit = Exit::Failed;
+        lines.push(format!(
+            "could not remove the scheduled finalizer task ({error}); the APO files stay in place so the task removes itself at the next Windows start"
+        ));
     }
+    // A manual completion (e.g. `unhook --restart-audio` after the scheduler failed to create
+    // the finalizer task) of an uninstaller-created pending removal must also remove the APO
+    // helper and DLL: schedule the same fixed post-exit cleanup now that registry/state/task
+    // cleanup succeeded. If the task could not be removed, leave the files for its next-start
+    // self-removal instead of creating an orphan task pointing at a deleted helper.
+    if !finalizer_task_left
+        && state_before
+            .as_ref()
+            .is_some_and(|s| s.pending_remove_files)
+    {
+        if let Err(error) = os.schedule_file_cleanup_after_exit() {
+            lines.push(format!(
+                "the APO files could not be scheduled for removal ({error}); remove crossfx-apo-setup.exe and crossfx_apo.dll by hand or run the uninstaller again"
+            ));
+            exit = Exit::Failed;
+        } else {
+            lines.push(
+                "the APO files will be removed after this process exits (fixed system wrapper)"
+                    .to_owned(),
+            );
+        }
+    }
+    Report::with_lines(exit, lines)
 }
 
 fn endpoint_or_any_reference(ep: &EndpointSnapshot) -> bool {
@@ -2773,17 +3156,20 @@ fn write_removal_failure_state<O: Os>(
     os.write_state(&st)
 }
 
-/// Rollback of one run (`unhook --record-id=<R>`): phase 1 restores only the endpoints that run
-/// added (CAS; modes only when created and still equal), never restarts Audiosrv; on zero residue
-/// with earlier entries, removes the run's entries while the earlier registration stays. When the
-/// run was the only owner, the conservative two-phase rule leaves COM/context/journal pending
-/// (`PendingRemoval = 1`, `LastOutcome = pending_removal`), unless no endpoint was ever involved.
+/// Rollback of one run (`unhook --record-id=<R>`): a complete immediate undo of that run's
+/// additions without restarting Audiosrv (SEC-A5). Phase 1 restores only the endpoints that run
+/// added (CAS; modes only when created and still equal); COM/AudioEngine values are restored from
+/// `com_prior` with a read-back, context keys created by the run are deleted, its journal entries
+/// are removed (the journal is deleted when no earlier registration remains), and `EngineState`
+/// is deleted when that run created it or updated to `rolled_back`. A rollback never leaves
+/// `PendingRemoval` and never restarts. With earlier entries, the earlier registration's COM,
+/// journal entries and state stay.
 #[allow(clippy::too_many_lines)]
 fn rollback_record<O: Os>(
     os: &mut O,
     deadline: &Deadline<SystemClock>,
     host: &HostFacts,
-    options: &Options,
+    _options: &Options,
     journal_load: JournalLoad,
     run_id: &str,
 ) -> Report {
@@ -2807,10 +3193,9 @@ fn rollback_record<O: Os>(
         Ok(state) => state,
         Err(error) => return os_failure("EngineState read", &error),
     };
-    let initial_endpoints = match os.list_endpoints() {
-        Ok(list) => list,
-        Err(error) => return os_failure("endpoint enumeration", &error),
-    };
+    if let Err(error) = os.list_endpoints() {
+        return os_failure("endpoint enumeration", &error);
+    }
     let now = os.now_filetime();
     let aud = match os.audiosrv_status() {
         Ok(status) => status,
@@ -2839,10 +3224,6 @@ fn rollback_record<O: Os>(
             format!("rollback: run {run_id} left nothing in the journal"),
         );
     }
-    let pending_before = state_before
-        .as_ref()
-        .is_some_and(|s| s.pending_removal || s.last_outcome == OUTCOME_PENDING_REMOVAL);
-    let had_refs_initially = initial_endpoints.iter().any(endpoint_or_any_reference);
 
     // ---- Phase 1 for this run's entries only ----
     let mut changed = false;
@@ -2872,6 +3253,7 @@ fn rollback_record<O: Os>(
                 false,
                 None,
                 true,
+                false,
                 false,
                 None,
                 OUTCOME_FAILED,
@@ -2913,119 +3295,7 @@ fn rollback_record<O: Os>(
         );
     }
 
-    if has_earlier_entries {
-        // Earlier registration remains: remove only this run's entries from the journal, restore
-        // the COM values this run overwrote if it wrote them, and leave context keys for the full
-        // remove/unhook (conservative phase-2 gate).
-        if com_owned {
-            let Some(prior) = &journal.com_prior else {
-                return Report::new(Exit::Failed, "rollback failed: COM prior snapshot missing");
-            };
-            if os.restore_com_state(prior).is_err() {
-                return Report::new(Exit::Failed, "rollback failed: COM restore failed");
-            }
-            match os.read_com_state() {
-                Ok(current) if com_equals_prior(prior, &current) => {}
-                _ => {
-                    return Report::new(
-                        Exit::Failed,
-                        "rollback failed: COM read-back differs from the prior state",
-                    );
-                }
-            }
-        }
-        let mut new_journal = journal.clone();
-        new_journal.endpoints = remaining_entries;
-        new_journal.stage = Stage::Done;
-        new_journal.run_id = run_id.to_owned();
-        if os.write_journal(&new_journal).is_err() {
-            return Report::new(Exit::Failed, "rollback failed: journal write failed");
-        }
-        if let Some(st0) = state_before.as_ref() {
-            let mut st = st0.clone();
-            st.at = now;
-            st.registered = true;
-            st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
-            st.last_error.clear();
-            if os.write_state(&st).is_err() {
-                return Report::new(Exit::Failed, "rollback failed: EngineState write failed");
-            }
-        }
-        return Report::new(
-            if target_entries.is_empty() {
-                Exit::Nothing
-            } else {
-                Exit::Changed
-            },
-            format!("rollback: removed run {run_id}'s entries; earlier registration kept"),
-        );
-    }
-
-    // No earlier entries: compute whether any endpoint was ever involved.
-    let affected = !target_entries.is_empty() || had_refs_initially || changed || pending_before;
-    let restart_requested = options.restart_audio && !options.no_restart;
-    let mut restart_performed = false;
-    let mut restart_error: Option<&'static str> = None;
-    if affected && restart_requested {
-        let affected_guids = {
-            let mut guids = endpoints_with_reference(&initial_endpoints);
-            for entry in &journal.endpoints {
-                if !guids.contains(&entry.guid) {
-                    guids.push(entry.guid.clone());
-                }
-            }
-            guids
-        };
-        let blocks = host.original_fxsound_installed || host.original_fxsound_running;
-        if !blocks && !os.active_render_sessions(&affected_guids) {
-            match os.restart_audiosrv() {
-                Ok(_) => restart_performed = true,
-                Err(_) => restart_error = Some("audiosrv_restart"),
-            }
-        }
-    }
-    if affected && !restart_performed {
-        // Pending removal: undo lists, remove this run's journal entries, keep COM/context/journal
-        // until a later remove/unhook --restart-audio.
-        let mut new_journal = journal.clone();
-        new_journal.endpoints = remaining_entries;
-        new_journal.stage = Stage::Done;
-        new_journal.run_id = run_id.to_owned();
-        if os.write_journal(&new_journal).is_err() {
-            return Report::new(Exit::Failed, "rollback failed: journal write failed");
-        }
-        let now_state = os.now_filetime();
-        if let Err(error) = write_state_fields(
-            os,
-            host,
-            state_before.as_ref(),
-            aud,
-            now_state,
-            false,
-            None,
-            true,
-            true,
-            None,
-            OUTCOME_PENDING_REMOVAL,
-            restart_error.unwrap_or(""),
-        ) {
-            return os_failure("EngineState write", &error);
-        }
-        return Report::new(
-            if restart_error.is_some() {
-                Exit::Failed
-            } else {
-                Exit::Changed
-            },
-            format!(
-                "rollback: run {run_id} additions undone; COM and context keys wait for an Audiosrv restart (pending removal)"
-            ),
-        );
-    }
-
-    // Phase 2: allowed when no endpoint was involved, or after a successful Audiosrv restart
-    // (correction 2). COM prior state is restored value by value (correction 6).
-    let mut lines = Vec::new();
+    // Restore the COM/AudioEngine values this run overwrote (CAS read-back; SEC-8/SEC-A5).
     let mut did_something = false;
     if com_owned {
         let Some(prior) = &journal.com_prior else {
@@ -3045,6 +3315,7 @@ fn rollback_record<O: Os>(
         }
         did_something = true;
     }
+    // Delete only the context keys this run created.
     for entry in &target_entries {
         if entry.context_created && os.delete_context_keys(&entry.guid).is_err() {
             return Report::new(
@@ -3056,18 +3327,46 @@ fn rollback_record<O: Os>(
             did_something = true;
         }
     }
-    if !remaining_entries.is_empty() {
+
+    if has_earlier_entries {
+        // Earlier registration remains: remove only this run's entries from the journal and
+        // keep the earlier COM values and EngineState registration.
         let mut new_journal = journal.clone();
-        new_journal.endpoints = remaining_entries.clone();
+        new_journal.endpoints = remaining_entries;
         new_journal.stage = Stage::Done;
+        new_journal.run_id = run_id.to_owned();
         if os.write_journal(&new_journal).is_err() {
             return Report::new(Exit::Failed, "rollback failed: journal write failed");
         }
-    } else if os.delete_journal().is_err() {
-        return Report::new(Exit::Failed, "rollback failed: journal delete failed");
-    } else {
-        did_something = true;
+        if let Some(st0) = state_before.as_ref() {
+            let mut st = st0.clone();
+            st.at = now;
+            st.registered = true;
+            st.pending_removal = false;
+            st.pending_remove_files = false;
+            st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
+            st.last_error.clear();
+            if os.write_state(&st).is_err() {
+                return Report::new(Exit::Failed, "rollback failed: EngineState write failed");
+            }
+        }
+        return Report::with_lines(
+            if target_entries.is_empty() && !did_something {
+                Exit::Nothing
+            } else {
+                Exit::Changed
+            },
+            vec![format!(
+                "rollback: removed run {run_id}'s entries; earlier registration kept"
+            )],
+        );
     }
+
+    // No earlier entries: complete the undo immediately (never PendingRemoval; no restart).
+    if os.delete_journal().is_err() {
+        return Report::new(Exit::Failed, "rollback failed: journal delete failed");
+    }
+    did_something = true;
     if state_owned {
         if os.delete_state().is_err() {
             return Report::new(Exit::Failed, "rollback failed: EngineState delete failed");
@@ -3076,9 +3375,10 @@ fn rollback_record<O: Os>(
     } else if let Some(st0) = state_before.as_ref() {
         let mut st = st0.clone();
         st.at = os.now_filetime();
-        st.registered = !remaining_entries.is_empty();
+        st.registered = false;
         st.restart_pending = false;
         st.pending_removal = false;
+        st.pending_remove_files = false;
         st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
         st.last_error.clear();
         if os.write_state(&st).is_err() {
@@ -3086,7 +3386,9 @@ fn rollback_record<O: Os>(
         }
         did_something = true;
     }
-    lines.push(format!("rollback of run {run_id} finished"));
+    let lines = vec![format!(
+        "rollback of run {run_id} finished; nothing left pending"
+    )];
     Report::with_lines(
         if did_something || changed {
             Exit::Changed
@@ -3095,6 +3397,297 @@ fn rollback_record<O: Os>(
         },
         lines,
     )
+}
+
+/// Record a finalizer failure in `EngineState` while keeping the pending removal and the
+/// scheduled task (the next Windows start retries).
+fn record_finalizer_failure<O: Os>(
+    os: &mut O,
+    state: &EngineState,
+    code: &str,
+    now: u64,
+) -> Result<(), OsError> {
+    let mut st = state.clone();
+    st.at = now;
+    st.last_outcome = OUTCOME_FAILED.to_owned();
+    st.last_error = code.to_owned();
+    os.write_state(&st)
+}
+
+/// Hidden one-time finalizer (`crossfx-apo-setup.exe finalize`) run by the scheduled startup task
+/// (SEC-A2/SEC-A4). Takes no arguments and reads no paths: it acts only when `EngineState` says a
+/// removal is pending and Windows has restarted since that state was written (`BootId` differs);
+/// verifies the render lists are clean, deletes the context keys, COM/AudioEngine, journal and
+/// `EngineState` (or clears the pending flags for an app `remove`), drops the scheduled task, and
+/// for an uninstaller-created pending removal schedules the fixed file cleanup after this process
+/// exits. Any failure keeps the pending state and task so the next boot retries.
+#[allow(clippy::too_many_lines)]
+pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let state = match os.read_state() {
+        Ok(Some(state)) => state,
+        Ok(None) => {
+            return match os.delete_finalize_task() {
+                Ok(()) => Report::new(
+                    Exit::Nothing,
+                    "finalizer: no pending removal and no state; nothing to do",
+                ),
+                Err(error) => Report::new(
+                    Exit::Failed,
+                    format!(
+                        "finalizer: no pending removal, but the scheduled task could not be removed ({error})"
+                    ),
+                ),
+            };
+        }
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    if !state.pending_removal {
+        return match os.delete_finalize_task() {
+            Ok(()) => Report::new(
+                Exit::Nothing,
+                "finalizer: no pending removal; scheduled task removed",
+            ),
+            Err(error) => Report::new(
+                Exit::Failed,
+                format!(
+                    "finalizer: no pending removal, but the scheduled task could not be removed ({error})"
+                ),
+            ),
+        };
+    }
+    // The scheduled task runs at startup; if it is started while Windows has not restarted since
+    // the pending state (same BootId within the tick-derived marker's drift), the old audiodg may
+    // still hold the APO. Wait for the next start; the ONSTART task stays in place.
+    if boot_marker_matches(state.boot_id, host.boot_marker) {
+        return Report::new(
+            Exit::PendingRemoval,
+            "finalizer: Windows has not restarted since the removal was left pending; it will finish at the next start",
+        );
+    }
+    let now = os.now_filetime();
+    let endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(error) => {
+            let _ = record_finalizer_failure(os, &state, "scan_failed", now);
+            return Report::new(
+                Exit::Failed,
+                format!("finalizer: endpoint rescan failed ({error}); pending removal kept"),
+            );
+        }
+    };
+    // Bounded rescan cleanup of all four FX lists (composite/single EFX and MFX) on every render
+    // endpoint: remove only our compiled CLSID, preserve foreign entries, fail closed on malformed
+    // or unreadable lists (before any registry deletion).
+    for ep in &endpoints {
+        if let Err(error) = rescan_clean_endpoint(os, &ep.guid) {
+            let code = unhook_error_code(&error);
+            let _ = record_finalizer_failure(os, &state, code, now);
+            return Report::new(
+                Exit::Failed,
+                format!(
+                    "finalizer: endpoint lists could not be cleaned ({code}); COM, context keys and journal kept"
+                ),
+            );
+        }
+    }
+    let endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(error) => {
+            let _ = record_finalizer_failure(os, &state, "scan_failed", now);
+            return Report::new(
+                Exit::Failed,
+                format!("finalizer: endpoint rescan failed ({error}); pending removal kept"),
+            );
+        }
+    };
+    let scan = scan_references(&endpoints);
+    if !scan.is_clean() {
+        let code = if scan.unreadable > 0 {
+            "list_unreadable"
+        } else {
+            "residue"
+        };
+        let _ = record_finalizer_failure(os, &state, code, now);
+        return Report::new(
+            Exit::Failed,
+            format!(
+                "finalizer: endpoint lists still hold the APO or could not be verified ({code}); COM, context keys and journal kept"
+            ),
+        );
+    }
+    let journal_load = load_journal(os);
+    if let JournalLoad::Error(error) = &journal_load {
+        let _ = record_finalizer_failure(os, &state, "journal_read", now);
+        return Report::new(
+            Exit::Failed,
+            format!("finalizer: journal read failed ({error}); pending removal kept"),
+        );
+    }
+    let mut context_guids: Vec<String> = endpoints
+        .iter()
+        .filter(|ep| ep.context_key_present)
+        .map(|ep| ep.guid.clone())
+        .collect();
+    if let JournalLoad::Valid(journal) = &journal_load {
+        for entry in &journal.endpoints {
+            if !context_guids.contains(&entry.guid) {
+                context_guids.push(entry.guid.clone());
+            }
+        }
+    }
+    for guid in &context_guids {
+        if os.delete_context_keys(guid).is_err() {
+            let _ = record_finalizer_failure(os, &state, "context_delete", now);
+            return Report::new(
+                Exit::Failed,
+                "finalizer: a context key could not be deleted; pending removal kept",
+            );
+        }
+    }
+    if os.remove_com().is_err() {
+        let _ = record_finalizer_failure(os, &state, "com_delete", now);
+        return Report::new(
+            Exit::Failed,
+            "finalizer: the COM/AudioEngine keys could not be deleted; pending removal kept",
+        );
+    }
+    match os.read_com_state() {
+        Ok(after) if !com_present(&after) => {}
+        _ => {
+            let _ = record_finalizer_failure(os, &state, "com_verify", now);
+            return Report::new(
+                Exit::Failed,
+                "finalizer: COM/AudioEngine keys are still present after deletion; pending removal kept",
+            );
+        }
+    }
+    let had_journal = os.journal_present();
+    if (had_journal || matches!(journal_load, JournalLoad::Tampered))
+        && os.delete_journal().is_err()
+    {
+        let _ = record_finalizer_failure(os, &state, "journal_delete", now);
+        return Report::new(
+            Exit::Failed,
+            "finalizer: the journal could not be deleted; pending removal kept",
+        );
+    }
+    // Registry cleanup finished. Now update/delete EngineState and remove the scheduled task; only
+    // after both succeed is the post-exit file cleanup scheduled (so a failure never leaves a
+    // pending state with the helper deleted or an orphan SYSTEM task).
+    let state_was_deleted = if state.pending_remove_files {
+        if let Err(error) = os.delete_state() {
+            let _ = record_finalizer_failure(os, &state, "state_delete", now);
+            return Report::new(
+                Exit::Failed,
+                format!(
+                    "finalizer: EngineState could not be deleted ({error}); COM and journal are gone, pending removal kept and the APO files stay"
+                ),
+            );
+        }
+        true
+    } else if state.removed_by_user {
+        let aud = os.audiosrv_status().unwrap_or_default();
+        if let Err(error) = write_state_fields(
+            os,
+            &host,
+            Some(&state),
+            aud,
+            now,
+            false,
+            None,
+            false,
+            false,
+            false,
+            Some(true),
+            OUTCOME_REMOVED,
+            "",
+        ) {
+            return os_failure("EngineState write", &error);
+        }
+        false
+    } else {
+        if let Err(error) = os.delete_state() {
+            let _ = record_finalizer_failure(os, &state, "state_delete", now);
+            return Report::new(
+                Exit::Failed,
+                format!(
+                    "finalizer: EngineState could not be deleted ({error}); COM and journal are gone, pending removal kept and the APO files stay"
+                ),
+            );
+        }
+        true
+    };
+    let mut lines = vec![
+        "finalizer: pending removal finished after the Windows restart; COM, context keys and journal are gone".to_owned(),
+    ];
+    if let Err(error) = os.delete_finalize_task() {
+        if state_was_deleted {
+            // State is gone but the task remains: try to restore the pending state (with its file
+            // removal intent) so the next start retries the whole idempotent finalizer; if that
+            // fails too, the task's no-state path removes itself at the next start. The APO files
+            // are not scheduled for deletion until the task cleanup succeeds.
+            let mut restored = state.clone();
+            restored.at = now;
+            restored.last_outcome = OUTCOME_FAILED.to_owned();
+            restored.last_error = "task_delete".to_owned();
+            match os.write_state(&restored) {
+                Ok(()) => lines.push(format!(
+                    "finalizer: the scheduled finalizer task could not be removed ({error}); pending state restored for the next start and the APO files stay"
+                )),
+                Err(write_error) => lines.push(format!(
+                    "finalizer: the scheduled finalizer task could not be removed ({error}) and the pending state could not be restored ({write_error}); the task removes itself at the next start and the APO files stay"
+                )),
+            }
+        } else {
+            lines.push(format!(
+                "finalizer: the scheduled finalizer task could not be removed ({error}); it removes itself at the next start"
+            ));
+        }
+        return Report::with_lines(Exit::Failed, lines);
+    }
+    if state.pending_remove_files {
+        if let Err(error) = os.schedule_file_cleanup_after_exit() {
+            // State and task were already cleaned; restore the pending state and the task so the
+            // next start retries instead of leaving the uninstall half-finished with files on disk.
+            let mut restored = state.clone();
+            restored.at = now;
+            restored.last_outcome = OUTCOME_FAILED.to_owned();
+            restored.last_error = "file_cleanup".to_owned();
+            let restored_state = os.write_state(&restored).is_ok();
+            let restored_task = os.schedule_finalize_task().is_ok();
+            if restored_state && restored_task {
+                return Report::new(
+                    Exit::Failed,
+                    format!(
+                        "finalizer: the APO file cleanup could not be scheduled ({error}); pending state and task restored for the next start; the APO files stay"
+                    ),
+                );
+            }
+            return Report::new(
+                Exit::Failed,
+                format!(
+                    "finalizer: the APO file cleanup could not be scheduled ({error}); state restored={restored_state}, task restored={restored_task}; the APO files stay until removed by hand or a later uninstall"
+                ),
+            );
+        }
+        lines.push(
+            "the APO files will be removed after this process exits (fixed system wrapper)"
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "the APO files were left in place (only an uninstaller-created pending removal removes them)"
+                .to_owned(),
+        );
+    }
+    Report::with_lines(Exit::Changed, lines)
 }
 
 /// The `IAudioProcessingObject` IID the helper writes (exposed for tests and the fake).

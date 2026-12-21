@@ -25,8 +25,9 @@
 # This parser is strict: the key set, the row ids and the value types are held by
 # packaging/windows/payload-checks.ps1 (Read-ApoReleaseGate, Get-ApoReleaseGateProblem) and by
 # crates/crossfx-app/tests/windows_installers.rs. result is pending | passed | failed |
-# not_performed; attempts, credited and failures are whole numbers; evidence is a path below
-# crossfx-research\v1.2\e1b\.
+# not_performed; attempts, credited and failures are whole numbers; P10' also requires
+# max_attempts = 3; evidence_root is exactly crossfx-research\v1.2\e1b and every evidence is a
+# plain relative path below it (no `..`, empty segments, `/` or `:`, never escaping the tree).
 schema = 1
 default_on = true
 evidence_root = 'crossfx-research\v1.2\e1b'

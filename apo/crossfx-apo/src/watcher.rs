@@ -374,6 +374,8 @@ fn run<F: FnMut(Wake) -> WakeMode>(stop: HANDLE, user_key: Option<String>, on_wa
 mod tests {
     use super::*;
 
+    static WATCHER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const CTX: &str = "{26D96DA3-889A-428C-AF87-43F63C8EAB7A}";
 
     #[test]
@@ -414,6 +416,7 @@ mod tests {
     fn watcher_polls_without_a_key_and_stops_on_drop() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU32, Ordering};
+        let _serial = WATCHER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hits = Arc::new(AtomicU32::new(0));
         let h = Arc::clone(&hits);
         let w = Watcher::spawn(None, move |wake| {
@@ -437,5 +440,76 @@ mod tests {
         let after = hits.load(Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(POLL_MS as u64 * 2));
         assert_eq!(hits.load(Ordering::Relaxed), after, "no wakes after drop");
+    }
+
+    #[test]
+    fn watcher_drop_detaches_a_stuck_callback_and_releases_its_thread_when_it_exits() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _serial = WATCHER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = crate::THREADS_ALIVE.load(Ordering::Acquire);
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (s, f) = (Arc::clone(&started), Arc::clone(&finished));
+        let watcher = Watcher::spawn(None, move |_| {
+            s.store(true, Ordering::Release);
+            // Longer than JOIN_WAIT_MS (2 s): Drop detaches instead of waiting forever.
+            std::thread::sleep(Duration::from_millis(JOIN_WAIT_MS as u64 + 600));
+            f.store(true, Ordering::Release);
+            WakeMode::Idle
+        })
+        .expect("spawn");
+        while !started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dropped_at = Instant::now();
+        drop(watcher);
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "Drop must return within the bounded join while the callback is still stuck"
+        );
+        assert!(
+            dropped_at.elapsed() < Duration::from_millis(JOIN_WAIT_MS as u64 + 500),
+            "Drop waited past the bounded join"
+        );
+        // The detached watcher finishes its callback and releases its thread/Arc on its own.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while (!finished.load(Ordering::Acquire)
+            || crate::THREADS_ALIVE.load(Ordering::Acquire) != baseline)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(crate::THREADS_ALIVE.load(Ordering::Acquire), baseline);
+    }
+
+    #[test]
+    fn watcher_cap_is_four_and_drop_joins_every_thread() {
+        use std::sync::atomic::Ordering;
+        let _serial = WATCHER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = crate::THREADS_ALIVE.load(Ordering::Acquire);
+        let mut spawned = Vec::new();
+        for index in 0..4 {
+            let watcher = Watcher::spawn(None, |_| WakeMode::Idle)
+                .unwrap_or_else(|| panic!("watcher {index} should start under the cap"));
+            spawned.push(watcher);
+        }
+        assert!(
+            Watcher::spawn(None, |_| WakeMode::Idle).is_none(),
+            "the fifth concurrent watcher must be refused (cap 4)"
+        );
+        for watcher in spawned {
+            drop(watcher);
+        }
+        assert_eq!(
+            crate::THREADS_ALIVE.load(Ordering::Acquire),
+            baseline,
+            "dropping a watcher joins its thread before returning"
+        );
+        // Below the cap a new watcher spawns again and stops cleanly.
+        let watcher = Watcher::spawn(None, |_| WakeMode::Idle).expect("spawn after drop");
+        drop(watcher);
+        assert_eq!(crate::THREADS_ALIVE.load(Ordering::Acquire), baseline);
     }
 }

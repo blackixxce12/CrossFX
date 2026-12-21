@@ -343,6 +343,8 @@ english.ApoRemoving=Removing CrossFX's audio effect (APO)...
 russian.ApoRemoving=Удаление звукового эффекта CrossFX (APO)…
 english.ApoNotRemoved=CrossFX's effect could not be removed from Windows' audio; run CrossFX's setup again and uninstall, or see the README.
 russian.ApoNotRemoved=Не удалось удалить эффект CrossFX из звуковой системы Windows; снова запустите программу установки CrossFX и удалите её или обратитесь к README.
+english.ApoPendingFinish=CrossFX's effect removal finishes after Windows restarts; the APO files stay in place until then.
+russian.ApoPendingFinish=Удаление эффекта CrossFX завершится после перезагрузки Windows; файлы APO останутся на месте до этого.
 #ifdef Fxvad
 ; The driver's pages (rev 2 section 3.4.1, rev 3 section 3.4). The task, and above it its group,
 ; which says what the driver is to CrossFX.
@@ -2243,10 +2245,13 @@ end;
 //
 // The uninstaller's APO step (R4-D43): "unhook --restart-audio" first, before the driver's remove
 // and before any file is removed; the helper reads the effective-mode record, unhooks, removes
-// its registry traces and restarts Audiosrv by D18 when it may. Only after exit 0 or 2 are the
-// APO's files removed -- the final crossfx_apo.dll, the staged .new, the previous .old and the
-// helper -- with RestartReplace for a file still mapped in audiodg. On any other outcome the
-// files stay loadable and the last message says so (rev 4 review corrections).
+// its registry traces and restarts Audiosrv by D18 when it may. Only after exit 0 or 2 (phase 2
+// finished) are the APO's files removed -- the final crossfx_apo.dll, the staged .new, the
+// previous .old and the helper -- with RestartReplace for a file still mapped in audiodg. Exit 3
+// is pending removal: phase 1 cleared the lists, COM/context keys wait for a Windows restart and
+// the helper's scheduled finalizer finishes and removes the files after it; the files stay
+// loadable and the note says so. On any other outcome the files stay loadable and the last
+// message says so (rev 4 review corrections).
 
 var
   // What the last message says about the APO; '' for nothing.
@@ -2290,14 +2295,23 @@ begin
   if RunApoHelper('unhook --restart-audio', Code, Lines) then
   begin
     Success := (Code = 0) or (Code = 2);
-    if not Success then
+    if Code = 3 then
+    begin
+      ApoUninstallNote := CustomMessage('ApoPendingFinish');
+      UninstallRestart := True;
+      Log('The APO step: removal finishes after Windows restart (pending); the APO files stay loadable until then');
+    end
+    else if not Success then
       Log('The APO step: unhook ended with exit code ' + IntToStr(Code) +
         '; the APO files stay loadable');
   end
   else
     Log('The APO step: the helper did not start; the APO files stay loadable');
   if not Success then
-    ApoUninstallNote := CustomMessage('ApoNotRemoved')
+  begin
+    if ApoUninstallNote = '' then
+      ApoUninstallNote := CustomMessage('ApoNotRemoved');
+  end
   else
   begin
     RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll'));
