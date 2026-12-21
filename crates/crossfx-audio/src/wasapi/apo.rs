@@ -2653,7 +2653,10 @@ mod tests {
             |_| false
         ));
         // The real DLL check needs the file to exist and be an x64 PE; a non-existent path fails.
-        assert!(!crossfx_core::apo::dll_is_native_x64(compiled));
+        // Do not use `compiled` here: once 1.2 is installed the real DLL exists and is native x64.
+        assert!(!crossfx_core::apo::dll_is_native_x64(Path::new(
+            r"C:\Program Files\CrossFX\crossfx_apo_missing_for_test.dll"
+        )));
     }
 
     #[test]
