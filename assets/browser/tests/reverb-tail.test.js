@@ -142,23 +142,32 @@ test('reverb tail: while the track plays nothing changes: a stall, a strength ch
   r.t.clock.advance(5000);
   assert.equal(r.entry.out.gain.calls.length, 0, 'not touched');
   assert.equal(tailBus(r.t).convolvers[0], r.entry);
-  // Another mode, or CrossFX's own reverb: the tail rings out under the music.
+  // Another mode, or CrossFX's own reverb: leaving the reverb state fades the tail within 0.4 s
+  // instead of letting it ring out under the music.
+  var before = tailAudio(r.t).context.currentTime;
   serve(r.t, { reverb: { crossfx_engaged: true } });
   r.t.clock.advance(600);
   assert.equal(r.t.cf.debug().record(r.el).route.state, 'direct');
-  assert.equal(r.entry.out.gain.calls.length, 0);
-  // Until the track itself ends.
+  var stop = r.entry.out.gain.last();
+  assert.equal(stop[0], 'linear');
+  assert.equal(stop[1], 0);
+  var fadeStart = r.entry.out.gain.calls[r.entry.out.gain.calls.length - 3][2];
+  assert(fadeStart >= before, 'the fade starts at the answer');
+  assert(Math.abs(stop[2] - fadeStart - 0.4) < 1e-9, 'the tail fades over 0.4 s: ' + (stop[2] - fadeStart));
+  assert.equal(tailAudio(r.t).roomOpen, false, 'the room is closed on the direct path');
+  assert.equal(tailBus(r.t).convolvers.length, 0);
+  // The track pausing and playing on: still no room while the reverb is held off.
   r.el.pause();
   r.t.clock.advance(1);
-  nearly(silentIn(r.t, r.entry), 0.399, 'the pause');
   r.el.play();
   r.t.clock.advance(600);
-  assert.equal(tailAudio(r.t).roomOpen, false, 'no room is needed on the direct path');
-  // A new strength meanwhile is the next room's.
+  assert.equal(tailAudio(r.t).roomOpen, false);
+  // Back in the reverb state: a fresh room takes the new values.
   serve(r.t, { reverb: { crossfx_engaged: false, rt60_s: 3.4 } });
   r.t.clock.advance(600);
   assert.equal(tailBus(r.t).convolvers.length, 1);
   assert.equal(tailBus(r.t).convolvers[0].rt60, 3.4);
+  assert.equal(tailAudio(r.t).roomOpen, true);
 });
 
 test('reverb tail: with another element in the same room its tail goes by a warmed-up replacement', function () {

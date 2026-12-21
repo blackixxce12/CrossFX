@@ -28,10 +28,18 @@
 //!   in and the dry from 0 dB to −1 dB, both over [`GLIDE_SECONDS`]. Engaged again while a tail is still ringing, it never stopped, so the
 //!   tank is kept and only the feed and the dry glide back.
 //! - **Disengage** ([`ModeReverb::Off`]): the feed into the tank fades to nothing and the dry back
-//!   to 0 dB, both over [`GLIDE_SECONDS`]; the tail rings out at its own pace. The stage goes
-//!   inactive — and the chain stops running it — once a whole block of the tail is under
-//!   −120 dBFS, or after 1.5 × the RT60 of its decay ([`crossfx_core::reverb::rt60_from_decay`]),
-//!   whichever comes first.
+//!   to 0 dB, both over [`GLIDE_SECONDS`]. The wet itself fades smoothly to zero over
+//!   [`STOPPED_SECONDS`] (0.3 s), so the tail of every type — the calibrated Hall and any custom
+//!   type — is gone within 0.4 s even after a long Cathedral decay (before 1.2 the calibrated
+//!   Hall rang out for 1.5 × its RT60, about 4 s). The stage then stays active as a fading ring
+//!   for at most `STOPPED_SECONDS` before it goes idle.
+//! - **Custom types** ([`ModeReverb::Custom`]): the same Dattorro tank with a per-type profile
+//!   (Room, Hall, Plate, Ambient, Cathedral), a crossfaded 200 ms pre-delay ring, glided
+//!   damping/pre-delay/width, crossfaded high-pass and low-pass filters and a constant-power
+//!   stereo-width matrix. Changing type fades the old wet out over [`SWITCH_FADE_SECONDS`] and
+//!   starts the new type from rest on an empty tank; moving a slider glides or crossfades its
+//!   parameter without restarting. The untouched default Hall stays on the calibrated legacy
+//!   path above, bit for bit.
 //! - **The sound that fed it ended** ([`Hall::end_tail`]): the wet fades to nothing in a straight
 //!   line, over [`STOPPED_SECONDS`] after a pause or the track's end and over [`MOVED_SECONDS`]
 //!   where the sound goes on from another place (a seek, the next track), and the tank is emptied.
@@ -39,7 +47,8 @@
 //!   Engaged again before a fade after a pause is over, the rest of it takes no longer than
 //!   [`MOVED_SECONDS`]. The app says it ([`crossfx_core::messages::DspEvent::ReverbTail`]), never
 //!   the sound itself: a silence inside a playing track keeps its whole tail. A plain disengage
-//!   without it (the mode switched off, the page taking the reverb over) still rings out.
+//!   without it (the mode switched off, the page taking the reverb over) fades the wet out as
+//!   well.
 //! - **The lane stood still** ([`Hall::drop_tail`]): nothing ran the stage for a while, so its tank
 //!   holds a tail that stopped in the middle. It is dropped before the next sound.
 //! - **A fast stop** ([`Hall::reset`], [`Hall::set_sample_rate`]): the tail is dropped at once.
@@ -89,10 +98,12 @@
 //! [`GLIDE_SECONDS`]: crate::smooth::GLIDE_SECONDS
 
 use super::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, pair_mut};
-use crate::biquad::{Real, Section, calc_butterworth_highpass};
+use crate::biquad::{
+    BiquadCoeffs, Real, Section, calc_butterworth_highpass, calc_butterworth_lowpass,
+};
 use crate::smooth::{Ramp, glide_frames};
 use crossfx_core::messages::{ModeReverb, TailEnd};
-use crossfx_core::reverb::{self, HallTuning};
+use crossfx_core::reverb::{self, HallTuning, ReverbAlgorithm, ReverbDspParams};
 use std::fmt;
 
 /// How long the wet takes to fade in when the reverb is engaged.
@@ -105,22 +116,39 @@ pub const TAIL_GATE_SECONDS: Real = 1.0;
 pub const SILENCE: Real = 1.0e-6;
 /// The dry level while the reverb is engaged: −1 dB.
 pub const DRY_GAIN: Real = 0.891_250_9;
-/// A tail rings for at most this many times its RT60 once the reverb is disengaged.
-pub const RING_OUT_RT60S: f64 = 1.5;
 /// How long the wet takes to fade away once the sound that fed it was paused or ended. With the
 /// browser script's report on its way for about a tenth of a second, the tail is gone about 0.4 s
 /// after the pause.
 pub const STOPPED_SECONDS: Real = 0.300;
 /// The same where the sound goes on from another place: a short cross-fade.
 pub const MOVED_SECONDS: Real = 0.060;
+/// A slider's filter, damping, pre-delay or width moves over this long: long enough to hide the
+/// steps of a drag, short enough to feel immediate.
+pub const PARAM_GLIDE_SECONDS: Real = 0.060;
+/// When the type changes while a tail is sounding, the old wet fades to zero over this long
+/// before the new type starts on an empty tank: no click, just a brief dip of the wet.
+pub const SWITCH_FADE_SECONDS: Real = 0.050;
 /// `DSP_DENORM_BIAS`, the value [`super::Ambience`] adds to its tank's input for the same reason.
 pub const DENORM_BIAS: Real = 1.0e-36;
 
 /// The rate Dattorro gives his sample counts at.
 const DATTORRO_RATE: f64 = 29_761.0;
 
-/// The longest pre-delay the tuning can ask for, ms: what the pre-delay line is sized for.
+/// The longest pre-delay the legacy tuning can ask for, ms: what the PRE line is sized for.
 const PRE_DELAY_MAX_MS: f64 = 30.0;
+/// Longest custom pre-delay, ms: what the separate pre-delay ring is sized for.
+const CUSTOM_PRE_DELAY_MAX_MS: f64 = 200.0;
+/// Largest delay scale among the five types: caps every tank line in the arena.
+const TANK_SCALE_MAX: f64 = 1.08;
+/// Largest modulation-depth factor among the five types.
+const MOD_SCALE_MAX: f64 = 1.60;
+/// Calibrated relation between the Hall's decay coefficient and RT60: `rt60 ≈ K / -ln(decay)`
+/// (at decay 0.60, K = 0.5108 × 2.64 ≈ 1.3486). Each profile carries its own calibrated K.
+const HALL_RT60_K: f64 = 1.348_6;
+/// Maximum absolute decay coefficient any custom type can design.
+const CUSTOM_DECAY_MAX: Real = 0.92;
+/// Minimum absolute decay coefficient any custom type can design.
+const CUSTOM_DECAY_MIN: Real = 0.02;
 /// The four input diffusers, ms (Dattorro's 142 / 107 / 379 / 277).
 const INPUT_DIFFUSER_MS: [f64; 4] = [4.771, 3.595, 12.735, 9.307];
 /// Their coefficients: input diffusion 1 and 2.
@@ -254,10 +282,12 @@ fn wet_gain_for(wet_db: Real, decay: Real) -> Real {
     db_to_gain(wet_db - tank_gain_db(decay)) * DRY_GAIN
 }
 
-/// One delay line: a window of the shared arena and the slot written next.
+/// One delay line: a window of the shared arena, sized for the largest type (`cap`) with an
+/// active length (`len`) set by the type's geometry and the slot written next.
 #[derive(Clone, Copy, Debug, Default)]
 struct Line {
     start: usize,
+    cap: usize,
     len: usize,
     write: usize,
 }
@@ -265,17 +295,25 @@ struct Line {
 impl Line {
     /// The sample written `delay` frames ago, `1..=len`, read before this frame's write.
     #[inline(always)]
-    fn read(&self, arena: &[Real], delay: usize) -> Real {
+    fn read(&self, arena: &[Real], mut delay: usize) -> Real {
+        let len = self.len.max(1);
+        if delay == 0 {
+            delay = 1;
+        }
+        if delay > len {
+            delay = len;
+        }
         let offset = if delay <= self.write {
             self.write - delay
         } else {
-            self.write + self.len - delay
+            self.write + len - delay
         };
         arena.get(self.start + offset).copied().unwrap_or(0.0)
     }
 }
 
-/// Every rate-dependent length, computed once per rate.
+/// Every rate-dependent capacity length, computed once per rate; the active lengths are set by
+/// [`Hall::apply_geometry`].
 #[derive(Clone, Copy, Debug)]
 struct Layout {
     lengths: [usize; NUM_LINES],
@@ -288,43 +326,297 @@ struct Layout {
 
 impl Layout {
     fn for_rate(sample_rate: Real) -> Self {
-        let frames = |ms: f64| (ms_to_frames(ms, sample_rate).round() as usize).max(1);
-        let excursion = ms_to_frames(EXCURSION_MS, sample_rate);
+        let cap_frames =
+            |ms: f64| (ms_to_frames(ms * TANK_SCALE_MAX, sample_rate).ceil() as usize).max(2);
+        let max_excursion = ms_to_frames(EXCURSION_MS * MOD_SCALE_MAX, sample_rate);
         let mut lengths = [1usize; NUM_LINES];
         lengths[PRE] = ms_to_frames(PRE_DELAY_MAX_MS, sample_rate).ceil() as usize + 1;
         for (line, ms) in [AP1, AP2, AP3, AP4].into_iter().zip(INPUT_DIFFUSER_MS) {
-            lengths[line] = frames(ms);
+            lengths[line] = cap_frames(ms);
         }
-        let mut dd_centre = [0.0; 2];
-        for (half, (line, ms)) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS).enumerate() {
-            let centre = ms_to_frames(ms, sample_rate);
-            dd_centre[half] = centre as Real;
-            // The interpolator reads `floor(delay)` and the sample after it.
-            lengths[line] = (centre + excursion).ceil() as usize + 2;
+        for (line, ms) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS) {
+            lengths[line] = (ms_to_frames(ms * TANK_SCALE_MAX, sample_rate) + max_excursion).ceil()
+                as usize
+                + 2;
         }
         for (line, ms) in [D1, D3].into_iter().zip(TANK_DELAY_1_MS) {
-            lengths[line] = frames(ms);
+            lengths[line] = cap_frames(ms);
         }
         for (line, ms) in [AP6, AP8].into_iter().zip(DECAY_DIFFUSER_2_MS) {
-            lengths[line] = frames(ms);
+            lengths[line] = cap_frames(ms);
         }
         for (line, ms) in [D2, D4].into_iter().zip(TANK_DELAY_2_MS) {
-            lengths[line] = frames(ms);
+            lengths[line] = cap_frames(ms);
         }
-        let tap = |(line, samples, _): (usize, f64, Real)| {
-            (dattorro_to_frames(samples, sample_rate).round() as usize).clamp(1, lengths[line])
-        };
         Self {
             lengths,
-            dd_centre,
-            excursion: excursion as Real,
-            left_taps: LEFT_TAPS.map(tap),
-            right_taps: RIGHT_TAPS.map(tap),
+            dd_centre: [0.0; 2],
+            excursion: 0.0,
+            left_taps: [1; 7],
+            right_taps: [1; 7],
         }
     }
 
     fn total(&self) -> usize {
         self.lengths.iter().sum()
+    }
+}
+
+/// Acoustic profile of one of the five types: the Dattorro tank's topology constants plus the
+/// calibrated RT60 relation and level trim of that type.
+#[derive(Clone, Copy, Debug)]
+struct AlgorithmProfile {
+    delay_scale: f64,
+    input_diff: [Real; 4],
+    decay_diffusion_1: Real,
+    decay_diffusion_2: Real,
+    bandwidth_hz: f64,
+    lfo_hz: f64,
+    mod_scale: f64,
+    /// `K` in `rt60 ≈ K · delay_scale / (−ln decay)`; measured on the stage's impulse response.
+    rt60_k: f64,
+    /// Measured level correction of the wet path, dB, against the analytic tank gain.
+    level_trim_db: Real,
+}
+
+const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
+    match algorithm {
+        ReverbAlgorithm::Room => AlgorithmProfile {
+            delay_scale: 0.52,
+            input_diff: [0.55, 0.55, 0.45, 0.45],
+            decay_diffusion_1: 0.60,
+            decay_diffusion_2: 0.42,
+            bandwidth_hz: 10_500.0,
+            lfo_hz: 0.55,
+            mod_scale: 0.40,
+            rt60_k: 1.310,
+            level_trim_db: -0.45,
+        },
+        ReverbAlgorithm::Hall => AlgorithmProfile {
+            delay_scale: 1.00,
+            input_diff: INPUT_DIFFUSER_G,
+            decay_diffusion_1: DECAY_DIFFUSION_1,
+            decay_diffusion_2: DECAY_DIFFUSION_2,
+            bandwidth_hz: BANDWIDTH_HZ,
+            lfo_hz: LFO_HZ,
+            mod_scale: 1.00,
+            rt60_k: HALL_RT60_K,
+            level_trim_db: -0.08,
+        },
+        ReverbAlgorithm::Plate => AlgorithmProfile {
+            delay_scale: 0.72,
+            input_diff: [0.78, 0.78, 0.66, 0.66],
+            decay_diffusion_1: 0.75,
+            decay_diffusion_2: 0.58,
+            bandwidth_hz: 14_500.0,
+            lfo_hz: 1.15,
+            mod_scale: 1.35,
+            rt60_k: 1.386,
+            level_trim_db: -0.13,
+        },
+        ReverbAlgorithm::Ambient => AlgorithmProfile {
+            delay_scale: 1.00,
+            input_diff: [0.78, 0.78, 0.68, 0.68],
+            decay_diffusion_1: 0.74,
+            decay_diffusion_2: 0.56,
+            bandwidth_hz: 6_500.0,
+            lfo_hz: 0.45,
+            mod_scale: 1.55,
+            rt60_k: 1.344,
+            level_trim_db: -0.11,
+        },
+        ReverbAlgorithm::Cathedral => AlgorithmProfile {
+            delay_scale: 1.08,
+            input_diff: [0.66, 0.66, 0.56, 0.56],
+            decay_diffusion_1: 0.76,
+            decay_diffusion_2: 0.60,
+            bandwidth_hz: 8_500.0,
+            lfo_hz: 0.65,
+            mod_scale: 1.25,
+            rt60_k: 1.319,
+            level_trim_db: 0.31,
+        },
+    }
+}
+
+fn custom_decay_for_rt60(rt60_s: f32, profile: &AlgorithmProfile) -> Real {
+    let rt60 = f64::from(rt60_s).clamp(0.2, 6.0);
+    let raw = (-profile.rt60_k * profile.delay_scale / rt60).exp();
+    (raw as Real).clamp(CUSTOM_DECAY_MIN, CUSTOM_DECAY_MAX)
+}
+
+/// The tank's power gain on pink noise, dB, for a custom decay: the analytic figure-of-eight
+/// power gain, `-10 log10(1 - d²) - 1.935`, which matches the Hall's measured table to 0.05 dB.
+fn custom_tank_gain_db(decay: Real) -> Real {
+    let d = f64::from(decay.clamp(0.0, 0.95));
+    let power = (1.0 - d * d).max(1.0e-6);
+    (-10.0 * power.log10() - 1.935) as Real
+}
+
+/// Pink-weighted power of the input high-pass and wet low-pass over 20 Hz–20 kHz, dB: the same
+/// 48 log-spaced bands the browser's band correction sees, with the analog Butterworth squares
+/// the Web Audio nodes approximate. Used to keep the wet's full-band level on its strength curve
+/// when a cut slider moves.
+fn pink_filter_db(hp_hz: f32, lp_hz: f32) -> Real {
+    const BANDS: usize = 48;
+    let hp = f64::from(hp_hz.max(10.0));
+    let lp = f64::from(lp_hz.max(10.0));
+    let bypass_lp = lp_hz >= reverb::LOW_PASS_OFF_HZ;
+    let mut sum = 0.0_f64;
+    for band in 0..BANDS {
+        let t = (band as f64 + 0.5) / BANDS as f64;
+        let f = 20.0 * 1000.0_f64.powf(t);
+        let rh = (f / hp).powi(4);
+        let hp2 = rh / (1.0 + rh);
+        let lp2 = if bypass_lp {
+            1.0
+        } else {
+            let rl = (f / lp).powi(4);
+            1.0 / (1.0 + rl)
+        };
+        sum += hp2 * lp2;
+    }
+    (10.0 * (sum / BANDS as f64).log10()) as Real
+}
+
+fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
+    let defaults = crossfx_core::ReverbConfig::for_algorithm(params.algorithm);
+    let filter_delta =
+        pink_filter_db(params.hp_hz, params.lp_hz) - pink_filter_db(defaults.hp_hz, defaults.lp_hz);
+    let tank = custom_tank_gain_db(decay) + profile.level_trim_db + filter_delta;
+    (db_to_gain(params.wet_db - tank) * DRY_GAIN).clamp(0.0, 4.0)
+}
+
+fn coefficients_finite(coeffs: &BiquadCoeffs) -> bool {
+    coeffs.b0.is_finite()
+        && coeffs.b1.is_finite()
+        && coeffs.b2.is_finite()
+        && coeffs.a1.is_finite()
+        && coeffs.a2.is_finite()
+}
+
+/// A Butterworth section that moves from one design to the next by crossfading the old and new
+/// filters over a short glide, so dragging a slider never zippers the wet. Mirrors
+/// [`crate::smooth::FadingSection`] but uses [`Section::tick_general`] for general biquads.
+#[derive(Clone, Copy, Debug)]
+struct SmoothSection {
+    live: Section,
+    previous: Section,
+    left: u32,
+    length: u32,
+    inverse_length: Real,
+    pending: Option<BiquadCoeffs>,
+}
+
+impl SmoothSection {
+    const fn new() -> Self {
+        Self {
+            live: Section::new(),
+            previous: Section::new(),
+            left: 0,
+            length: 1,
+            inverse_length: 1.0,
+            pending: None,
+        }
+    }
+
+    fn design(&self) -> BiquadCoeffs {
+        self.pending.unwrap_or(self.live.coeffs)
+    }
+
+    fn set_immediate(&mut self, design: BiquadCoeffs) {
+        self.pending = None;
+        self.left = 0;
+        let mut fresh = Section::new();
+        fresh.coeffs = design;
+        self.live = fresh;
+        self.previous = Section::new();
+    }
+
+    fn set_design(&mut self, design: BiquadCoeffs, frames: u32) {
+        if design == self.design() || !coefficients_finite(&design) {
+            return;
+        }
+        if self.left > 0 {
+            self.pending = Some(design);
+        } else {
+            self.length = frames.max(1);
+            self.inverse_length = 1.0 / self.length as Real;
+            self.begin(design);
+        }
+    }
+
+    fn begin(&mut self, design: BiquadCoeffs) {
+        self.pending = None;
+        if design == self.live.coeffs {
+            return;
+        }
+        if !design.on && !self.live.coeffs.on {
+            self.live.coeffs = design;
+            return;
+        }
+        self.previous = self.live;
+        self.live = if self.previous.coeffs.on && design.on {
+            self.previous.continued_as(design)
+        } else {
+            let mut fresh = Section::new();
+            fresh.coeffs = design;
+            fresh
+        };
+        self.left = self.length;
+    }
+
+    fn settle(&mut self) {
+        let design = self.design();
+        self.pending = None;
+        self.left = 0;
+        self.live = if self.live.coeffs.on && design.on {
+            self.live.continued_as(design)
+        } else if design.on {
+            let mut fresh = Section::new();
+            fresh.coeffs = design;
+            fresh
+        } else {
+            let mut off = self.live;
+            off.coeffs = design;
+            off
+        };
+    }
+
+    fn reset(&mut self) {
+        self.settle();
+        self.live.reset();
+        self.previous.reset();
+    }
+
+    #[inline(always)]
+    fn tick_general(&mut self, channel: usize, x: Real) -> Real {
+        if self.left == 0 {
+            return if self.live.coeffs.on {
+                self.live.tick_general(channel, x)
+            } else {
+                x
+            };
+        }
+        self.left -= 1;
+        let t = (self.length - self.left) as Real * self.inverse_length;
+        let new = if self.live.coeffs.on {
+            self.live.tick_general(channel, x)
+        } else {
+            x
+        };
+        let old = if self.previous.coeffs.on {
+            self.previous.tick_general(channel, x)
+        } else {
+            x
+        };
+        let y = old + t * (new - old);
+        if self.left == 0
+            && let Some(design) = self.pending.take()
+        {
+            self.begin(design);
+        }
+        y
     }
 }
 
@@ -375,11 +667,16 @@ impl Gains {
     }
 }
 
-/// The Slowed + Reverb Hall: a modulated Dattorro plate (see the module documentation).
+/// The Slowed + Reverb reverb stage: a modulated Dattorro plate (see the module documentation).
+/// The legacy default Hall keeps its calibrated path; the other four types and any custom Hall
+/// use the same tank with a per-type profile and the custom parameter controls.
 pub struct Hall {
-    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~600 kB. Empty for a stage built without one
-    /// ([`Hall::absent`]), which never engages.
+    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~600 kB plus the custom pre-delay ring. Empty
+    /// for a stage built without one ([`Hall::absent`]), which never engages.
     arena: Box<[Real]>,
+    pre_delay_ring: Box<[Real]>,
+    pre_delay_write: usize,
+    pre_delay_dirty: bool,
     lines: [Line; NUM_LINES],
     layout: Layout,
 
@@ -387,10 +684,29 @@ pub struct Hall {
     sample_rate: Real,
     pre_delay: usize,
     high_pass: Section,
+    hp_smooth: SmoothSection,
+    low_pass: SmoothSection,
     bandwidth: Real,
     one_minus_bandwidth: Real,
     damping: Real,
     one_minus_damping: Real,
+    input_diff: [Real; 4],
+    decay_diffusion_1: Real,
+    decay_diffusion_2: Real,
+    lfo_hz: f64,
+    custom_damping: Ramp,
+    stereo_width: Ramp,
+    /// Custom pre-delay taps (frames): the active target, the tap it was moving from while the
+    /// crossfade runs, the 0→1 crossfade itself, and the next target asked for mid-fade. Moving a
+    /// single read pointer would sweep the delay at several samples per frame and chirp; reading
+    /// two fixed taps and crossfading keeps a slider drag clean.
+    pre_delay_tap: Real,
+    pre_delay_previous: Real,
+    pre_delay_mix: Ramp,
+    pre_delay_pending: Option<Real>,
+    active_scale: f64,
+    active_mod_scale: f64,
+    use_custom_pre_delay: bool,
 
     bandwidth_z: Real,
     damp1_z: Real,
@@ -422,11 +738,23 @@ pub struct Hall {
     parked: bool,
     quiet_frames: u64,
 
+    /// The last mode asked for ([`Hall::set_mode`]), the mode currently configured, and a
+    /// pending switch whose old wet is fading out first.
+    requested: ModeReverb,
+    applied: ModeReverb,
+    pending_switch: Option<ModeReverb>,
+    /// True while the configured path is the legacy calibrated Hall (bit-exact with 1.1).
+    legacy: bool,
+    /// The resolved custom parameters currently configured, if the applied mode is Custom.
+    custom_params: Option<ReverbDspParams>,
+
     glide_frames: u32,
     engage_frames: u32,
     stopped_frames: u32,
     moved_frames: u32,
     decay_glide_frames: u32,
+    param_glide_frames: u32,
+    switch_fade_frames: u32,
     gate_frames: u64,
 
     front_pair: Option<(usize, usize)>,
@@ -447,30 +775,61 @@ impl Hall {
         let arena_len = Layout::for_rate(MAX_SAMPLE_RATE).total();
         let mut arena = vec![0.0; arena_len].into_boxed_slice();
         prefault(&mut arena);
-        Self::build(sample_rate, tuning, arena)
+        let pre_len = ms_to_frames(CUSTOM_PRE_DELAY_MAX_MS, MAX_SAMPLE_RATE).ceil() as usize + 2;
+        let mut pre_delay_ring = vec![0.0; pre_len].into_boxed_slice();
+        prefault(&mut pre_delay_ring);
+        Self::build(sample_rate, tuning, arena, pre_delay_ring)
     }
 
     /// A stage with no arena, for an engine that never plays the reverb (a per-application route):
     /// it never engages, whatever it is told, and costs no memory.
     #[must_use]
     pub fn absent() -> Self {
-        Self::build(MIN_SAMPLE_RATE, HallTuning::DEFAULT, Box::new([]))
+        Self::build(
+            MIN_SAMPLE_RATE,
+            HallTuning::DEFAULT,
+            Box::new([]),
+            Box::new([]),
+        )
     }
 
-    fn build(sample_rate: Real, tuning: HallTuning, arena: Box<[Real]>) -> Self {
+    fn build(
+        sample_rate: Real,
+        tuning: HallTuning,
+        arena: Box<[Real]>,
+        pre_delay_ring: Box<[Real]>,
+    ) -> Self {
         let sample_rate = clamp_rate(sample_rate);
         let mut stage = Self {
             arena,
+            pre_delay_ring,
+            pre_delay_write: 0,
+            pre_delay_dirty: false,
             lines: [Line::default(); NUM_LINES],
             layout: Layout::for_rate(sample_rate),
             tuning,
             sample_rate,
             pre_delay: 1,
             high_pass: Section::new(),
+            hp_smooth: SmoothSection::new(),
+            low_pass: SmoothSection::new(),
             bandwidth: 0.0,
             one_minus_bandwidth: 1.0,
             damping: 0.0,
             one_minus_damping: 1.0,
+            input_diff: INPUT_DIFFUSER_G,
+            decay_diffusion_1: DECAY_DIFFUSION_1,
+            decay_diffusion_2: DECAY_DIFFUSION_2,
+            lfo_hz: LFO_HZ,
+            custom_damping: Ramp::new(0.0),
+            stereo_width: Ramp::new(1.0),
+            pre_delay_tap: 0.0,
+            pre_delay_previous: 0.0,
+            pre_delay_mix: Ramp::new(1.0),
+            pre_delay_pending: None,
+            active_scale: 1.0,
+            active_mod_scale: 1.0,
+            use_custom_pre_delay: false,
             bandwidth_z: 0.0,
             damp1_z: 0.0,
             damp2_z: 0.0,
@@ -489,11 +848,18 @@ impl Hall {
             dirty_len: 0,
             parked: false,
             quiet_frames: 0,
+            requested: ModeReverb::Off,
+            applied: ModeReverb::Off,
+            pending_switch: None,
+            legacy: false,
+            custom_params: None,
             glide_frames: 1,
             engage_frames: 1,
             stopped_frames: 1,
             moved_frames: 1,
             decay_glide_frames: 1,
+            param_glide_frames: 1,
+            switch_fade_frames: 1,
             gate_frames: 1,
             front_pair: None,
             centre: None,
@@ -576,9 +942,24 @@ impl Hall {
         self.sample_rate = sample_rate;
         self.design();
         self.reset();
+        if matches!(self.applied, ModeReverb::Custom(_))
+            && self.phase == Phase::Engaged
+            && let Some(params) = self.custom_params
+        {
+            let profile = algorithm_profile(params.algorithm);
+            self.apply_geometry(profile.delay_scale, profile.mod_scale);
+            self.apply_profile_and_filters(params, true);
+            self.decay_target = custom_decay_for_rt60(params.rt60_s, &profile);
+            self.wet_target = custom_wet_gain(params, self.decay_target, &profile);
+            self.decay = self.decay_target;
+            self.decay_frames_left = 0;
+            self.clear_pending = true;
+        }
     }
 
-    /// Re-slice the arena and redesign everything rate-dependent.
+    /// Re-slice the arena and redesign everything rate-dependent. Restores the legacy Hall
+    /// constants; a custom type active across a rate change is re-applied by
+    /// [`Hall::set_sample_rate`].
     fn design(&mut self) {
         let fs = self.sample_rate;
         self.glide_frames = glide_frames(fs);
@@ -586,6 +967,8 @@ impl Hall {
         self.stopped_frames = frames_for(STOPPED_SECONDS, fs);
         self.moved_frames = frames_for(MOVED_SECONDS, fs);
         self.decay_glide_frames = frames_for(DECAY_GLIDE_SECONDS, fs);
+        self.param_glide_frames = frames_for(PARAM_GLIDE_SECONDS, fs);
+        self.switch_fade_frames = frames_for(SWITCH_FADE_SECONDS, fs);
         self.gate_frames = u64::from(frames_for(TAIL_GATE_SECONDS, fs));
 
         self.high_pass.coeffs = calc_butterworth_highpass(fs, self.tuning.hp_hz);
@@ -593,6 +976,13 @@ impl Hall {
         self.one_minus_bandwidth = 1.0 - self.bandwidth;
         self.damping = one_pole(f64::from(self.tuning.damp_hz), fs);
         self.one_minus_damping = 1.0 - self.damping;
+        self.custom_damping = Ramp::new(self.damping);
+        self.input_diff = INPUT_DIFFUSER_G;
+        self.decay_diffusion_1 = DECAY_DIFFUSION_1;
+        self.decay_diffusion_2 = DECAY_DIFFUSION_2;
+        self.lfo_hz = LFO_HZ;
+        self.stereo_width = Ramp::new(1.0);
+        self.use_custom_pre_delay = false;
         let step = std::f64::consts::TAU * LFO_HZ / f64::from(fs);
         self.rotation = (step.cos() as Real, step.sin() as Real);
 
@@ -602,42 +992,365 @@ impl Hall {
         self.layout = Layout::for_rate(fs);
         debug_assert!(self.layout.total() <= self.arena.len());
         let mut start = 0;
-        for (line, len) in self.lines.iter_mut().zip(self.layout.lengths) {
+        for (line, cap) in self.lines.iter_mut().zip(self.layout.lengths) {
             *line = Line {
                 start,
-                len,
+                cap,
+                len: cap,
                 write: 0,
             };
-            start += len;
+            start += cap;
         }
+        self.active_scale = 1.0;
+        self.active_mod_scale = 1.0;
+        self.apply_geometry(1.0, 1.0);
         let pre = ms_to_frames(f64::from(self.tuning.pre_ms), fs).round() as usize;
         self.pre_delay = pre.clamp(1, self.lines[PRE].len);
     }
 
-    /// Engage, disengage or move the strength: what a snapshot's
-    /// [`crossfx_core::messages::DspParams::mode_reverb`] says. Repeating the current value
-    /// changes nothing. Safe on the audio thread: no allocation, a handful of `powf`s.
-    pub fn set_mode(&mut self, mode: ModeReverb) {
-        let asked = mode.strength();
-        if !self.has_arena() || asked == self.strength {
-            return;
+    /// Set the active length of every line from the type's delay scale and modulation depth,
+    /// within the pre-allocated capacities; returns whether the geometry changed.
+    fn apply_geometry(&mut self, scale: f64, mod_scale: f64) -> bool {
+        let fs = self.sample_rate;
+        let frames = |ms: f64| (ms_to_frames(ms * scale, fs).round() as usize).max(1);
+        let excursion = ms_to_frames(EXCURSION_MS * mod_scale, fs);
+        let changed = (self.active_scale - scale).abs() > 1e-9
+            || (self.active_mod_scale - mod_scale).abs() > 1e-9;
+        self.active_scale = scale;
+        self.active_mod_scale = mod_scale;
+        self.lines[PRE].len = self.lines[PRE].cap.max(1);
+        for (line, ms) in [AP1, AP2, AP3, AP4].into_iter().zip(INPUT_DIFFUSER_MS) {
+            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
         }
-        match asked {
-            Some(strength) => self.engage(strength),
-            None => self.disengage(),
+        for (half, (line, ms)) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS).enumerate() {
+            let centre = ms_to_frames(ms * scale, fs);
+            self.layout.dd_centre[half] = centre as Real;
+            self.lines[line].len =
+                ((centre + excursion).ceil() as usize + 2).clamp(2, self.lines[line].cap);
+        }
+        for (line, ms) in [D1, D3].into_iter().zip(TANK_DELAY_1_MS) {
+            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+        }
+        for (line, ms) in [AP6, AP8].into_iter().zip(DECAY_DIFFUSER_2_MS) {
+            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+        }
+        for (line, ms) in [D2, D4].into_iter().zip(TANK_DELAY_2_MS) {
+            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+        }
+        self.layout.excursion = excursion as Real;
+        for (slot, &(line, samples, _)) in self.layout.left_taps.iter_mut().zip(&LEFT_TAPS) {
+            *slot = (dattorro_to_frames(samples * scale, fs).round() as usize)
+                .clamp(1, self.lines[line].len.max(1));
+        }
+        for (slot, &(line, samples, _)) in self.layout.right_taps.iter_mut().zip(&RIGHT_TAPS) {
+            *slot = (dattorro_to_frames(samples * scale, fs).round() as usize)
+                .clamp(1, self.lines[line].len.max(1));
+        }
+        if changed {
+            for line in &mut self.lines {
+                line.write = 0;
+            }
+            self.clear_pending = true;
+        }
+        changed
+    }
+
+    /// Restore the legacy calibrated Hall constants and geometry (tuning's pre-delay, high-pass and
+    /// damping; the original diffusers, diffusion, bandwidth and LFO).
+    fn apply_legacy_preset(&mut self) {
+        let fs = self.sample_rate;
+        self.use_custom_pre_delay = false;
+        self.apply_geometry(1.0, 1.0);
+        self.high_pass.coeffs = calc_butterworth_highpass(fs, self.tuning.hp_hz);
+        self.bandwidth = one_pole(BANDWIDTH_HZ, fs);
+        self.one_minus_bandwidth = 1.0 - self.bandwidth;
+        self.damping = one_pole(f64::from(self.tuning.damp_hz), fs);
+        self.one_minus_damping = 1.0 - self.damping;
+        self.custom_damping = Ramp::new(self.damping);
+        self.input_diff = INPUT_DIFFUSER_G;
+        self.decay_diffusion_1 = DECAY_DIFFUSION_1;
+        self.decay_diffusion_2 = DECAY_DIFFUSION_2;
+        self.lfo_hz = LFO_HZ;
+        let step = std::f64::consts::TAU * LFO_HZ / f64::from(fs);
+        self.rotation = (step.cos() as Real, step.sin() as Real);
+        let pre = ms_to_frames(f64::from(self.tuning.pre_ms), fs).round() as usize;
+        self.pre_delay = pre.clamp(1, self.lines[PRE].len);
+        self.stereo_width = Ramp::new(1.0);
+        self.pre_delay_previous = self.pre_delay_tap;
+        self.pre_delay_mix = Ramp::new(1.0);
+        self.pre_delay_pending = None;
+    }
+
+    /// Apply a custom type's profile constants and filters. `immediate` lands every design and
+    /// ramp at once (an engagement from silence); otherwise a slider drag crossfades and glides.
+    fn apply_profile_and_filters(&mut self, params: ReverbDspParams, immediate: bool) {
+        let fs = self.sample_rate;
+        let profile = algorithm_profile(params.algorithm);
+        self.bandwidth = one_pole(profile.bandwidth_hz, fs);
+        self.one_minus_bandwidth = 1.0 - self.bandwidth;
+        self.input_diff = profile.input_diff;
+        self.decay_diffusion_1 = profile.decay_diffusion_1;
+        self.decay_diffusion_2 = profile.decay_diffusion_2;
+        self.lfo_hz = profile.lfo_hz;
+        let step = std::f64::consts::TAU * profile.lfo_hz / f64::from(fs);
+        self.rotation = (step.cos() as Real, step.sin() as Real);
+        let hp = calc_butterworth_highpass(fs, params.hp_hz);
+        let lp = if params.lp_hz >= reverb::LOW_PASS_OFF_HZ {
+            BiquadCoeffs::UNITY
+        } else {
+            calc_butterworth_lowpass(fs, params.lp_hz)
+        };
+        let damp_pole = one_pole(f64::from(params.damping_hz), fs);
+        let cap = self.pre_delay_ring.len().max(2);
+        let pre_frames =
+            ms_to_frames(f64::from(params.pre_delay_ms), fs).clamp(0.0, (cap - 2) as f64) as Real;
+        if immediate {
+            self.hp_smooth.set_immediate(hp);
+            self.low_pass.set_immediate(lp);
+            self.custom_damping = Ramp::new(damp_pole);
+            self.damping = damp_pole;
+            self.one_minus_damping = 1.0 - damp_pole;
+            self.settle_pre_delay(pre_frames);
+            self.stereo_width = Ramp::new(params.stereo_width);
+        } else {
+            self.hp_smooth.set_design(hp, self.param_glide_frames);
+            self.low_pass.set_design(lp, self.param_glide_frames);
+            self.custom_damping
+                .glide_to(damp_pole, self.param_glide_frames);
+            self.set_pre_delay_target(pre_frames);
+            self.stereo_width
+                .glide_to(params.stereo_width, self.param_glide_frames);
+        }
+        self.use_custom_pre_delay = true;
+    }
+
+    /// Land the custom pre-delay on `tap` frames at once (engagement from silence, settle).
+    fn settle_pre_delay(&mut self, tap: Real) {
+        self.pre_delay_tap = tap;
+        self.pre_delay_previous = tap;
+        self.pre_delay_mix = Ramp::new(1.0);
+        self.pre_delay_pending = None;
+    }
+
+    /// Ask for a new custom pre-delay tap while sounding: crossfade from the active tap over
+    /// `param_glide_frames`. A target arriving mid-crossfade is applied after the one running.
+    fn set_pre_delay_target(&mut self, tap: Real) {
+        if self.pre_delay_mix.is_gliding() {
+            if tap == self.pre_delay_tap {
+                self.pre_delay_pending = None;
+            } else {
+                self.pre_delay_pending = Some(tap);
+            }
+        } else if tap != self.pre_delay_tap {
+            self.begin_pre_delay_crossfade(tap);
         }
     }
 
-    fn engage(&mut self, strength: u8) {
+    fn begin_pre_delay_crossfade(&mut self, tap: Real) {
+        self.pre_delay_previous = self.pre_delay_tap;
+        self.pre_delay_tap = tap;
+        self.pre_delay_mix = Ramp::new(0.0);
+        self.pre_delay_mix.glide_to(1.0, self.param_glide_frames);
+        if !self.pre_delay_mix.is_gliding() {
+            self.pre_delay_mix.settle();
+        }
+    }
+
+    /// Read the custom pre-delay ring at a fractional delay in frames (`0` is the sample written
+    /// this frame; the call runs just after that write and the write index has advanced past it).
+    #[inline(always)]
+    fn read_pre_delay(&self, delay: Real) -> Real {
+        let cap = self.pre_delay_ring.len();
+        let delay = if delay.is_finite() {
+            delay.clamp(0.0, (cap.saturating_sub(2)) as Real)
+        } else {
+            0.0
+        };
+        let whole = delay as usize;
+        let fraction = delay - whole as Real;
+        let latest = (self.pre_delay_write + cap - 1) % cap;
+        let read_back = |back: usize| -> Real {
+            let back = back % cap;
+            let index = (latest + cap - back) % cap;
+            self.pre_delay_ring.get(index).copied().unwrap_or(0.0)
+        };
+        let a = read_back(whole);
+        let b = read_back(whole + 1);
+        a + (b - a) * fraction
+    }
+
+    /// Engage, disengage, change the type or move a slider: what a snapshot's
+    /// [`crossfx_core::messages::DspParams::mode_reverb`] says. Repeating the current value
+    /// changes nothing. Safe on the audio thread: no allocation, a handful of `powf`s.
+    pub fn set_mode(&mut self, mode: ModeReverb) {
+        let mode = mode.sanitised();
+        if !self.has_arena() || mode == self.requested {
+            return;
+        }
+        match mode {
+            ModeReverb::Off => {
+                self.requested = ModeReverb::Off;
+                self.pending_switch = None;
+                self.strength = None;
+                if self.phase == Phase::Engaged {
+                    self.disengage();
+                } else if self.phase == Phase::Idle {
+                    self.applied = ModeReverb::Off;
+                }
+                return;
+            }
+            ModeReverb::Hall { strength } => self.strength = Some(reverb::clamp_strength(strength)),
+            ModeReverb::Custom(params) => self.strength = Some(params.strength),
+        }
+        self.requested = mode;
+        if self.phase == Phase::Idle {
+            self.switch_now(mode);
+            return;
+        }
+        if self.pending_switch.is_some() {
+            // The old wet is already fading out; the newest target starts after it.
+            self.pending_switch = Some(mode);
+            return;
+        }
+        match mode {
+            ModeReverb::Off => unreachable!("handled above"),
+            ModeReverb::Hall { strength } => {
+                if self.legacy && matches!(self.applied, ModeReverb::Hall { .. }) {
+                    self.applied = mode;
+                    self.engage_legacy_strength(strength);
+                } else {
+                    self.start_switch(mode);
+                }
+            }
+            ModeReverb::Custom(params) => {
+                if !self.legacy
+                    && matches!(self.applied, ModeReverb::Custom(_))
+                    && self
+                        .custom_params
+                        .is_some_and(|old| old.algorithm == params.algorithm)
+                {
+                    self.applied = mode;
+                    self.update_custom(params);
+                } else {
+                    self.start_switch(mode);
+                }
+            }
+        }
+    }
+
+    /// Apply a target mode at once, when the wet is silent: from idle or after a switch fade.
+    fn switch_now(&mut self, target: ModeReverb) {
+        self.pending_switch = None;
+        match target.sanitised() {
+            ModeReverb::Off => {
+                self.strength = None;
+                self.disengage();
+                if self.phase == Phase::Idle {
+                    self.applied = ModeReverb::Off;
+                }
+            }
+            ModeReverb::Hall { strength } => self.apply_legacy_mode(strength),
+            ModeReverb::Custom(params) => self.apply_custom_mode(params),
+        }
+    }
+
+    /// Change type (or legacy/custom path) while a tail sounds: fade the old wet to zero, then
+    /// start the new type on an empty tank — no click.
+    fn start_switch(&mut self, target: ModeReverb) {
+        if self.phase == Phase::Idle
+            || (self.gains.wet.value().abs() < 1.0e-7 && !self.gains.wet.is_gliding())
+        {
+            self.switch_now(target);
+            return;
+        }
+        self.pending_switch = Some(target);
+        self.ending = false;
+        self.phase = Phase::Engaged;
+        self.fade_wet_to_zero(self.switch_fade_frames);
+        self.gains.feed.glide_to(0.0, self.glide_frames);
+        self.gains.dry.glide_to(DRY_GAIN, self.glide_frames);
+    }
+
+    fn apply_legacy_mode(&mut self, strength: u8) {
+        let strength = reverb::clamp_strength(strength);
+        self.pending_switch = None;
+        self.applied = ModeReverb::Hall { strength };
+        self.legacy = true;
+        self.custom_params = None;
+        self.strength = Some(strength);
+        self.parked = false;
+        self.apply_legacy_preset();
+        let decay = self.tuning.decay(strength);
+        self.decay_target = decay;
+        self.wet_target = wet_gain_for(self.tuning.wet_db(strength), decay);
+        self.start_from_rest();
+        self.gains.dry.glide_to(DRY_GAIN, self.glide_frames);
+        self.phase = Phase::Engaged;
+    }
+
+    fn apply_custom_mode(&mut self, params: ReverbDspParams) {
+        let params = params.sanitised();
+        let profile = algorithm_profile(params.algorithm);
+        self.pending_switch = None;
+        self.applied = ModeReverb::Custom(params);
+        self.legacy = false;
+        self.custom_params = Some(params);
+        self.strength = Some(params.strength);
+        self.parked = false;
+        self.apply_geometry(profile.delay_scale, profile.mod_scale);
+        self.apply_profile_and_filters(params, true);
+        let decay = custom_decay_for_rt60(params.rt60_s, &profile);
+        self.decay_target = decay;
+        self.wet_target = custom_wet_gain(params, decay, &profile);
+        self.start_from_rest();
+        self.gains.dry.glide_to(DRY_GAIN, self.glide_frames);
+        self.phase = Phase::Engaged;
+    }
+
+    /// Same custom type, new slider values or strength: glide every parameter without a restart.
+    fn update_custom(&mut self, params: ReverbDspParams) {
+        let params = params.sanitised();
+        let profile = algorithm_profile(params.algorithm);
+        self.custom_params = Some(params);
+        self.strength = Some(params.strength);
+        self.apply_profile_and_filters(params, false);
+        let decay = custom_decay_for_rt60(params.rt60_s, &profile);
+        let wet_target = custom_wet_gain(params, decay, &profile);
+        self.wet_target = wet_target;
+        let frames = self.glide_frames;
+        match self.phase {
+            Phase::Idle => self.apply_custom_mode(params),
+            Phase::Engaged | Phase::Ringing(_) if self.ending => {
+                self.decay_target = decay;
+                self.decay_frames_left = 0;
+                if self.phase != Phase::Engaged {
+                    self.fade_wet_out(self.moved_frames);
+                }
+                self.gains.dry.glide_to(DRY_GAIN, frames);
+                self.phase = Phase::Engaged;
+            }
+            Phase::Engaged | Phase::Ringing(_) => {
+                self.glide_decay_to(decay);
+                self.gains.wet.glide_to(self.wet_target, frames);
+                self.gains.feed.glide_to(1.0, frames);
+                self.gains.dry.glide_to(DRY_GAIN, frames);
+                self.ending = false;
+                self.parked = false;
+                self.phase = Phase::Engaged;
+            }
+        }
+    }
+
+    /// Existing legacy Hall at a new strength while engaged or ringing: glides decay, wet and dry.
+    fn engage_legacy_strength(&mut self, strength: u8) {
         self.strength = Some(strength);
         let decay = self.tuning.decay(strength);
         self.wet_target = wet_gain_for(self.tuning.wet_db(strength), decay);
         let frames = self.glide_frames;
         match self.phase {
             Phase::Idle => {
-                self.decay_target = decay;
-                self.start_from_rest();
-                self.gains.dry.glide_to(DRY_GAIN, frames);
+                self.apply_legacy_mode(strength);
+                return;
             }
             Phase::Engaged | Phase::Ringing(_) if self.ending => {
                 // The old sound's tail is still fading away: the music that plays on gets an
@@ -669,15 +1382,28 @@ impl Hall {
         let frames = self.glide_frames;
         self.gains.feed.glide_to(0.0, frames);
         self.gains.dry.glide_to(1.0, frames);
-        let rt60 = reverb::rt60_from_decay(f64::from(self.decay_target));
-        let ring = (RING_OUT_RT60S * rt60 * f64::from(self.sample_rate)).ceil();
-        // At least the fades, so the stage never stops on a dry gain that has not landed.
-        self.phase = Phase::Ringing((ring as u64).max(u64::from(frames)));
+        // Every type's tail after turning the mode off fades smoothly within 0.3 s, the same cap
+        // as a pause; only the dry sound continues.
+        self.fade_wet_to_zero(self.stopped_frames);
+        let ring = self.stopped_frames.max(frames);
+        self.phase = Phase::Ringing(u64::from(ring));
         if self.parked {
             // A stopped tank has nothing to ring out.
             self.parked = false;
             self.phase = Phase::Ringing(u64::from(frames));
         }
+    }
+
+    /// Fade the wet gain to zero from where it is over at most `frames`, keeping a shorter fade
+    /// that is already heading to zero.
+    fn fade_wet_to_zero(&mut self, frames: u32) {
+        let frames = frames.max(1);
+        if self.gains.wet.target() == 0.0 && self.gains.wet.frames_left() <= frames {
+            return;
+        }
+        let current = self.gains.wet.value();
+        self.gains.wet = Ramp::new(current);
+        self.gains.wet.glide_to(0.0, frames);
     }
 
     /// Engaged on an empty tank, whatever it held: the wet and the feed fade in from nothing.
@@ -686,6 +1412,11 @@ impl Hall {
         self.clear_pending = true;
         self.decay = self.decay_target;
         self.decay_frames_left = 0;
+        self.settle_pre_delay(self.pre_delay_tap);
+        self.custom_damping.settle();
+        self.stereo_width.settle();
+        self.hp_smooth.settle();
+        self.low_pass.settle();
         self.gains.wet = Ramp::new(0.0);
         self.gains.wet.glide_to(self.wet_target, self.engage_frames);
         // The feed fades in too: music switched into an empty tank mid-waveform is a step, and
@@ -712,9 +1443,7 @@ impl Hall {
             return;
         }
         self.ending = true;
-        // From where it is: a ramp already heading for nothing would keep its own pace.
-        self.gains.wet = Ramp::new(self.gains.wet.value());
-        self.gains.wet.glide_to(0.0, frames);
+        self.fade_wet_to_zero(frames);
     }
 
     /// The lane stood still and starts again with a sound: what the tank holds stopped ringing in
@@ -756,6 +1485,12 @@ impl Hall {
         self.gains.settle();
         self.decay = self.decay_target;
         self.decay_frames_left = 0;
+        let pending = self.pre_delay_pending.take().unwrap_or(self.pre_delay_tap);
+        self.settle_pre_delay(pending);
+        self.custom_damping.settle();
+        self.stereo_width.settle();
+        self.hp_smooth.settle();
+        self.low_pass.settle();
     }
 
     /// Clear all history — a fast stop. A tail ringing out is dropped and the stage goes idle; an
@@ -779,7 +1514,10 @@ impl Hall {
         for line in &mut self.lines {
             line.write = 0;
         }
+        self.pre_delay_write = 0;
         self.high_pass.reset();
+        self.hp_smooth.reset();
+        self.low_pass.reset();
         self.bandwidth_z = 0.0;
         self.damp1_z = 0.0;
         self.damp2_z = 0.0;
@@ -796,6 +1534,10 @@ impl Hall {
         if let Some(tank) = self.arena.get_mut(..dirty) {
             tank.fill(0.0);
         }
+        if self.pre_delay_dirty {
+            self.pre_delay_ring.fill(0.0);
+            self.pre_delay_dirty = false;
+        }
         self.dirty_len = 0;
         self.clear_state();
         self.clear_pending = false;
@@ -808,6 +1550,7 @@ impl Hall {
         self.gains = Gains::idle();
         self.parked = false;
         self.quiet_frames = 0;
+        self.applied = ModeReverb::Off;
         // What the tank holds is a previous engagement's: the next one starts on an empty tank.
         self.clear_pending = true;
     }
@@ -840,7 +1583,10 @@ impl Hall {
 
     #[inline(always)]
     fn write(&mut self, line: usize, value: Real) {
-        let Line { start, len, write } = self.lines[line];
+        let Line {
+            start, len, write, ..
+        } = self.lines[line];
+        let len = len.max(1);
         if let Some(slot) = self.arena.get_mut(start + write) {
             *slot = value;
         }
@@ -861,9 +1607,10 @@ impl Hall {
     #[inline(always)]
     fn modulated_allpass(&mut self, line: usize, x: Real, delay: Real) -> Real {
         let delayed = self.read_fractional(line, delay);
-        let fed = x + DECAY_DIFFUSION_1 * delayed;
+        let g = self.decay_diffusion_1;
+        let fed = x + g * delayed;
         self.write(line, fed);
-        delayed - DECAY_DIFFUSION_1 * fed
+        delayed - g * fed
     }
 
     /// A plain delay: what went in `len` frames ago.
@@ -890,13 +1637,41 @@ impl Hall {
 
         let banded = input * self.one_minus_bandwidth + self.bandwidth * self.bandwidth_z;
         self.bandwidth_z = banded;
-        let pre = self.read(PRE, self.pre_delay);
-        self.write(PRE, banded);
+        let pre = if self.use_custom_pre_delay {
+            let cap = self.pre_delay_ring.len();
+            if cap < 2 {
+                banded
+            } else {
+                if !self.pre_delay_mix.is_gliding()
+                    && let Some(tap) = self.pre_delay_pending.take()
+                {
+                    self.begin_pre_delay_crossfade(tap);
+                }
+                let write = self.pre_delay_write.min(cap - 1);
+                if let Some(slot) = self.pre_delay_ring.get_mut(write) {
+                    *slot = banded;
+                }
+                self.pre_delay_write = if write + 1 >= cap { 0 } else { write + 1 };
+                self.pre_delay_dirty = true;
+                let current = self.read_pre_delay(self.pre_delay_tap);
+                if self.pre_delay_mix.is_gliding() {
+                    let t = self.pre_delay_mix.advance();
+                    let previous = self.read_pre_delay(self.pre_delay_previous);
+                    previous + (current - previous) * t
+                } else {
+                    current
+                }
+            }
+        } else {
+            let out = self.read(PRE, self.pre_delay);
+            self.write(PRE, banded);
+            out
+        };
 
-        let mut x = self.allpass(AP1, pre, INPUT_DIFFUSER_G[0]);
-        x = self.allpass(AP2, x, INPUT_DIFFUSER_G[1]);
-        x = self.allpass(AP3, x, INPUT_DIFFUSER_G[2]);
-        let diffused = self.allpass(AP4, x, INPUT_DIFFUSER_G[3]);
+        let mut x = self.allpass(AP1, pre, self.input_diff[0]);
+        x = self.allpass(AP2, x, self.input_diff[1]);
+        x = self.allpass(AP3, x, self.input_diff[2]);
+        let diffused = self.allpass(AP4, x, self.input_diff[3]);
 
         // The LFO, one turn of the phasor: sine for the left half, cosine for the right.
         let (c, s) = self.lfo;
@@ -910,7 +1685,7 @@ impl Hall {
         a = self.delay(D1, a);
         a = a * self.one_minus_damping + self.damping * self.damp1_z;
         self.damp1_z = a;
-        a = self.allpass(AP6, a * decay, DECAY_DIFFUSION_2);
+        a = self.allpass(AP6, a * decay, self.decay_diffusion_2);
         let left_out = self.delay(D2, a);
 
         // Right half, fed by the left half's.
@@ -919,7 +1694,7 @@ impl Hall {
         b = self.delay(D3, b);
         b = b * self.one_minus_damping + self.damping * self.damp2_z;
         self.damp2_z = b;
-        b = self.allpass(AP8, b * decay, DECAY_DIFFUSION_2);
+        b = self.allpass(AP8, b * decay, self.decay_diffusion_2);
         self.right_out = self.delay(D4, b);
 
         (left * OUTPUT_SCALE, right * OUTPUT_SCALE)
@@ -972,42 +1747,107 @@ impl Hall {
         self.dirty_len = self.dirty_len.max(self.layout.total());
         self.begin_block(frames);
         let decay = self.decay;
-        let gliding = self.gains.is_gliding();
         let mut wet_peak: Real = 0.0;
 
-        if channels == 1 {
+        if self.legacy {
+            let gliding = self.gains.is_gliding();
+            if channels == 1 {
+                for sample in buffer.iter_mut() {
+                    if gliding {
+                        self.gains.advance();
+                    }
+                    let dry = *sample;
+                    let fed = self
+                        .high_pass
+                        .tick_general(0, dry * self.gains.feed.value())
+                        + DENORM_BIAS;
+                    let (l, r) = self.tick(fed, decay);
+                    // −3 dB each: the sides are decorrelated, so the sum keeps one side's level.
+                    let wet = (l + r) * MONO_FOLD * self.gains.wet.value();
+                    wet_peak = wet_peak.max(wet.abs());
+                    *sample = dry * self.gains.dry.value() + wet;
+                }
+            } else {
+                for frame in buffer.chunks_exact_mut(channels) {
+                    if gliding {
+                        self.gains.advance();
+                    }
+                    let centre_in = centre.and_then(|c| frame.get(c).copied()).unwrap_or(0.0);
+                    let Some((left, right)) = pair_mut(frame, li, ri) else {
+                        continue;
+                    };
+                    let mono = (*left + *right) * 0.5 + centre_in * CENTRE_SEND;
+                    let fed = self
+                        .high_pass
+                        .tick_general(0, mono * self.gains.feed.value())
+                        + DENORM_BIAS;
+                    let (l, r) = self.tick(fed, decay);
+                    let wet_gain = self.gains.wet.value();
+                    let (wet_l, wet_r) = (l * wet_gain, r * wet_gain);
+                    wet_peak = wet_peak.max(wet_l.abs()).max(wet_r.abs());
+                    let dry_gain = self.gains.dry.value();
+                    *left = *left * dry_gain + wet_l;
+                    *right = *right * dry_gain + wet_r;
+                }
+            }
+        } else if channels == 1 {
             for sample in buffer.iter_mut() {
-                if gliding {
+                if self.gains.is_gliding() {
                     self.gains.advance();
                 }
+                if self.stereo_width.is_gliding() {
+                    self.stereo_width.advance();
+                }
+                self.damping = self.custom_damping.advance();
+                self.one_minus_damping = 1.0 - self.damping;
                 let dry = *sample;
                 let fed = self
-                    .high_pass
+                    .hp_smooth
                     .tick_general(0, dry * self.gains.feed.value())
                     + DENORM_BIAS;
                 let (l, r) = self.tick(fed, decay);
-                // −3 dB each: the sides are decorrelated, so the sum keeps one side's level.
-                let wet = (l + r) * MONO_FOLD * self.gains.wet.value();
+                let wl = self.low_pass.tick_general(0, l);
+                let wr = self.low_pass.tick_general(1, r);
+                // Mono folds both decorrelated wet sides; applying the stereo-width matrix
+                // first would rescale the folded sum by width (about +3 dB at width 0 and
+                // −4 dB at width 2) instead of keeping the configured wet_db level.
+                let wet = (wl + wr) * MONO_FOLD * self.gains.wet.value();
                 wet_peak = wet_peak.max(wet.abs());
                 *sample = dry * self.gains.dry.value() + wet;
             }
         } else {
             for frame in buffer.chunks_exact_mut(channels) {
-                if gliding {
+                if self.gains.is_gliding() {
                     self.gains.advance();
                 }
+                if self.stereo_width.is_gliding() {
+                    self.stereo_width.advance();
+                }
+                self.damping = self.custom_damping.advance();
+                self.one_minus_damping = 1.0 - self.damping;
                 let centre_in = centre.and_then(|c| frame.get(c).copied()).unwrap_or(0.0);
                 let Some((left, right)) = pair_mut(frame, li, ri) else {
                     continue;
                 };
                 let mono = (*left + *right) * 0.5 + centre_in * CENTRE_SEND;
                 let fed = self
-                    .high_pass
+                    .hp_smooth
                     .tick_general(0, mono * self.gains.feed.value())
                     + DENORM_BIAS;
                 let (l, r) = self.tick(fed, decay);
+                let wl = self.low_pass.tick_general(0, l);
+                let wr = self.low_pass.tick_general(1, r);
+                let w = self.stereo_width.value();
+                let (wl, wr) = if (w - 1.0).abs() < 1.0e-5 {
+                    (wl, wr)
+                } else {
+                    let norm = (0.5 * (1.0 + w * w)).sqrt().recip();
+                    let mid = (wl + wr) * 0.5;
+                    let side = (wl - wr) * 0.5 * w;
+                    ((mid + side) * norm, (mid - side) * norm)
+                };
                 let wet_gain = self.gains.wet.value();
-                let (wet_l, wet_r) = (l * wet_gain, r * wet_gain);
+                let (wet_l, wet_r) = (wl * wet_gain, wr * wet_gain);
                 wet_peak = wet_peak.max(wet_l.abs()).max(wet_r.abs());
                 let dry_gain = self.gains.dry.value();
                 *left = *left * dry_gain + wet_l;
@@ -1019,6 +1859,14 @@ impl Hall {
 
     /// The tail gate's and the ring-out's bookkeeping, once a block.
     fn end_block(&mut self, frames: usize, loud_input: bool, wet_peak: Real) {
+        if self.pending_switch.is_some()
+            && self.gains.wet.value().abs() < 1.0e-9
+            && !self.gains.wet.is_gliding()
+        {
+            let target = self.pending_switch.take().unwrap_or(ModeReverb::Off);
+            self.switch_now(target);
+            return;
+        }
         let frames = frames as u64;
         let quiet = wet_peak < SILENCE;
         match self.phase {

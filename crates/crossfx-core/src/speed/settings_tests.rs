@@ -55,8 +55,149 @@ fn the_speed_settings_default_to_the_owners_values_and_write_nothing() {
     assert_eq!(s.speed_reverb_strength, 50);
     assert_eq!(s.reverb_strength(), ReverbStrength::DEFAULT);
     assert_eq!(s.speed_rates(), SpeedRates::default());
+    assert_eq!(s.speed_reverb_config, crate::ReverbConfig::default());
+    assert!(s.speed_reverb_config.is_default());
     let text = written(&s);
     assert!(speed_lines(&text).is_empty(), "{text}");
+    assert!(!text.contains("speed_reverb_config"), "{text}");
+    assert_eq!(s.mode_reverb(), crate::ModeReverb::DEFAULT_HALL);
+}
+
+#[test]
+fn the_reverb_config_round_trips_only_when_changed_and_keeps_old_files_reading_as_hall() {
+    let custom = crate::ReverbConfig {
+        algorithm: crate::ReverbAlgorithm::Cathedral,
+        rt60_s: 4.0,
+        pre_delay_ms: 70.0,
+        damping_hz: 5_000.0,
+        hp_hz: 110.0,
+        lp_hz: 10_000.0,
+        stereo_width: 1.3,
+    };
+    let mut s = Settings::default();
+    assert!(s.set_reverb_config(custom));
+    assert!(!s.set_reverb_config(custom.sanitised()), "same again");
+    let text = written(&s);
+    assert!(text.contains("[speed_reverb_config]"), "{text}");
+    let (loaded, moved) = load_text(&text);
+    assert!(!moved);
+    assert_eq!(loaded.speed_reverb_config, custom);
+    assert_eq!(
+        loaded.mode_reverb(),
+        custom.to_mode_reverb(loaded.speed_reverb_strength)
+    );
+    assert!(matches!(
+        loaded.mode_reverb(),
+        crate::ModeReverb::Custom(params)
+            if params.algorithm == crate::ReverbAlgorithm::Cathedral
+    ));
+    // The default Hall remains the legacy variant, unchanged.
+    let mut hall = Settings::default();
+    assert!(hall.set_reverb_config(crate::ReverbConfig {
+        lp_hz: 12_000.0,
+        ..crate::ReverbConfig::default()
+    }));
+    assert!(matches!(
+        hall.mode_reverb(),
+        crate::ModeReverb::Custom(params) if params.algorithm == crate::ReverbAlgorithm::Hall
+    ));
+    hall.set_reverb_config(crate::ReverbConfig::default());
+    assert_eq!(hall.mode_reverb(), crate::ModeReverb::DEFAULT_HALL);
+
+    // 1.1 reads the unknown key into its flattened extra table and writes it back.
+    #[derive(Serialize, Deserialize)]
+    struct OneOne {
+        #[serde(flatten)]
+        extra: toml::Table,
+    }
+    let old: OneOne = toml::from_str(&text).expect("1.1 reads it");
+    assert!(old.extra.contains_key("speed_reverb_config"));
+    let resaved = toml::to_string_pretty(&old).expect("1.1 writes it");
+    let (back, moved) = load_text(&resaved);
+    assert!(!moved);
+    assert_eq!(back.speed_reverb_config, custom);
+}
+
+#[test]
+fn one_bad_reverb_config_field_never_costs_the_rest_of_the_file() {
+    for (text, algorithm, rt60, pre, hp) in [
+        (
+            "speed_reverb_config = { algorithm = \"room\", rt60_s = 0.9, pre_delay_ms = 12.0 }\n",
+            crate::ReverbAlgorithm::Room,
+            0.9,
+            12.0,
+            crate::ReverbConfig::for_algorithm(crate::ReverbAlgorithm::Room).hp_hz,
+        ),
+        (
+            "speed_reverb_config = { algorithm = \"plate\", rt60_s = \"loud\", damping_hz = 9000.0 }\n",
+            crate::ReverbAlgorithm::Plate,
+            crate::ReverbConfig::for_algorithm(crate::ReverbAlgorithm::Plate).rt60_s,
+            crate::ReverbConfig::for_algorithm(crate::ReverbAlgorithm::Plate).pre_delay_ms,
+            crate::ReverbConfig::for_algorithm(crate::ReverbAlgorithm::Plate).hp_hz,
+        ),
+        (
+            "speed_reverb_config = \"not a table\"\n",
+            crate::ReverbAlgorithm::Hall,
+            crate::ReverbConfig::default().rt60_s,
+            crate::ReverbConfig::default().pre_delay_ms,
+            crate::ReverbConfig::default().hp_hz,
+        ),
+        (
+            "speed_reverb_config = { algorithm = 7, rt60_s = 1.5 }\n",
+            crate::ReverbAlgorithm::Hall,
+            1.5,
+            crate::ReverbConfig::default().pre_delay_ms,
+            crate::ReverbConfig::default().hp_hz,
+        ),
+        (
+            "[speed_reverb_config]\nalgorithm = \"future_type\"\nrt60_s = 1.2\nlp_hz = 999999\n",
+            crate::ReverbAlgorithm::Hall,
+            1.2,
+            crate::ReverbConfig::default().pre_delay_ms,
+            crate::ReverbConfig::default().hp_hz,
+        ),
+    ] {
+        let (loaded, moved) = load_text(&format!(
+            "output_preset = \"Jazz\"\nlanguage = \"ru\"\nspeed_reverb_strength = 70\n{text}"
+        ));
+        assert!(!moved, "{text}: the file is kept");
+        assert_eq!(loaded.output_preset, "Jazz", "{text}");
+        assert_eq!(loaded.language, "ru", "{text}");
+        assert_eq!(loaded.speed_reverb_strength, 70, "{text}");
+        assert_eq!(loaded.speed_reverb_config.algorithm, algorithm, "{text}");
+        assert!(
+            (loaded.speed_reverb_config.rt60_s - rt60).abs() < 1e-4,
+            "{text}: rt60 {}",
+            loaded.speed_reverb_config.rt60_s
+        );
+        assert!(
+            (loaded.speed_reverb_config.pre_delay_ms - pre).abs() < 1e-4,
+            "{text}: pre {}",
+            loaded.speed_reverb_config.pre_delay_ms
+        );
+        assert!(
+            (loaded.speed_reverb_config.hp_hz - hp).abs() < 1e-4,
+            "{text}: hp {}",
+            loaded.speed_reverb_config.hp_hz
+        );
+        assert!(loaded.extra.is_empty(), "{text}: {:?}", loaded.extra);
+    }
+    // A valid later field survives a malformed earlier one, and out-of-range values clamp.
+    let (loaded, moved) = load_text(
+        "speed_reverb_config = { algorithm = \"cathedral\", rt60_s = \"x\", damping_hz = 4000.0, \
+         hp_hz = 9999.0, lp_hz = 1000.0, stereo_width = 5.0 }\n",
+    );
+    assert!(!moved);
+    let cfg = loaded.speed_reverb_config;
+    assert_eq!(cfg.algorithm, crate::ReverbAlgorithm::Cathedral);
+    assert_eq!(
+        cfg.rt60_s,
+        crate::ReverbConfig::for_algorithm(crate::ReverbAlgorithm::Cathedral).rt60_s
+    );
+    assert_eq!(cfg.damping_hz, 4000.0);
+    assert_eq!(cfg.hp_hz, *crate::reverb::HIGH_PASS_RANGE_HZ.end());
+    assert_eq!(cfg.lp_hz, *crate::reverb::LOW_PASS_RANGE_HZ.start());
+    assert_eq!(cfg.stereo_width, *crate::reverb::STEREO_WIDTH_RANGE.end());
 }
 
 #[test]

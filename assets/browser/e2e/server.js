@@ -35,9 +35,12 @@ const LIVE_PORT = 27463;
 // −0.25 dB and RT60 2.19 / 2.64 / 3.46 s at 10 / 50 / 100 %; pre-delay 25 ms, high-pass 180 Hz,
 // damping 9198 Hz at every strength.
 const REVERB_AT = {
-  10: { strength: 10, pre_ms: 25, hp_hz: 180, damp_hz: 9198, rt60_s: 2.19, wet_db: -7 },
-  50: { strength: 50, pre_ms: 25, hp_hz: 180, damp_hz: 9198, rt60_s: 2.64, wet_db: -4 },
-  100: { strength: 100, pre_ms: 25, hp_hz: 180, damp_hz: 9198, rt60_s: 3.46, wet_db: -0.25 },
+  10: { algorithm: 'hall', strength: 10, pre_ms: 25, hp_hz: 180, lp_hz: 20000, damp_hz: 9198, rt60_s: 2.19,
+    wet_db: -7, stereo_width: 1 },
+  50: { algorithm: 'hall', strength: 50, pre_ms: 25, hp_hz: 180, lp_hz: 20000, damp_hz: 9198, rt60_s: 2.64,
+    wet_db: -4, stereo_width: 1 },
+  100: { algorithm: 'hall', strength: 100, pre_ms: 25, hp_hz: 180, lp_hz: 20000, damp_hz: 9198, rt60_s: 3.46,
+    wet_db: -0.25, stereo_width: 1 },
 };
 
 const here = __dirname;

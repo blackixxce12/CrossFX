@@ -203,7 +203,7 @@ test('reverb graph: the high-pass is a Butterworth as the spec computes it: -3 d
 });
 
 test('reverb graph: the wet never above -1 dB under the dry; the levels as served', function () {
-  [[0, -1], [-0.25, -1], [-1, -1], [-4, -4], [-7, -7], [-20, -20], [-40, -20], [5, -1]].forEach(function (c) {
+  [[0, -1], [-0.25, -1], [-1, -1], [-4, -4], [-7, -7], [-12, -12], [-20, -12], [-40, -12], [5, -1]].forEach(function (c) {
     var r = reverbed({ reverb: { wet_db: c[0] } });
     var bus = busOf(r.t);
     near(dB(bus.wet.gain.value), c[1] - 1, 1e-9, 'served ' + c[0] + ' dB: the wet bus at the capped value plus the dry\'s -1 dB');
@@ -211,10 +211,10 @@ test('reverb graph: the wet never above -1 dB under the dry; the levels as serve
   // The other values are clamped to their ranges (§2.3, §4.1).
   var r2 = reverbed({ reverb: { hp_hz: 20, pre_ms: 500, damp_hz: 20000, rt60_s: 60 } });
   var bus2 = busOf(r2.t);
-  assert.equal(bus2.hp.frequency.value, 150);
-  near(bus2.pre.delayTime.value, 0.03, 1e-12);
-  assert.equal(bus2.convolvers[0].damp, 9200);
-  assert.equal(bus2.convolvers[0].rt60, 5);
+  assert.equal(bus2.hp.frequency.value, 20);
+  near(bus2.pre.delayTime.value, 0.2, 1e-12);
+  assert.equal(bus2.convolvers[0].damp, 16000);
+  assert.equal(bus2.convolvers[0].rt60, 6);
   assert.equal(bus2.hp.type, 'highpass');
   near(bus2.hp.Q.value, 20 * Math.log10(Math.SQRT1_2), 1e-12, 'Butterworth: Q 1/sqrt(2) in dB, as Web Audio reads it');
   var r3 = reverbed({ reverb: { hp_hz: 'x', pre_ms: null, damp_hz: NaN, rt60_s: -1, wet_db: {} } });
@@ -222,8 +222,24 @@ test('reverb graph: the wet never above -1 dB under the dry; the levels as serve
   assert.equal(bus3.hp.frequency.value, 180, 'defaults for values that are not numbers');
   near(bus3.pre.delayTime.value, 0.025, 1e-12);
   assert.equal(bus3.convolvers[0].damp, 9200);
-  assert.equal(bus3.convolvers[0].rt60, 1, 'clamped, not defaulted: a number');
+  assert.equal(bus3.convolvers[0].rt60, 0.2, 'clamped, not defaulted: a number');
   near(dB(bus3.wet.gain.value), -5, 1e-9);
+  // The new acoustic controls clamp the same way, and an unknown type name is Hall.
+  var r4 = reverbed({ reverb: { algorithm: 'bogus', hp_hz: 5000, lp_hz: 100, damp_hz: 10,
+    rt60_s: 100, pre_ms: -5, wet_db: 100, stereo_width: 9 } });
+  var bus4 = busOf(r4.t);
+  assert.equal(bus4.convolvers[0].alg, 'hall');
+  assert.equal(bus4.hp.frequency.value, 1000);
+  assert(bus4.lp !== null, 'the clamped 2000 Hz low-pass is active');
+  assert.equal(bus4.lp.frequency.value, 2000);
+  assert.equal(bus4.lp.type, 'lowpass');
+  assert.equal(bus4.convolvers[0].damp, 1000);
+  assert.equal(bus4.convolvers[0].rt60, 6);
+  near(bus4.pre.delayTime.value, 0, 1e-12);
+  near(dB(bus4.wet.gain.value), -2, 1e-9, 'capped at -1 dB under the dry');
+  assert(bus4.width !== null);
+  var norm4 = 1 / Math.sqrt(0.5 * (1 + 4));
+  near(bus4.width.ll.gain.value, 1.5 * norm4, 1e-12, 'width clamped to 2');
 });
 
 test('reverb graph: c per rate, within 1 dB of the closed form (about -0.5 / -0.8 / -3.2 dB)', function () {
@@ -287,4 +303,128 @@ test('reverb graph: c matches the impulse\'s own measured band power within 0.5 
     var measured = 10 * Math.log10(used / sum);
     near(dB(entry.gain), measured, 0.5, 'c at ' + rate);
   });
+});
+
+test('reverb graph: default Hall keeps the old graph; custom types add only active low-pass and width nodes', function () {
+  var h = reverbed();
+  var hb = busOf(h.t);
+  assert.equal(hb.lp, null, 'no low-pass node for Hall');
+  assert.equal(hb.width, null, 'no width matrix for Hall');
+  sameNodes(hb.convolvers[0].out.outputs, [hb.wet]);
+  assert.equal(h.t.audio.nodes('biquad').length, 1, 'only the high-pass');
+  assert.equal(h.t.audio.nodes('splitter').length, 0);
+  assert.equal(h.t.audio.nodes('merger').length, 0);
+
+  var room = { algorithm: 'room', rt60_s: 0.7, pre_ms: 8, hp_hz: 200, lp_hz: 14000, damp_hz: 7500,
+    stereo_width: 0.9 };
+  var r = reverbed({ reverb: room });
+  var bus = busOf(r.t);
+  assert(bus.lp !== null, 'custom low-pass node');
+  assert.equal(bus.lp.type, 'lowpass');
+  assert.equal(bus.lp.kind, 'biquad');
+  assert.equal(bus.lp.frequency.value, 14000);
+  near(bus.lp.Q.value, 20 * Math.log10(Math.SQRT1_2), 1e-12, 'Butterworth low-pass Q in dB');
+  assert(bus.width !== null, 'custom width matrix');
+  assert.equal(bus.width.split.kind, 'splitter');
+  assert.equal(bus.width.merge.kind, 'merger');
+  sameNodes(bus.convolvers[0].out.outputs, [bus.lp]);
+  sameNodes(bus.lp.outputs, [bus.width.split]);
+  sameNodes(bus.width.merge.outputs, [bus.wet]);
+  assert.equal(bus.width.split.outputs.length, 4, 'left and right into four gains');
+  var norm = 1 / Math.sqrt(0.5 * (1 + 0.9 * 0.9));
+  var same = (0.5 + 0.45) * norm;
+  var cross = (0.5 - 0.45) * norm;
+  near(bus.width.ll.gain.value, same, 1e-12, 'L to L');
+  near(bus.width.rr.gain.value, same, 1e-12, 'R to R');
+  near(bus.width.lr.gain.value, cross, 1e-12, 'L to R');
+  near(bus.width.rl.gain.value, cross, 1e-12, 'R to L');
+  var gainWithLp = bus.convolvers[0].gain;
+  assert.equal(bus.convolvers[0].alg, 'room');
+
+  // Removing the cut and returning the width to 1 takes both nodes out and reconnects the old path.
+  serve(r.t, { reverb: { lp_hz: 20000, stereo_width: 1 } });
+  r.t.clock.advance(520);
+  assert.equal(bus.lp, null);
+  assert.equal(bus.width, null);
+  sameNodes(bus.convolvers[0].out.outputs, [bus.wet]);
+  assert(bus.convolvers[0].gain < gainWithLp, 'removing the low-pass cut lowers the correction');
+
+  // 19499 Hz is still active; a new corner glides, and the width gains move with the slider.
+  serve(r.t, { reverb: { lp_hz: 19499, stereo_width: 1.5 } });
+  r.t.clock.advance(520);
+  assert(bus.lp !== null);
+  assert.equal(bus.lp.frequency.target, 19499);
+  assert(bus.width !== null);
+  var norm2 = 1 / Math.sqrt(0.5 * (1 + 1.5 * 1.5));
+  near(bus.width.ll.gain.target, (0.5 + 0.75) * norm2, 1e-12, 'width 1.5: L to L');
+  near(bus.width.lr.gain.target, (0.5 - 0.75) * norm2, 1e-12, 'width 1.5: L to R');
+});
+
+test('reverb graph: custom algorithms rebuild the impulse; Hall impulse stays the calibrated one', function () {
+  var hall = reverbed({ reverb: { algorithm: 'hall', rt60_s: 0.7, damp_hz: 7500 } });
+  var room = reverbed({ reverb: { algorithm: 'room', rt60_s: 0.7, damp_hz: 7500, hp_hz: 200,
+    lp_hz: 14000, stereo_width: 0.9 } });
+  var hbuf = busOf(hall.t).convolvers[0].node.buffer;
+  var rbuf = busOf(room.t).convolvers[0].node.buffer;
+  assert.equal(hbuf.length, rbuf.length);
+  assert.equal(busOf(hall.t).convolvers[0].alg, 'hall');
+  assert.equal(busOf(room.t).convolvers[0].alg, 'room');
+  var ha = hbuf.getChannelData(0);
+  var ra = rbuf.getChannelData(0);
+  var differs = false;
+  var energy = 0;
+  for (var i = 0; i < ha.length; i++) {
+    if (ha[i] !== ra[i]) differs = true;
+    energy += ra[i] * ra[i];
+  }
+  assert(differs, 'the Room impulse is shaped differently');
+  near(energy, 1, 1e-4, 'Room impulse still has unit energy');
+  ['room', 'hall', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+    var r = reverbed({ reverb: { algorithm: alg, rt60_s: 0.7, damp_hz: 7500 } });
+    assert.equal(busOf(r.t).convolvers[0].alg, alg);
+    var buffer = busOf(r.t).convolvers[0].node.buffer;
+    var e = 0;
+    var d = buffer.getChannelData(0);
+    for (var n = 0; n < d.length; n++) e += d[n] * d[n];
+    near(e, 1, 1e-4, alg + ' impulse unit energy');
+  });
+
+  var t = reverbBoot();
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var bus = busOf(t);
+  assert.equal(bus.convolvers[0].alg, 'hall');
+  var builds = t.cf.debug().audio.builds;
+  serve(t, { reverb: { algorithm: 'plate', rt60_s: 1.8, pre_ms: 5, hp_hz: 250, lp_hz: 16000,
+    damp_hz: 11500, stereo_width: 1.15 } });
+  t.clock.advance(600);
+  assert(t.cf.debug().audio.builds > builds, 'changing the type builds a new impulse');
+  assert.equal(bus.convolvers[bus.convolvers.length - 1].alg, 'plate');
+  assert(bus.lp !== null && bus.width !== null, 'Plate brings its low-pass and width');
+  t.clock.advance(2500);
+  assert.equal(bus.convolvers.length, 1);
+  assert.equal(bus.convolvers[0].alg, 'plate');
+  // An unknown type name falls back to Hall; the Hall defaults take the extra nodes out again.
+  serve(t, { reverb: { algorithm: 'future-type', lp_hz: 20000, stereo_width: 1 } });
+  t.clock.advance(2500);
+  assert.equal(bus.convolvers[0].alg, 'hall');
+  assert.equal(bus.lp, null);
+  assert.equal(bus.width, null);
+  assert.equal(el.playbackRate, 0.85);
+});
+
+test('reverb: power off with a custom type plays normally, without the in-page wet', function () {
+  var t = reverbBoot({ reverb: { algorithm: 'cathedral', rt60_s: 4.5, pre_ms: 65, hp_hz: 120,
+    lp_hz: 10500, damp_hz: 5200, stereo_width: 1.25 } });
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var route = routeOf(t, el);
+  assert.equal(route.state, 'reverb');
+  serve(t, { mode: 'original', rate: null, reverb: null });
+  t.clock.advance(520);
+  assert.equal(route.state, 'direct');
+  assert.equal(route.direct.gain.target, 1);
+  assert.equal(route.dry.gain.target, 0);
+  assert.equal(route.send.gain.target, 0);
+  assert.equal(el.playbackRate, 1);
 });

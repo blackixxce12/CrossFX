@@ -8,11 +8,15 @@
 //! A `VT_BLOB` in the endpoint's CAPX `User` property store under [`APO_CONTEXT_GUID`] and
 //! [`APO_PARAMS_FMTID_U128`] / [`APO_PARAMS_PID`]. The container is
 //! `{ magic "CFXA", major u16, minor u16, length u32, reserved u32 }` followed by `length` body
-//! bytes of which v1.0 is [`APO_BLOB_BODY_LEN_V1_0`] (356). Same major with a higher minor: the
-//! known prefix is decoded and the tail ignored. Any other major, a truncated or oversized blob,
-//! a bad length or a malformed body decodes to `None`, which the effect treats as **disengaged**
-//! (never as "keep the previous snapshot"). There is no unleased blob: `renewed_at == 0`,
-//! `lease_ms == 0` or a `renewed_at` in the future is stale.
+//! bytes of which v1.0 is [`APO_BLOB_BODY_LEN_V1_0`] (356) and v1.1 is
+//! [`APO_BLOB_BODY_LEN_V1_1`] (388): the frozen v1.0 prefix plus a 32-byte reverb extension
+//! (`algorithm`, reserved, seven `f32` acoustic parameters) used when `mode_reverb` carries
+//! [`ModeReverb::Custom`]. Same major with a higher minor: the known prefix is decoded and the
+//! tail ignored. A v1.0 reader (minor 0) knows no custom reverb tag and so takes tag 2 as
+//! [`ModeReverb::Off`]; unknown tags always decode as `Off`. Any other major, a truncated or
+//! oversized blob, a bad length or a malformed body decodes to `None`, which the effect treats as
+//! **disengaged** (never as "keep the previous snapshot"). There is no unleased blob:
+//! `renewed_at == 0`, `lease_ms == 0` or a `renewed_at` in the future is stale.
 //!
 //! The real-time side enforces the lease as a frame budget: the non-RT side computes the frames
 //! left from `lease_ms` and `now - renewed_at` at the locked rate and hands them to `APOProcess`,
@@ -121,12 +125,24 @@ pub const HARDWARE_ENUMERATORS: [&str; 8] = [
 pub const APO_BLOB_MAGIC: [u8; 4] = *b"CFXA";
 /// Major version understood by this build (different major: disengaged).
 pub const APO_BLOB_MAJOR: u16 = 1;
-/// Minor version this build writes.
-pub const APO_BLOB_MINOR: u16 = 0;
+/// Minor version of the frozen v1.0 body (no custom reverb extension).
+pub const APO_BLOB_MINOR_V1_0: u16 = 0;
+/// Minor version that adds the 32-byte reverb extension after the v1.0 body.
+pub const APO_BLOB_MINOR_V1_1: u16 = 1;
+/// Highest minor version this build knows and may write (v1.1, with the reverb extension after
+/// the frozen v1.0 body). Every encoded blob carries the minimal minor its body needs
+/// ([`required_blob_minor`]): v1.0 (372 bytes) for Off and Hall, v1.1 (404 bytes) only for a
+/// [`ModeReverb::Custom`] snapshot.
+pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_1;
 /// Header bytes: magic (4) + major (2) + minor (2) + length (4) + reserved (4).
 pub const APO_BLOB_HEADER_LEN: usize = 16;
 /// Body bytes of blob v1.0 (the parameters, lease and events of this design).
 pub const APO_BLOB_BODY_LEN_V1_0: usize = 356;
+/// Bytes of the v1.1 reverb extension: algorithm `u8`, 3 reserved, seven little-endian `f32`
+/// (`rt60_s`, `pre_delay_ms`, `wet_db`, `damping_hz`, `hp_hz`, `lp_hz`, `stereo_width`).
+pub const APO_BLOB_REVERB_EXT_LEN: usize = 32;
+/// Body bytes of blob v1.1: the v1.0 body followed by [`APO_BLOB_REVERB_EXT_LEN`].
+pub const APO_BLOB_BODY_LEN_V1_1: usize = APO_BLOB_BODY_LEN_V1_0 + APO_BLOB_REVERB_EXT_LEN;
 /// Largest container the effect reads (rev 3 §3.2).
 pub const APO_BLOB_MAX_LEN: usize = 4_096;
 /// Lease a writer puts in a blob: 10 s.
@@ -137,14 +153,14 @@ pub const APO_LEASE_MIN_MS: u32 = 2_000;
 pub const APO_LEASE_MAX_MS: u32 = 30_000;
 /// How often CrossFX's audio control thread renews the lease: 2 s.
 pub const APO_RENEW_MS: u64 = 2_000;
-/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.0
-/// (`0`). A blob written with a higher minor is decoded as its v1.0 prefix and the tail is
-/// ignored; the effect's heartbeat reports `applied_minor = min(blob.minor,
-/// APO_BLOB_KNOWN_MINOR)` so writers and the UI know which minor's fields actually took effect.
-/// Fields added to the blob for a later minor (for example a future `mode_reverb` variant) must
-/// be gated on `APO_BLOB_KNOWN_MINOR >= <that minor>` (both in the decoder and in the UI that
-/// offers the feature) rather than trusted from the writer's header minor.
-pub const APO_BLOB_KNOWN_MINOR: u16 = 0;
+/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.1
+/// (`APO_BLOB_MINOR_V1_1`, the custom reverb extension). A blob written with a higher minor is
+/// decoded as its known prefix and the tail is ignored; the effect's heartbeat reports
+/// `applied_minor = min(blob.minor, APO_BLOB_KNOWN_MINOR)` so writers and the UI know which
+/// minor's fields actually took effect. Fields added for a later minor must be gated on
+/// `APO_BLOB_KNOWN_MINOR >= <that minor>` (both in the decoder and in the UI that offers the
+/// feature) rather than trusted from the writer's header minor.
+pub const APO_BLOB_KNOWN_MINOR: u16 = APO_BLOB_MINOR_V1_1;
 
 /// The fixed event counter slots of a control blob (each a monotonic counter, 0 = never sent).
 pub const APO_EVENT_SLOTS: usize = 8;
@@ -284,15 +300,40 @@ const fn valid_lease_ms(ms: u32) -> bool {
     ms >= APO_LEASE_MIN_MS && ms <= APO_LEASE_MAX_MS
 }
 
-/// Encode a control blob as v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`]). Only non-RT callers use
-/// it; the layout is the frozen wire table of rev 4 R4-D37.
+/// The least blob minor version whose body can carry `params`: v1.1 only for a
+/// [`ModeReverb::Custom`] snapshot (the 32-byte reverb extension), v1.0 for everything else.
+#[must_use]
+pub const fn required_blob_minor(params: &DspParams) -> u16 {
+    match params.mode_reverb {
+        ModeReverb::Custom(_) => APO_BLOB_MINOR_V1_1,
+        ModeReverb::Off | ModeReverb::Hall { .. } => APO_BLOB_MINOR_V1_0,
+    }
+}
+
+/// Encode a control blob with the minimal minor its body needs ([`required_blob_minor`]): v1.0
+/// (header + [`APO_BLOB_BODY_LEN_V1_0`], 372 bytes) for Off and Hall, v1.1 (header +
+/// [`APO_BLOB_BODY_LEN_V1_1`], 404 bytes) for a `Custom` reverb. The blob's `minor` field is
+/// ignored on encode: a writer cannot accidentally require v1.1 (and an APO build with only the
+/// v1.0 reader) for a snapshot the v1.0 layout already carries. The v1.0 layout stays the frozen
+/// wire table of rev 4 R4-D37 and the v1.1 extension is the explicit reverb slot.
 #[must_use]
 pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
-    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
+    let custom = match blob.params.mode_reverb {
+        ModeReverb::Custom(params) => Some(params.sanitised()),
+        _ => None,
+    };
+    let minor = required_blob_minor(&blob.params);
+    let extended = minor >= APO_BLOB_MINOR_V1_1;
+    let body_len = if extended {
+        APO_BLOB_BODY_LEN_V1_1
+    } else {
+        APO_BLOB_BODY_LEN_V1_0
+    };
+    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + body_len);
     out.extend_from_slice(&APO_BLOB_MAGIC);
     out.extend_from_slice(&APO_BLOB_MAJOR.to_le_bytes());
-    out.extend_from_slice(&blob.minor.to_le_bytes());
-    out.extend_from_slice(&(APO_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
+    out.extend_from_slice(&minor.to_le_bytes());
+    out.extend_from_slice(&(body_len as u32).to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes()); // reserved
     debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN);
     out.push(u8::from(blob.engaged));
@@ -321,6 +362,10 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
             out.push(1);
             out.push(crate::reverb::clamp_strength(strength));
         }
+        ModeReverb::Custom(params) => {
+            out.push(2);
+            out.push(crate::reverb::clamp_strength(params.strength));
+        }
     }
     for &v in &p.effects {
         out.extend_from_slice(&v.to_le_bytes());
@@ -335,7 +380,26 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
     out.extend_from_slice(&p.master_gain_db.to_le_bytes());
     out.extend_from_slice(&p.balance.to_le_bytes());
     out.extend_from_slice(&p.volume_leveling_db.to_le_bytes());
-    debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
+    if extended {
+        if let Some(params) = custom {
+            out.push(params.algorithm.to_u8());
+            out.extend_from_slice(&[0_u8; 3]);
+            for value in [
+                params.rt60_s,
+                params.pre_delay_ms,
+                params.wet_db,
+                params.damping_hz,
+                params.hp_hz,
+                params.lp_hz,
+                params.stereo_width,
+            ] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        } else {
+            out.extend_from_slice(&[0_u8; APO_BLOB_REVERB_EXT_LEN]);
+        }
+    }
+    debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN + body_len);
     out
 }
 
@@ -478,6 +542,32 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
         1 => ModeReverb::Hall {
             strength: reverb_strength,
         },
+        2 if minor >= APO_BLOB_MINOR_V1_1 => {
+            // The v1.1 reverb extension follows the frozen v1.0 body. A truncated extension is a
+            // malformed body (disengaged); a higher minor's fields beyond it are ignored.
+            let ext = body.get(APO_BLOB_BODY_LEN_V1_0..APO_BLOB_BODY_LEN_V1_1)?;
+            let algorithm = crate::reverb::ReverbAlgorithm::from_u8(ext[0]);
+            let mut cursor = 4_usize;
+            let mut read_ext = || -> Option<f32> {
+                let end = cursor.checked_add(4)?;
+                let bytes: [u8; 4] = ext.get(cursor..end)?.try_into().ok()?;
+                cursor = end;
+                Some(f32::from_le_bytes(bytes))
+            };
+            ModeReverb::Custom(crate::reverb::ReverbDspParams {
+                algorithm,
+                strength: reverb_strength,
+                rt60_s: read_ext()?,
+                pre_delay_ms: read_ext()?,
+                wet_db: read_ext()?,
+                damping_hz: read_ext()?,
+                hp_hz: read_ext()?,
+                lp_hz: read_ext()?,
+                stereo_width: read_ext()?,
+            })
+        }
+        // A v1.0 reader (minor 0) knows no custom reverb tag, and every unknown tag of any minor
+        // is safely Off.
         _ => ModeReverb::Off,
     };
     let mut params = DspParams {
@@ -781,6 +871,7 @@ pub fn decode_apo_meters(bytes: &[u8]) -> Option<ApoMeters> {
 mod tests {
     use super::*;
     use crate::messages::DspCompat;
+    use crate::reverb::ReverbDspParams;
 
     fn sample_blob() -> ApoControlBlob {
         let mut params = DspParams {
@@ -826,6 +917,62 @@ mod tests {
     }
 
     #[test]
+    fn written_blobs_use_the_minimal_minor_their_fields_need() {
+        let header_minor = |bytes: &[u8]| u16::from_le_bytes([bytes[6], bytes[7]]);
+        let header_len = |bytes: &[u8]| u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        // Off and Hall fit the frozen v1.0 body, even if the caller left a higher minor in the
+        // struct: the wire stays v1.0 (372 bytes), readable by a v1.0 APO.
+        let mut blob = sample_blob();
+        blob.params.mode_reverb = ModeReverb::Off;
+        for minor in [0, APO_BLOB_MINOR_V1_0, APO_BLOB_MINOR, u16::MAX] {
+            blob.minor = minor;
+            let encoded = encode_apo_blob(&blob);
+            assert_eq!(encoded.len(), APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
+            assert_eq!(header_minor(&encoded), APO_BLOB_MINOR_V1_0, "{minor}");
+            assert_eq!(
+                header_len(&encoded) as usize,
+                APO_BLOB_BODY_LEN_V1_0,
+                "{minor}"
+            );
+            assert_eq!(decode_apo_blob(&encoded).expect("decodes").minor, 0);
+        }
+        blob.params.mode_reverb = ModeReverb::Hall { strength: 60 };
+        let encoded = encode_apo_blob(&blob);
+        assert_eq!(encoded.len(), 372);
+        assert_eq!(header_minor(&encoded), APO_BLOB_MINOR_V1_0);
+        assert_eq!(
+            decode_apo_blob(&encoded)
+                .expect("decodes")
+                .params
+                .mode_reverb,
+            ModeReverb::Hall { strength: 60 }
+        );
+        // A Custom snapshot requires and writes v1.1 (404 bytes); a caller cannot ask for less.
+        blob.params.mode_reverb = ModeReverb::Custom(ReverbDspParams {
+            algorithm: crate::reverb::ReverbAlgorithm::Plate,
+            rt60_s: 1.8,
+            ..ReverbDspParams::default()
+        });
+        for minor in [0, APO_BLOB_MINOR_V1_0, APO_BLOB_MINOR_V1_1] {
+            blob.minor = minor;
+            let encoded = encode_apo_blob(&blob);
+            assert_eq!(encoded.len(), 404);
+            assert_eq!(header_minor(&encoded), APO_BLOB_MINOR_V1_1, "{minor}");
+            assert_eq!(
+                header_len(&encoded) as usize,
+                APO_BLOB_BODY_LEN_V1_1,
+                "{minor}"
+            );
+            let decoded = decode_apo_blob(&encoded).expect("decodes");
+            assert_eq!(decoded.minor, APO_BLOB_MINOR_V1_1);
+            assert!(matches!(
+                decoded.params.mode_reverb,
+                ModeReverb::Custom(custom) if custom.algorithm == crate::reverb::ReverbAlgorithm::Plate
+            ));
+        }
+    }
+
+    #[test]
     fn every_dsp_field_is_on_the_wire() {
         let base = encode_apo_blob(&sample_blob());
         type Mutation = (&'static str, Box<dyn Fn(&mut DspParams)>);
@@ -836,6 +983,37 @@ mod tests {
             ("num_bands", Box::new(|p| p.num_bands = 5)),
             ("compat", Box::new(|p| p.compat = DspCompat::Linux)),
             ("mode_reverb", Box::new(|p| p.mode_reverb = ModeReverb::Off)),
+            (
+                "custom_reverb_algorithm",
+                Box::new(|p| {
+                    p.mode_reverb = ModeReverb::Custom(ReverbDspParams {
+                        algorithm: crate::reverb::ReverbAlgorithm::Cathedral,
+                        ..ReverbDspParams::default()
+                    });
+                }),
+            ),
+            (
+                "custom_reverb_rt60",
+                Box::new(|p| {
+                    if let ModeReverb::Custom(ref mut params) = p.mode_reverb {
+                        params.rt60_s = 3.5;
+                    } else {
+                        p.mode_reverb = ModeReverb::Custom(ReverbDspParams {
+                            rt60_s: 3.5,
+                            ..ReverbDspParams::default()
+                        });
+                    }
+                }),
+            ),
+            (
+                "custom_reverb_width",
+                Box::new(|p| {
+                    p.mode_reverb = ModeReverb::Custom(ReverbDspParams {
+                        stereo_width: 0.5,
+                        ..ReverbDspParams::default()
+                    });
+                }),
+            ),
             ("effect", Box::new(|p| p.effects[2] = 0.125)),
             ("center", Box::new(|p| p.band_center_hz[31] = 20_000.0)),
             ("boost", Box::new(|p| p.band_boost_db[3] = 5.0)),
@@ -910,6 +1088,123 @@ mod tests {
 
         // Every byte position flipped in turn never panics and never decodes to garbage without
         // a valid container.
+        for index in 0..raw.len() {
+            let mut mutated = raw.clone();
+            mutated[index] ^= 0xFF;
+            let _ = decode_apo_blob(&mutated);
+        }
+    }
+
+    #[test]
+    fn v1_1_custom_reverbs_round_trip_and_v1_0_readers_take_them_as_off() {
+        for algorithm in crate::reverb::ReverbAlgorithm::ALL {
+            let config = crate::ReverbConfig::for_algorithm(algorithm);
+            let params = ReverbDspParams {
+                algorithm,
+                strength: 65,
+                ..config.resolve(65)
+            };
+            let mut blob = sample_blob();
+            blob.params.mode_reverb = ModeReverb::Custom(params);
+            blob.minor = 0; // the writer bumps to minor 1 for a Custom reverb
+            let encoded = encode_apo_blob(&blob);
+            assert_eq!(encoded.len(), APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_1);
+            assert_eq!(encoded.len(), 404);
+            assert_eq!(
+                u16::from_le_bytes([encoded[6], encoded[7]]),
+                APO_BLOB_MINOR_V1_1
+            );
+            assert_eq!(
+                u32::from_le_bytes([encoded[8], encoded[9], encoded[10], encoded[11]]) as usize,
+                APO_BLOB_BODY_LEN_V1_1
+            );
+            let tag = APO_BLOB_HEADER_LEN + 1 + 4 + 8 + 4 + 8 + 32 + 5;
+            assert_eq!(encoded[tag], 2, "custom tag");
+            assert_eq!(encoded[tag + 1], 65, "strength");
+            let decoded = decode_apo_blob(&encoded).expect("v1.1 decodes");
+            assert_eq!(decoded.minor, APO_BLOB_MINOR_V1_1);
+            assert_eq!(decoded.params.mode_reverb, ModeReverb::Custom(params));
+            assert_eq!(decoded.params.mode_reverb.strength(), Some(65));
+
+            // A v1.0 reader (minor 0) knows no custom tag and safely takes it as Off: the same
+            // bytes with the header claiming minor 0 still decode, tag 2 as Off.
+            let mut old = encoded.clone();
+            old[6..8].copy_from_slice(&0_u16.to_le_bytes());
+            let read_as_v1_0 = decode_apo_blob(&old).expect("v1.0 prefix decodes");
+            assert_eq!(read_as_v1_0.params.mode_reverb, ModeReverb::Off);
+
+            // A higher minor's extra tail is ignored after the known v1.1 extension.
+            let mut newer = encoded.clone();
+            newer[6..8].copy_from_slice(&9_u16.to_le_bytes());
+            newer.extend_from_slice(&[0xA5; 17]);
+            newer[8..12].copy_from_slice(&((APO_BLOB_BODY_LEN_V1_1 + 17) as u32).to_le_bytes());
+            let newer = decode_apo_blob(&newer).expect("higher minor decodes known prefix");
+            assert_eq!(newer.minor, 9);
+            assert_eq!(newer.params.mode_reverb, ModeReverb::Custom(params));
+        }
+
+        // A v1.1 tag says Custom but its extension is truncated: malformed -> disengaged (None).
+        let params = DspParams {
+            mode_reverb: ModeReverb::Custom(ReverbDspParams::default()),
+            ..DspParams::default()
+        };
+        let mut blob = sample_blob();
+        blob.params = params;
+        let encoded = encode_apo_blob(&blob);
+        let mut truncated = encoded[..APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0].to_vec();
+        truncated[8..12].copy_from_slice(&(APO_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
+        assert!(decode_apo_blob(&truncated).is_none());
+        // An unknown tag of minor 1 is still Off, even with an extension-looking tail.
+        let mut unknown = encoded.clone();
+        let tag = APO_BLOB_HEADER_LEN + 1 + 4 + 8 + 4 + 8 + 32 + 5;
+        unknown[tag] = 3;
+        assert_eq!(
+            decode_apo_blob(&unknown)
+                .expect("valid container")
+                .params
+                .mode_reverb,
+            ModeReverb::Off
+        );
+    }
+
+    #[test]
+    fn v1_1_reverb_extension_sanitises_hostile_floats_and_algorithms() {
+        let blob = ApoControlBlob {
+            params: DspParams {
+                mode_reverb: ModeReverb::Custom(ReverbDspParams {
+                    algorithm: crate::reverb::ReverbAlgorithm::Ambient,
+                    strength: 60,
+                    ..ReverbDspParams::default()
+                }),
+                ..DspParams::default()
+            },
+            minor: APO_BLOB_MINOR_V1_1,
+            ..ApoControlBlob::default()
+        };
+        let mut raw = encode_apo_blob(&blob);
+        let base = APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0;
+        raw[base] = 250; // unknown algorithm byte -> Hall
+        raw[base + 4..base + 8].copy_from_slice(&f32::NAN.to_le_bytes());
+        raw[base + 8..base + 12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        raw[base + 12..base + 16].copy_from_slice(&f32::NAN.to_le_bytes());
+        raw[base + 16..base + 20].copy_from_slice(&(-1.0e9_f32).to_le_bytes());
+        let decoded = decode_apo_blob(&raw).expect("valid container");
+        match decoded.params.mode_reverb {
+            ModeReverb::Custom(params) => {
+                assert_eq!(params.algorithm, crate::reverb::ReverbAlgorithm::Hall);
+                assert_eq!(params.strength, 60);
+                assert!(params.rt60_s.is_finite());
+                assert!(params.pre_delay_ms.is_finite());
+                assert!(params.wet_db.is_finite());
+                assert!(params.damping_hz.is_finite());
+                assert!(params.hp_hz.is_finite());
+                assert!(params.lp_hz.is_finite());
+                assert!(params.stereo_width.is_finite());
+                assert!(params.wet_db >= crate::reverb::WET_DB_MIN);
+            }
+            other => panic!("expected custom reverb, got {other:?}"),
+        }
+        // Flipping any byte of the v1.1 blob never panics.
         for index in 0..raw.len() {
             let mut mutated = raw.clone();
             mutated[index] ^= 0xFF;

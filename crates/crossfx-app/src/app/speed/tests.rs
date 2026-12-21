@@ -448,6 +448,57 @@ fn the_gate_engages_the_hall_on_the_speakers_and_power_off_takes_it_away() {
 }
 
 #[test]
+fn a_custom_reverb_config_engages_its_type_and_is_served_to_the_browser() {
+    let (mut app, engine, _dir, key) = serving();
+    let config = crossfx_core::ReverbConfig {
+        rt60_s: 3.25,
+        pre_delay_ms: 42.0,
+        damping_hz: 5_500.0,
+        hp_hz: 160.0,
+        lp_hz: 9_000.0,
+        stereo_width: 1.4,
+        ..crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Cathedral)
+    };
+    app.set_reverb_config(config);
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    let addr = app.browser_address().unwrap();
+    let (_, since) = app.browser_versions().unwrap();
+    poll(&app, &key, "f1", since, 1);
+    app.poll_audio();
+    assert_eq!(hall(&engine), config.to_mode_reverb(50));
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["algorithm"] == "cathedral"
+    });
+    assert_eq!(body["reverb"]["rt60_s"], 3.25);
+    assert_eq!(body["reverb"]["pre_ms"], 42.0);
+    assert_eq!(body["reverb"]["damp_hz"], 5500.0);
+    assert_eq!(body["reverb"]["hp_hz"], 160.0);
+    assert_eq!(body["reverb"]["lp_hz"], 9000.0);
+    let close = |actual: &Value, wanted: f64| {
+        let got = actual.as_f64().expect("number");
+        assert!((got - wanted).abs() < 1e-5, "{got} vs {wanted}");
+    };
+    close(&body["reverb"]["stereo_width"], 1.4);
+    assert_eq!(body["reverb"]["strength"], 50);
+    // Selecting another type moves both the engine's snapshot and the served parameters.
+    let room = crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Room);
+    app.set_reverb_config(room);
+    app.poll_audio();
+    assert_eq!(hall(&engine), room.to_mode_reverb(50));
+    let body = state_until(addr, &key, |body| body["reverb"]["algorithm"] == "room");
+    assert_eq!(body["reverb"]["lp_hz"], 14000.0);
+    close(&body["reverb"]["stereo_width"], 0.9);
+    // Power off: no reverb and the browser at normal speed / no reverb parameters.
+    app.handle(&[UiAction::TogglePower]);
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::Off);
+    let body = state_until(addr, &key, |body| body["mode"] == "original");
+    assert_eq!(body["rate"], Value::Null);
+    assert!(body.get("reverb").is_none());
+    app.stop_the_browser_server();
+}
+
+#[test]
 fn a_paused_track_takes_the_hall_away_at_once_and_ends_its_tail() {
     let (mut app, engine, _dir, key) = serving();
     app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
@@ -546,6 +597,210 @@ fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_processes() 
     });
     assert_eq!(body["reverb"]["crossfx_available"], true);
     assert!(body["version"].as_u64().unwrap() > version);
+    app.stop_the_browser_server();
+}
+
+/// A resolution whose effective entry is the APO (the rest from the resolver's default facts).
+fn apo_resolution() -> crossfx_core::audio_mode::Resolution {
+    let mut resolution = crossfx_core::audio_mode::resolve(
+        &crossfx_core::AudioMode::Cable,
+        &crossfx_core::audio_mode::ModeFacts::default(),
+    );
+    resolution.chosen = crossfx_core::AudioMode::Apo;
+    resolution.effective = Some(crossfx_core::audio_mode::Entry::Apo);
+    resolution.unavailable = None;
+    resolution
+}
+
+fn apo_heartbeat(
+    minor: u16,
+    state: crossfx_core::apo::ApoAckState,
+) -> crossfx_core::apo::ApoHeartbeat {
+    crossfx_core::apo::ApoHeartbeat {
+        pid: 1234,
+        lock_serial: 1,
+        mode: 0,
+        applied_generation: 1,
+        applied_major: 1,
+        applied_minor: minor,
+        state,
+        sample_rate: 48_000,
+        channels: 2,
+        frames_total: 480,
+        processed_frames: 480,
+        written_at: 1,
+        budget_left_frames: 100,
+    }
+}
+
+fn apo_snapshot(
+    heartbeat: crossfx_core::apo::ApoHeartbeat,
+    fresh: bool,
+    processing: bool,
+) -> AudioToUi {
+    AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: Some(heartbeat),
+        fresh,
+        processing,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+        applied_change_generation: 0,
+    })
+}
+
+/// The control blob the output lane would write for the engine's latest parameters: engaged,
+/// generation 1, a live lease, encoded by the same writer the audio thread uses.
+fn encoded_output_blob(engine: &FakeEngine) -> Vec<u8> {
+    let params = engine.params().expect("params sent");
+    let blob = crossfx_core::apo::ApoControlBlob {
+        engaged: true,
+        generation: 1,
+        renewed_at: 134_000_000_000_000_000,
+        lease_ms: crossfx_core::apo::APO_LEASE_MS,
+        params,
+        budget_frames: 0,
+        ..crossfx_core::apo::ApoControlBlob::default()
+    };
+    crossfx_core::apo::encode_apo_blob(&blob)
+}
+
+#[test]
+fn apo_mode_sends_custom_v1_1_and_needs_a_fresh_output_heartbeat_only_for_availability() {
+    use crossfx_core::apo::ApoAckState;
+
+    let (mut app, engine, _dir, key) = serving();
+    app.audio_mode = Some(apo_resolution());
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    let (_, since) = app.browser_versions().unwrap();
+
+    // Old v1.0 APO mode with its default Hall: the blob is the frozen v1.0 (minor 0) layout,
+    // and the heartbeats report applied_minor 0. Hall is available without minor 1.
+    engine.feed(apo_snapshot(
+        apo_heartbeat(0, ApoAckState::Processing),
+        true,
+        true,
+    ));
+    poll(&app, &key, "f1", since, 1);
+    app.poll_audio();
+    assert_eq!(app.crossfx_reverb_unavailable(), None);
+    assert_eq!(app.reverb_state(), (ReverbState::On, None));
+    assert_eq!(hall(&engine), ModeReverb::Hall { strength: 50 });
+    let blob = encoded_output_blob(&engine);
+    assert_eq!(blob.len(), 372, "Hall is v1.0");
+    assert_eq!(u16::from_le_bytes([blob[6], blob[7]]), 0);
+    let addr = app.browser_address().unwrap();
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == true
+    });
+    assert_eq!(body["reverb"]["crossfx_available"], true);
+
+    // Choose a Custom type while the v1.0 APO still reports minor 0. The selected Custom blob
+    // must already go to the lane on the wire (v1.1, minor 1) so a new DLL can decode it and
+    // report applied_minor 1; the heartbeat gate only says the reverb is not available yet.
+    let custom = crossfx_core::ReverbConfig {
+        rt60_s: 2.2,
+        ..crossfx_core::ReverbConfig::default()
+    };
+    app.set_reverb_config(custom);
+    assert_eq!(
+        hall(&engine),
+        custom.to_mode_reverb(50),
+        "Custom must be sent before the heartbeat proves minor 1"
+    );
+    let blob = encoded_output_blob(&engine);
+    assert_eq!(blob.len(), 404, "Custom is v1.1");
+    assert_eq!(u16::from_le_bytes([blob[6], blob[7]]), 1);
+    let decoded = crossfx_core::apo::decode_apo_blob(&blob).expect("v1.1 decodes");
+    assert_eq!(decoded.params.mode_reverb, custom.to_mode_reverb(50));
+    // The old v1.0 reader takes the same bytes with header minor 0 as Off (compatibility).
+    let mut old_view = blob.clone();
+    old_view[6..8].copy_from_slice(&0_u16.to_le_bytes());
+    assert_eq!(
+        crossfx_core::apo::decode_apo_blob(&old_view)
+            .expect("known prefix")
+            .params
+            .mode_reverb,
+        ModeReverb::Off
+    );
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::ApoCannotApplyReverb),
+        "minor 0 heartbeat has not proved v1.1 Custom"
+    );
+    assert_eq!(
+        app.reverb_state(),
+        (
+            ReverbState::Unavailable,
+            Some(ReverbReason::ApoCannotApplyReverb)
+        )
+    );
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == false
+    });
+    assert_eq!(
+        body["reverb"]["crossfx_available"], false,
+        "page reverbs in-page"
+    );
+    assert_eq!(hall(&engine), custom.to_mode_reverb(50), "still sent");
+
+    // A new APO decodes the v1.1 blob and reports a fresh Processing heartbeat with
+    // applied_minor 1: the gate opens and both status and browser say available.
+    engine.feed(apo_snapshot(
+        apo_heartbeat(1, ApoAckState::Processing),
+        true,
+        true,
+    ));
+    app.poll_audio();
+    assert_eq!(app.crossfx_reverb_unavailable(), None);
+    assert_eq!(app.reverb_state(), (ReverbState::On, None));
+    assert_eq!(app.mode_reverb(), custom.to_mode_reverb(50));
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == true
+    });
+    assert_eq!(body["reverb"]["crossfx_available"], true);
+
+    // Stale, PassThrough and an old minor 0 heartbeat all make it unavailable (in-page
+    // fallback) again, while the Custom snapshot stays on the lane for a new DLL to read.
+    for (what, snapshot) in [
+        (
+            "stale",
+            apo_snapshot(apo_heartbeat(1, ApoAckState::Processing), false, false),
+        ),
+        (
+            "pass through",
+            apo_snapshot(apo_heartbeat(1, ApoAckState::PassThrough), true, false),
+        ),
+        (
+            "old minor 0",
+            apo_snapshot(apo_heartbeat(0, ApoAckState::Processing), true, true),
+        ),
+    ] {
+        engine.feed(snapshot);
+        app.poll_audio();
+        assert_eq!(
+            app.crossfx_reverb_unavailable(),
+            Some(ReverbReason::ApoCannotApplyReverb),
+            "{what}"
+        );
+        assert_eq!(
+            app.reverb_state(),
+            (
+                ReverbState::Unavailable,
+                Some(ReverbReason::ApoCannotApplyReverb)
+            ),
+            "{what}"
+        );
+        assert_eq!(
+            hall(&engine),
+            custom.to_mode_reverb(50),
+            "{what}: Custom stays on the wire"
+        );
+        let body = state_until(addr, &key, |body| {
+            body["reverb"]["crossfx_available"] == false
+        });
+        assert_eq!(body["reverb"]["crossfx_available"], false, "{what}");
+    }
     app.stop_the_browser_server();
 }
 

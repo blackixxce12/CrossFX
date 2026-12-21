@@ -561,6 +561,19 @@ fn browser_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
             },
             &none,
         ),
+        with(
+            "APO cannot apply the reverb type",
+            BrowserSummary {
+                script: 1,
+                script_seen: 1,
+                reverb_trouble: Some(SpeedReverbTrouble::ApoCannotApplyReverb),
+                ..BrowserSummary::default()
+            },
+            &|state| {
+                state.settings.speed_mode = SpeedMode::SlowedReverb;
+                state.speed_pick = Some(SpeedMode::SlowedReverb);
+            },
+        ),
         with("hidden", BrowserSummary::default(), &|state| {
             state.settings.speed_modes_off = true;
         }),

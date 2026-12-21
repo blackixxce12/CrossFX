@@ -824,16 +824,32 @@ fn a_muted_microphone_leaves_the_whole_voice_chain_no_subnormal_arithmetic() {
 /// The snapshots a Slowed + Reverb session sends: engaged, a strength dragged, disengaged with the
 /// tail ringing, engaged again while it rings, the power switched off and on under it.
 fn hall_session() -> Vec<DspParams> {
-    let mut snapshots = Vec::new();
-    for mode in [
+    let plate_a = crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Plate);
+    let plate_b = crossfx_core::ReverbConfig {
+        rt60_s: 3.1,
+        pre_delay_ms: 150.0,
+        damping_hz: 4_000.0,
+        hp_hz: 500.0,
+        lp_hz: 6_000.0,
+        stereo_width: 1.8,
+        ..plate_a
+    };
+    let mut modes = vec![
         ModeReverb::DEFAULT_HALL,
         ModeReverb::Hall { strength: 70 },
         ModeReverb::Hall { strength: 100 },
         ModeReverb::Hall { strength: 10 },
-        ModeReverb::Off,
-        ModeReverb::DEFAULT_HALL,
-        ModeReverb::Off,
-    ] {
+    ];
+    for algorithm in crossfx_core::ReverbAlgorithm::ALL {
+        let config = crossfx_core::ReverbConfig::for_algorithm(algorithm);
+        modes.push(config.to_mode_reverb(65));
+    }
+    // Same type, sliders dragged (crossfades and glides, no restart), then back to default Hall.
+    modes.push(plate_a.to_mode_reverb(65));
+    modes.push(plate_b.to_mode_reverb(80));
+    modes.extend([ModeReverb::Off, ModeReverb::DEFAULT_HALL, ModeReverb::Off]);
+    let mut snapshots = Vec::new();
+    for mode in modes {
         let mut params = DspParams {
             mode_reverb: mode,
             ..DspParams::default()
@@ -915,6 +931,35 @@ fn the_hall_allocates_nothing_from_engaging_to_ringing_out() {
             for chunk in block.chunks_mut(1_024 * channels) {
                 hall.process(chunk, channels);
             }
+        }
+        // And a custom type with every slider off its default, through the same rate changes and
+        // a slider change (crossfades and glides) while sounding.
+        let mut custom =
+            crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Cathedral);
+        custom.rt60_s = 2.2;
+        custom.pre_delay_ms = 180.0;
+        custom.damping_hz = 3_000.0;
+        custom.hp_hz = 650.0;
+        custom.lp_hz = 4_500.0;
+        custom.stereo_width = 1.8;
+        hall.set_mode(custom.to_mode_reverb(80));
+        for rate in [48_000.0, 96_000.0, 44_100.0, 192_000.0] {
+            hall.set_sample_rate(rate);
+            block.copy_from_slice(&input);
+            for chunk in block.chunks_mut(1_024 * channels) {
+                hall.process(chunk, channels);
+            }
+        }
+        custom.rt60_s = 4.6;
+        custom.pre_delay_ms = 20.0;
+        custom.damping_hz = 12_000.0;
+        custom.hp_hz = 80.0;
+        custom.lp_hz = 18_000.0;
+        custom.stereo_width = 0.4;
+        hall.set_mode(custom.to_mode_reverb(35));
+        block.copy_from_slice(&input);
+        for chunk in block.chunks_mut(1_024 * channels) {
+            hall.process(chunk, channels);
         }
         hall.reset();
         let _ = std::hint::black_box(engine.meters());

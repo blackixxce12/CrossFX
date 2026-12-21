@@ -50,9 +50,9 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossfx_core::apo::{
-    APO_BLOB_MAX_LEN, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID,
-    APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState,
-    ApoControlBlob, ApoHeartbeat, ApoMeters, CLSID_RENDER_APO_U128, decode_apo_blob,
+    APO_BLOB_KNOWN_MINOR, APO_BLOB_MAX_LEN, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128,
+    APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID,
+    ApoAckState, ApoControlBlob, ApoHeartbeat, ApoMeters, CLSID_RENDER_APO_U128, decode_apo_blob,
     encode_apo_heartbeat, encode_apo_meters,
 };
 use triple_buffer::TripleBuffer;
@@ -611,15 +611,18 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
             let effective = raw.published_at(now, rate);
             nonrt.applied_major = crossfx_core::apo::APO_BLOB_MAJOR;
             // The heartbeat reports the highest minor this APO actually applies
-            // (`APO_BLOB_KNOWN_MINOR`), never the writer's header minor: fields a later minor
-            // adds are ignored by this build (future reverb/field compatibility checks gate on
-            // `APO_BLOB_KNOWN_MINOR` / the heartbeat's applied minor).
-            nonrt.applied_minor = raw.minor.min(crossfx_core::apo::APO_BLOB_KNOWN_MINOR);
+            // (`APO_BLOB_KNOWN_MINOR`), never the writer's header minor: a v1.0 reader must not
+            // claim v1.1/v1.2, and fields a later minor adds are ignored by this build (future
+            // reverb/field compatibility checks gate on `APO_BLOB_KNOWN_MINOR` / this minor).
+            nonrt.applied_minor = raw.minor.min(APO_BLOB_KNOWN_MINOR);
             nonrt.raw_blob = Some(raw);
             publish_blob(shared, nonrt, effective)
         }
         None => {
             nonrt.raw_blob = None;
+            // Missing or malformed blob: no version was applied.
+            nonrt.applied_major = 0;
+            nonrt.applied_minor = 0;
             publish_blob(shared, nonrt, ApoControlBlob::default())
         }
     }

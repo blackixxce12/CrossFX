@@ -6112,6 +6112,10 @@ impl App {
                 self.handle(&[UiAction::SetReverbStrength(*percent)]);
                 self.copy_speed_settings(state);
             }
+            A::SetReverbConfig(config) => {
+                self.set_reverb_config(*config);
+                self.copy_speed_settings(state);
+            }
             A::SetSpeedRemember(on) => {
                 self.handle(&[UiAction::SetSpeedRemember(*on)]);
                 self.copy_speed_settings(state);

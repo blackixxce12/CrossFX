@@ -288,6 +288,418 @@ impl HallTuning {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// The five reverb types of Slowed + Reverb and their seven sliders
+// -------------------------------------------------------------------------------------------------
+
+/// The five reverb types offered in Slowed + Reverb, in the order the settings list them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReverbAlgorithm {
+    /// A small, tight room: short tail, early reflections.
+    Room,
+    /// The calibrated Hall of 1.1: the default, unchanged in sound.
+    #[default]
+    Hall,
+    /// A bright, dense studio plate.
+    Plate,
+    /// A soft, wide wash with gentle highs.
+    Ambient,
+    /// A very large, long-tailed space.
+    Cathedral,
+}
+
+impl ReverbAlgorithm {
+    /// All five types in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Room,
+        Self::Hall,
+        Self::Plate,
+        Self::Ambient,
+        Self::Cathedral,
+    ];
+
+    /// The canonical key in the settings, the browser API and the APO blob.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Room => "room",
+            Self::Hall => "hall",
+            Self::Plate => "plate",
+            Self::Ambient => "ambient",
+            Self::Cathedral => "cathedral",
+        }
+    }
+
+    /// The English label, the key of the translation tables.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Room => "Room",
+            Self::Hall => "Hall",
+            Self::Plate => "Plate",
+            Self::Ambient => "Ambient",
+            Self::Cathedral => "Cathedral",
+        }
+    }
+
+    /// Compact discriminant for the APO wire extension.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Room => 0,
+            Self::Hall => 1,
+            Self::Plate => 2,
+            Self::Ambient => 3,
+            Self::Cathedral => 4,
+        }
+    }
+
+    /// Decode a discriminant; an unknown value falls back to the default Hall.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Room,
+            2 => Self::Plate,
+            3 => Self::Ambient,
+            4 => Self::Cathedral,
+            _ => Self::Hall,
+        }
+    }
+
+    /// Parse a key or English label, case-insensitively, with blanks ignored.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        Self::ALL.into_iter().find(|alg| {
+            trimmed.eq_ignore_ascii_case(alg.key()) || trimmed.eq_ignore_ascii_case(alg.label())
+        })
+    }
+}
+
+impl serde::Serialize for ReverbAlgorithm {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// Range of the decay (RT60) slider, seconds. The upper end keeps the worst-case default and a
+/// dragged slider well below the 12–18 s ringing the 2026-12 review objected to.
+pub const RT60_RANGE: RangeInclusive<f32> = 0.2..=6.0;
+/// Range of the pre-delay slider, milliseconds.
+pub const PRE_DELAY_RANGE_MS: RangeInclusive<f32> = 0.0..=200.0;
+/// Range of the damping slider (in-tank low-pass), Hz.
+pub const DAMPING_RANGE_HZ: RangeInclusive<f32> = 1_000.0..=16_000.0;
+/// Range of the high-pass slider on the reverb's input, Hz.
+pub const HIGH_PASS_RANGE_HZ: RangeInclusive<f32> = 20.0..=1_000.0;
+/// Range of the low-pass slider on the reverb's wet output, Hz. At or above
+/// [`LOW_PASS_OFF_HZ`] the filter is bypassed.
+pub const LOW_PASS_RANGE_HZ: RangeInclusive<f32> = 2_000.0..=20_000.0;
+/// The low-pass corner at which the wet low-pass is treated as off.
+pub const LOW_PASS_OFF_HZ: f32 = 19_500.0;
+/// Range of the stereo width slider: 0 is mono wet, 1 is natural, 2 is wide.
+pub const STEREO_WIDTH_RANGE: RangeInclusive<f32> = 0.0..=2.0;
+
+/// What the user chose for the reverb type and its acoustic sliders (`settings.toml`
+/// `speed_reverb_config`). Default is Hall with the calibrated 1.1 values, so an old file and a
+/// default Hall both take the bit-exact legacy path.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ReverbConfig {
+    /// The acoustic type.
+    pub algorithm: ReverbAlgorithm,
+    /// Decay time RT60, seconds.
+    pub rt60_s: f32,
+    /// Pre-delay of the wet path, milliseconds.
+    pub pre_delay_ms: f32,
+    /// In-tank damping low-pass corner, Hz.
+    pub damping_hz: f32,
+    /// High-pass corner on the reverb's input, Hz.
+    pub hp_hz: f32,
+    /// Low-pass corner on the wet output, Hz.
+    pub lp_hz: f32,
+    /// Stereo width multiplier.
+    pub stereo_width: f32,
+}
+
+impl Default for ReverbConfig {
+    fn default() -> Self {
+        Self::for_algorithm(ReverbAlgorithm::Hall)
+    }
+}
+
+impl ReverbConfig {
+    /// That type's sensible defaults.
+    #[must_use]
+    pub const fn for_algorithm(algorithm: ReverbAlgorithm) -> Self {
+        match algorithm {
+            ReverbAlgorithm::Room => Self {
+                algorithm,
+                rt60_s: 0.7,
+                pre_delay_ms: 8.0,
+                damping_hz: 7_500.0,
+                hp_hz: 200.0,
+                lp_hz: 14_000.0,
+                stereo_width: 0.9,
+            },
+            ReverbAlgorithm::Hall => Self {
+                algorithm,
+                rt60_s: 2.64,
+                pre_delay_ms: PRE_DELAY_MS,
+                damping_hz: DAMPING_HZ,
+                hp_hz: HIGH_PASS_HZ,
+                lp_hz: 20_000.0,
+                stereo_width: 1.0,
+            },
+            ReverbAlgorithm::Plate => Self {
+                algorithm,
+                rt60_s: 1.8,
+                pre_delay_ms: 5.0,
+                damping_hz: 11_500.0,
+                hp_hz: 250.0,
+                lp_hz: 16_000.0,
+                stereo_width: 1.15,
+            },
+            ReverbAlgorithm::Ambient => Self {
+                algorithm,
+                rt60_s: 3.2,
+                pre_delay_ms: 45.0,
+                damping_hz: 6_000.0,
+                hp_hz: 140.0,
+                lp_hz: 11_000.0,
+                stereo_width: 1.35,
+            },
+            ReverbAlgorithm::Cathedral => Self {
+                algorithm,
+                rt60_s: 4.5,
+                pre_delay_ms: 65.0,
+                damping_hz: 5_200.0,
+                hp_hz: 120.0,
+                lp_hz: 10_500.0,
+                stereo_width: 1.25,
+            },
+        }
+    }
+
+    /// Whether this is the default Hall, which plays the legacy calibrated path.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn clamped_field(value: f32, range: RangeInclusive<f32>, fallback: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(*range.start(), *range.end())
+        } else {
+            fallback
+        }
+    }
+
+    /// Clamp every acoustic field to its valid finite range; a non-finite field falls back to
+    /// that type's default alone, never resetting the rest of the configuration.
+    #[must_use]
+    pub fn sanitised(self) -> Self {
+        let base = Self::for_algorithm(self.algorithm);
+        Self {
+            algorithm: self.algorithm,
+            rt60_s: Self::clamped_field(self.rt60_s, RT60_RANGE, base.rt60_s),
+            pre_delay_ms: Self::clamped_field(
+                self.pre_delay_ms,
+                PRE_DELAY_RANGE_MS,
+                base.pre_delay_ms,
+            ),
+            damping_hz: Self::clamped_field(self.damping_hz, DAMPING_RANGE_HZ, base.damping_hz),
+            hp_hz: Self::clamped_field(self.hp_hz, HIGH_PASS_RANGE_HZ, base.hp_hz),
+            lp_hz: Self::clamped_field(self.lp_hz, LOW_PASS_RANGE_HZ, base.lp_hz),
+            stereo_width: Self::clamped_field(
+                self.stereo_width,
+                STEREO_WIDTH_RANGE,
+                base.stereo_width,
+            ),
+        }
+    }
+
+    /// Read `speed_reverb_config` leniently from a `settings.toml` value: a bad type falls back
+    /// to the default Hall, and a bad field falls back to that field's default for the chosen
+    /// type alone. An unknown algorithm name is Hall; all other valid fields are kept.
+    #[must_use]
+    pub fn from_toml(value: &toml::Value) -> Self {
+        let toml::Value::Table(table) = value else {
+            log::warn!(
+                "settings.toml: speed_reverb_config = {value} is not a table; using the default Hall"
+            );
+            return Self::default();
+        };
+        let algorithm = match table.get("algorithm") {
+            None => ReverbAlgorithm::Hall,
+            Some(toml::Value::String(text)) => ReverbAlgorithm::parse(text).unwrap_or_else(|| {
+                log::warn!(
+                    "settings.toml: speed_reverb_config.algorithm = {text:?} is not a reverb type; using hall"
+                );
+                ReverbAlgorithm::Hall
+            }),
+            Some(other) => {
+                log::warn!(
+                    "settings.toml: speed_reverb_config.algorithm = {other} is not a reverb type; using hall"
+                );
+                ReverbAlgorithm::Hall
+            }
+        };
+        let base = Self::for_algorithm(algorithm);
+        let field = |name: &str, range: RangeInclusive<f32>, fallback: f32| -> f32 {
+            let Some(value) = table.get(name) else {
+                return fallback;
+            };
+            let number = match value {
+                toml::Value::Float(number) if number.is_finite() => Some(*number),
+                #[allow(clippy::cast_precision_loss)]
+                toml::Value::Integer(number) => Some(*number as f64),
+                _ => None,
+            };
+            match number {
+                Some(number) => {
+                    let clamped = number.clamp(f64::from(*range.start()), f64::from(*range.end()));
+                    #[allow(clippy::cast_possible_truncation)]
+                    let value = clamped as f32;
+                    value
+                }
+                None => {
+                    log::warn!(
+                        "settings.toml: speed_reverb_config.{name} = {value} is not a number; using {fallback}"
+                    );
+                    fallback
+                }
+            }
+        };
+        Self {
+            algorithm,
+            rt60_s: field("rt60_s", RT60_RANGE, base.rt60_s),
+            pre_delay_ms: field("pre_delay_ms", PRE_DELAY_RANGE_MS, base.pre_delay_ms),
+            damping_hz: field("damping_hz", DAMPING_RANGE_HZ, base.damping_hz),
+            hp_hz: field("hp_hz", HIGH_PASS_RANGE_HZ, base.hp_hz),
+            lp_hz: field("lp_hz", LOW_PASS_RANGE_HZ, base.lp_hz),
+            stereo_width: field("stereo_width", STEREO_WIDTH_RANGE, base.stereo_width),
+        }
+    }
+}
+
+/// The resolved parameters a custom reverb type plays, carried in [`crate::messages::ModeReverb`]
+/// and in the APO control blob's v1.1 extension. `Copy` and heap-free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReverbDspParams {
+    /// Which of the five types.
+    pub algorithm: ReverbAlgorithm,
+    /// The strength / wet-dry mix slider, 10–100 per cent (clamped).
+    pub strength: u8,
+    /// Decay time RT60, seconds.
+    pub rt60_s: f32,
+    /// Pre-delay, milliseconds.
+    pub pre_delay_ms: f32,
+    /// Wet level relative to the dry, dB (the strength's curve).
+    pub wet_db: f32,
+    /// In-tank damping corner, Hz.
+    pub damping_hz: f32,
+    /// Input high-pass corner, Hz.
+    pub hp_hz: f32,
+    /// Wet low-pass corner, Hz (bypassed at or above [`LOW_PASS_OFF_HZ`]).
+    pub lp_hz: f32,
+    /// Stereo width multiplier.
+    pub stereo_width: f32,
+}
+
+impl Default for ReverbDspParams {
+    fn default() -> Self {
+        ReverbConfig::default().resolve(STRENGTH_DEFAULT)
+    }
+}
+
+impl ReverbDspParams {
+    /// Clamp every parameter to its valid finite range; a non-finite field falls back to that
+    /// type's default, or to the plain wet level for `wet_db`.
+    #[must_use]
+    pub fn sanitised(self) -> Self {
+        let base = ReverbConfig::for_algorithm(self.algorithm);
+        let wet_db = if self.wet_db.is_finite() {
+            self.wet_db.clamp(WET_DB_MIN, WET_DB_MAX)
+        } else {
+            -4.0
+        };
+        Self {
+            algorithm: self.algorithm,
+            strength: clamp_strength(self.strength),
+            rt60_s: ReverbConfig::clamped_field(self.rt60_s, RT60_RANGE, base.rt60_s),
+            pre_delay_ms: ReverbConfig::clamped_field(
+                self.pre_delay_ms,
+                PRE_DELAY_RANGE_MS,
+                base.pre_delay_ms,
+            ),
+            wet_db,
+            damping_hz: ReverbConfig::clamped_field(
+                self.damping_hz,
+                DAMPING_RANGE_HZ,
+                base.damping_hz,
+            ),
+            hp_hz: ReverbConfig::clamped_field(self.hp_hz, HIGH_PASS_RANGE_HZ, base.hp_hz),
+            lp_hz: ReverbConfig::clamped_field(self.lp_hz, LOW_PASS_RANGE_HZ, base.lp_hz),
+            stereo_width: ReverbConfig::clamped_field(
+                self.stereo_width,
+                STEREO_WIDTH_RANGE,
+                base.stereo_width,
+            ),
+        }
+    }
+}
+
+impl ReverbConfig {
+    /// Resolve the effective DSP parameters for `strength` (10–100, clamped). The default Hall
+    /// takes its values from the calibrated [`HallTuning::current`] mapping so 1.1 files sound
+    /// bit-for-bit as before; every other choice uses its own sliders and the same wet-level
+    /// strength curve centered at −4 dB.
+    #[must_use]
+    pub fn resolve(&self, strength: u8) -> ReverbDspParams {
+        let strength = clamp_strength(strength);
+        let clean = self.sanitised();
+        if clean == Self::default() {
+            let calibrated = HallTuning::current().settings(strength);
+            return ReverbDspParams {
+                algorithm: ReverbAlgorithm::Hall,
+                strength,
+                rt60_s: calibrated.rt60_s,
+                pre_delay_ms: calibrated.pre_ms,
+                wet_db: calibrated.wet_db,
+                damping_hz: calibrated.damp_hz,
+                hp_hz: calibrated.hp_hz,
+                lp_hz: 20_000.0,
+                stereo_width: 1.0,
+            };
+        }
+        ReverbDspParams {
+            algorithm: clean.algorithm,
+            strength,
+            rt60_s: clean.rt60_s,
+            pre_delay_ms: clean.pre_delay_ms,
+            wet_db: HallTuning::DEFAULT.wet_db(strength),
+            damping_hz: clean.damping_hz,
+            hp_hz: clean.hp_hz,
+            lp_hz: clean.lp_hz,
+            stereo_width: clean.stereo_width,
+        }
+    }
+
+    /// Convert to [`crate::messages::ModeReverb`]. The default Hall stays the legacy
+    /// [`crate::messages::ModeReverb::Hall`] variant, so 1.1 playback is unchanged; anything
+    /// else is a `Custom` resolved snapshot.
+    #[must_use]
+    pub fn to_mode_reverb(&self, strength: u8) -> crate::messages::ModeReverb {
+        let clean = self.sanitised();
+        if clean == Self::default() {
+            crate::messages::ModeReverb::Hall {
+                strength: clamp_strength(strength),
+            }
+        } else {
+            crate::messages::ModeReverb::Custom(clean.resolve(strength))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +830,193 @@ mod tests {
         let tuning = HallTuning::parse("decay=0.56,wet_db=-6").unwrap();
         assert!(close(tuning.decay(10), 0.53)); // 0.496 clamped
         assert!(close(tuning.wet_db(10), -9.0));
+    }
+
+    #[test]
+    fn the_five_types_have_canonical_keys_labels_and_wire_codes() {
+        assert_eq!(
+            ReverbAlgorithm::ALL.map(ReverbAlgorithm::key),
+            ["room", "hall", "plate", "ambient", "cathedral"]
+        );
+        assert_eq!(
+            ReverbAlgorithm::ALL.map(ReverbAlgorithm::label),
+            ["Room", "Hall", "Plate", "Ambient", "Cathedral"]
+        );
+        for alg in ReverbAlgorithm::ALL {
+            assert_eq!(ReverbAlgorithm::parse(alg.key()), Some(alg));
+            assert_eq!(
+                ReverbAlgorithm::parse(&alg.label().to_uppercase()),
+                Some(alg)
+            );
+            assert_eq!(ReverbAlgorithm::from_u8(alg.to_u8()), alg);
+        }
+        assert_eq!(ReverbAlgorithm::default(), ReverbAlgorithm::Hall);
+        assert_eq!(ReverbAlgorithm::parse("concert"), None);
+        // Unknown wire codes fall back to Hall, the safe default, never a panic.
+        assert_eq!(ReverbAlgorithm::from_u8(99), ReverbAlgorithm::Hall);
+    }
+
+    #[test]
+    fn the_default_hall_resolves_through_the_legacy_mapping_at_every_strength() {
+        let config = ReverbConfig::default();
+        assert!(config.is_default());
+        assert_eq!(config.algorithm, ReverbAlgorithm::Hall);
+        for strength in [0, 10, 25, 50, 75, 100, 255] {
+            let clamped = clamp_strength(strength);
+            assert_eq!(
+                config.to_mode_reverb(strength),
+                crate::messages::ModeReverb::Hall { strength: clamped }
+            );
+            let resolved = config.resolve(strength);
+            let legacy = HallTuning::DEFAULT.settings(clamped);
+            assert_eq!(resolved.algorithm, ReverbAlgorithm::Hall);
+            assert_eq!(resolved.strength, clamped);
+            assert!(close(resolved.rt60_s, legacy.rt60_s));
+            assert!(close(resolved.pre_delay_ms, legacy.pre_ms));
+            assert!(close(resolved.wet_db, legacy.wet_db));
+            assert!(close(resolved.damping_hz, legacy.damp_hz));
+            assert!(close(resolved.hp_hz, legacy.hp_hz));
+            assert!(close(resolved.lp_hz, 20_000.0));
+            assert!(close(resolved.stereo_width, 1.0));
+        }
+    }
+
+    #[test]
+    fn each_type_has_its_own_defaults_and_resolves_to_the_expected_parameters() {
+        assert!(ReverbConfig::for_algorithm(ReverbAlgorithm::Room).rt60_s < 1.0);
+        assert!(ReverbConfig::for_algorithm(ReverbAlgorithm::Hall).rt60_s < 3.0);
+        assert!(ReverbConfig::for_algorithm(ReverbAlgorithm::Plate).rt60_s < 2.5);
+        assert!(
+            ReverbConfig::for_algorithm(ReverbAlgorithm::Ambient).rt60_s
+                < ReverbConfig::for_algorithm(ReverbAlgorithm::Cathedral).rt60_s
+        );
+        // No default is the unruly ~8.5 s tail the 2026-12 review flagged.
+        for alg in ReverbAlgorithm::ALL {
+            let cfg = ReverbConfig::for_algorithm(alg);
+            assert!(cfg.rt60_s <= 5.0, "{alg:?}: {}", cfg.rt60_s);
+            assert!(RT60_RANGE.contains(&cfg.rt60_s));
+            assert!(PRE_DELAY_RANGE_MS.contains(&cfg.pre_delay_ms));
+            assert!(DAMPING_RANGE_HZ.contains(&cfg.damping_hz));
+            assert!(HIGH_PASS_RANGE_HZ.contains(&cfg.hp_hz));
+            assert!(LOW_PASS_RANGE_HZ.contains(&cfg.lp_hz));
+            assert!(STEREO_WIDTH_RANGE.contains(&cfg.stereo_width));
+            let resolved = cfg.resolve(70);
+            assert_eq!(resolved.algorithm, alg);
+            assert_eq!(resolved.strength, 70);
+            if alg == ReverbAlgorithm::Hall {
+                // The default Hall keeps its legacy strength-driven decay and wet level.
+                let legacy = HallTuning::DEFAULT.settings(70);
+                assert!(close(resolved.rt60_s, legacy.rt60_s));
+                assert!(close(resolved.wet_db, legacy.wet_db));
+            } else {
+                assert!(close(resolved.rt60_s, cfg.rt60_s));
+                assert!(close(resolved.wet_db, HallTuning::DEFAULT.wet_db(70)));
+            }
+            assert!(close(resolved.pre_delay_ms, cfg.pre_delay_ms));
+            assert!(close(resolved.damping_hz, cfg.damping_hz));
+            assert!(close(resolved.hp_hz, cfg.hp_hz));
+            assert!(close(resolved.lp_hz, cfg.lp_hz));
+            assert!(close(resolved.stereo_width, cfg.stereo_width));
+            let mode = cfg.to_mode_reverb(70);
+            if alg == ReverbAlgorithm::Hall {
+                assert_eq!(mode, crate::messages::ModeReverb::Hall { strength: 70 });
+            } else {
+                assert_eq!(mode, crate::messages::ModeReverb::Custom(resolved));
+            }
+        }
+        // Changing one Hall slider leaves the legacy path and resolves that parameter.
+        let edited = ReverbConfig {
+            lp_hz: 12_000.0,
+            ..ReverbConfig::default()
+        };
+        assert!(!edited.is_default());
+        let resolved = edited.resolve(50);
+        assert_eq!(resolved.algorithm, ReverbAlgorithm::Hall);
+        assert!(close(resolved.rt60_s, 2.64));
+        assert!(close(resolved.lp_hz, 12_000.0));
+        assert_eq!(
+            edited.to_mode_reverb(50),
+            crate::messages::ModeReverb::Custom(resolved)
+        );
+    }
+
+    #[test]
+    fn a_bad_reverb_config_field_costs_only_that_field_and_clamps_the_rest() {
+        let value: toml::Value = toml::from_str(
+            "algorithm = \"room\"\n\
+             rt60_s = 99\n\
+             pre_delay_ms = \"late\"\n\
+             damping_hz = 0.0\n\
+             hp_hz = -5\n\
+             lp_hz = 50000\n\
+             stereo_width = 9\n",
+        )
+        .expect("toml");
+        let config = ReverbConfig::from_toml(&value);
+        assert_eq!(config.algorithm, ReverbAlgorithm::Room);
+        assert!(close(config.rt60_s, *RT60_RANGE.end()));
+        let room = ReverbConfig::for_algorithm(ReverbAlgorithm::Room);
+        assert!(close(config.pre_delay_ms, room.pre_delay_ms));
+        assert!(close(config.damping_hz, *DAMPING_RANGE_HZ.start()));
+        assert!(close(config.hp_hz, *HIGH_PASS_RANGE_HZ.start()));
+        assert!(close(config.lp_hz, *LOW_PASS_RANGE_HZ.end()));
+        assert!(close(config.stereo_width, *STEREO_WIDTH_RANGE.end()));
+
+        // An unknown algorithm falls back to Hall alone; the valid fields stay.
+        let unknown: toml::Value =
+            toml::from_str("algorithm = \"concert\"\nrt60_s = 1.5\n").expect("toml");
+        let config = ReverbConfig::from_toml(&unknown);
+        assert_eq!(config.algorithm, ReverbAlgorithm::Hall);
+        assert!(close(config.rt60_s, 1.5));
+        assert!(close(config.stereo_width, 1.0));
+
+        // A missing field takes the chosen type's default; a wrong whole kind is the default
+        // Hall, never an error that would reset the settings file.
+        let partial: toml::Value =
+            toml::from_str("algorithm = \"plate\"\ndamping_hz = 9000\n").expect("toml");
+        let config = ReverbConfig::from_toml(&partial);
+        assert_eq!(config.algorithm, ReverbAlgorithm::Plate);
+        assert!(close(config.damping_hz, 9000.0));
+        assert!(close(
+            config.rt60_s,
+            ReverbConfig::for_algorithm(ReverbAlgorithm::Plate).rt60_s
+        ));
+        for value in [
+            toml::Value::String("hall".into()),
+            toml::Value::Integer(7),
+            toml::Value::Array(vec![]),
+        ] {
+            assert_eq!(ReverbConfig::from_toml(&value), ReverbConfig::default());
+        }
+    }
+
+    #[test]
+    fn sanitising_a_resolved_snapshot_clamps_each_field_independently() {
+        let params = ReverbDspParams {
+            algorithm: ReverbAlgorithm::Cathedral,
+            strength: 255,
+            rt60_s: f32::NAN,
+            pre_delay_ms: 9999.0,
+            wet_db: f32::INFINITY,
+            damping_hz: 0.0,
+            hp_hz: 0.0,
+            lp_hz: 1.0,
+            stereo_width: -3.0,
+        }
+        .sanitised();
+        let base = ReverbConfig::for_algorithm(ReverbAlgorithm::Cathedral);
+        assert_eq!(params.algorithm, ReverbAlgorithm::Cathedral);
+        assert_eq!(params.strength, 100);
+        assert!(close(params.rt60_s, base.rt60_s), "NaN falls back alone");
+        assert!(close(params.pre_delay_ms, *PRE_DELAY_RANGE_MS.end()));
+        assert!(close(params.wet_db, -4.0));
+        assert!(close(params.damping_hz, *DAMPING_RANGE_HZ.start()));
+        assert!(close(params.hp_hz, *HIGH_PASS_RANGE_HZ.start()));
+        assert!(close(params.lp_hz, *LOW_PASS_RANGE_HZ.start()));
+        assert!(close(params.stereo_width, *STEREO_WIDTH_RANGE.start()));
+        assert_eq!(
+            crate::messages::ModeReverb::Custom(params).sanitised(),
+            crate::messages::ModeReverb::Custom(params)
+        );
     }
 }

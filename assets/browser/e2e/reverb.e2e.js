@@ -149,6 +149,61 @@ module.exports = [
     },
   },
   {
+    name: 'reverb: a custom type builds its graph; leaving Slowed + Reverb while playing returns to the direct path',
+    timeoutMs: 90000,
+    async run(h) {
+      const page = await h.page();
+      await page.goto(h.url('player', 'reverb.html'));
+      await h.waitFor('the blob: source', () => page.evaluate(() => window.e2e.blobReady));
+      await page.click('#play-blob');
+      const custom = {
+        algorithm: 'cathedral', strength: 50, pre_ms: 65, hp_hz: 120, lp_hz: 10500,
+        damp_hz: 5200, rt60_s: 4.5, wet_db: -4, stereo_width: 1.25,
+      };
+      h.crossfx.serveMode('slowed_reverb', 0.85, custom);
+      const rec = await routedInReverb(h, page, 'blob');
+      h.assert(rec.rate === 0.85 && rec.pitch === false, 'the custom type routes at Slowed + Reverb: ' + JSON.stringify(rec));
+      const graph = await page.evaluate(() => {
+        const a = window.__crossfxE2E.copies[0].debug().audio;
+        const bus = a.bus;
+        const last = bus.convolvers[bus.convolvers.length - 1];
+        return { alg: last.alg, rt60: last.rt60, lp: bus.lp !== null, lpHz: bus.lpHz,
+          width: bus.width !== null, stereoWidth: bus.stereoWidth, builds: a.builds, state: a.state };
+      });
+      h.note('custom Cathedral graph: ' + JSON.stringify(graph));
+      h.assert(graph.alg === 'cathedral', 'the in-page impulse is Cathedral: ' + JSON.stringify(graph));
+      h.assert(Math.abs(graph.rt60 - 4.5) < 0.03, 'the tail length follows rt60_s: ' + JSON.stringify(graph));
+      h.assert(graph.lp && Math.abs(graph.lpHz - 10500) < 1, 'the low-pass is in the graph: ' + JSON.stringify(graph));
+      h.assert(graph.width && Math.abs(graph.stereoWidth - 1.25) < 0.01, 'the width matrix is in the graph: ' + JSON.stringify(graph));
+      h.assert(graph.state === 'running' && graph.builds >= 1, 'the context runs with the custom impulse');
+      const before = await level(page, 'blob', 'output');
+      h.assert(before > HEARD_DBFS, 'the custom-type element is heard: ' + before.toFixed(1) + ' dBFS');
+
+      // Leaving Slowed + Reverb while the element keeps playing: back to the direct path, no wet,
+      // still heard, at Slowed's rate (the rate is not reset to Normal by leaving the reverb).
+      h.crossfx.serveMode('slowed');
+      const direct = await h.waitFor('the direct path after leaving Slowed + Reverb', async () => {
+        const r = await recordOf(page, 'blob');
+        return r.route === 'direct' ? r : false;
+      }, 5000);
+      h.assert(direct.rate === 0.85 && direct.pitch === false, 'the Slowed rate stays: ' + JSON.stringify(direct));
+      const after = await level(page, 'blob', 'output');
+      h.assert(after > HEARD_DBFS, 'still heard after leaving the reverb mode: ' + after.toFixed(1) + ' dBFS');
+      const audio = await debugAudio(page);
+      h.assert(audio.state === 'running' && !audio.broken, 'the context is still healthy: ' + JSON.stringify(audio));
+
+      // Normal while playing too: direct path and the page's rate back, context healthy.
+      h.crossfx.serveMode('original');
+      const normal = await h.waitFor('Normal while playing', async () => {
+        const r = await recordOf(page, 'blob');
+        return r.route === 'direct' && r.rate === 1 ? r : false;
+      }, 5000);
+      h.assert(normal.playing, 'the element keeps playing at Normal: ' + JSON.stringify(normal));
+      const normalLevel = await level(page, 'blob', 'output');
+      h.assert(normalLevel > HEARD_DBFS, 'heard at Normal: ' + normalLevel.toFixed(1) + ' dBFS');
+    },
+  },
+  {
     name: 'reverb: MSE element heard; cross-origin without CORS left alone; CORS-mode element heard',
     timeoutMs: 90000,
     async run(h) {

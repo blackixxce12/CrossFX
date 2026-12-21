@@ -200,6 +200,9 @@ pub fn reverb_line_for(
         SpeedReverbTrouble::BrowserNotOnLane => {
             tr("Reverb unavailable: the browser does not play through CrossFX")
         }
+        SpeedReverbTrouble::ApoCannotApplyReverb => {
+            tr("Reverb unavailable: the APO cannot apply this reverb type")
+        }
     })
 }
 
@@ -611,6 +614,12 @@ pub(crate) mod tests {
             reverb_line_in(&english, &state).as_deref(),
             Some("Reverb unavailable: the original FxSound is running")
         );
+        state.browser.reverb_trouble = Some(SpeedReverbTrouble::ApoCannotApplyReverb);
+        assert_eq!(
+            reverb_line_in(&english, &state).as_deref(),
+            Some("Reverb unavailable: the APO cannot apply this reverb type")
+        );
+        state.browser.reverb_trouble = Some(SpeedReverbTrouble::OriginalFxSound);
         state.browser.reverb_in_page = 1;
         assert_eq!(
             reverb_line_in(&english, &state),

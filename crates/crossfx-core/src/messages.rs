@@ -94,23 +94,28 @@ pub struct DspParams {
     pub mode_reverb: ModeReverb,
 }
 
-/// The Hall reverb's switch and strength, as the output lane's snapshot carries it
+/// The reverb switch of the Slowed + Reverb speed mode, as the output lane's snapshot carries it
 /// ([`DspParams::mode_reverb`]).
 ///
 /// `Copy` and heap-free, as everything in [`DspParams`] is. The strength's meaning — wet level
 /// and tank decay — is [`crate::reverb`]'s, shared with the setting and the browser script.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum ModeReverb {
-    /// No reverb. A tail still ringing from before rings out — the chain runs the stage for that
-    /// long, with nothing more fed into it — and then the stage stops and is not run at all.
+    /// No reverb. A tail still ringing from before fades out smoothly within 0.3 s, and then the
+    /// stage stops and is not run at all.
     #[default]
     Off,
-    /// The Hall at `strength` per cent, [`crate::reverb::STRENGTH_MIN`] to
-    /// [`crate::reverb::STRENGTH_MAX`] ([`DspParams::sanitise`] clamps it).
+    /// The calibrated Hall at `strength` per cent, [`crate::reverb::STRENGTH_MIN`] to
+    /// [`crate::reverb::STRENGTH_MAX`] ([`DspParams::sanitise`] clamps it). Kept as its own
+    /// variant so 1.1 playback is bit-for-bit the same.
     Hall {
         /// Per cent, 10–100.
         strength: u8,
     },
+    /// One of the five reverb types with its resolved acoustic parameters
+    /// ([`crate::reverb::ReverbDspParams`]). All five types and every slider change travel
+    /// through this variant; only the untouched default Hall stays on [`ModeReverb::Hall`].
+    Custom(crate::reverb::ReverbDspParams),
 }
 
 impl ModeReverb {
@@ -119,21 +124,26 @@ impl ModeReverb {
         strength: crate::reverb::STRENGTH_DEFAULT,
     };
 
-    /// The strength while the Hall is engaged, clamped to 10–100; `None` while it is off.
+    /// The strength / wet-dry mix while the reverb is engaged, clamped to 10–100; `None` while
+    /// it is off.
     #[must_use]
     pub const fn strength(self) -> Option<u8> {
         match self {
             Self::Off => None,
             Self::Hall { strength } => Some(crate::reverb::clamp_strength(strength)),
+            Self::Custom(params) => Some(crate::reverb::clamp_strength(params.strength)),
         }
     }
 
-    /// The same switch with its strength clamped to 10–100.
+    /// The same switch with its strength and every custom parameter clamped to its safe range.
     #[must_use]
-    pub const fn sanitised(self) -> Self {
-        match self.strength() {
-            None => Self::Off,
-            Some(strength) => Self::Hall { strength },
+    pub fn sanitised(self) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::Hall { strength } => Self::Hall {
+                strength: crate::reverb::clamp_strength(strength),
+            },
+            Self::Custom(params) => Self::Custom(params.sanitised()),
         }
     }
 }

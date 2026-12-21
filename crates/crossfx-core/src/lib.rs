@@ -48,6 +48,7 @@ pub use messages::{
 };
 pub use parity::{LaterFeature, ParityClass, WindowsLook, WindowsParity};
 pub use platform::{PLATFORM, Platform};
+pub use reverb::{ReverbAlgorithm, ReverbConfig, ReverbDspParams};
 pub use settings::{InterfaceFont, Settings, ThemeMode, ViewMode};
 pub use speed::{ReverbStrength, SpeedMode, SpeedRates};
 

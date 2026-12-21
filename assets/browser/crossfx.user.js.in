@@ -151,6 +151,7 @@ function createCrossfx(env) {
   const MathSqrt = Math.sqrt;
   const MathCeil = Math.ceil;
   const MathAbs = Math.abs;
+  const MathMax = Math.max;
   const MathPI = Math.PI;
   const MathLN10 = Math.LN10;
   const NativeFloat32Array = Float32Array;
@@ -286,7 +287,7 @@ function createCrossfx(env) {
   const XFADE_S = 0.1;                   // old impulse -> new impulse
   const XFADE_DONE_MS = 150;             // after the warm-up: the old convolver out, 50 ms
                                          // after the 100 ms crossfade ends
-  const REBUILD_GAP_MS = 250;            // at most four impulses a second (a slider drag)
+  const REBUILD_GAP_MS = 250;            // the shortest gap between two impulse builds
   const RT60_REBUILD_S = 0.1;            // a new rt60_s this far from the one in use rebuilds
   const DRY_DB = -1;                     // as the Hall's dry (§4.1)
   const WET_CAP_DB = -1;                 // the in-page wet never above -1 dB under the dry
@@ -313,7 +314,9 @@ function createCrossfx(env) {
   // about once a minute, as it did the 5 s poll: there a replayed element waits that long (N1).
   const REATTACH_WATCH_MS = 1000;
   const WARM_PER_RT60 = 1 / 6;           // a new convolver's warm-up: about 90 % energy (sc6)
-  const PRE_MAX_S = 0.1;
+  const PRE_MAX_S = 0.25;                // custom pre-delay tops out at 200 ms
+  const REVERB_LP_OFF_HZ = 19500;        // at or above this the wet low-pass is bypassed
+  const REVERB_WIDTH_UNITY = 0.00001;    // within this of 1 the width matrix is bypassed
   const IMPULSE_TAIL = 1.2;              // impulse length: 1.2 x rt60_s
   const LN_1000 = Math.log(1000);        // 60 dB in nepers; also ln(20 kHz / 20 Hz)
   const BAND_LO_HZ = 20;
@@ -2086,36 +2089,74 @@ function createCrossfx(env) {
     return node;
   }
 
+  // The canonical names of the five reverb types; anything unexpected is Hall, the default.
+  function normaliseAlgorithm(value) {
+    if (value === 'room' || value === 'plate' || value === 'ambient' || value === 'cathedral') return value;
+    return 'hall';
+  }
   // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
   // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long. With it,
-  // its own pink-weighted band power (impulseBands), from which c is computed.
-  function makeImpulse(ctx, rate, rt60, damp) {
+  // its own pink-weighted band power (impulseBands), from which c is computed. `hall` keeps the
+  // exact 1.1 loop, bit for bit; the other four types shape their attack and early density a
+  // little so the browser's convolution has a distinct character matching the native profile.
+  function makeImpulse(ctx, rate, rt60, damp, algorithm) {
+    const alg = normaliseAlgorithm(algorithm);
     const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
     const buffer = ctx.createBuffer(2, length > 0 ? length : 1, rate);
     const pole = MathExp(-2 * MathPI * damp / rate);
     const step = MathExp(-LN_1000 / (rt60 * rate));
     const channels = [];
-    for (let ch = 0; ch < 2; ch++) {
-      const data = buffer.getChannelData(ch);
-      let x = IMPULSE_SEEDS[ch] | 0;
-      let y = 0;
-      let envelope = 1;
-      let energy = 0;
-      for (let n = 0; n < data.length; n++) {
-        x ^= x << 13;
-        x ^= x >>> 17;
-        x ^= x << 5;
-        const noise = (x >>> 0) / 2147483648 - 1;
-        y = (1 - pole) * noise * envelope + pole * y;
-        envelope *= step;
-        data[n] = y;
-        energy += y * y;
+    if (alg === 'hall') {
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let x = IMPULSE_SEEDS[ch] | 0;
+        let y = 0;
+        let envelope = 1;
+        let energy = 0;
+        for (let n = 0; n < data.length; n++) {
+          x ^= x << 13;
+          x ^= x >>> 17;
+          x ^= x << 5;
+          const noise = (x >>> 0) / 2147483648 - 1;
+          y = (1 - pole) * noise * envelope + pole * y;
+          envelope *= step;
+          data[n] = y;
+          energy += y * y;
+        }
+        const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
+        for (let n = 0; n < data.length; n++) data[n] *= scale;
+        channels[ch] = data;
       }
-      const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
-      for (let n = 0; n < data.length; n++) data[n] *= scale;
-      channels[ch] = data;
+    } else {
+      const bloom = alg === 'ambient' ? MathRound(0.060 * rate)
+        : (alg === 'cathedral' ? MathRound(0.025 * rate) : 0);
+      const early = MathRound((alg === 'room' ? 0.020 : 0.045) * rate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let x = IMPULSE_SEEDS[ch] | 0;
+        let y = 0;
+        let envelope = 1;
+        let energy = 0;
+        for (let n = 0; n < data.length; n++) {
+          x ^= x << 13;
+          x ^= x >>> 17;
+          x ^= x << 5;
+          let noise = (x >>> 0) / 2147483648 - 1;
+          if (alg === 'room' && n < early && (n % 29 === ch * 7)) noise *= 1.5;
+          else if (alg === 'plate' && n < early) noise *= 1.2;
+          else if (alg === 'cathedral' && n < early && (n % 53 === ch * 13)) noise *= 1.35;
+          const attack = bloom > 0 && n < bloom ? n / bloom : 1;
+          y = (1 - pole) * noise * envelope * attack + pole * y;
+          envelope *= step;
+          data[n] = y;
+          energy += y * y;
+        }
+        const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
+        for (let n = 0; n < data.length; n++) data[n] *= scale;
+        channels[ch] = data;
+      }
     }
-    return { buffer: buffer, pole: pole, bands: impulseBands(channels[0], channels[1], rate) };
+    return { buffer: buffer, pole: pole, alg: alg, bands: impulseBands(channels[0], channels[1], rate) };
   }
   // The twiddle factors of a transform of length n (a power of two, 4 or more): cos and sin of
   // 2 pi k / n for k under n / 2. Only the first eighth comes from Math.cos and Math.sin, the rest
@@ -2315,10 +2356,12 @@ function createCrossfx(env) {
   }
   // The band correction c in dB (§4.6, fix V-1, R-1): c = -10 log10(P), with P the pink-weighted
   // power gain of the wet path over 20 Hz - 20 kHz: the impulse's own band power (impulseBands)
-  // under |HP|^2, the high-pass node's own response at each band's log centre (the analog
-  // Butterworth if the node cannot say). Bins at or above Nyquist are in neither P nor its
-  // reference.
-  function bandCorrectionDb(hp, hpHz, bands) {
+  // under |HP|^2 (the high-pass node's own response at each band's log centre, the analog
+  // Butterworth if the node cannot say) and, when active, |LP|^2 (the analog Butterworth at
+  // lpHz, the same formula the native stage uses to keep the wet level on its curve). With the
+  // low-pass bypassed (lpHz >= REVERB_LP_OFF_HZ) the low-pass factor is 1, so default Hall's c is
+  // exactly what it was. Bins at or above Nyquist are in neither P nor its reference.
+  function bandCorrectionDb(hp, hpHz, lpHz, bands) {
     const freqs = new NativeFloat32Array(BAND_POINTS);
     const mag = new NativeFloat32Array(BAND_POINTS);
     const phase = new NativeFloat32Array(BAND_POINTS);
@@ -2332,6 +2375,7 @@ function createCrossfx(env) {
     } catch (e) {
       measured = false;
     }
+    const lpActive = lpHz < REVERB_LP_OFF_HZ;
     let sum = 0;
     for (let i = 0; i < BAND_POINTS; i++) {
       if (!(bands.energy[i] > 0)) continue;
@@ -2341,6 +2385,10 @@ function createCrossfx(env) {
       } else {
         const r = MathPow(freqs[i] / hpHz, 4);   // the analog Butterworth, if the node cannot say
         h2 = r / (1 + r);
+      }
+      if (lpActive) {
+        const rl = MathPow(freqs[i] / lpHz, 4);
+        h2 *= 1 / (1 + rl);
       }
       sum += h2 * bands.energy[i];
     }
@@ -2356,21 +2404,39 @@ function createCrossfx(env) {
     return MathRound(preMs * rate / 1000) / rate;
   }
 
+  // The throttle between impulse builds follows the build's cost: the impulse is
+  // 1.2 x rt60_s x rate samples and its band-power FFT is the next power of two, so a rebuild
+  // takes ~13 ms at 48 kHz / 3.46 s but over 160 ms at 192 kHz / 5-6 s (measured in Node on a
+  // development PC; the page's main thread). At high rates and long tails a drag therefore waits
+  // longer between builds instead of running a long task four times a second; the final value
+  // still builds once the drag settles, and the rate itself is never lowered.
+  function rebuildGapMs(rate, rt60) {
+    if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0
+      || typeof rt60 !== 'number' || !NumberIsFinite(rt60) || rt60 <= 0) return REBUILD_GAP_MS;
+    const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
+    let fft = 4;
+    while (fft < length) fft *= 2;
+    const costMs = fft * 0.000125;       // ~33 ms at 2^18, ~262 ms at 2^21
+    const gap = MathCeil(costMs * 4);
+    return gap > REBUILD_GAP_MS ? gap : REBUILD_GAP_MS;
+  }
   // A new convolver. One that replaces another (`fadeIn`) is fed at gain 0 for a warm-up of
   // rt60 / 6 first, about 90 % of its steady energy, and only then crossfades in: a convolver
   // starts with no history, so a fade-in at once would dip the wet by about 4 dB (fix sc6).
   // `empty`: what the pre-delay still holds is the last sound's, so the input stays shut until it
   // is clear. An impulse for nearly the same tail is used again. Returns the warm-up in seconds.
-  function addConvolver(rt60, damp, fadeIn, empty) {
+  function addConvolver(rt60, damp, algorithm, fadeIn, empty) {
     const ctx = fx.ctx;
     const bus = fx.bus;
     const rate = safeRead(ctx, 'sampleRate');
     if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0) throw new Error('rate');
+    const alg = normaliseAlgorithm(algorithm);
     let impulse = fx.impulse;
-    if (impulse === null || impulse.rate !== rate || impulse.damp !== damp
+    if (impulse === null || impulse.rate !== rate || impulse.damp !== damp || impulse.alg !== alg
       || MathAbs(impulse.rt60 - rt60) >= RT60_REBUILD_S) {
-      const made = makeImpulse(ctx, rate, rt60, damp);
-      impulse = { buffer: made.buffer, pole: made.pole, bands: made.bands, rate: rate, rt60: rt60, damp: damp };
+      const made = makeImpulse(ctx, rate, rt60, damp, alg);
+      impulse = { buffer: made.buffer, pole: made.pole, alg: made.alg, bands: made.bands,
+        rate: rate, rt60: rt60, damp: damp };
       fx.impulse = impulse;
       fx.builds++;
     }
@@ -2378,7 +2444,7 @@ function createCrossfx(env) {
     node.normalize = false;              // before the buffer: the impulse applies as given
     node.buffer = impulse.buffer;
     const out = ctx.createGain();
-    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.bands));
+    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, bus.lpHz, impulse.bands));
     const warm = fadeIn ? rt60 * WARM_PER_RT60 : 0;
     out.gain.value = fadeIn ? 0 : gain;
     let input = node;
@@ -2390,9 +2456,10 @@ function createCrossfx(env) {
     }
     bus.pre.connect(input);
     node.connect(out);
-    out.connect(bus.wet);
+    out.connect(bus.chainHead);
     const entry = {
-      node: node, input: input, out: out, rt60: impulse.rt60, damp: damp, pole: impulse.pole, bands: impulse.bands,
+      node: node, input: input, out: out, rt60: impulse.rt60, damp: damp, alg: alg,
+      pole: impulse.pole, bands: impulse.bands,
       gain: gain,
       fading: false,             // on its way out: at 0 at endS (the context's clock), then taken
       endS: 0,                   // out of the graph at goneAt
@@ -2495,7 +2562,8 @@ function createCrossfx(env) {
     const bus = fx.bus;
     for (let i = 0; i < bus.convolvers.length; i++) endConvolver(bus.convolvers[i], TAIL_MOVE_S);
     sweepConvolvers();
-    const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
+    const gapMs = rebuildGapMs(safeRead(fx.ctx, 'sampleRate'), bus.wantRt60);
+    const wait = fx.lastBuildAt + gapMs - now();
     if (wait > 0 || bus.convolvers.length >= 2) {
       fx.roomTimer = later(function () {
         fx.roomTimer = null;
@@ -2504,7 +2572,7 @@ function createCrossfx(env) {
       return;
     }
     try {
-      addConvolver(bus.wantRt60, bus.wantDamp, false, true);
+      addConvolver(bus.wantRt60, bus.wantDamp, bus.wantAlg, false, true);
       fx.rooms++;
     } catch (e) { /* dry until the next sound */ }
   }
@@ -2562,6 +2630,112 @@ function createCrossfx(env) {
       }
     } catch (e) { /* the polls still see it stop */ }
   }
+  // The wet chain after the convolvers: optional low-pass and stereo width matrix. Default Hall
+  // (lpHz >= REVERB_LP_OFF_HZ, width 1) has neither node; its convolvers connect straight to
+  // `wet`, exactly as before. The low-pass is only added when active, and the splitter/merger
+  // matrix only when width differs from 1, so a Hall graph stays byte-for-byte the old one.
+  function widthGains(w) {
+    const norm = 1 / MathSqrt(0.5 * (1 + w * w));
+    return { same: (0.5 + 0.5 * w) * norm, cross: (0.5 - 0.5 * w) * norm };
+  }
+  function applyWidthGains(width, w, immediate) {
+    const g = widthGains(w);
+    if (immediate) {
+      width.ll.gain.value = g.same;
+      width.rr.gain.value = g.same;
+      width.lr.gain.value = g.cross;
+      width.rl.gain.value = g.cross;
+    } else {
+      glide(width.ll.gain, g.same, RAMP_WET_S);
+      glide(width.rr.gain, g.same, RAMP_WET_S);
+      glide(width.lr.gain, g.cross, RAMP_WET_S);
+      glide(width.rl.gain, g.cross, RAMP_WET_S);
+    }
+  }
+  function makeWidth(bus, w) {
+    const ctx = fx.ctx;
+    const split = ctx.createChannelSplitter(2);
+    const merge = ctx.createChannelMerger(2);
+    const ll = ctx.createGain();
+    const lr = ctx.createGain();
+    const rl = ctx.createGain();
+    const rr = ctx.createGain();
+    split.connect(ll, 0, 0);
+    split.connect(rl, 1, 0);
+    split.connect(lr, 0, 0);
+    split.connect(rr, 1, 0);
+    ll.connect(merge, 0, 0);
+    rl.connect(merge, 0, 0);
+    lr.connect(merge, 0, 1);
+    rr.connect(merge, 0, 1);
+    merge.connect(bus.wet);
+    const width = { split: split, merge: merge, ll: ll, lr: lr, rl: rl, rr: rr };
+    applyWidthGains(width, w, true);
+    return width;
+  }
+  function disconnectNode(node) {
+    if (node === null) return;
+    try {
+      node.disconnect();
+    } catch (e) { /* already apart */ }
+  }
+  function rebuildChain(bus, wantLp, wantWidth, lpHz, widthValue) {
+    for (let i = 0; i < bus.convolvers.length; i++) disconnectNode(bus.convolvers[i].out);
+    disconnectNode(bus.lp);
+    if (bus.width !== null) {
+      disconnectNode(bus.width.split);
+      disconnectNode(bus.width.merge);
+      disconnectNode(bus.width.ll);
+      disconnectNode(bus.width.lr);
+      disconnectNode(bus.width.rl);
+      disconnectNode(bus.width.rr);
+    }
+    let head = bus.wet;
+    let width = null;
+    if (wantWidth) {
+      width = makeWidth(bus, widthValue);
+      head = width.split;
+    }
+    let lp = null;
+    if (wantLp) {
+      lp = fx.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = lpHz;
+      lp.Q.value = HP_Q_DB;
+      lp.connect(head);
+      head = lp;
+    }
+    bus.lp = lp;
+    bus.width = width;
+    bus.chainHead = head;
+    bus.lpHz = lpHz;
+    bus.stereoWidth = widthValue;
+    for (let i = 0; i < bus.convolvers.length; i++) bus.convolvers[i].out.connect(head);
+  }
+  // Re-shape the wet chain and glide its corners. Returns whether the node topology changed.
+  function configureChain(bus, lpHz, widthValue, immediate) {
+    const wantLp = lpHz < REVERB_LP_OFF_HZ;
+    const wantWidth = MathAbs(widthValue - 1) >= REVERB_WIDTH_UNITY;
+    if ((bus.lp !== null) !== wantLp || (bus.width !== null) !== wantWidth) {
+      rebuildChain(bus, wantLp, wantWidth, lpHz, widthValue);
+      return true;
+    }
+    if (wantLp && lpHz !== bus.lpHz) {
+      bus.lpHz = lpHz;
+      if (immediate) {
+        bus.lp.frequency.value = lpHz;
+      } else {
+        glide(bus.lp.frequency, lpHz, RAMP_WET_S);
+      }
+    }
+    bus.lpHz = lpHz;
+    if (bus.width !== null && widthValue !== bus.stereoWidth) {
+      bus.stereoWidth = widthValue;
+      applyWidthGains(bus.width, widthValue, false);
+    }
+    bus.stereoWidth = widthValue;
+    return false;
+  }
   function buildBus(params) {
     const ctx = fx.ctx;
     try {
@@ -2587,13 +2761,16 @@ function createCrossfx(env) {
       limiter.connect(trim);
       trim.connect(ceiling);
       ceiling.connect(ctx.destination);
+      const alg = normaliseAlgorithm(params.algorithm);
       fx.bus = {
         wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim, ceiling: ceiling,
-        convolvers: [], hpHz: params.hpHz, preMs: params.preMs, wetDb: params.wetDb,
-        wantRt60: params.rt60S, wantDamp: params.dampHz,
+        convolvers: [], hpHz: params.hpHz, lpHz: params.lpHz, preMs: params.preMs, wetDb: params.wetDb,
+        stereoWidth: params.stereoWidth, wantRt60: params.rt60S, wantDamp: params.dampHz, wantAlg: alg,
+        lp: null, width: null, chainHead: wet,
         stale: false,            // the room holds the tail of an element that ended (noteSound)
       };
-      addConvolver(params.rt60S, params.dampHz, false, false);
+      configureChain(fx.bus, params.lpHz, params.stereoWidth, true);
+      addConvolver(params.rt60S, params.dampHz, alg, false, false);
       return true;
     } catch (e) {
       fx.bus = null;
@@ -2602,19 +2779,27 @@ function createCrossfx(env) {
     }
   }
   // A new strength or tuning (§4.6): wet_db ramps over 100 ms; a new rt60_s 0.1 s or more from
-  // the impulse in use (or a new damp_hz) builds a second convolver, warms it up and crossfades
-  // over 100 ms, at most four builds a second and never more than two convolvers.
+  // the impulse in use (or a new damp_hz or algorithm) builds a second convolver, warms it up and
+  // crossfades over 100 ms, throttled by the build's cost (rebuildGapMs) and never more than two
+  // convolvers.
   function updateBus(params) {
     const bus = fx.bus;
-    if (params.hpHz !== bus.hpHz) {
+    const hpChanged = params.hpHz !== bus.hpHz;
+    const lpChanged = params.lpHz !== bus.lpHz;
+    if (hpChanged) {
       bus.hpHz = params.hpHz;
       try {
         bus.hp.frequency.value = params.hpHz;
       } catch (e) { /* keeps the old corner */ }
+    }
+    if (lpChanged || params.stereoWidth !== bus.stereoWidth) {
+      configureChain(bus, params.lpHz, params.stereoWidth, false);
+    }
+    if (hpChanged || lpChanged) {
       for (let i = 0; i < bus.convolvers.length; i++) {
         const entry = bus.convolvers[i];
         if (entry.fading) continue;
-        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.bands));
+        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, bus.lpHz, entry.bands));
         entry.ramp = null;
         glide(entry.out.gain, entry.gain, RAMP_WET_S);
       }
@@ -2629,6 +2814,7 @@ function createCrossfx(env) {
     }
     bus.wantRt60 = params.rt60S;
     bus.wantDamp = params.dampHz;
+    bus.wantAlg = normaliseAlgorithm(params.algorithm);
     considerRebuild();
   }
   function considerRebuild() {
@@ -2636,8 +2822,13 @@ function createCrossfx(env) {
     // A closed room takes the new values when it opens.
     const newest = openRoomEntry();
     if (newest === null || fx.rebuildTimer !== null) return;
-    if (!bus.stale && MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
-    const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
+    if (!bus.stale && MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp
+      && bus.wantAlg === newest.alg) return;
+    const gapMs = rebuildGapMs(
+      safeRead(fx.ctx, 'sampleRate'),
+      bus.wantRt60 > newest.rt60 ? bus.wantRt60 : newest.rt60,
+    );
+    const wait = fx.lastBuildAt + gapMs - now();
     if (wait > 0 || bus.convolvers.length >= 2) {
       fx.rebuildTimer = later(function () {
         fx.rebuildTimer = null;
@@ -2647,7 +2838,7 @@ function createCrossfx(env) {
     }
     let warm;
     try {
-      warm = addConvolver(bus.wantRt60, bus.wantDamp, true, bus.stale);
+      warm = addConvolver(bus.wantRt60, bus.wantDamp, bus.wantAlg, true, bus.stale);
     } catch (e) {
       return;   // the impulse in use stays
     }
@@ -2749,10 +2940,16 @@ function createCrossfx(env) {
     const reverb = reverbMode() && rec.ours && !held(rec);
     const state = reverb ? 'reverb' : 'direct';
     if (state === rec.route.state) return;
+    const leaving = state === 'direct' && rec.route.state === 'reverb';
     rec.route.state = state;
     glide(rec.route.direct.gain, reverb ? 0 : 1, RAMP_PATH_S);
     glide(rec.route.dry.gain, reverb ? dbToGain(DRY_DB) : 0, RAMP_PATH_S);
     glide(rec.route.send.gain, reverb ? 1 : 0, RAMP_SEND_S);
+    if (leaving) {
+      // Turning the reverb off (power off, another mode, CrossFX's own reverb or the fail-safe)
+      // fades the room away within 0.4 s, as a pause does: it does not ring out under the music.
+      if (!anyFeeding(rec)) closeRoom(TAIL_STOP_S);
+    }
   }
 
   // Re-evaluation (§4.6): on a gesture, a version change, loadstart, play, playing, pause,
@@ -3191,12 +3388,15 @@ function createCrossfx(env) {
   function readReverb(value) {
     if (value === null || typeof value !== 'object') return null;
     return ObjectFreeze({
+      algorithm: normaliseAlgorithm(own(value, 'algorithm')),
       strength: clampedNumber(own(value, 'strength'), 10, 100, 50),
-      preMs: clampedNumber(own(value, 'pre_ms'), 20, 30, 25),
-      hpHz: clampedNumber(own(value, 'hp_hz'), 150, 200, 180),
-      dampHz: clampedNumber(own(value, 'damp_hz'), 5000, 9200, 9200),
-      rt60S: clampedNumber(own(value, 'rt60_s'), 1, 5, 2.7),
-      wetDb: clampedNumber(own(value, 'wet_db'), -20, -1, -4),
+      preMs: clampedNumber(own(value, 'pre_ms'), 0, 200, 25),
+      hpHz: clampedNumber(own(value, 'hp_hz'), 20, 1000, 180),
+      lpHz: clampedNumber(own(value, 'lp_hz'), 2000, 20000, 20000),
+      dampHz: clampedNumber(own(value, 'damp_hz'), 1000, 16000, 9200),
+      rt60S: clampedNumber(own(value, 'rt60_s'), 0.2, 6, 2.7),
+      wetDb: clampedNumber(own(value, 'wet_db'), -12, 0, -4),
+      stereoWidth: clampedNumber(own(value, 'stereo_width'), 0, 2, 1),
       crossfxAvailable: own(value, 'crossfx_available') !== false,
       crossfxEngaged: own(value, 'crossfx_engaged') === true,
     });
@@ -3402,6 +3602,7 @@ function createCrossfx(env) {
         rooms: fx.rooms,
         roomOpen: openRoomEntry() !== null,
         ends: fx.ends,
+        rebuildGapMs: rebuildGapMs,
       },
     };
   }

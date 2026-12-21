@@ -797,6 +797,16 @@ function FakeAudio(options) {
     node.delayTime = new FakeParam(0);
     return node;
   };
+  AudioContext.prototype.createChannelSplitter = function (channels) {
+    var node = new FakeNode(this, 'splitter');
+    node.numberOfOutputs = channels === undefined ? 6 : channels;
+    return node;
+  };
+  AudioContext.prototype.createChannelMerger = function (channels) {
+    var node = new FakeNode(this, 'merger');
+    node.numberOfInputs = channels === undefined ? 6 : channels;
+    return node;
+  };
   // The WaveShaperNode keeps its curve as given (the real one copies it) and its oversample.
   AudioContext.prototype.createWaveShaper = function () {
     var node = new FakeNode(this, 'waveshaper');
@@ -945,7 +955,8 @@ FakeAudio.prototype.liveConvolvers = function () {
 // defaults of design §2.3, and a FakeAudio on its window. options: audio (FakeAudio options),
 // navigator, reverb (overrides of the served reverb), state (overrides of the served state),
 // url, store.
-var REVERB_DEFAULTS = { strength: 50, pre_ms: 25, hp_hz: 180, damp_hz: 9200, rt60_s: 2.7, wet_db: -4,
+var REVERB_DEFAULTS = { algorithm: 'hall', strength: 50, pre_ms: 25, hp_hz: 180, lp_hz: 20000,
+  damp_hz: 9200, rt60_s: 2.7, wet_db: -4, stereo_width: 1,
   crossfx_available: true, crossfx_engaged: false };
 var TEST_BLOB = 'blob:https://example.com/7d1c5a0e-1b2c-4d3e-8f90-a1b2c3d4e5f6';
 
