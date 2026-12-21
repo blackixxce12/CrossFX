@@ -93,10 +93,12 @@ use super::com::{
 use super::deadline::{self, Deadlined, Waited};
 use super::far_end::{FarFeed, FarFifo, delay_hint_ms};
 use super::format::StreamFormat;
+use super::pc_sound::{self, PcSoundThread};
 use super::presence::Presence;
 use super::pump::LaneRing;
 use super::ring::{HISTORY_FRAMES, Targets, quantum_frames};
 use crate::lane_dsp::{Echo, InputDsp, LaneDsp, MUTE_FADE_SECONDS};
+use crate::pc_mix::{PcMixPlan, PcMixSession, PcRing, PcState};
 use crate::{AudioError, LANE_CHANNELS, RING_CAPACITY_FRAMES};
 use crossfx_aec::{AecConfig, EchoCanceller};
 
@@ -129,6 +131,10 @@ pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(1);
 /// The longest the thread waits for an event before it looks again: a stream that is not
 /// event-driven is read this often, and so is one with a fade or a quiet source to keep up.
 const POLL: Duration = Duration::from_millis(10);
+
+/// How often a PC-sound capture start refused because the previous capture thread still held
+/// the single slot is tried again.
+const PC_SPAWN_RETRY: Duration = Duration::from_millis(100);
 
 /// The longest an idle lane waits (module docs, "Idle"): with the render stream stopped and an
 /// event-driven capture side, nothing is signalled until a packet arrives or the control thread
@@ -166,6 +172,9 @@ pub(crate) struct StreamPlan {
     /// The input lane's echo canceller and where its far end comes from: `None` while echo
     /// cancellation is off, or no device the user hears is known, and always on the output lane.
     pub(crate) echo: Option<EchoPlan>,
+    /// The PC sound mixed into the processed microphone (`None` while the setting is off, always
+    /// none on the output lane).
+    pub(crate) pc_mix: Option<PcMixPlan>,
 }
 
 /// The echo canceller a microphone stream runs (`super::far_end`). Switching it on or off, or
@@ -546,6 +555,60 @@ const RUN: u8 = 0;
 const FADE: u8 = 1;
 const NOW: u8 = 2;
 
+/// What the PC sound thread last published, read by the microphone stream and the control thread
+/// (`super::pc_sound`).
+#[derive(Debug, Default)]
+pub(crate) struct PcShared {
+    state: AtomicU8,
+    /// Cooperative stop: set by the stream's owner when it ends or is left behind, so the PC
+    /// sound thread stops even if the stream thread is stuck in WASAPI.
+    stop: AtomicBool,
+    /// Wakes the PC sound thread for stop or a capture session notification.
+    wake: std::sync::OnceLock<Arc<WaitEvent>>,
+}
+
+impl PcShared {
+    pub(crate) fn set_state(&self, state: PcState) {
+        if !self.stop.load(Ordering::Acquire) {
+            self.state.store(state as u8, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn state(&self) -> PcState {
+        PcState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// The event the PC sound thread waits on for stop/session changes; created once.
+    pub(crate) fn wake_event(&self) -> Option<Arc<WaitEvent>> {
+        if let Some(event) = self.wake.get() {
+            return Some(Arc::clone(event));
+        }
+        match WaitEvent::new() {
+            Ok(event) => {
+                let event = Arc::new(event);
+                let _ = self.wake.set(Arc::clone(&event));
+                Some(event)
+            }
+            Err(error) => {
+                log::debug!("no wake event for the PC sound thread: {error}");
+                None
+            }
+        }
+    }
+
+    /// Ask the PC sound thread to stop and wake it.
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(event) = self.wake.get() {
+            event.set();
+        }
+    }
+
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
 /// Everything the control thread and a stream's thread share: atomics, written by one side and
 /// read by the other once a block, and the event that wakes the stream thread for a request.
 #[derive(Debug)]
@@ -591,6 +654,8 @@ pub(crate) struct StreamShared {
     pub(crate) target: AtomicU32,
     /// The input lane's echo canceller and its far end ([`StreamPlan::echo`]).
     pub(crate) far: FarShared,
+    /// The PC sound thread's state ([`StreamPlan::pc_mix`]).
+    pub(crate) pc: PcShared,
 }
 
 impl StreamShared {
@@ -615,12 +680,18 @@ impl StreamShared {
             fill: AtomicU32::new(0),
             target: AtomicU32::new(0),
             far: FarShared::default(),
+            pc: PcShared::default(),
         }
     }
 
     /// What became of the stream's echo canceller.
     pub(crate) fn echo_state(&self) -> EchoState {
         self.far.state()
+    }
+
+    /// Where the PC sound mixing stands.
+    pub(crate) fn pc_state(&self) -> PcState {
+        self.pc.state()
     }
 
     /// Publish where the ring stands: the rate offset it is read at, in ppm, its fill and what the
@@ -650,10 +721,12 @@ impl StreamShared {
         self.wake();
     }
 
-    /// Ask the stream to end at once.
+    /// Ask the stream to end at once, and the PC-sound thread too: even a stream thread left
+    /// behind in WASAPI must not leave the PC capture running.
     fn end_now(&self) {
         self.request.store(NOW, Ordering::Release);
         self.wake();
+        self.pc.request_stop();
     }
 
     /// Wake the stream thread out of its wait, after a request has been stored.
@@ -859,7 +932,7 @@ fn joined(join: JoinHandle<Ended>) -> Ended {
 fn run(
     plan: &StreamPlan,
     dsp: &Receiver<LaneDsp>,
-    shared: &StreamShared,
+    shared: &Arc<StreamShared>,
     ready: &Sender<Result<Opened, AudioError>>,
     events: &Sender<Event>,
 ) -> Ended {
@@ -882,7 +955,7 @@ fn run(
 fn stream(
     plan: &StreamPlan,
     dsp: &mut LaneDsp,
-    shared: &StreamShared,
+    shared: &Arc<StreamShared>,
     ready: &Sender<Result<Opened, AudioError>>,
     events: &Sender<Event>,
 ) -> Outcome {
@@ -958,6 +1031,31 @@ fn stream(
     // canceller (`EchoState::FarUnavailable`, retried on the engine's backoff). A stall costs the
     // canceller, never the microphone, however long it lasts. A canceller this plan has none for
     // goes.
+    let max_block = dsp.block_bytes() / size_of::<f32>();
+    let mut pc = None;
+    let mut pc_thread: Option<PcSoundThread> = None;
+    let mut pending_pc: Option<PendingPc> = None;
+    if let Some(pc_plan) = plan.pc_mix.clone() {
+        let ring = Arc::new(PcRing::new());
+        pc = Some(PcSide {
+            ring: Arc::clone(&ring),
+            session: PcMixSession::new(format.rate, channels),
+            scratch: Vec::with_capacity(max_block),
+        });
+        match pc_sound::spawn(pc_plan.clone(), Arc::clone(shared), Arc::clone(&ring)) {
+            Some(thread) => {
+                shared.pc.set_state(PcState::Starting);
+                pc_thread = Some(thread);
+            }
+            None => {
+                shared.pc.set_state(PcState::Unavailable);
+                pending_pc = Some(PendingPc {
+                    plan: pc_plan,
+                    next_try: Instant::now() + PC_SPAWN_RETRY,
+                });
+            }
+        }
+    }
     let mut opening = dsp
         .as_input_mut()
         .and_then(|input| open_far_side(plan, input, &capture, shared));
@@ -1018,8 +1116,16 @@ fn stream(
         muting: false,
         far,
         opening,
+        pc,
+        pc_thread,
+        pending_pc,
+        synthetic_due: None,
+        packet_frames: opened.packet.max(1),
     };
     let outcome = lane.run(dsp, shared, &capture, &render);
+    if let Some(thread) = lane.pc_thread.take() {
+        thread.stop();
+    }
     render.stop();
     capture.stop();
     if let Some(side) = lane.far.as_ref() {
@@ -1548,6 +1654,83 @@ struct Pump {
     /// Its far end still being opened, off the stream thread (fix round 2, R1): installed by the
     /// loop when it comes, given up after [`FAR_OPEN_TIMEOUT`].
     opening: Option<Deadlined<FarOpened>>,
+    /// The PC sound mixed after the input lane's voice chain, when the setting is on.
+    pc: Option<PcSide>,
+    /// The running PC sound thread, if its capture slot was free at start-up or later.
+    pc_thread: Option<PcSoundThread>,
+    /// A PC-sound plan waiting for the single capture slot to become free.
+    pending_pc: Option<PendingPc>,
+    /// When synthetic silent microphone packets next keep an active PC mix running.
+    synthetic_due: Option<f64>,
+    /// Frames in one microphone capture packet.
+    packet_frames: usize,
+}
+
+/// A PC-sound capture plan waiting to start once a previous capture thread has gone.
+struct PendingPc {
+    plan: PcMixPlan,
+    next_try: Instant,
+}
+
+/// One retry of a pending PC-sound start. Returns the started thread when the slot is free and
+/// due; a busy slot leaves the plan pending for its next try.
+fn retry_pending_pc<T>(
+    pending: &mut Option<PendingPc>,
+    now: Instant,
+    mut try_start: impl FnMut(&PcMixPlan) -> Option<T>,
+) -> Option<T> {
+    let entry = pending.as_ref()?;
+    if now < entry.next_try {
+        return None;
+    }
+    match try_start(&entry.plan) {
+        Some(started) => {
+            *pending = None;
+            Some(started)
+        }
+        None => {
+            if let Some(entry) = pending.as_mut() {
+                entry.next_try = now + PC_SPAWN_RETRY;
+            }
+            None
+        }
+    }
+}
+
+/// Whether one microphone packet counts as sound for the lane: real samples, a test sound
+/// wanting to run, or an active PC mix that must keep the input path processing even when the
+/// microphone itself is silent.
+const fn input_packet_is_sound(
+    packet_has_sound: bool,
+    wants_to_run: bool,
+    pc_active: bool,
+) -> bool {
+    packet_has_sound || wants_to_run || pc_active
+}
+
+/// The stream thread's side of the PC sound: reads the ring and mixes after the chain.
+struct PcSide {
+    ring: Arc<PcRing>,
+    session: PcMixSession,
+    scratch: Vec<f32>,
+}
+
+impl PcSide {
+    fn mix(&mut self, samples: &[f32], channels: usize, push: &mut impl FnMut(&[f32])) {
+        // Fully inactive: no scratch copy at all, just keep discarding stale PC audio.
+        if self.session.is_inactive() {
+            self.session.discard_inactive(&self.ring);
+            push(samples);
+            return;
+        }
+        self.scratch.resize(samples.len(), 0.0);
+        self.scratch.copy_from_slice(samples);
+        if self.session.mix(&mut self.scratch, channels, &self.ring) {
+            push(&self.scratch);
+        } else {
+            push(samples);
+        }
+    }
 }
 
 /// What runs a packet through the lane's chain into the ring.
@@ -1563,13 +1746,26 @@ impl Pump {
     fn run(
         &mut self,
         dsp: &mut LaneDsp,
-        shared: &StreamShared,
+        shared: &Arc<StreamShared>,
         capture: &CaptureStream,
         render: &RenderStream,
     ) -> Outcome {
         let mut fade: Option<Fade> = None;
         loop {
             let now = Instant::now();
+            // A capture slot held briefly by the previous PC-sound thread is tried again until
+            // it is free.
+            if self.pending_pc.is_some()
+                && let Some(ring) = self.pc.as_ref().map(|side| Arc::clone(&side.ring))
+            {
+                let started = retry_pending_pc(&mut self.pending_pc, now, |plan| {
+                    pc_sound::spawn(plan.clone(), Arc::clone(shared), Arc::clone(&ring))
+                });
+                if let Some(thread) = started {
+                    shared.pc.set_state(PcState::Starting);
+                    self.pc_thread = Some(thread);
+                }
+            }
             match shared.request.load(Ordering::Acquire) {
                 NOW => return Outcome::Stopped,
                 FADE => {
@@ -1623,6 +1819,11 @@ impl Pump {
             } else {
                 timeout
             };
+            let timeout = if self.pending_pc.is_some() {
+                timeout.min(PC_SPAWN_RETRY)
+            } else {
+                timeout
+            };
             let mut events = [render.event(); 4];
             let mut count = 1;
             for event in [capture.event(), far_events.flatten(), shared.wake.as_ref()]
@@ -1642,6 +1843,9 @@ impl Pump {
             let now = Instant::now();
             let at = now.saturating_duration_since(self.started).as_secs_f64();
             let muted = shared.system_mute.load(Ordering::Relaxed) || self.muting;
+            if let Some(pc) = self.pc.as_mut() {
+                pc.session.set_state(shared.pc.state().running(), muted);
+            }
             self.chain.gains.fill(shared.gain());
             // A far end opened since the last wake is installed now, or given up once overdue: once
             // a stream, with its one log line, and the channel it came by released (fix round 2,
@@ -1658,10 +1862,19 @@ impl Pump {
             if let Some(far) = self.far.as_mut() {
                 far.drain(at, shared);
             }
-            let taken = capture.drain(|packet, age| self.take(dsp, shared, packet, age, at, muted));
+            let mut heard_packets = 0_usize;
+            let taken = capture.drain(|packet, age| {
+                heard_packets += 1;
+                self.take(dsp, shared, packet, age, at, muted);
+            });
             if let Err(error) = taken {
                 return failure(&error);
             }
+            let pc_active = self
+                .pc
+                .as_ref()
+                .is_some_and(|side| side.session.wants_stream());
+            self.feed_pc_silence(dsp, shared, pc_active, heard_packets, at, muted);
             // Once a second: what the canceller and the presence test found, for the status, and
             // AEC3's delay handed on to the presence test as the echo's lag.
             if let Some(far) = self.far.as_mut()
@@ -1680,13 +1893,20 @@ impl Pump {
                 dsp.refresh();
             }
             let chain = &self.chain;
+            let pc = &mut self.pc;
             let rendered = self.lane.render(render, shared, at, |ring, frames| {
                 // Not counted as a block of the source's: what the chain makes of the silence
                 // after it, not a packet it delivered.
                 let mut dropped = 0;
-                chain.run(dsp, Packet::Silence(frames), muted, |samples| {
-                    dropped += ring.push(samples);
-                });
+                chain.run(
+                    dsp,
+                    Packet::Silence(frames),
+                    muted,
+                    pc.as_mut(),
+                    |samples| {
+                        dropped += ring.push(samples);
+                    },
+                );
                 dropped
             });
             if let Err(error) = rendered {
@@ -1712,8 +1932,14 @@ impl Pump {
         };
         // A test sound of the calibration window, asked for or playing, counts as sound: the
         // stream of silence the engine plays for it starts an idle lane, and the lane does not go
-        // idle under it (`super::test_sound`). The silence path itself is untouched.
-        let sound = sound || dsp.wants_to_run();
+        // idle under it (`super::test_sound`). An active PC mix counts as sound too: silent
+        // microphone packets must still run the input chain so the PC sound after it is mixed
+        // and the lane wakes from idle.
+        let pc_active = self
+            .pc
+            .as_ref()
+            .is_some_and(|side| side.session.wants_stream());
+        let sound = input_packet_is_sound(sound, dsp.wants_to_run(), pc_active);
         let rate = f64::from(self.lane.rate().max(1));
         let recorded = recorded_at(at, age, frames, rate, self.lane.is_loopback());
         let Some(fade_in) = self.lane.arrived(at, recorded, frames, sound) else {
@@ -1732,21 +1958,73 @@ impl Pump {
             dsp.fade_in();
         }
         let lane = &mut self.lane;
+        let pc = &mut self.pc;
         let lost = lane.take_lost();
         if lost > 0 {
             // Silence where the loopback's lost packets belonged, right before the packet after
             // them (`LaneRing::arrived`, "Lost packets"): not a block of the source's.
             self.chain
-                .run(dsp, Packet::Silence(lost), muted, |samples| {
+                .run(dsp, Packet::Silence(lost), muted, pc.as_mut(), |samples| {
                     lane.push(samples)
                 });
         }
-        self.chain.run(dsp, packet, muted, |samples| {
+        self.chain.run(dsp, packet, muted, pc.as_mut(), |samples| {
             shared.heard(samples);
             lane.push(samples);
         });
         shared.cycles.fetch_add(1, Ordering::Relaxed);
         shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
+    }
+
+    /// While the PC mix is active, keep the input chain running even if the microphone delivers
+    /// no packets (or only silence): synthesize silent microphone packets at the capture packet
+    /// cadence so the post-chain mixer still runs and the lane does not go idle. When real
+    /// packets arrive they drive the lane and the synthetic schedule resets.
+    fn feed_pc_silence(
+        &mut self,
+        dsp: &mut LaneDsp,
+        shared: &StreamShared,
+        pc_active: bool,
+        heard_packets: usize,
+        at: f64,
+        muted: bool,
+    ) {
+        if !pc_active {
+            self.synthetic_due = None;
+            return;
+        }
+        let duration = self.packet_frames.max(1) as f64 / f64::from(self.lane.rate().max(1));
+        if heard_packets > 0 {
+            self.synthetic_due = Some(at + duration);
+            return;
+        }
+        if self.lane.is_idle() {
+            self.take(
+                dsp,
+                shared,
+                Packet::Silence(self.packet_frames.max(1)),
+                None,
+                at,
+                muted,
+            );
+            self.synthetic_due = Some(at + duration);
+            return;
+        }
+        match self.synthetic_due {
+            Some(due) if at >= due => {
+                self.take(
+                    dsp,
+                    shared,
+                    Packet::Silence(self.packet_frames.max(1)),
+                    None,
+                    at,
+                    muted,
+                );
+                self.synthetic_due = Some(at + duration);
+            }
+            Some(_) => {}
+            None => self.synthetic_due = Some(at + duration),
+        }
     }
 }
 
@@ -1758,6 +2036,7 @@ impl Chain {
         dsp: &mut LaneDsp,
         packet: Packet<'_>,
         muted: bool,
+        mut pc: Option<&mut PcSide>,
         mut push: impl FnMut(&[f32]),
     ) {
         // Parameters are state: the newest snapshot. Events are not: all of them. The volume and
@@ -1773,7 +2052,11 @@ impl Chain {
                     let Some(processed) = dsp.process_bytes(chunk, self.channels) else {
                         break;
                     };
-                    push(processed);
+                    if let Some(side) = pc.as_deref_mut() {
+                        side.mix(processed, self.channels, &mut push);
+                    } else {
+                        push(processed);
+                    }
                 }
             }
             Packet::Silence(frames) => {
@@ -1787,7 +2070,11 @@ impl Chain {
                     let Some(processed) = dsp.process_bytes(chunk, self.channels) else {
                         break;
                     };
-                    push(processed);
+                    if let Some(side) = pc.as_deref_mut() {
+                        side.mix(processed, self.channels, &mut push);
+                    } else {
+                        push(processed);
+                    }
                     left -= length;
                 }
             }
@@ -1842,6 +2129,143 @@ mod tests {
         // Negative zero is silence too.
         let negative: Vec<u8> = [-0.0_f32; 4].iter().flat_map(|s| s.to_le_bytes()).collect();
         assert!(!holds_sound(&negative));
+    }
+
+    #[test]
+    fn silent_microphone_packets_wake_an_idle_input_lane_only_with_active_pc_mix() {
+        let make_lane = || {
+            let targets = Targets::new(quantum_frames(48_000), 480, 480);
+            LaneRing::new(
+                DeviceDirection::Input,
+                targets,
+                2,
+                48_000,
+                RING_CAPACITY_FRAMES
+                    .max(targets.prime().saturating_mul(2))
+                    .next_power_of_two()
+                    - HISTORY_FRAMES,
+            )
+        };
+        // Feature off (or blocked): silent input leaves the lane idle, as before.
+        let mut idle = make_lane();
+        assert!(idle.is_idle());
+        assert_eq!(
+            idle.arrived(0.1, None, 480, input_packet_is_sound(false, false, false)),
+            None
+        );
+        assert!(idle.is_idle());
+
+        // Active PC mix: the same silent packet counts as sound, wakes the idle lane and keeps
+        // it from going idle again while packets carry the mix.
+        let mut woke = make_lane();
+        assert!(woke.is_idle());
+        assert_eq!(
+            woke.arrived(0.2, None, 480, input_packet_is_sound(false, false, true)),
+            Some(true)
+        );
+        assert!(!woke.is_idle());
+        assert!(!woke.settle_idle(0.3));
+    }
+
+    #[test]
+    fn active_pc_mix_adds_pc_sound_to_silent_mic_samples_and_inactive_is_bit_exact() {
+        let ring = Arc::new(PcRing::new());
+        let pc: Vec<f32> = (0..12_000).flat_map(|_| [0.5_f32, -0.5]).collect();
+        assert_eq!(ring.push_stereo(&pc), 12_000);
+        let mut side = PcSide {
+            ring,
+            session: PcMixSession::new(48_000, 2),
+            scratch: Vec::new(),
+        };
+        side.session.set_state(true, false);
+        assert!(side.session.wants_stream());
+        let silent_mic = vec![0.0_f32; 480 * 2];
+        let mut peak = 0.0_f32;
+        for _ in 0..6 {
+            let mut mixed = Vec::new();
+            side.mix(&silent_mic, 2, &mut |samples| {
+                mixed.extend_from_slice(samples)
+            });
+            assert_eq!(mixed.len(), silent_mic.len());
+            peak = mixed.iter().fold(peak, |peak, &s| peak.max(s.abs()));
+        }
+        assert!(
+            peak > 0.05,
+            "silent mic samples must still carry the PC sound: peak {peak}"
+        );
+
+        // Blocked/off: the same samples are passed through bit-exact (including -0.0).
+        side.session.set_state(false, false);
+        assert!(!side.session.wants_stream());
+        let mut samples = vec![0.0_f32; 64 * 2];
+        samples[0] = -0.0;
+        samples[3] = 0.25;
+        let before: Vec<u32> = samples.iter().map(|s| s.to_bits()).collect();
+        let mut passed = Vec::new();
+        side.mix(&samples, 2, &mut |out| passed.extend_from_slice(out));
+        assert_eq!(
+            passed.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn pending_pc_start_retries_after_a_busy_capture_slot() {
+        let plan = PcMixPlan {
+            tap: "tap".to_owned(),
+        };
+        let now = Instant::now();
+        let mut pending = Some(PendingPc {
+            plan,
+            next_try: now,
+        });
+        let mut attempts = 0_usize;
+        // Previous capture thread still holds the slot: nothing starts, plan stays pending.
+        let busy = retry_pending_pc(&mut pending, now, |_| {
+            attempts += 1;
+            None::<u8>
+        });
+        assert!(busy.is_none());
+        assert!(pending.is_some());
+        assert_eq!(attempts, 1);
+        let due = pending.as_ref().expect("still pending").next_try;
+        assert_eq!(due, now + PC_SPAWN_RETRY);
+        // Not due yet: no attempt.
+        let early = retry_pending_pc(&mut pending, now, |_| {
+            attempts += 1;
+            Some(7_u8)
+        });
+        assert!(early.is_none());
+        assert_eq!(attempts, 1);
+        // Slot released: the retry starts capture and clears the pending plan.
+        let started = retry_pending_pc(&mut pending, due, |_| {
+            attempts += 1;
+            Some(7_u8)
+        });
+        assert_eq!(started, Some(7));
+        assert!(pending.is_none());
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn ending_a_stream_stops_the_pc_sound_thread_cooperatively_and_publishes_nothing_after() {
+        let shared = StreamShared::new(false, 1.0);
+        let wake = shared.pc.wake_event().expect("wake event");
+        assert!(!shared.pc.stop_requested());
+        // What the control thread does when a stream thread is left behind: end_now wakes the
+        // stream thread and signals the PC-sound thread's own stop/wake event.
+        shared.end_now();
+        assert!(shared.pc.stop_requested());
+        assert_eq!(
+            com::wait_any_of(&[wake.as_ref()], Duration::ZERO),
+            com::WaitAny::Event(0)
+        );
+        shared.pc.set_state(PcState::Unavailable);
+        assert_eq!(
+            shared.pc_state(),
+            PcState::Starting,
+            "stopped thread publishes no state"
+        );
     }
 
     #[test]

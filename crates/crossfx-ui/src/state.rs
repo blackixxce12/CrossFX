@@ -478,6 +478,42 @@ pub const ECHO_REFERENCE: &str = "Echo reference";
 /// [`EchoCancelTrouble::NoReference`]'s reason, `%s` being [`ECHO_REFERENCE`] translated.
 pub const NO_ECHO_REFERENCE: &str = "choose a device under “%s”";
 
+/// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone": why the PC sound is not
+/// being mixed while the setting is on. Only the engine's stable reason keys reach this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcSoundTrouble {
+    /// Windows without per-process loopback (Windows 10 before build 20348 / Windows 10 in
+    /// general below that build): recording programs cannot be excluded, so nothing is added.
+    OldWindows,
+    /// The programs recording sound or playing on the tapped device could not be identified, or
+    /// the process tree could not be read: fail closed.
+    Unknown,
+    /// No playback device to take the PC's sound from.
+    NoOutput,
+    /// Windows refused or stopped the capture.
+    Unavailable,
+    /// Something this version cannot name.
+    Other,
+}
+
+/// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone".
+pub const PC_SOUND_MIC: &str = "Your PC's sound along with the microphone";
+/// The honest explanation and privacy warning under that setting.
+pub const PC_SOUND_MIC_HINT: &str = "Adds to the processed microphone only what programs play through CrossFX's output device (or the default playback device). A recording program, with its windows, child processes and every process of the same executable, is left out completely; Windows system sounds are not added. Requires per-process loopback (Windows 11, or Windows 10 build 20348 and newer) and works only while a recording program is running; on older Windows, or whenever recording programs or processes cannot be identified, nothing is added. A program that captures only playback (loopback) cannot be detected.";
+
+impl PcSoundTrouble {
+    /// The short line shown under the setting, translated.
+    #[must_use]
+    pub fn reason(self) -> Option<String> {
+        Some(tr(match self {
+            Self::OldWindows => "Not added: this Windows cannot exclude recording programs",
+            Self::Unknown => "Not added: could not check recording programs",
+            Self::NoOutput => "Not added: no playback device",
+            Self::Unavailable | Self::Other => "Not added: Windows refused the capture",
+        }))
+    }
+}
+
 impl EchoCancelTrouble {
     /// The short reason shown after `unavailable`, translated; `None` for [`Self::Other`].
     #[must_use]
@@ -629,6 +665,12 @@ pub struct UiState {
     /// Why the engine says the echo canceller is not running, when it says anything: `None` is
     /// no complaint, which is also the canceller simply not needed yet.
     pub echo_cancel_trouble: Option<EchoCancelTrouble>,
+    /// «Звук компьютера вместе с микрофоном» asked for in the settings.
+    pub pc_sound_on: bool,
+    /// Whether the PC's sound is actually being mixed into the processed microphone.
+    pub pc_sound_running: bool,
+    /// Why it is not being mixed while asked for, when the engine said so.
+    pub pc_sound_trouble: Option<PcSoundTrouble>,
     /// The suppression level in force, with the global override already applied.
     pub denoise_level: DenoiseLevel,
 
@@ -746,6 +788,9 @@ impl Default for UiState {
             echo_cancel_on: false,
             echo_cancel_running: false,
             echo_cancel_trouble: None,
+            pc_sound_on: false,
+            pc_sound_running: false,
+            pc_sound_trouble: None,
             denoise_level: DenoiseLevel::default(),
             notification: None,
             notice_clock: None,

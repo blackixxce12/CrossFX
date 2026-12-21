@@ -87,6 +87,14 @@ pub enum AppEvent {
         running: bool,
         detail: Option<String>,
     },
+    /// "Your PC's sound along with the microphone" (Windows, 1.2): whether Settings asks for
+    /// it, whether the audio thread is mixing it into the processed microphone, and the engine's
+    /// short reason key when it is not (`None` when empty).
+    PcSoundInMic {
+        on: bool,
+        running: bool,
+        detail: Option<String>,
+    },
     /// The calibration wizard's result was applied: the voice preset it wrote, the microphone it
     /// measured and what it measured there.
     Calibrated(CalibrationRecord),
@@ -179,6 +187,7 @@ impl AppEvent {
             Self::InputMeters(_) => "input_meters",
             Self::Notice { .. } => "notice",
             Self::EchoCancel { .. } => "echo_cancel",
+            Self::PcSoundInMic { .. } => "pc_sound_in_mic",
             Self::Calibrated(_) => "calibrated",
             Self::AppRouted { .. } => "app_routed",
             Self::WindowsParity { .. } => "windows_parity",
@@ -316,6 +325,11 @@ impl AppEvent {
             }
             Self::Notice { message } => vec![("message", Value::from(message.as_str()))],
             Self::EchoCancel {
+                on,
+                running,
+                detail,
+            }
+            | Self::PcSoundInMic {
                 on,
                 running,
                 detail,
@@ -490,6 +504,8 @@ pub struct Published {
     audio: [(LaneState, u32, u16); 2],
     /// Asked for, running, and the audio thread's reason.
     echo_cancel: (bool, bool, String),
+    /// "Your PC's sound along with the microphone": asked for, running, and the reason key.
+    pc_sound_in_mic: (bool, bool, String),
     /// The level of «Как в оригинальном FxSound LLC».
     windows_parity: WindowsParity,
     /// The sound mode (Windows), as the status says it; `None` before the engine said it.
@@ -545,6 +561,11 @@ impl Published {
             state.echo_cancel_on,
             state.echo_cancel_running,
             app.echo_cancel_detail(),
+        ));
+        said.extend(self.pc_sound_in_mic(
+            state.pc_sound_on,
+            state.pc_sound_running,
+            app.pc_sound_detail(),
         ));
         said.extend(self.windows_parity(app.windows_parity()));
         said.extend(self.audio_mode(app.audio_mode_status()));
@@ -711,6 +732,26 @@ impl Published {
         }
         self.echo_cancel = (on, running, detail.to_owned());
         Some(AppEvent::EchoCancel {
+            on,
+            running,
+            detail: (!detail.is_empty()).then(|| detail.to_owned()),
+        })
+    }
+
+    /// "Your PC's sound along with the microphone": asked for, running, and why not.
+    #[must_use = "the event is what tells the stream"]
+    pub(crate) fn pc_sound_in_mic(
+        &mut self,
+        on: bool,
+        running: bool,
+        detail: &str,
+    ) -> Option<AppEvent> {
+        let (was_on, was_running, was_detail) = &self.pc_sound_in_mic;
+        if (*was_on, *was_running, was_detail.as_str()) == (on, running, detail) {
+            return None;
+        }
+        self.pc_sound_in_mic = (on, running, detail.to_owned());
+        Some(AppEvent::PcSoundInMic {
             on,
             running,
             detail: (!detail.is_empty()).then(|| detail.to_owned()),
@@ -1113,6 +1154,11 @@ mod tests {
                 message: String::new(),
             },
             AppEvent::EchoCancel {
+                on: false,
+                running: false,
+                detail: None,
+            },
+            AppEvent::PcSoundInMic {
                 on: false,
                 running: false,
                 detail: None,
@@ -1626,6 +1672,143 @@ mod tests {
     }
 
     #[test]
+    fn pc_sound_in_the_microphone_event_has_json_plain_fields_and_dedups() {
+        let event = AppEvent::PcSoundInMic {
+            on: true,
+            running: false,
+            detail: Some("idle".to_owned()),
+        };
+        assert_eq!(event.name(), "pc_sound_in_mic");
+        assert_eq!(
+            event.to_plain(),
+            "pc_sound_in_mic on=true running=false detail=idle"
+        );
+        let json = parse(&event.to_json(9));
+        assert_eq!(json["event"], "pc_sound_in_mic");
+        assert_eq!(json["on"], true);
+        assert_eq!(json["running"], false);
+        assert_eq!(json["detail"], "idle");
+        let running = AppEvent::PcSoundInMic {
+            on: true,
+            running: true,
+            detail: None,
+        };
+        assert_eq!(
+            running.to_plain(),
+            "pc_sound_in_mic on=true running=true detail="
+        );
+        let json = parse(&running.to_json(0));
+        assert!(json["detail"].is_null());
+        let mut record = Published::default();
+        assert_eq!(
+            record.pc_sound_in_mic(false, false, ""),
+            None,
+            "the default is off/silent and said by nobody"
+        );
+        assert_eq!(
+            record.pc_sound_in_mic(true, false, ""),
+            Some(AppEvent::PcSoundInMic {
+                on: true,
+                running: false,
+                detail: None,
+            })
+        );
+        assert_eq!(record.pc_sound_in_mic(true, false, ""), None, "same again");
+        assert_eq!(
+            record.pc_sound_in_mic(true, false, "idle"),
+            Some(AppEvent::PcSoundInMic {
+                on: true,
+                running: false,
+                detail: Some("idle".to_owned()),
+            })
+        );
+        assert_eq!(
+            record.pc_sound_in_mic(true, true, ""),
+            Some(running.clone())
+        );
+        assert_eq!(record.pc_sound_in_mic(true, true, ""), None);
+        assert_eq!(
+            record.pc_sound_in_mic(false, false, ""),
+            Some(AppEvent::PcSoundInMic {
+                on: false,
+                running: false,
+                detail: None,
+            })
+        );
+    }
+
+    #[test]
+    fn pc_sound_in_the_microphone_is_said_when_toggled_and_when_the_engine_answers() {
+        let (mut app, engine, _dir) = started();
+        let mut pane = app.settings_state();
+        app.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::SetPcSoundInMic(true),
+            &mut pane,
+        );
+        assert_eq!(
+            said(&mut app),
+            [AppEvent::PcSoundInMic {
+                on: true,
+                running: false,
+                detail: None,
+            }]
+        );
+        hear(
+            &mut app,
+            &engine,
+            [AudioToUi::PcSoundInMic {
+                running: false,
+                detail: "idle".to_owned(),
+            }],
+        );
+        assert_eq!(
+            said(&mut app),
+            [AppEvent::PcSoundInMic {
+                on: true,
+                running: false,
+                detail: Some("idle".to_owned()),
+            }]
+        );
+        hear(
+            &mut app,
+            &engine,
+            [AudioToUi::PcSoundInMic {
+                running: false,
+                detail: "idle".to_owned(),
+            }],
+        );
+        assert_eq!(said(&mut app), [], "same answer again");
+        hear(
+            &mut app,
+            &engine,
+            [AudioToUi::PcSoundInMic {
+                running: true,
+                detail: String::new(),
+            }],
+        );
+        assert_eq!(
+            said(&mut app),
+            [AppEvent::PcSoundInMic {
+                on: true,
+                running: true,
+                detail: None,
+            }]
+        );
+        app.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::SetPcSoundInMic(false),
+            &mut pane,
+        );
+        assert_eq!(
+            said(&mut app),
+            [AppEvent::PcSoundInMic {
+                on: false,
+                running: false,
+                detail: None,
+            }]
+        );
+    }
+
+    #[test]
     fn echo_cancellation_is_said_when_asked_for_and_again_when_the_audio_thread_answers() {
         let (mut app, engine, _dir) = started();
         let mut pane = app.settings_state();
@@ -1704,7 +1887,8 @@ mod tests {
             AppEvent::Power { .. }
             | AppEvent::Direction { .. }
             | AppEvent::DevicesChanged { .. }
-            | AppEvent::EchoCancel { .. } => Some((event.name(), None)),
+            | AppEvent::EchoCancel { .. }
+            | AppEvent::PcSoundInMic { .. } => Some((event.name(), None)),
             _ => None,
         }
     }

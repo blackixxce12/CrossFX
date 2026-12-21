@@ -52,14 +52,14 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_RAW,
     AUDIO_VOLUME_NOTIFICATION_DATA, AudioCategory_Other, AudioClientProperties,
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
-    AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow,
-    ENDPOINT_HARDWARE_SUPPORT_VOLUME, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
-    IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IAudioSystemEffectsPropertyStore, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEndpoint_FormFactor, PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AudioSessionStateExpired, AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    EDataFlow, ENDPOINT_HARDWARE_SUPPORT_VOLUME, ERole, IAudioCaptureClient, IAudioClient,
+    IAudioClient2, IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IAudioSystemEffectsPropertyStore,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, PKEY_AudioEndpoint_JackSubType,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -266,6 +266,10 @@ impl WaitEvent {
             log::debug!("setting an event: {error}");
         }
     }
+
+    pub(crate) const fn raw(&self) -> HANDLE {
+        self.0
+    }
 }
 
 impl Drop for WaitEvent {
@@ -294,14 +298,33 @@ pub(crate) enum Woken {
 }
 
 /// Wait up to `timeout` for any of `events`. With none, a plain sleep.
-#[allow(unsafe_code)]
 pub(crate) fn wait_any(events: &[&WaitEvent], timeout: Duration) -> Woken {
+    match wait_any_of(events, timeout) {
+        WaitAny::Event(_) => Woken::Signalled,
+        WaitAny::TimedOut => Woken::TimedOut,
+        WaitAny::Failed => Woken::Failed,
+    }
+}
+
+/// Which event woke a wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitAny {
+    /// The index of the signalled event.
+    Event(usize),
+    TimedOut,
+    Failed,
+}
+
+/// Wait up to `timeout` for any of `events`, saying which one was signalled. With none, a plain
+/// sleep returns `TimedOut`.
+#[allow(unsafe_code)]
+pub(crate) fn wait_any_of(events: &[&WaitEvent], timeout: Duration) -> WaitAny {
     let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
     if events.is_empty() {
         std::thread::sleep(timeout);
-        return Woken::TimedOut;
+        return WaitAny::TimedOut;
     }
-    let mut handles = [HANDLE::default(); 4];
+    let mut handles = [HANDLE::default(); 64];
     let count = events.len().min(handles.len());
     for (slot, event) in handles.iter_mut().zip(events) {
         *slot = event.0;
@@ -310,15 +333,15 @@ pub(crate) fn wait_any(events: &[&WaitEvent], timeout: Duration) -> Woken {
     // borrowed for it, and a `WaitEvent` closes its handle only when it is dropped.
     let woken = unsafe { WaitForMultipleObjects(&handles[..count], false, millis) };
     if woken == WAIT_TIMEOUT {
-        Woken::TimedOut
-    } else if woken
+        WaitAny::TimedOut
+    } else if let Some(index) = woken
         .0
         .checked_sub(WAIT_OBJECT_0.0)
-        .is_some_and(|index| (index as usize) < count)
+        .filter(|&index| (index as usize) < count)
     {
-        Woken::Signalled
+        WaitAny::Event(index as usize)
     } else {
-        Woken::Failed
+        WaitAny::Failed
     }
 }
 
@@ -382,6 +405,33 @@ impl Enumerator {
             }
         }
         Ok(endpoints)
+    }
+
+    /// Every active endpoint ID of `direction` without reading its property store: for the
+    /// PC-sound capture scan, which must see every active capture endpoint and fail closed when
+    /// one cannot be listed or identified.
+    ///
+    /// # Errors
+    /// When the endpoints cannot be enumerated at all.
+    #[allow(unsafe_code)]
+    pub(crate) fn active_ids(
+        &self,
+        direction: DeviceDirection,
+    ) -> windows_core::Result<Vec<String>> {
+        // SAFETY: the enumerator is alive; the collection and every device read from it are
+        // owned by this frame.
+        unsafe {
+            let collection = self
+                .0
+                .EnumAudioEndpoints(flow(direction), DEVICE_STATE_ACTIVE)?;
+            let count = collection.GetCount()?;
+            let mut ids = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let device = collection.Item(index)?;
+                ids.push(Device(device).id()?);
+            }
+            Ok(ids)
+        }
     }
 
     /// The IDs of the endpoints of `direction` disabled in Sound settings
@@ -1302,6 +1352,71 @@ impl Device {
         Ok(peaks)
     }
 
+    /// Every session on this endpoint with its owner, whether it is the system sounds' session
+    /// and its state — all states, so the PC-sound isolation counts Inactive (open, push-to-talk)
+    /// streams too and ignores only expired ones. `pid` is `None` when the session cannot say
+    /// (PID 0, `GetProcessId` failed or no control interface): the PC-sound policy fails closed
+    /// on it.
+    ///
+    /// # Errors
+    /// When the endpoint has no session manager, its sessions cannot be listed, or a session's
+    /// state cannot be read: the caller cannot tell who records or plays.
+    #[allow(unsafe_code)]
+    pub(crate) fn pc_sessions(&self) -> windows_core::Result<Vec<crate::pc_mix::SessionEntry>> {
+        use crate::pc_mix::{SessionEntry, SessionState};
+        let mut found = Vec::new();
+        // SAFETY: the device is alive; the manager, the enumerator and every session read from
+        // it are owned by this frame.
+        unsafe {
+            let manager = self.0.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                let session = sessions.GetSession(index)?;
+                let state = match session.GetState()? {
+                    state if state == AudioSessionStateActive => SessionState::Active,
+                    state if state == AudioSessionStateInactive => SessionState::Inactive,
+                    state if state == AudioSessionStateExpired => SessionState::Expired,
+                    // An unknown state counts (fail closed) instead of being ignored.
+                    _ => SessionState::Active,
+                };
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+                    found.push(SessionEntry {
+                        pid: None,
+                        system: false,
+                        state,
+                    });
+                    continue;
+                };
+                let system = control.IsSystemSoundsSession() == S_OK;
+                let pid = if system {
+                    None
+                } else {
+                    control.GetProcessId().ok().filter(|&pid| pid != 0)
+                };
+                found.push(SessionEntry { pid, system, state });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Tell `wake` whenever a session is created on this endpoint (`RegisterSessionNotification`),
+    /// so the PC-sound thread re-checks who records without waiting for its poll. Unregistered
+    /// when the watch is dropped, on the thread that made it, never from inside a callback.
+    ///
+    /// # Errors
+    /// When the endpoint has no session manager or refuses the registration.
+    pub(crate) fn watch_pc_sessions(
+        &self,
+        wake: std::sync::Arc<WaitEvent>,
+    ) -> windows_core::Result<PcSessionWatch> {
+        let manager = self.session_manager()?;
+        let client: IAudioSessionNotification = PcSessionNotifier { wake }.into();
+        // SAFETY: both are alive; the manager keeps a reference until the watch unregisters it
+        // in `Drop`.
+        unsafe { manager.RegisterSessionNotification(&client) }?;
+        Ok(PcSessionWatch { manager, client })
+    }
+
     /// Whether a loopback of this playback endpoint can be opened for the echo canceller's far
     /// end now: one is opened and closed at once, on a probe's own thread (`super::deadline`), so
     /// that a far device another application held in exclusive mode is tried without touching the
@@ -1326,6 +1441,38 @@ impl Drop for SessionWatch {
         if let Err(error) = unsafe { self.manager.UnregisterSessionNotification(client) } {
             log::debug!("unregistering the session notifications: {error}");
         }
+    }
+}
+
+/// The PC-sound capture session watch: a session created on a capture endpoint signals the PC
+/// sound thread's event at once (any session; the thread re-classifies who records).
+pub(crate) struct PcSessionWatch {
+    manager: IAudioSessionManager2,
+    client: IAudioSessionNotification,
+}
+
+impl Drop for PcSessionWatch {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: both are alive; unregistered on the thread that registered it.
+        if let Err(error) = unsafe { self.manager.UnregisterSessionNotification(&self.client) } {
+            log::debug!("unregistering a PC-sound session notification: {error}");
+        }
+    }
+}
+
+#[windows_core::implement(IAudioSessionNotification)]
+struct PcSessionNotifier {
+    wake: std::sync::Arc<WaitEvent>,
+}
+
+impl IAudioSessionNotification_Impl for PcSessionNotifier_Impl {
+    fn OnSessionCreated(
+        &self,
+        _session: windows_core::Ref<IAudioSessionControl>,
+    ) -> windows_core::Result<()> {
+        self.wake.set();
+        Ok(())
     }
 }
 
@@ -2341,6 +2488,35 @@ pub(crate) fn processes() -> Vec<Process> {
         more = unsafe { Process32NextW(snapshot.0, &raw mut entry) }.is_ok();
     }
     found
+}
+
+/// Every running process with its parent, for the PC-sound isolation (`super::pc_mix::decide`):
+/// `None` when the snapshot cannot be taken: the caller must fail closed.
+#[allow(unsafe_code)]
+pub(crate) fn process_snapshot() -> Option<Vec<crate::pc_mix::ProcessInfo>> {
+    // SAFETY: a snapshot of every process; a failure is an error, not a handle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: `entry` is a local whose `dwSize` says how large it is, as the call requires.
+    let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) }.is_ok();
+    while more {
+        let name = &entry.szExeFile;
+        let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let exe = String::from_utf16_lossy(&name[..length]);
+        found.push(crate::pc_mix::ProcessInfo {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            exe,
+        });
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.0, &raw mut entry) }.is_ok();
+    }
+    (!found.is_empty()).then_some(found)
 }
 
 /// Whether `error` is a stream's device going away under it (`AUDCLNT_E_DEVICE_INVALIDATED`,

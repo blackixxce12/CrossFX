@@ -258,6 +258,8 @@ mod levelling;
 mod likely;
 mod microphone;
 mod original;
+#[allow(unsafe_code)]
+mod pc_sound;
 pub(crate) mod presence;
 mod probe;
 mod pump;
@@ -290,6 +292,7 @@ use triple_buffer::TripleBuffer;
 
 use crate::devices::{self, DeviceInfo, Preference, Selection, SelectionMemory};
 use crate::lane_dsp::{self, ChainHandover, LaneDsp};
+use crate::pc_mix::PcMixPlan;
 use crate::per_direction::PerDirection;
 use crate::{
     AudioEngine, AudioError, DevicePriority, EVENT_QUEUE_LEN, EngineHandle, MAX_QUANTUM_FRAMES,
@@ -1932,6 +1935,11 @@ pub(crate) struct Engine<S: System> {
     echo_cancel: bool,
     /// Where the canceller's far end comes from, its retries and its report ([`echo`]).
     far: echo::FarEnd,
+    /// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone" (Windows, 1.2):
+    /// mix what the PC's programs play into the processed microphone.
+    pc_sound_in_mic: bool,
+    /// The last PC-sound report sent to the GUI, so a repeating tick says nothing new.
+    pc_sound_told: Option<(bool, String)>,
     /// The sound mode the user chose ([`UiToAudio::SetAudioMode`], `StartOptions::audio_mode`):
     /// kept as chosen, whatever runs.
     audio_mode: AudioMode,
@@ -2150,6 +2158,8 @@ impl<S: System> Engine<S> {
             generation: 0,
             echo_cancel: false,
             far: echo::FarEnd::default(),
+            pc_sound_in_mic: options.pc_sound_in_mic,
+            pc_sound_told: None,
             audio_mode: options.audio_mode.clone(),
             mode: None,
             crossfx_owned: Vec::new(),
@@ -2876,6 +2886,7 @@ impl<S: System> Engine<S> {
                 }
                 self.far.pick = pick.filter(|pick| !pick.is_empty());
             }
+            UiToAudio::SetPcSoundInMic(want) => self.set_pc_sound_in_mic(want, now),
             UiToAudio::SeedRememberedDefaults { output, input } => {
                 for (direction, name) in [
                     (DeviceDirection::Output, output),
@@ -4834,6 +4845,7 @@ impl<S: System> Engine<S> {
         // The echo canceller's far device, against the endpoints as just read: a microphone
         // stream running with another is restarted by the input lane's rules below.
         self.follow_far_end(now);
+        self.follow_pc_mix(now);
         for direction in DeviceDirection::ALL {
             let lane = self.lanes.get(direction);
             if lane.needs_rules && now >= lane.next_attempt {
@@ -4852,6 +4864,7 @@ impl<S: System> Engine<S> {
         self.publish_devices();
         self.watch_recorders(false);
         self.tell_echo(now);
+        self.tell_pc_sound();
         self.publish_real_output();
         self.publish_effects();
         // The APO writer, heartbeat/meters poll and watchdog: after the rules, so a lane leaving
@@ -5427,6 +5440,7 @@ impl<S: System> Engine<S> {
                 render: selection.target.clone(),
                 generation: 0,
                 echo: None,
+                pc_mix: None,
             },
             DeviceDirection::Input => {
                 let echo = self.held_echo_plan(&selection.target, &virtual_device.render, now);
@@ -5436,6 +5450,7 @@ impl<S: System> Engine<S> {
                     render: virtual_device.render.clone(),
                     generation: 0,
                     echo,
+                    pc_mix: self.pc_mix_plan(),
                 }
             }
         };
@@ -5448,6 +5463,7 @@ impl<S: System> Engine<S> {
                 stream.plan().capture == plan.capture
                     && stream.plan().render == plan.render
                     && stream.plan().echo == plan.echo
+                    && stream.plan().pc_mix == plan.pc_mix
             });
         if running {
             // Where it should be. A pick the lane follows is taken back: the desktop picked the
@@ -5814,6 +5830,112 @@ impl<S: System> Engine<S> {
             .is_some_and(|stream| stream.plan().echo != self.echo_plan());
         if running {
             self.restart_microphone();
+        }
+    }
+
+    /// The PC sound mixed into the microphone, when the setting is on: which playback endpoint
+    /// the capture thread taps to find the programs that play there.
+    fn pc_mix_plan(&self) -> Option<PcMixPlan> {
+        if !self.pc_sound_in_mic {
+            return None;
+        }
+        Some(PcMixPlan {
+            tap: self.pc_tap_endpoint().unwrap_or_default(),
+        })
+    }
+
+    /// The playback endpoint whose sound is "the PC's sound": what the output lane loops back
+    /// while it runs (the virtual device programs play into), the real endpoint the APO effect
+    /// runs on, the FxSound device while the original holds it, and otherwise the default
+    /// playback device.
+    fn pc_tap_endpoint(&self) -> Option<String> {
+        if let Some(stream) = self.lanes.output.stream.as_ref() {
+            return Some(stream.plan().capture.clone());
+        }
+        if self.apo_effective() {
+            return self.lanes.output.target.clone();
+        }
+        if self.lanes.output.enabled
+            && self.original.is_some()
+            && let Some(device) = self.lanes.output.virtual_device.as_ref()
+        {
+            return Some(device.render.clone());
+        }
+        let defaults = self.defaults.get(DeviceDirection::Output);
+        defaults
+            .main_role()
+            .and_then(|role| defaults.get(role).map(str::to_owned))
+            .or_else(|| self.lanes.output.target.clone())
+    }
+
+    fn set_pc_sound_in_mic(&mut self, want: bool, _now: Instant) {
+        if self.pc_sound_in_mic != want {
+            log::info!(
+                "input lane: the PC's sound {} mixed into the microphone",
+                if want { "is" } else { "is no longer" }
+            );
+        }
+        self.pc_sound_in_mic = want;
+        let wanted = self.pc_mix_plan();
+        if self
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.plan().pc_mix != wanted)
+        {
+            self.restart_microphone();
+        }
+        self.tell_pc_sound();
+    }
+
+    /// Restart the microphone's stream when the PC-sound tap changed under it (another output
+    /// mode or device while the setting is on): its plan carries the tap.
+    fn follow_pc_mix(&mut self, _now: Instant) {
+        let wanted = self.pc_mix_plan();
+        let running = match self.lanes.input.stream.as_ref() {
+            Some(stream) => stream.plan().pc_mix != wanted,
+            None => false,
+        };
+        if running {
+            log::info!(
+                "input lane: the microphone's stream restarts for the PC sound tap {}",
+                wanted.as_ref().map_or("off", |plan| plan.tap.as_str())
+            );
+            self.restart_microphone();
+        }
+    }
+
+    /// Whether the PC's sound is being mixed into the processed microphone, with the short
+    /// reason key when it is not.
+    fn pc_sound_report(&self) -> (bool, String) {
+        if !self.pc_sound_in_mic {
+            return (false, String::new());
+        }
+        let Some(stream) = self.lanes.input.stream.as_ref() else {
+            return (false, "microphone_off".to_owned());
+        };
+        if stream.plan().pc_mix.is_none() {
+            return (false, "microphone_off".to_owned());
+        }
+        let state = stream.shared().pc_state();
+        (state.running(), state.detail().to_owned())
+    }
+
+    /// Tell the GUI where the PC sound mixing stands, when that changed. Off from the start and
+    /// never asked for, it says nothing at all: no message for a setting the engine has not seen
+    /// (the app starts it with `pc_sound_in_mic` off by default).
+    fn tell_pc_sound(&mut self) {
+        if !self.pc_sound_in_mic && self.pc_sound_told.is_none() {
+            return;
+        }
+        let report = self.pc_sound_report();
+        if self.pc_sound_told.as_ref() != Some(&report) {
+            self.pc_sound_told = Some(report.clone());
+            self.notify(AudioToUi::PcSoundInMic {
+                running: report.0,
+                detail: report.1,
+            });
         }
     }
 

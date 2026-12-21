@@ -199,6 +199,7 @@ pub mod devices;
 pub mod engine;
 mod lane_dsp;
 pub mod locale;
+mod pc_mix;
 mod per_direction;
 #[cfg(target_os = "linux")]
 mod routes;
@@ -700,6 +701,12 @@ pub struct StartOptions {
     ///
     /// [`UiToAudio::SetAudioMode`]: crossfx_core::messages::UiToAudio::SetAudioMode
     pub audio_mode: crossfx_core::AudioMode,
+    /// Mix the PC's sound into the processed microphone (Windows, 1.2): the settings'
+    /// `pc_sound_in_mic`, as [`UiToAudio::SetPcSoundInMic`] would send it. Here so the first
+    /// microphone stream already runs with it. Linux ignores it.
+    ///
+    /// [`UiToAudio::SetPcSoundInMic`]: crossfx_core::messages::UiToAudio::SetPcSoundInMic
+    pub pc_sound_in_mic: bool,
     /// The known-processors list (Windows only; the driver design §4.7): programs the user said
     /// process the FxSound device's sound themselves (the notice N10's "Step aside for `<name>`"),
     /// by executable name, each asked about at once — not after ten seconds — when it plays both
@@ -726,6 +733,7 @@ impl Default for StartOptions {
             want_default: true,
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
+            pc_sound_in_mic: false,
             known_processors: Vec::new(),
             output_device: String::new(),
             input_device: String::new(),
@@ -944,6 +952,7 @@ impl AudioEngine {
             output_enabled,
             // Linux has no sound modes, no FxSound device to share and no cables to tell apart.
             audio_mode: _,
+            pc_sound_in_mic: _,
             known_processors: _,
             output_device: _,
             input_device: _,

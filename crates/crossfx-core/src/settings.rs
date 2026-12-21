@@ -512,6 +512,12 @@ pub struct Settings {
     /// "Automatic" ([`Platform::echo_reference`]: Windows). Written only when set (1.1.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub echo_reference: Option<String>,
+    /// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone" (Windows, 1.2): mix
+    /// what the PC's programs play into the processed microphone, leaving out programs that
+    /// record sound and could carry the other side's voice. Off by default; written only when
+    /// on. Files of earlier versions read as off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pc_sound_in_mic: bool,
     /// Late-reverberation suppression on the input lane.
     pub dereverb: DereverbLevel,
     /// The calibration wizard's last result, for the Settings pane.
@@ -766,6 +772,7 @@ impl Default for Settings {
             echo_cancel: false,
             echo_cancel_chosen: false,
             echo_reference: None,
+            pc_sound_in_mic: false,
             dereverb: DereverbLevel::Off,
             calibration: None,
 
@@ -1973,6 +1980,26 @@ num_bands = 4000000
         assert!(text.contains("windows_microphone = true"), "{text}");
         let back: Settings = toml::from_str(&text).expect("parse");
         assert!(back.windows_microphone);
+    }
+
+    #[test]
+    fn pc_sound_in_the_microphone_is_off_by_default_and_written_only_when_on() {
+        let s = Settings::default();
+        assert!(!s.pc_sound_in_mic);
+        let text = toml::to_string_pretty(&s).expect("serialise");
+        assert!(!text.contains("pc_sound_in_mic"), "{text}");
+        // Older files have no such key and load with it off, unchanged.
+        let old: Settings =
+            toml::from_str("echo_cancel = true\ninput_enabled = true\n").expect("parse");
+        assert!(!old.pc_sound_in_mic);
+        let on = Settings {
+            pc_sound_in_mic: true,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&on).expect("serialise");
+        assert!(text.contains("pc_sound_in_mic = true"), "{text}");
+        let back: Settings = toml::from_str(&text).expect("parse");
+        assert!(back.pc_sound_in_mic);
     }
 
     #[test]

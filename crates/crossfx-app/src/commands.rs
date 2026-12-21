@@ -1142,6 +1142,12 @@ pub struct StatusDocument {
     pub input: InputLaneStatus,
     pub input_meters: InputMeters,
     pub echo_cancel: EchoCancelStatus,
+    /// Whether the PC's sound is mixed into the processed microphone (Windows, 1.2), additive
+    /// under schema 1: the setting, whether it is mixing, and the engine's short reason key when
+    /// it is not (`""`, `"microphone_off"`, `"starting"`, `"idle"`, `"no_output"`,
+    /// `"old_windows"`, `"capture_unknown"`, `"process_unknown"`, `"render_unknown"`,
+    /// `"unavailable"`).
+    pub pc_sound_in_mic: PcSoundStatus,
     /// The edit direction's presets, as the original lists its one set: factory and bonus presets
     /// under `built_in`, the user's own under `user_defined`.
     pub presets: PresetLists,
@@ -1207,6 +1213,27 @@ pub struct StatusDocument {
     /// The effects Windows and the devices' makers apply, and what CrossFX finds worth telling of
     /// them. `null` on Linux and until they have first been read.
     pub device_effects: Option<DeviceEffectsStatus>,
+}
+
+/// "Your PC's sound along with the microphone" in the status document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PcSoundStatus {
+    /// Asked for in Settings.
+    pub on: bool,
+    /// Mixing the PC's sound into the processed microphone now.
+    pub running: bool,
+    /// The engine's short reason key when not mixing, or empty.
+    pub detail: String,
+}
+
+impl PcSoundStatus {
+    fn of(app: &App) -> Self {
+        Self {
+            on: app.state.pc_sound_on,
+            running: app.state.pc_sound_running,
+            detail: app.pc_sound_detail().trim().to_owned(),
+        }
+    }
 }
 
 /// The `real_output` object of the status.
@@ -2515,6 +2542,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         },
         input_meters: input_meters(state),
         echo_cancel: EchoCancelStatus::of(app),
+        pc_sound_in_mic: PcSoundStatus::of(app),
         presets: preset_lists(&state.presets),
         selected_preset: state.preset().map(|p| p.name.clone()),
         output_presets: presets(DeviceDirection::Output),
@@ -2889,6 +2917,22 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
         running(doc.echo_cancel.running),
         doc.echo_cancel.line_tail()
     );
+    if doc.pc_sound_in_mic.on
+        || doc.pc_sound_in_mic.running
+        || !doc.pc_sound_in_mic.detail.is_empty()
+    {
+        let detail = if doc.pc_sound_in_mic.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", doc.pc_sound_in_mic.detail)
+        };
+        let _ = writeln!(
+            out,
+            "pc_sound_in_mic: {}, {}{detail}",
+            on_off(doc.pc_sound_in_mic.on),
+            running(doc.pc_sound_in_mic.running),
+        );
+    }
     // The speed modes (item 3.10), only when there is something to say.
     if let Some(line) = doc.speed_mode.line() {
         let _ = writeln!(out, "{line}");
@@ -4262,6 +4306,61 @@ mod tests {
         assert!(json["echo_cancel"]["far_end"].is_null());
         assert_eq!(json["echo_cancel"]["detail"], "waiting for the speakers");
         assert_eq!(line(&status_lines(&mut a), "echo_cancel"), "on, stopped");
+    }
+
+    #[test]
+    fn pc_sound_in_the_microphone_is_in_the_json_and_its_line_when_on_or_blocked() {
+        let mut a = app();
+        // Off by default: the JSON carries it, the text report leaves it out.
+        let json = status(&mut a);
+        assert_eq!(json["pc_sound_in_mic"]["on"], false);
+        assert_eq!(json["pc_sound_in_mic"]["running"], false);
+        assert_eq!(json["pc_sound_in_mic"]["detail"], "");
+        assert!(
+            !status_report(&a)
+                .lines()
+                .any(|line| line.starts_with("pc_sound_in_mic:")),
+            "{}",
+            status_report(&a)
+        );
+        // On and blocked by isolation: the stable reason key in JSON and text.
+        let mut pane = a.settings_state();
+        a.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::SetPcSoundInMic(true),
+            &mut pane,
+        );
+        a.receive(crossfx_core::messages::AudioToUi::PcSoundInMic {
+            running: false,
+            detail: "old_windows".into(),
+        });
+        let json = status(&mut a);
+        assert_eq!(json["pc_sound_in_mic"]["on"], true);
+        assert_eq!(json["pc_sound_in_mic"]["running"], false);
+        assert_eq!(json["pc_sound_in_mic"]["detail"], "old_windows");
+        assert_eq!(
+            line(&status_lines(&mut a), "pc_sound_in_mic"),
+            "on, stopped (old_windows)"
+        );
+        // Mixing: no detail.
+        a.receive(crossfx_core::messages::AudioToUi::PcSoundInMic {
+            running: true,
+            detail: String::new(),
+        });
+        assert_eq!(
+            line(&status_lines(&mut a), "pc_sound_in_mic"),
+            "on, running"
+        );
+        assert_eq!(status(&mut a)["pc_sound_in_mic"]["running"], true);
+        // Idle while no recording program runs: stopped with the stable reason key.
+        a.receive(crossfx_core::messages::AudioToUi::PcSoundInMic {
+            running: false,
+            detail: "idle".into(),
+        });
+        assert_eq!(
+            line(&status_lines(&mut a), "pc_sound_in_mic"),
+            "on, stopped (idle)"
+        );
+        assert_eq!(STATUS_SCHEMA, 1, "an added key leaves the schema alone");
     }
 
     #[test]

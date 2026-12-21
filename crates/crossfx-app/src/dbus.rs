@@ -807,6 +807,7 @@ impl Properties {
             | AppEvent::DevicesChanged { .. }
             | AppEvent::InputMeters(_)
             | AppEvent::EchoCancel { .. }
+            | AppEvent::PcSoundInMic { .. }
             | AppEvent::Calibrated(_)
             | AppEvent::Browser { .. }
             | AppEvent::AudioMode(_)
@@ -2585,6 +2586,11 @@ mod tests {
                 on: true,
                 running: false,
                 detail: Some("no WebRTC module".to_owned()),
+            },
+            AppEvent::PcSoundInMic {
+                on: true,
+                running: false,
+                detail: Some("idle".to_owned()),
             },
             AppEvent::Calibrated(crossfx_core::settings::CalibrationRecord::default()),
             AppEvent::Window { visible: false },
