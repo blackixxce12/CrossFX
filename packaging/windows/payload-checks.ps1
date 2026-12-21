@@ -739,9 +739,9 @@ function Read-MsiFacts([string]$msi) {
     }
     # WiX emits the Condition table only when a feature carries condition rows (a build without
     # the driver feature has none); its absence is an empty table, not an error.
-    $tables = @(Get-MsiRows $msi 'SELECT `Name` FROM `_Tables`')
+    $tables = @(Get-MsiColumn $msi 'SELECT `Name` FROM `_Tables`')
     $conditions = if ($tables -contains 'Condition') {
-        (Get-MsiRows $msi 'SELECT `Feature_`, `Level`, `Condition` FROM `Condition`' 3)
+        @(Get-MsiRows $msi 'SELECT `Feature_`, `Level`, `Condition` FROM `Condition`' 3)
     } else {
         @()
     }
