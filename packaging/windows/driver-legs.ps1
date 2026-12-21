@@ -1471,7 +1471,7 @@ if ($Leg -contains 'T-C15') {
         Assert (Test-Path -LiteralPath $mark -PathType Leaf) "${name}: no $mark after the restart"
         Assert ((Get-Item -LiteralPath $mark).LastWriteTime -le $restart.Started.AddSeconds(1)) "${name}: $mark was written after the restart started"
         $text = Get-GuardLogText
-        Assert ($text -match 'guard: the parent ended with 0xc0000409 after \d+ s; repair \w+, restart true') "${name}: the guard's log does not give the restart's decision"
+        Assert ($text -match 'guard: the parent ended with 0xc0000409 after \d+ s; disengage_apo (true|false), repair \w+, restart true') "${name}: the guard's log does not give the restart's decision"
         Assert ($text.Contains('guard: CrossFX started again after an unexpected stop')) "${name}: the guard's log does not say it started CrossFX again"
         $restarted = Get-Process -Id $restart.Id
         $null = $restarted.Handle
@@ -1520,7 +1520,7 @@ if ($Leg -contains 'T-C15') {
         [void](Wait-For { -not (Test-Alive $restartGuard.Id) } 30 "the restarted instance's guard did not end after taskkill /F")
         Watch-For 15
         Assert (@(Get-AfterCrashStarts).Count -eq $starts) "${name}: a crossfx.exe was started again after taskkill /F"
-        Assert ((Get-GuardLogText) -match 'guard: the parent ended with 0x00000001 after \d+ s; repair \w+, restart false') "${name}: the guard's log does not give taskkill's decision"
+        Assert ((Get-GuardLogText) -match 'guard: the parent ended with 0x00000001 after \d+ s; disengage_apo (true|false), repair \w+, restart false') "${name}: the guard's log does not give taskkill's decision"
         Write-Host '  taskkill /F: no restart'
 
         # 8. Another start without --after-crash, its panic within 10 minutes of the restart: none.
@@ -1533,7 +1533,7 @@ if ($Leg -contains 'T-C15') {
         [void](Wait-For { -not (Test-Alive $secondGuard.Id) } 30 "the second instance's guard did not end")
         Watch-For 20
         Assert (@(Get-AfterCrashStarts).Count -eq $starts) "${name}: a crossfx.exe was started again within 10 minutes of the restart"
-        $decisions = [regex]::Matches((Get-GuardLogText), 'guard: the parent ended with 0xc0000409 after \d+ s; repair \w+, restart (true|false)')
+        $decisions = [regex]::Matches((Get-GuardLogText), 'guard: the parent ended with 0xc0000409 after \d+ s; disengage_apo (true|false), repair \w+, restart (true|false)')
         Assert ($decisions.Count -eq 2) "${name}: the guard's log gives $($decisions.Count) decisions on a panic, not 2"
         Assert ($decisions[1].Groups[1].Value -eq 'false') "${name}: the second panic was to be restarted"
         # 9. Every crossfx.exe the leg saw is one it accounts for, and none of them runs on. Besides

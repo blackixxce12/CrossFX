@@ -177,7 +177,7 @@ function Stop-FileHolder($holder, [string]$path) {
 
 Test-Case 'the kit reads a file another process holds open for appending, as the crash guard holds guard.log' {
     $path = Join-Path $WorkDir 'held-guard.log'
-    $line = 'guard: the parent ended with 0xc0000409 after 61 s; repair none, restart true'
+    $line = 'guard: the parent ended with 0xc0000409 after 61 s; disengage_apo true, repair none, restart true'
     $holder = Start-FileHolder $path $line
     try {
         # What C4-first-start and every read of a live writer's file did before: refused.
