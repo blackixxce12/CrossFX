@@ -193,7 +193,7 @@ fn problems(
 /// `every_language_fits_the_browser_pane_in_each_of_its_states` reads it scrolled to its end too.
 /// Sideways it is held to the rule like any text.
 fn scrolled_under(window: &str, painted: &Painted) -> bool {
-    window.contains("settings-browser")
+    (window.contains("settings-browser") || window.contains("settings-appearance"))
         && !painted.elided
         && painted.rect.left() >= painted.clip.left() - SLACK
         && painted.rect.right() <= painted.clip.right() + SLACK
@@ -380,6 +380,7 @@ fn tab_name(tab: SettingsTab) -> &'static str {
         SettingsTab::Microphone => "microphone",
         SettingsTab::Applications => "applications",
         SettingsTab::Browser => "browser",
+        SettingsTab::Appearance => "appearance",
         SettingsTab::Experimental => "experimental",
     }
 }
@@ -609,6 +610,70 @@ fn every_language_fits_the_browser_pane_in_each_of_its_states() {
                     let window = format!("{code} {system} settings-browser {what} {scrolled}");
                     // Turned to its end, a text that begins above the column's top is one
                     // scrolled out of sight there.
+                    found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
+                        designed_cut(&window, p)
+                            || scrolled_under(&window, p)
+                            || (scrolled == "end"
+                                && !p.elided
+                                && p.rect.top() < p.clip.top()
+                                && p.rect.left() >= p.clip.left() - SLACK
+                                && p.rect.right() <= p.clip.right() + SLACK)
+                    }));
+                }
+            }
+        }
+        found
+    });
+}
+
+/// Settings ▸ Appearance over each thing it can show: the full pane with the default theme and
+/// its Dark/Light pills, a custom theme, Christmas with reduced motion, and the one-line parity
+/// pane at Interface and Interface and sound.
+fn appearance_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
+    let base = || settings_state(platform, SettingsTab::Appearance, WindowsParity::Off);
+    vec![
+        ("default", base()),
+        ("nord", {
+            let mut state = base();
+            state.settings.theme_preset = crossfx_core::ThemePreset::Nord;
+            state
+        }),
+        ("christmas-less-motion", {
+            let mut state = base();
+            state.settings.theme_preset = crossfx_core::ThemePreset::Christmas;
+            state.settings.rainbow_wordmark = true;
+            state.settings.reduced_motion = true;
+            state
+        }),
+        ("interface", {
+            let mut state =
+                settings_state(platform, SettingsTab::Appearance, WindowsParity::Interface);
+            state.settings.reduced_motion = true;
+            state
+        }),
+        (
+            "sound",
+            settings_state(platform, SettingsTab::Appearance, WindowsParity::Sound),
+        ),
+    ]
+}
+
+#[test]
+fn every_language_fits_the_appearance_pane_in_each_of_its_states() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let system = if platform == Platform::LINUX {
+                "linux"
+            } else {
+                "windows"
+            };
+            for (what, state) in appearance_states(platform) {
+                for (scrolled, painted) in [
+                    ("top", settings_window(&state)),
+                    ("end", settings_window_scrolled(&state)),
+                ] {
+                    let window = format!("{code} {system} settings-appearance {what} {scrolled}");
                     found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
                         designed_cut(&window, p)
                             || scrolled_under(&window, p)

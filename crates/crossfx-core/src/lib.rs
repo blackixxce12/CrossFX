@@ -17,6 +17,7 @@ pub mod atomic;
 pub mod audio_mode;
 pub mod browsers;
 pub mod calibration;
+pub mod customization;
 pub mod device_notices;
 pub mod enhancers;
 pub mod fonts;
@@ -39,6 +40,7 @@ pub mod test_support;
 
 pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
 pub use audio_mode::AudioMode;
+pub use customization::{ThemeCredit, ThemePreset, VisualizerStyle};
 pub use hotkeys::{HotkeyCommand, HotkeySettings};
 pub use messages::{
     AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TailEnd, TargetVolume,

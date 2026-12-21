@@ -933,7 +933,7 @@ fn paint_box(
         FxImage::DropDownArrow
     };
     let art = fitted_rect(arrow_box(rect), art_size(image));
-    if let Some(texture) = assets.texture(ui.ctx(), image, palette.mode(), art.size()) {
+    if let Some(texture) = assets.texture_for_palette(ui.ctx(), image, palette, art.size()) {
         painter.image(
             texture.id(),
             art,
@@ -1091,11 +1091,7 @@ fn row(
     let painter = ui.painter();
 
     if highlighted {
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            palette.color(FxColor::ImageButton),
-        );
+        painter.rect_filled(rect, CornerRadius::ZERO, palette.selection_fill());
     }
     if ticked {
         // FxTheme's one addition to the stock item: a rectangle around the ticked row.
@@ -1108,7 +1104,7 @@ fn row(
     }
 
     let colour = if highlighted {
-        palette.color(FxColor::HighlightedText)
+        palette.selection_text()
     } else if grey_tip.is_some() {
         super::equalizer::gain_label_colour(palette, false)
     } else {
@@ -2414,5 +2410,57 @@ mod tests {
         let shapes = menu.open();
         assert_eq!(menu_text_count(&shapes, pro_combo(), "Output"), 1);
         assert_eq!(menu_text_count(&shapes, pro_combo(), "Input"), 0);
+    }
+
+    #[test]
+    fn ticked_and_hovered_rows_draw_readable_selection_colours_in_every_palette() {
+        use crate::theme::contrast_ratio;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in crossfx_core::ThemePreset::ALL {
+                for windows in [false, true] {
+                    let palette = Palette::new(mode).with_preset(preset).windows(windows);
+                    let ctx = test_context();
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        let _ = row(
+                            ui,
+                            palette,
+                            ("General", "General"),
+                            &theme::semibold(14.0),
+                            (180.0, 24.0),
+                            (true, None),
+                            None,
+                        );
+                    });
+                    let shapes = std::mem::take(&mut output.shapes);
+                    output.drop_without_applying_deltas();
+                    let fill = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            Shape::Rect(rect) if rect.fill == palette.selection_fill() => {
+                                Some(rect.fill)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{mode:?} {preset:?} windows={windows}: no selected fill")
+                        });
+                    let colour = crate::views::testing::texts(&shapes)
+                        .into_iter()
+                        .find(|(text, _, _)| text == "General")
+                        .map(|(_, _, colour)| colour)
+                        .expect("the row text");
+                    assert_eq!(
+                        colour,
+                        palette.selection_text(),
+                        "{mode:?} {preset:?} windows={windows}"
+                    );
+                    let ratio = contrast_ratio(colour, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{mode:?} {preset:?} windows={windows}: {ratio:.2}:1"
+                    );
+                }
+            }
+        }
     }
 }

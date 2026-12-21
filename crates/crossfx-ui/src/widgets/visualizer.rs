@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Mesh, Pos2, Rect, Shape, Ui, pos2, vec2};
 
-use crossfx_core::{NUM_SPECTRUM_BARS, SpectrumFrame};
+use crossfx_core::{NUM_SPECTRUM_BARS, SpectrumFrame, VisualizerStyle};
 
 use crate::layout::visualizer as geometry;
 use crate::state::UiState;
@@ -154,6 +154,11 @@ pub struct VisualizerAnimation {
     level: [f32; NUM_BANDS],
     /// Each band's ten history bars, newest in the middle (`FxVisualizer::band_graph_`).
     graph: [[f32; NUM_BARS]; NUM_BANDS],
+    /// Smoothly decaying peak-hold per band for the bars and LED-matrix styles.
+    peaks: [f32; NUM_BANDS],
+    /// Continuous animation phase for the wave, pulse and aurora styles; advances only while
+    /// the strip is unsettled, so a resting strip holds still.
+    phase: f32,
     /// The ripple's steps.
     cadence: Cadence,
     /// When the last frame was, on egui's clock.
@@ -183,6 +188,8 @@ impl VisualizerAnimation {
         Self {
             level: [0.0; NUM_BANDS],
             graph: [[0.0; NUM_BARS]; NUM_BANDS],
+            peaks: [0.0; NUM_BANDS],
+            phase: 0.0,
             cadence: Cadence::new(),
             last: 0.0,
             frame: None,
@@ -210,7 +217,9 @@ impl VisualizerAnimation {
     /// original in, and the point at which the widget stops asking for 30 Hz repaints.
     #[must_use]
     pub fn is_settled(&self) -> bool {
-        self.level.iter().all(|&l| l == 0.0) && self.bars().iter().all(|&b| b == 0.0)
+        self.level.iter().all(|&l| l == 0.0)
+            && self.peaks.iter().all(|&p| p == 0.0)
+            && self.bars().iter().all(|&b| b == 0.0)
     }
 
     /// How long after the last [`Self::advance`] the strip wants its next frame: at the next step
@@ -247,9 +256,21 @@ impl VisualizerAnimation {
         };
 
         let decay = decay_factor(dt, RELEASE_TAU_SECS);
-        for (level, &raw) in self.level.iter_mut().zip(spectrum.iter()) {
+        for ((level, peak), &raw) in self
+            .level
+            .iter_mut()
+            .zip(self.peaks.iter_mut())
+            .zip(spectrum.iter())
+        {
             let incoming = if active { sanitise(raw) } else { 0.0 };
             *level = hold_release(*level, incoming, decay);
+            let decayed_peak = (*peak - dt * 0.9).max(0.0);
+            let next_peak = (*level).max(decayed_peak);
+            *peak = if next_peak < SETTLE_FLOOR {
+                0.0
+            } else {
+                next_peak
+            };
         }
 
         let refresh = self.frame.and_then(|frame| frame.refresh);
@@ -258,6 +279,9 @@ impl VisualizerAnimation {
             for (bars, &level) in self.graph.iter_mut().zip(self.level.iter()) {
                 ripple(bars, level);
             }
+        }
+        if !self.is_settled() {
+            self.phase = (self.phase + dt * 2.4) % (std::f32::consts::TAU * 64.0);
         }
         if self.is_settled() {
             self.cadence.rest();
@@ -301,13 +325,15 @@ impl<'a> VisualizerWidget<'a> {
         self.animation
             .advance(&self.state.spectrum, audio_active && enabled, now);
 
-        paint(
+        let style = self.state.effective_visualizer_style();
+        paint_styled(
             ui,
             rect,
             palette,
             enabled,
             audio_active,
-            self.animation.bars(),
+            style,
+            self.animation,
         );
 
         // At the next step while anything is still moving; nothing once it has settled (see
@@ -515,6 +541,381 @@ fn paint(ui: &Ui, rect: Rect, palette: Palette, enabled: bool, audio_active: boo
         push_bar(&mut mesh, rect, left, value, high, low);
     }
     painter.add(Shape::mesh(mesh));
+}
+
+/// Paint the strip in its chosen style.
+///
+/// The classic style is the original's hundred-bar ripple; the five other styles reuse the same
+/// ten-band levels, release envelope and 30 Hz cadence, so switching styles adds no frames and no
+/// idle work — every painter reads the one [`VisualizerAnimation`] the widget advances.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_styled(
+    ui: &Ui,
+    rect: Rect,
+    palette: Palette,
+    enabled: bool,
+    audio_active: bool,
+    style: VisualizerStyle,
+    animation: &VisualizerAnimation,
+) {
+    if style == VisualizerStyle::Classic {
+        paint(ui, rect, palette, enabled, audio_active, animation.bars());
+        return;
+    }
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(CORNER_RADIUS as u8),
+        palette.color(FxColor::ControlBackground),
+    );
+    let (high, low) = graph_colours(palette, enabled, audio_active);
+    let alpha = if audio_active {
+        ALPHA_ACTIVE
+    } else {
+        ALPHA_IDLE
+    };
+    let colour_or_grey = |id: FxColor| {
+        if enabled {
+            with_alpha(palette.color(id), alpha)
+        } else {
+            with_alpha(palette.greyed(palette.color(id)), alpha)
+        }
+    };
+    let peak_colour = colour_or_grey(FxColor::SliderHighlight);
+    let eq_start = colour_or_grey(FxColor::EqStart);
+    match style {
+        VisualizerStyle::Classic => {}
+        VisualizerStyle::Wave => {
+            paint_wave(&painter, rect, &animation.level, animation.phase, high, low);
+        }
+        VisualizerStyle::Bars => paint_bars(
+            &painter,
+            rect,
+            &animation.level,
+            &animation.peaks,
+            high,
+            low,
+            peak_colour,
+        ),
+        VisualizerStyle::Pulse => {
+            paint_pulse(&painter, rect, &animation.level, animation.phase, high, low);
+        }
+        VisualizerStyle::Dots => paint_dots(
+            &painter,
+            rect,
+            palette,
+            &animation.level,
+            &animation.peaks,
+            high,
+            low,
+            eq_start,
+            peak_colour,
+        ),
+        VisualizerStyle::Aurora => paint_aurora(
+            &painter,
+            rect,
+            &animation.level,
+            animation.phase,
+            high,
+            low,
+            eq_start,
+        ),
+    }
+}
+
+/// Smooth cosine interpolation across the 10 spectrum bands at `t` in `0.0..=1.0`.
+fn sample_bands(levels: &[f32; NUM_BANDS], t: f32) -> f32 {
+    let scaled = t.clamp(0.0, 1.0) * (NUM_BANDS - 1) as f32;
+    let idx = (scaled.floor() as usize).min(NUM_BANDS - 2);
+    let frac = scaled - idx as f32;
+    let mu = (1.0 - (frac * std::f32::consts::PI).cos()) * 0.5;
+    sanitise(levels[idx]) * (1.0 - mu) + sanitise(levels[idx + 1]) * mu
+}
+
+fn paint_wave(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32; NUM_BANDS],
+    phase: f32,
+    high: Color32,
+    low: Color32,
+) {
+    const SAMPLES: usize = 120;
+    let left = rect.left() + 24.0;
+    let right = rect.right() - 24.0;
+    let width = (right - left).max(1.0);
+    let mid_y = rect.center().y;
+    let max_amp = rect.height() * 0.42;
+
+    let mut top_pts = Vec::with_capacity(SAMPLES);
+    let mut bot_pts = Vec::with_capacity(SAMPLES);
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(SAMPLES * 2);
+    mesh.reserve_triangles((SAMPLES - 1) * 6);
+
+    let fill_edge = with_alpha(high, 0.32);
+    let fill_core = with_alpha(low, 0.14);
+
+    for i in 0..SAMPLES {
+        let u = i as f32 / (SAMPLES - 1) as f32;
+        let x = left + u * width;
+        let band = sample_bands(levels, u);
+        let ripple_mod = if band > 0.005 {
+            0.78 + 0.22 * (u * 18.0 - phase * 2.2).sin()
+        } else {
+            1.0
+        };
+        let amp = (band * ripple_mod * max_amp).max(0.75);
+        let ty = mid_y - amp;
+        let by = mid_y + amp;
+        top_pts.push(pos2(x, ty));
+        bot_pts.push(pos2(x, by));
+
+        mesh.colored_vertex(pos2(x, ty), fill_edge);
+        mesh.colored_vertex(pos2(x, by), fill_core);
+        if i > 0 {
+            let base = (i as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 2, base + 1, base + 3);
+        }
+    }
+
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(
+        top_pts.clone(),
+        egui::Stroke::new(4.5, with_alpha(low, 0.20)),
+    ));
+    painter.add(Shape::line(
+        bot_pts.clone(),
+        egui::Stroke::new(4.5, with_alpha(high, 0.20)),
+    ));
+    painter.add(Shape::line(top_pts, egui::Stroke::new(2.0, low)));
+    painter.add(Shape::line(bot_pts, egui::Stroke::new(2.0, high)));
+}
+
+fn paint_bars(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32; NUM_BANDS],
+    peaks: &[f32; NUM_BANDS],
+    high: Color32,
+    low: Color32,
+    peak_colour: Color32,
+) {
+    const BARS: usize = 30;
+    let pad_x = 26.0;
+    let usable_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let pitch = usable_w / BARS as f32;
+    let bar_w = (pitch * 0.62).max(4.0);
+    let bottom = rect.bottom() - 10.0;
+    let max_h = (rect.height() - 20.0).max(1.0);
+
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(BARS * 4);
+    mesh.reserve_triangles(BARS * 6);
+
+    for i in 0..BARS {
+        let u = i as f32 / (BARS - 1) as f32;
+        let val = sample_bands(levels, u);
+        let peak = sample_bands(peaks, u);
+        let h = (val * max_h).max(2.0);
+        let x0 = rect.left() + pad_x + i as f32 * pitch + (pitch - bar_w) * 0.5;
+        let x1 = x0 + bar_w;
+        let y0 = bottom - h;
+
+        let base = u32::try_from(mesh.vertices.len()).unwrap_or(u32::MAX);
+        mesh.colored_vertex(pos2(x0, y0), low);
+        mesh.colored_vertex(pos2(x1, y0), low);
+        mesh.colored_vertex(pos2(x0, bottom), high);
+        mesh.colored_vertex(pos2(x1, bottom), high);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 2, base + 1, base + 3);
+
+        if peak > val + 0.015 {
+            let py = bottom - peak * max_h;
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x0, py - 2.0), vec2(bar_w, 2.5)),
+                CornerRadius::same(1),
+                peak_colour,
+            );
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn paint_pulse(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32; NUM_BANDS],
+    phase: f32,
+    high: Color32,
+    low: Color32,
+) {
+    const PILLS: usize = 40;
+    let pad_x = 26.0;
+    let usable_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let pitch = usable_w / PILLS as f32;
+    let pill_w = (pitch * 0.55).max(4.0);
+    let mid_y = rect.center().y;
+    let max_h = (rect.height() - 20.0).max(1.0);
+
+    // Subtle horizontal spine behind the pills.
+    painter.hline(
+        (rect.left() + pad_x)..=(rect.right() - pad_x),
+        mid_y,
+        egui::Stroke::new(1.0, with_alpha(low, 0.25)),
+    );
+
+    for i in 0..PILLS {
+        let u = i as f32 / (PILLS - 1) as f32;
+        let band = sample_bands(levels, u);
+        let beat = if band > 0.005 {
+            0.85 + 0.15 * (u * 10.0 - phase * 1.8).cos()
+        } else {
+            1.0
+        };
+        let level = (band * beat).clamp(0.0, 1.0);
+        let h = (level * max_h).max(3.0);
+        let x0 = rect.left() + pad_x + i as f32 * pitch + (pitch - pill_w) * 0.5;
+        let pill = Rect::from_min_size(pos2(x0, mid_y - h * 0.5), vec2(pill_w, h));
+        let colour = high.lerp_to_gamma(low, level);
+        if level > 0.12 {
+            painter.rect_filled(
+                pill.expand2(vec2(1.5, 2.0)),
+                CornerRadius::same(5),
+                with_alpha(colour, 0.18),
+            );
+        }
+        painter.rect_filled(pill, CornerRadius::same(4), colour);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dots(
+    painter: &egui::Painter,
+    rect: Rect,
+    palette: Palette,
+    levels: &[f32; NUM_BANDS],
+    peaks: &[f32; NUM_BANDS],
+    high: Color32,
+    low: Color32,
+    mid: Color32,
+    peak_colour: Color32,
+) {
+    const COLS: usize = 32;
+    const ROWS: usize = 10;
+    let pad_x = 28.0;
+    let pad_y = 11.0;
+    let usable_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let usable_h = (rect.height() - pad_y * 2.0).max(1.0);
+    let col_pitch = usable_w / COLS as f32;
+    let row_pitch = usable_h / ROWS as f32;
+    let cell_w = (col_pitch * 0.68).max(4.0);
+    let cell_h = (row_pitch * 0.64).max(3.0);
+    let unlit = palette.color_alpha(FxColor::Outline, 0.45);
+
+    for c in 0..COLS {
+        let u = c as f32 / (COLS - 1) as f32;
+        let level = sample_bands(levels, u);
+        let peak = sample_bands(peaks, u);
+        let lit_rows = (level * ROWS as f32).round() as usize;
+        let peak_row = if peak > SETTLE_FLOOR {
+            Some(
+                ((peak * ROWS as f32).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(ROWS - 1),
+            )
+        } else {
+            None
+        };
+        let x0 = rect.left() + pad_x + c as f32 * col_pitch + (col_pitch - cell_w) * 0.5;
+        for r in 0..ROWS {
+            // Row 0 is bottom, row ROWS - 1 is top.
+            let y0 =
+                rect.bottom() - pad_y - (r + 1) as f32 * row_pitch + (row_pitch - cell_h) * 0.5;
+            let cell = Rect::from_min_size(pos2(x0, y0), vec2(cell_w, cell_h));
+            let is_peak = peak_row == Some(r) && r >= lit_rows;
+            let colour = if is_peak {
+                peak_colour
+            } else if r < lit_rows {
+                let t = r as f32 / (ROWS - 1) as f32;
+                if t < 0.5 {
+                    high.lerp_to_gamma(mid, t * 2.0)
+                } else {
+                    mid.lerp_to_gamma(low, (t - 0.5) * 2.0)
+                }
+            } else {
+                unlit
+            };
+            painter.rect_filled(cell, CornerRadius::same(2), colour);
+        }
+    }
+}
+
+fn paint_aurora(
+    painter: &egui::Painter,
+    rect: Rect,
+    levels: &[f32; NUM_BANDS],
+    phase: f32,
+    high: Color32,
+    low: Color32,
+    mid: Color32,
+) {
+    const SAMPLES: usize = 96;
+    let left = rect.left() + 18.0;
+    let right = rect.right() - 18.0;
+    let width = (right - left).max(1.0);
+    let base_y = rect.bottom() - 10.0;
+    let max_h = (rect.height() - 22.0).max(1.0);
+
+    let layers = [
+        (0usize, 4usize, 1.0_f32, 0.32_f32, high, 0.0_f32),
+        (3usize, 7usize, 1.35_f32, 0.36_f32, mid, 1.7_f32),
+        (6usize, 10usize, 1.75_f32, 0.42_f32, low, 3.1_f32),
+    ];
+
+    for (start, end, freq, alpha, colour, offset) in layers {
+        let energy = levels[start..end]
+            .iter()
+            .copied()
+            .map(sanitise)
+            .fold(0.0_f32, f32::max);
+        let mut ridge = Vec::with_capacity(SAMPLES);
+        let mut mesh = Mesh::default();
+        mesh.reserve_vertices(SAMPLES * 2);
+        mesh.reserve_triangles((SAMPLES - 1) * 6);
+
+        let top_col = with_alpha(colour, alpha);
+        let bot_col = with_alpha(colour, 0.02);
+
+        for i in 0..SAMPLES {
+            let u = i as f32 / (SAMPLES - 1) as f32;
+            let x = left + u * width;
+            let local = sample_bands(levels, u);
+            let env = (0.45 * energy + 0.55 * local).clamp(0.0, 1.0);
+            let wave = 0.72
+                + 0.28
+                    * ((u * std::f32::consts::TAU * freq + phase + offset).sin() * 0.65
+                        + (u * std::f32::consts::TAU * (freq * 1.7) - phase * 0.8 + offset).cos()
+                            * 0.35);
+            let h = (env * wave * max_h).max(1.5);
+            let y = base_y - h;
+            ridge.push(pos2(x, y));
+
+            mesh.colored_vertex(pos2(x, y), top_col);
+            mesh.colored_vertex(pos2(x, base_y), bot_col);
+            if i > 0 {
+                let base = (i as u32 - 1) * 2;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 2, base + 1, base + 3);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+        painter.add(Shape::line(ridge, egui::Stroke::new(1.8, colour)));
+    }
 }
 
 /// Append one bar to `mesh` as a vertical gradient strip.
@@ -1070,5 +1471,68 @@ mod tests {
         let bounds = mesh.calc_bounds();
         assert!((bounds.left() - (rect.left() + BAR_X0)).abs() < 1e-3);
         assert!((bounds.right() - (rect.left() + 931.9)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn every_visualizer_style_renders_cleanly_in_active_and_disabled_states() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(geometry::WIDTH, geometry::HEIGHT));
+        let palette = Palette::new(ThemeMode::Dark);
+        let mut animation = VisualizerAnimation::new();
+        for _ in 0..10 {
+            after(&mut animation, 0.8, true, FRAME_INTERVAL_SECS);
+        }
+        for style in VisualizerStyle::ALL {
+            for enabled in [true, false] {
+                for audio_active in [true, false] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            paint_styled(
+                                ui,
+                                rect,
+                                palette,
+                                enabled,
+                                audio_active,
+                                style,
+                                &animation,
+                            );
+                        },
+                    );
+                    output.textures_delta.clear();
+                    assert!(
+                        !output.shapes.is_empty(),
+                        "{style:?} enabled={enabled} active={audio_active} painted nothing"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peaks_and_phase_settle_with_the_history_and_hold_still_at_rest() {
+        let mut animation = VisualizerAnimation::new();
+        for _ in 0..30 {
+            after(&mut animation, 0.9, true, FRAME_INTERVAL_SECS);
+        }
+        assert!(!animation.is_settled());
+        assert!(animation.peaks.iter().any(|&p| p > 0.0));
+        let moving_phase = animation.phase;
+        assert!(moving_phase > 0.0);
+        for _ in 0..120 {
+            after(&mut animation, 0.0, false, FRAME_INTERVAL_SECS);
+        }
+        assert!(animation.is_settled());
+        assert!(animation.peaks.iter().all(|&p| p == 0.0));
+        assert_eq!(animation.repaint_interval(), None);
+        let resting_phase = animation.phase;
+        after(&mut animation, 0.0, false, FRAME_INTERVAL_SECS);
+        assert_eq!(
+            animation.phase, resting_phase,
+            "a resting strip holds still"
+        );
     }
 }

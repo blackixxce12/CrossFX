@@ -6,7 +6,7 @@
 //! transparency say so explicitly — exactly as the C++ does.
 
 use crate::typeface::Weight;
-use crossfx_core::ThemeMode;
+use crossfx_core::{ThemeMode, ThemePreset};
 use egui::{Color32, CornerRadius, FontDefinitions, FontId, Stroke, Visuals};
 
 /// Every named colour in the original theme, in `FxColor` order.
@@ -64,6 +64,71 @@ pub const LIGHT: [u32; NUM_COLORS] = [
     0xc0_c0c0, 0x4e_4e4e, 0x23_b6eb,
 ];
 
+/// Nord theme palette, adapted from the Nord colour scheme (`theme::Palette`'s credits live in
+/// [`crossfx_core::ThemePreset::credit`]).
+pub const NORD: [u32; NUM_COLORS] = [
+    0x2e_3440, 0x2e_3440, 0x3b_4252, 0x43_4c5e, 0xd8_dee9, 0x24_2933, 0xec_eff4, 0x27_2c36,
+    0xec_eff4, 0x24_2933, 0x4c_6a92, 0x88_c0d0, 0x81_92ab, 0x88_c0d0, 0xbf_616a, 0x24_2933,
+    0x5e_81ac, 0x88_c0d0, 0x5e_81ac, 0x88_c0d0, 0x8f_bcbb, 0x3b_4f6b, 0xe5_e9f0, 0x4c_566a,
+    0x1b_1f27, 0x4c_566a, 0x88_c0d0,
+];
+
+/// Gruvbox theme palette.
+pub const GRUVBOX: [u32; NUM_COLORS] = [
+    0x28_2828, 0x28_2828, 0x3c_3836, 0x50_4945, 0xd5_c4a1, 0x1d_2021, 0xfb_f1c7, 0x1f_2223,
+    0xfb_f1c7, 0x1d_2021, 0xb5_490a, 0xfe_8019, 0xa8_9984, 0x8e_c07c, 0xfb_4934, 0x1d_2021,
+    0xd6_5d0e, 0xfa_bd2f, 0xd6_5d0e, 0xfa_bd2f, 0xfe_8019, 0x6b_3009, 0xeb_dbb2, 0x50_4945,
+    0x14_1617, 0x66_5c54, 0xfe_8019,
+];
+
+/// Dracula theme palette.
+pub const DRACULA: [u32; NUM_COLORS] = [
+    0x28_2a36, 0x28_2a36, 0x38_3b4d, 0x44_475a, 0xd8_dae8, 0x1e_2029, 0xf8_f8f2, 0x21_222c,
+    0xf8_f8f2, 0x1e_2029, 0x7b_4bb7, 0xbd_93f9, 0x8b_98c7, 0x8b_e9fd, 0xff_5555, 0x1e_2029,
+    0xbd_93f9, 0xff_79c6, 0xbd_93f9, 0xff_79c6, 0xff_79c6, 0x53_3578, 0xf8_f8f2, 0x44_475a,
+    0x16_171f, 0x62_72a4, 0xff_79c6,
+];
+
+/// Tokyo Night theme palette.
+pub const TOKYO_NIGHT: [u32; NUM_COLORS] = [
+    0x1a_1b26, 0x1a_1b26, 0x24_283b, 0x33_3a56, 0xa9_b1d6, 0x13_141c, 0xe0_e7ff, 0x16_1721,
+    0xe0_e7ff, 0x13_141c, 0x3b_58a3, 0x7a_a2f7, 0x73_7aa2, 0x7d_cfff, 0xf7_768e, 0x13_141c,
+    0x7a_a2f7, 0xbb_9af7, 0x7a_a2f7, 0x7d_cfff, 0xbb_9af7, 0x32_3e6e, 0xc0_caf5, 0x34_3b58,
+    0x0d_0e14, 0x56_5f89, 0x7a_a2f7,
+];
+
+/// Rosé Pine theme palette.
+pub const ROSE_PINE: [u32; NUM_COLORS] = [
+    0x19_1724, 0x19_1724, 0x26_233a, 0x39_3552, 0xc8_c4dc, 0x12_101b, 0xf2_f0ff, 0x15_1320,
+    0xf2_f0ff, 0x12_101b, 0x9e_4263, 0xeb_6f92, 0x90_8caa, 0x9c_cfd8, 0xeb_6f92, 0x12_101b,
+    0xeb_6f92, 0xeb_bcba, 0xeb_6f92, 0xc4_a7e7, 0xeb_bcba, 0x5c_2c44, 0xe0_def4, 0x39_3552,
+    0x0e_0d16, 0x6e_6a86, 0xeb_bcba,
+];
+
+/// Kanagawa theme palette.
+pub const KANAGAWA: [u32; NUM_COLORS] = [
+    0x1f_1f28, 0x1f_1f28, 0x2a_2a37, 0x3c_3c4f, 0xc8_c093, 0x16_161d, 0xef_ead2, 0x18_1820,
+    0xef_ead2, 0x16_161d, 0x45_5f96, 0x7e_9cd8, 0x8e_8a7e, 0x7a_a89f, 0xe4_6876, 0x16_161d,
+    0x7e_9cd8, 0xdc_a561, 0x7e_9cd8, 0xdc_a561, 0x95_7fb8, 0x39_4669, 0xdc_d7ba, 0x36_3646,
+    0x10_1016, 0x54_546d, 0xdc_a561,
+];
+
+/// Everforest theme palette.
+pub const EVERFOREST: [u32; NUM_COLORS] = [
+    0x2d_353b, 0x2d_353b, 0x3a_464c, 0x4f_5b58, 0xd3_c6aa, 0x23_2a2e, 0xf2_ebd9, 0x26_2d32,
+    0xf2_ebd9, 0x23_2a2e, 0x4c_6e42, 0xa7_c080, 0x9d_a9a0, 0x83_c092, 0xe6_7e80, 0x23_2a2e,
+    0x83_c092, 0xa7_c080, 0x83_c092, 0xdb_bc7f, 0xa7_c080, 0x38_523e, 0xd3_c6aa, 0x47_5258,
+    0x1b_2125, 0x62_706c, 0xa7_c080,
+];
+
+/// Christmas festive evergreen & crimson-gold theme palette (CrossFX's own).
+pub const CHRISTMAS: [u32; NUM_COLORS] = [
+    0x12_201b, 0x12_201b, 0x1d_332b, 0x2b_4a3e, 0xd2_e3db, 0x0b_1411, 0xf7_faf8, 0x0e_1915,
+    0xf7_faf8, 0x0b_1411, 0xb0_1c26, 0xe8_3f48, 0x8a_a89b, 0x34_b378, 0xff_5c66, 0x0b_1411,
+    0xd9_303b, 0xf5_c542, 0xe8_3f48, 0xf5_c542, 0x34_b378, 0x7a_1c24, 0xf0_f7f4, 0x28_473b,
+    0x07_0f0c, 0x43_695a, 0xf5_c542,
+];
+
 /// The lightest grey [`Palette::greyed`] gives in the light palette: `#767676`, 3.4:1 on the light
 /// `ControlBackground` (`#e0e0e0`) the visualizer and the equalizer are drawn on.
 pub const LIGHT_GREY_LIMIT: u8 = 0x76;
@@ -95,6 +160,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     mode: ThemeMode,
+    preset: ThemePreset,
     windows: bool,
 }
 
@@ -103,8 +169,32 @@ impl Palette {
     pub const fn new(mode: ThemeMode) -> Self {
         Self {
             mode,
+            preset: ThemePreset::Default,
             windows: false,
         }
+    }
+
+    /// Apply a global theme preset (`ThemePreset::Default` uses `mode`).
+    #[must_use]
+    pub const fn with_preset(self, preset: ThemePreset) -> Self {
+        Self { preset, ..self }
+    }
+
+    /// The effective theme preset: reverts to `Default` when the original's look is in force
+    /// ([`Palette::windows`]).
+    #[must_use]
+    pub const fn preset(self) -> ThemePreset {
+        if self.windows {
+            ThemePreset::Default
+        } else {
+            self.preset
+        }
+    }
+
+    /// The preset asked for before [`Palette::windows`] clamps it to the original's palette.
+    #[must_use]
+    pub const fn raw_preset(self) -> ThemePreset {
+        self.preset
     }
 
     /// The palette of the original FxSound for Windows exactly as it is, the two legibility repairs
@@ -130,15 +220,40 @@ impl Palette {
 
     #[must_use]
     pub const fn is_dark(self) -> bool {
-        matches!(self.mode, ThemeMode::Dark)
+        match self.preset() {
+            ThemePreset::Default => matches!(self.mode, ThemeMode::Dark),
+            _ => true,
+        }
+    }
+
+    /// Three representative swatches `[background, accent, secondary accent]` for the theme
+    /// cards in Settings ▸ Appearance.
+    #[must_use]
+    pub const fn preview_swatches(preset: ThemePreset, mode: ThemeMode) -> [Color32; 3] {
+        let palette = Self::new(mode).with_preset(preset);
+        [
+            palette.color(FxColor::WindowBackground),
+            palette.color(FxColor::ImageButton),
+            palette.color(FxColor::GraphLow),
+        ]
     }
 
     /// An opaque colour from the active palette.
     #[must_use]
     pub const fn color(self, id: FxColor) -> Color32 {
-        let table = match self.mode {
-            ThemeMode::Dark => &DARK,
-            ThemeMode::Light => &LIGHT,
+        let table = match self.preset() {
+            ThemePreset::Default => match self.mode {
+                ThemeMode::Dark => &DARK,
+                ThemeMode::Light => &LIGHT,
+            },
+            ThemePreset::Nord => &NORD,
+            ThemePreset::Gruvbox => &GRUVBOX,
+            ThemePreset::Dracula => &DRACULA,
+            ThemePreset::TokyoNight => &TOKYO_NIGHT,
+            ThemePreset::RosePine => &ROSE_PINE,
+            ThemePreset::Kanagawa => &KANAGAWA,
+            ThemePreset::Everforest => &EVERFOREST,
+            ThemePreset::Christmas => &CHRISTMAS,
         };
         let rgb = table[id as usize];
         Color32::from_rgb(
@@ -159,6 +274,23 @@ impl Palette {
             c.b(),
             (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
         )
+    }
+
+    /// The fill behind a selected or highlighted row, menu item or segmented pill.
+    ///
+    /// [`FxColor::TextButtonBackground`], not [`FxColor::ImageButton`]: with
+    /// [`Palette::selection_text`] on top it keeps at least 4.5:1 (WCAG AA for small text) in the
+    /// Default dark and light palettes and in every custom preset. `ImageButton` behind
+    /// `HighlightedText` is 4.17:1 in Default dark and falls to 1.68–3.82:1 in most presets.
+    #[must_use]
+    pub const fn selection_fill(self) -> Color32 {
+        self.color(FxColor::TextButtonBackground)
+    }
+
+    /// The text drawn on [`Palette::selection_fill`].
+    #[must_use]
+    pub const fn selection_text(self) -> Color32 {
+        self.color(FxColor::HighlightedText)
     }
 
     /// The window's background, used for the root clear colour too.
@@ -182,9 +314,10 @@ impl Palette {
     /// `Outline`.
     #[must_use]
     pub const fn divider(self) -> Color32 {
-        match self.mode {
-            ThemeMode::Light if !self.windows => Color32::from_rgb(0xc0, 0xc0, 0xc0),
-            ThemeMode::Dark | ThemeMode::Light => self.color(FxColor::Outline),
+        if !self.is_dark() && !self.windows {
+            Color32::from_rgb(0xc0, 0xc0, 0xc0)
+        } else {
+            self.color(FxColor::Outline)
         }
     }
 
@@ -202,13 +335,11 @@ impl Palette {
     #[must_use]
     pub fn greyed(self, colour: Color32) -> Color32 {
         let [r, g, b, a] = colour.to_srgba_unmultiplied();
-        let grey = match self.mode {
-            ThemeMode::Dark => r.max(g).max(b),
-            ThemeMode::Light if self.windows => r.max(g).max(b),
-            ThemeMode::Light => {
-                let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
-                (luma.round() as u8).min(LIGHT_GREY_LIMIT)
-            }
+        let grey = if self.is_dark() || self.windows {
+            r.max(g).max(b)
+        } else {
+            let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            (luma.round() as u8).min(LIGHT_GREY_LIMIT)
         };
         Color32::from_rgba_unmultiplied(grey, grey, grey, a)
     }
@@ -543,5 +674,109 @@ mod tests {
             (base.r(), base.g(), base.b())
         );
         assert_eq!(faded.a(), 51);
+    }
+
+    #[test]
+    fn every_custom_preset_keeps_readable_contrast_and_gives_way_to_windows_parity() {
+        for preset in ThemePreset::ALL {
+            let p = Palette::new(ThemeMode::Light).with_preset(preset);
+            assert_eq!(
+                p.color(FxColor::WindowBackground),
+                p.color(FxColor::WidgetBackground),
+                "{preset:?}"
+            );
+            assert_eq!(p.raw_preset(), preset);
+            if preset.is_dark_only() {
+                assert!(
+                    p.is_dark(),
+                    "{preset:?} must be dark under a light base mode"
+                );
+                let bg = p.color(FxColor::WindowBackground);
+                assert!(
+                    contrast_ratio(p.color(FxColor::DefaultText), bg) >= 4.5,
+                    "{preset:?} DefaultText contrast"
+                );
+                assert!(
+                    contrast_ratio(p.color(FxColor::HighlightedText), bg) >= 7.0,
+                    "{preset:?} HighlightedText contrast"
+                );
+                assert!(
+                    contrast_ratio(
+                        p.color(FxColor::HighlightedText),
+                        p.color(FxColor::TextButtonBackground)
+                    ) >= 4.0,
+                    "{preset:?} TextButton contrast"
+                );
+                assert!(
+                    contrast_ratio(p.color(FxColor::HintText), bg) >= 3.0,
+                    "{preset:?} HintText contrast"
+                );
+                let win = p.windows(true);
+                assert_eq!(win.preset(), ThemePreset::Default);
+                assert_eq!(win.raw_preset(), preset);
+                assert_eq!(
+                    win.color(FxColor::WindowBackground),
+                    Palette::new(ThemeMode::Light).color(FxColor::WindowBackground)
+                );
+                assert!(!win.is_dark(), "parity restores the original light palette");
+            } else {
+                assert!(!p.is_dark(), "the default preset follows the base mode");
+                assert_eq!(
+                    p.color(FxColor::WindowBackground),
+                    Palette::new(ThemeMode::Light).color(FxColor::WindowBackground)
+                );
+            }
+            let swatches = Palette::preview_swatches(preset, ThemeMode::Dark);
+            assert_eq!(
+                swatches[0],
+                Palette::new(ThemeMode::Dark)
+                    .with_preset(preset)
+                    .window_background()
+            );
+        }
+        // Proof the presets actually change colours rather than aliasing the default table.
+        let default_bg = Palette::new(ThemeMode::Dark).window_background();
+        for preset in ThemePreset::ALL {
+            let p = Palette::new(ThemeMode::Dark).with_preset(preset);
+            if preset != ThemePreset::Default {
+                assert_ne!(p.window_background(), default_bg, "{preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn selected_rows_and_pills_meet_small_text_contrast_in_both_modes_and_every_preset() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in ThemePreset::ALL {
+                for windows in [false, true] {
+                    let p = Palette::new(mode).with_preset(preset).windows(windows);
+                    let case = format!("{mode:?} {preset:?} windows={windows}");
+                    let selection = contrast_ratio(p.selection_text(), p.selection_fill());
+                    assert!(
+                        selection >= 4.5,
+                        "{case}: selected row/pill text {:?} on {:?} is {selection:.2}:1",
+                        p.selection_text(),
+                        p.selection_fill()
+                    );
+                    // The selected pill/row must stay visibly distinct from the unselected
+                    // surface it sits on.
+                    assert_ne!(
+                        p.selection_fill(),
+                        p.color(FxColor::ControlBackground),
+                        "{case}: selected fill vanished"
+                    );
+                    // The other text pairs the Appearance cards and the selected lists draw.
+                    for (text, fill) in [
+                        (FxColor::HighlightedText, FxColor::ControlBackground),
+                        (FxColor::DefaultText, FxColor::ControlBackground),
+                        (FxColor::HighlightedText, FxColor::DefaultFill),
+                        (FxColor::MenuText, FxColor::DefaultFill),
+                    ] {
+                        let ratio = contrast_ratio(p.color(text), p.color(fill));
+                        assert!(ratio >= 4.5, "{case}: {text:?} on {fill:?} is {ratio:.2}:1");
+                    }
+                }
+            }
+        }
     }
 }

@@ -53,6 +53,10 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   [Calibrating speakers and headphones](#calibrating-speakers-and-headphones).
 - **Speed modes for web players:** Normal, Slowed, Speed and Slowed + Reverb, the "slowed" and
   "sped up" versions of songs, through a small script for your browser.
+- **Themes and visualizer styles.** Nine colour themes, including a festive Christmas one, six
+  styles for the Pro view's spectrum strip, and optional snowfall, a fairy-light garland and a
+  rainbow wordmark, all under Settings > Appearance. **Less motion** in the same pane turns the
+  decorations off and keeps the classic visualizer.
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
@@ -207,9 +211,10 @@ sudo ./crossfx-1.1.5-x86_64/install.sh        # /usr/local unless you name anoth
    The power button switches all processing off and hands the sound back to your devices; with it
    off, presets can still be chosen.
 5. **The window has two views,** Pro (the full one) and the smaller Lite, and a **Settings** dialog
-   for the device lists, the microphone, the language, the browser script and the experimental
-   options. The interface font is Manrope; if you have bought Gilroy, the original's typeface, add
-   its files under Settings > General > Interface font. CrossFX neither ships nor downloads it.
+   for the device lists, the microphone, the language, the browser script, the appearance themes
+   and the experimental options. The interface font is Manrope; if you have bought Gilroy, the
+   original's typeface, add its files under Settings > General > Interface font. CrossFX neither
+   ships nor downloads it.
 
 **Keyboard shortcuts** are set in Settings > General > Keyboard shortcuts, for the power, the window,
 the next and the previous preset, the next playback device and the next speed mode; none is set
@@ -764,3 +769,9 @@ with, endorsed by or supported by FxSound LLC.
 It stands on the shoulders of Xiph's RNNoise (through Joe Neeman's `nnnoiseless`), WebRTC's audio
 processing (through the `sonora` crates), [egui](https://github.com/emilk/egui), PipeWire and the
 other free software it is built from.
+
+The optional colour themes are adapted from community colour schemes: Nord by Sven Greb (MIT),
+Gruvbox by Pavel Pertsev (MIT), Dracula by Zeno Rocha and the Dracula Theme contributors (MIT),
+Tokyo Night by Folke Lemaitre (Apache-2.0), Rosé Pine by Rosé Pine (MIT), Kanagawa by Tommaso
+Laurenzi (MIT) and Everforest by sainnhe (MIT). Their full notices and licences are in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

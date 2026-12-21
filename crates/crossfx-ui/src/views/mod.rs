@@ -32,7 +32,9 @@ use crate::layout;
 use crate::state::{MICROPHONE_NEEDS_CABLE, PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
-use crate::widgets::{EqInteraction, FxComboBox, IconButton, VisualizerAnimation, combo};
+use crate::widgets::{
+    EqInteraction, FestiveAnimation, FxComboBox, IconButton, VisualizerAnimation, combo,
+};
 use crossfx_core::i18n::tr;
 use crossfx_core::{AudioDevice, DeviceDirection, ViewMode, WindowsLook};
 use egui::{CornerRadius, Pos2, Rect, Ui, Vec2};
@@ -89,6 +91,9 @@ pub struct ViewScratch {
     pub column_face: ColumnFace,
     /// The Pro window's speed popup, while it is open ([`speed::SpeedPopup`]).
     pub speed_popup: Option<speed::SpeedPopup>,
+    /// Elapsed time of the ambient decorations (snowfall, garland, rainbow wordmark). It
+    /// advances only while sound or the fade tail moves, and holds still at rest.
+    pub festive: FestiveAnimation,
 }
 
 impl ViewScratch {

@@ -938,8 +938,8 @@ fn preset_list(
     let font = normal_font();
     // Every row draws its name in `HighlightedText`, selected or not — `paintListBoxItem` never
     // reads the list's `textColourId` (`FxPresetExportDialog.cpp:143-156`).
-    let text_colour = palette.color(FxColor::HighlightedText);
-    let fill = palette.color(FxColor::ImageButton);
+    let text_colour = palette.selection_text();
+    let fill = palette.selection_fill();
 
     let mut toggled = None;
     ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(id), |ui| {
@@ -1093,6 +1093,54 @@ mod tests {
             .drop_without_applying_deltas();
         }
         actions
+    }
+
+    #[test]
+    fn selected_export_rows_draw_readable_selection_colours_in_every_palette() {
+        use crate::theme::contrast_ratio;
+        let outer = Rect::from_min_size(pos2(0.0, 0.0), export::WINDOW_SIZE);
+        let mut state = ExportState {
+            presets: vec!["Rock".to_owned()],
+            ..ExportState::default()
+        };
+        state.selected.insert(0);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in crossfx_core::ThemePreset::ALL {
+                let palette = Palette::new(mode).with_preset(preset);
+                let ctx = test_context();
+                let mut assets = AssetCache::new();
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(outer),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response =
+                            ExportDialog::new(&state).show(ui, outer, palette, &mut assets, "t");
+                        assert!(response.actions.is_empty());
+                    },
+                );
+                let shapes = std::mem::take(&mut output.shapes);
+                output.drop_without_applying_deltas();
+                let fill = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) if rect.fill == palette.selection_fill() => {
+                            Some(rect.fill)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{mode:?} {preset:?}: no selected row fill"));
+                let colour = crate::views::testing::texts(&shapes)
+                    .into_iter()
+                    .find(|(text, _, _)| text == "Rock")
+                    .map(|(_, _, colour)| colour)
+                    .expect("the selected row's text");
+                assert_eq!(colour, palette.selection_text(), "{mode:?} {preset:?}");
+                let ratio = contrast_ratio(colour, fill);
+                assert!(ratio >= 4.5, "{mode:?} {preset:?}: {ratio:.2}:1");
+            }
+        }
     }
 
     #[test]

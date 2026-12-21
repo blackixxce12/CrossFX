@@ -10,8 +10,9 @@ use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
 use crossfx_core::{
-    AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, ReverbStrength,
-    SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ViewMode, WindowsLook, WindowsParity,
+    AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, LaterFeature,
+    ReverbStrength, SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ThemePreset, ViewMode,
+    VisualizerStyle, WindowsLook, WindowsParity,
 };
 use std::time::{Duration, Instant};
 
@@ -506,6 +507,18 @@ pub struct UiState {
     // ---- master ----------------------------------------------------------------------------
     pub power: bool,
     pub theme: ThemeMode,
+    /// Selected global theme preset; `Default` follows [`UiState::theme`].
+    pub theme_preset: ThemePreset,
+    /// Selected visualizer animation style (before parity and less-motion gating).
+    pub visualizer_style: VisualizerStyle,
+    /// Whether snowfall is chosen (before parity and less-motion gating).
+    pub snow_animation: bool,
+    /// Whether the festive garland is chosen (before parity and less-motion gating).
+    pub garland_animation: bool,
+    /// Whether the rainbow wordmark is chosen (before parity and less-motion gating).
+    pub rainbow_wordmark: bool,
+    /// Less motion: suppresses ambient decoration motion and uses the classic visualizer.
+    pub reduced_motion: bool,
     pub view: ViewMode,
 
     // ---- presets ---------------------------------------------------------------------------
@@ -704,6 +717,12 @@ impl Default for UiState {
         Self {
             power: true,
             theme: ThemeMode::Dark,
+            theme_preset: ThemePreset::Default,
+            visualizer_style: VisualizerStyle::Classic,
+            snow_animation: false,
+            garland_animation: false,
+            rainbow_wordmark: false,
+            reduced_motion: false,
             view: ViewMode::Pro,
             presets: Vec::new(),
             selected_preset: None,
@@ -773,6 +792,59 @@ impl UiState {
     #[must_use]
     pub const fn windows_look(&self, look: WindowsLook) -> bool {
         self.windows_parity.windows_look(look)
+    }
+
+    /// The visualizer animation style in effect: the chosen one, except the classic style
+    /// under less motion or from «Like the original FxSound LLC» = Interface on.
+    #[must_use]
+    pub const fn effective_visualizer_style(&self) -> VisualizerStyle {
+        if self.windows_parity.keeps(LaterFeature::VisualizerModes) && !self.reduced_motion {
+            self.visualizer_style
+        } else {
+            VisualizerStyle::Classic
+        }
+    }
+
+    /// Whether snowfall is painted: chosen, not suppressed by less motion, and not given way
+    /// to the original's look at this Windows-parity level.
+    #[must_use]
+    pub const fn snow_active(&self) -> bool {
+        self.snow_animation
+            && !self.reduced_motion
+            && self.windows_parity.keeps(LaterFeature::Themes)
+    }
+
+    /// Whether the festive garland is painted.
+    #[must_use]
+    pub const fn garland_active(&self) -> bool {
+        self.garland_animation
+            && !self.reduced_motion
+            && self.windows_parity.keeps(LaterFeature::Themes)
+    }
+
+    /// Whether the rainbow wordmark is available: chosen, not suppressed by less motion, and
+    /// not given way to the original's look at this Windows-parity level.
+    #[must_use]
+    pub const fn rainbow_wordmark_active(&self) -> bool {
+        self.rainbow_wordmark
+            && !self.reduced_motion
+            && self.windows_parity.keeps(LaterFeature::RainbowWordmark)
+    }
+
+    /// Whether any ambient decoration (snow, garland or the rainbow wordmark) is enabled.
+    #[must_use]
+    pub const fn ambient_effects_wanted(&self) -> bool {
+        self.snow_active() || self.garland_active() || self.rainbow_wordmark_active()
+    }
+
+    /// Whether ambient decoration should advance and ask for frames this frame.
+    ///
+    /// At rest with silent meters it is `false` however the switches are set: the snow and
+    /// garland do not repaint the window while nothing plays. `tail` is true while the
+    /// visualizer or the logo is still fading after the sound stopped.
+    #[must_use]
+    pub const fn ambient_motion_active(&self, tail: bool) -> bool {
+        self.ambient_effects_wanted() && self.power && (self.audio_active || tail)
     }
 
     /// Whether a help tip CrossFX added to a control the original has is shown: not while
@@ -1509,5 +1581,73 @@ mod tests {
             response.actions[1],
             UiAction::SetEffect(Effect::Ambience, 5.0)
         );
+    }
+
+    #[test]
+    fn appearance_gating_respects_less_motion_and_windows_parity() {
+        let mut state = UiState {
+            visualizer_style: VisualizerStyle::Aurora,
+            snow_animation: true,
+            garland_animation: true,
+            rainbow_wordmark: true,
+            ..UiState::default()
+        };
+        assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Aurora);
+        assert!(state.snow_active() && state.garland_active());
+        assert!(state.rainbow_wordmark_active());
+
+        // Less motion: no ambient decoration, classic visualizer.
+        state.reduced_motion = true;
+        assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Classic);
+        assert!(!state.snow_active());
+        assert!(!state.garland_active());
+        assert!(!state.rainbow_wordmark_active());
+        assert!(!state.ambient_effects_wanted());
+        assert!(!state.ambient_motion_active(true));
+
+        // Without less motion, «Like the original FxSound LLC» = Interface gives the new
+        // appearance features way to the original's palette, classic strip and plain logo.
+        state.reduced_motion = false;
+        state.windows_parity = WindowsParity::Interface;
+        assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Classic);
+        assert!(!state.snow_active());
+        assert!(!state.garland_active());
+        assert!(!state.rainbow_wordmark_active());
+    }
+
+    #[test]
+    fn ambient_motion_runs_only_with_sound_power_and_overlays_enabled() {
+        let mut state = UiState {
+            power: true,
+            snow_animation: true,
+            audio_active: false,
+            ..UiState::default()
+        };
+        // Silent and settled: nothing moves and nothing may ask for frames for it.
+        assert!(!state.ambient_motion_active(false));
+        // Brief fade/tail after the sound stops, or sound flowing: motion.
+        assert!(state.ambient_motion_active(true));
+        state.audio_active = true;
+        assert!(state.ambient_motion_active(false));
+        // Power off stops it even with sound and tail.
+        state.power = false;
+        assert!(!state.ambient_motion_active(true));
+        // No overlay enabled: never.
+        state.power = true;
+        state.snow_animation = false;
+        assert!(!state.ambient_motion_active(true));
+
+        // Rainbow alone follows the same rule.
+        let rainbow = UiState {
+            rainbow_wordmark: true,
+            ..UiState::default()
+        };
+        assert!(rainbow.ambient_effects_wanted());
+        assert!(!rainbow.ambient_motion_active(false));
+        let playing = UiState {
+            audio_active: true,
+            ..rainbow
+        };
+        assert!(playing.ambient_motion_active(false));
     }
 }

@@ -527,6 +527,41 @@ pub struct Settings {
     // ---- window ----------------------------------------------------------------------------
     pub view: ViewMode,
     pub theme_mode: ThemeMode,
+    /// Active global theme preset ([`crate::ThemePreset`]).
+    #[serde(default, skip_serializing_if = "crate::ThemePreset::is_default")]
+    pub theme_preset: crate::ThemePreset,
+    /// Visualizer animation style in the Pro view ([`crate::VisualizerStyle`]).
+    #[serde(default, skip_serializing_if = "crate::VisualizerStyle::is_classic")]
+    pub visualizer_style: crate::VisualizerStyle,
+    /// Falling snow overlay (`None` follows [`crate::ThemePreset::Christmas`]).
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub snow_animation: Option<bool>,
+    /// Festive fairy-lights garland overlay (`None` follows [`crate::ThemePreset::Christmas`]).
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub garland_animation: Option<bool>,
+    /// Animated cycling rainbow colour on the title bar wordmark.
+    #[serde(
+        default,
+        deserialize_with = "lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub rainbow_wordmark: bool,
+    /// Less motion: turns off snow, garland and the rainbow wordmark, and uses the classic
+    /// visualizer instead of the fancier styles. Written only when on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub reduced_motion: bool,
     /// Start with no window, tray only: whether the window was hidden to the tray when CrossFX
     /// last ran (`FxController.cpp:911-934`, `docs/spec/07-startup-tray.md` §7.1). Written when the
     /// window shows and when it hides into a tray icon that is on screen; `--hide` and `--show`
@@ -777,6 +812,12 @@ impl Default for Settings {
 
             view: ViewMode::Pro,
             theme_mode: ThemeMode::Dark,
+            theme_preset: crate::ThemePreset::Default,
+            visualizer_style: crate::VisualizerStyle::Classic,
+            snow_animation: None,
+            garland_animation: None,
+            rainbow_wordmark: false,
+            reduced_motion: false,
             run_minimized: false,
 
             language: "en".into(),
@@ -1359,6 +1400,25 @@ impl Settings {
             || (!platform.microphone_by_default && !self.windows_microphone)
     }
 
+    /// Whether falling snow is chosen: an explicit override, or the Christmas theme's default.
+    ///
+    /// This is the preference the Appearance pane edits; whether it is actually painted also
+    /// asks about [`Settings::reduced_motion`] and the Windows-parity level (`UiState`).
+    #[must_use]
+    pub fn snow_active(&self) -> bool {
+        self.snow_animation
+            .unwrap_or(self.theme_preset == crate::ThemePreset::Christmas)
+    }
+
+    /// Whether the festive garland is chosen: an explicit override, or the Christmas theme's
+    /// default. Like [`Settings::snow_active`], the effective value is gated by less motion and
+    /// Windows parity in the interface state.
+    #[must_use]
+    pub fn garland_active(&self) -> bool {
+        self.garland_animation
+            .unwrap_or(self.theme_preset == crate::ThemePreset::Christmas)
+    }
+
     /// Whether the speed modes are hidden and stopped: by «Like the original FxSound LLC» =
     /// Everything, which hides what only CrossFX has ([`crate::parity::SPEED_MODES`]), read as it
     /// runs ([`WindowsParity::offered_or_below`]), or by the user's «Показывать режимы скорости»
@@ -1607,6 +1667,67 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_fields_roundtrip_leniently_and_are_omitted_at_defaults() {
+        let defaults = Settings::default();
+        let text = toml::to_string_pretty(&defaults).expect("serialise");
+        for hidden in [
+            "theme_preset",
+            "visualizer_style",
+            "snow_animation",
+            "garland_animation",
+            "rainbow_wordmark",
+            "reduced_motion",
+        ] {
+            assert!(!text.contains(hidden), "default wrote {hidden}:\n{text}");
+        }
+        assert_eq!(defaults.theme_preset, crate::ThemePreset::Default);
+        assert_eq!(defaults.visualizer_style, crate::VisualizerStyle::Classic);
+        assert!(!defaults.snow_active());
+        assert!(!defaults.garland_active());
+        assert!(!defaults.reduced_motion);
+
+        let christmas = Settings {
+            theme_preset: crate::ThemePreset::Christmas,
+            visualizer_style: crate::VisualizerStyle::Aurora,
+            rainbow_wordmark: true,
+            reduced_motion: true,
+            ..Settings::default()
+        };
+        assert!(christmas.snow_active());
+        assert!(christmas.garland_active());
+        let written = toml::to_string_pretty(&christmas).expect("serialise");
+        let back: Settings = toml::from_str(&written).expect("parse");
+        assert_eq!(back, christmas);
+
+        let overridden = Settings {
+            theme_preset: crate::ThemePreset::Christmas,
+            snow_animation: Some(false),
+            garland_animation: Some(true),
+            ..Settings::default()
+        };
+        assert!(!overridden.snow_active());
+        assert!(overridden.garland_active());
+
+        let malformed: Settings = toml::from_str(
+            "power = false\n\
+             theme_preset = 99\n\
+             visualizer_style = \"nope\"\n\
+             snow_animation = \"yes\"\n\
+             garland_animation = 4\n\
+             rainbow_wordmark = [1]\n\
+             reduced_motion = \"on\"\n",
+        )
+        .expect("lenient parse never fails");
+        assert!(!malformed.power);
+        assert_eq!(malformed.theme_preset, crate::ThemePreset::Default);
+        assert_eq!(malformed.visualizer_style, crate::VisualizerStyle::Classic);
+        assert_eq!(malformed.snow_animation, None);
+        assert_eq!(malformed.garland_animation, None);
+        assert!(!malformed.rainbow_wordmark);
+        assert!(!malformed.reduced_motion);
+    }
 
     #[test]
     fn defaults_round_trip_through_toml() {
@@ -3431,4 +3552,32 @@ noise_floor_db = -48.0
             "not hoisted to the top of the file"
         );
     }
+}
+
+/// Lenient boolean decoder for an appearance toggle: anything but a TOML boolean warns and
+/// reads as `false`, never failing the whole settings file.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(match value {
+        toml::Value::Boolean(flag) => flag,
+        other => {
+            log::warn!("settings.toml: expected boolean, got {other}; using false");
+            false
+        }
+    })
+}
+
+/// Lenient optional boolean decoder for the snow and garland overrides: anything but a TOML
+/// boolean warns and reads as `None` (follow the theme).
+fn lenient_opt_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(match value {
+        toml::Value::Boolean(flag) => Some(flag),
+        other => {
+            log::warn!("settings.toml: expected boolean, got {other}; ignoring");
+            None
+        }
+    })
 }

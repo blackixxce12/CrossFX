@@ -48,7 +48,9 @@ use crate::views::{
 };
 use crate::widgets::icon_button;
 use crate::widgets::slider::Fidelity;
-use crate::widgets::{EqualizerWidget, FxSlider, IconButton, VisualizerWidget};
+use crate::widgets::{
+    EqualizerWidget, FESTIVE_FRAME_INTERVAL, FxSlider, IconButton, VisualizerWidget, festive,
+};
 use crossfx_core::i18n::tr;
 use crossfx_core::{Effect, ViewMode, WindowsLook, scale};
 use egui::text::{LayoutJob, TextWrapping};
@@ -211,6 +213,13 @@ pub fn show(
 ) -> UiResponse {
     crate::typeface::sync(ui.ctx(), palette.is_windows());
     let origin = window_origin(ui);
+    let dt = ui.input(|i| i.stable_dt);
+    let ambient_tail_before = scratch.logo_fade > 0.0 || !scratch.visualizer.is_settled();
+    if state.ambient_motion_active(ambient_tail_before) {
+        scratch
+            .festive
+            .advance(dt, state.audio_active && state.power);
+    }
 
     // `setOpaque(false)` plus a rounded fill is what makes the corners round instead of black
     // (`FxWindow.cpp:131-139`); the backend clear colour must be transparent for it to show.
@@ -279,6 +288,31 @@ pub fn show(
             at(origin, layout::pro::notification()),
             &mut response,
         );
+    }
+
+    // The festive overlays paint over the finished window. Their clock is advanced only while
+    // sound flows or the visualizer/logo tail settles, and the window is asked for another
+    // frame only then: in silence nothing requests repaints for them.
+    if state.snow_active() || state.garland_active() {
+        let window = window_rect(origin, ViewMode::Pro);
+        let active = state.audio_active && state.power;
+        if state.snow_active() {
+            festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
+        }
+        if state.garland_active() {
+            festive::paint_garland(
+                ui,
+                window,
+                origin.y + layout::TITLE_BAR_HEIGHT + layout::TITLE_BAR_DIVIDER_HEIGHT,
+                scratch.festive.garland_phase(),
+                active,
+                palette,
+            );
+        }
+    }
+    let ambient_tail = scratch.logo_fade > 0.0 || !scratch.visualizer.is_settled();
+    if state.ambient_motion_active(ambient_tail) {
+        ui.ctx().request_repaint_after(FESTIVE_FRAME_INTERVAL);
     }
 
     response
@@ -2175,6 +2209,74 @@ mod tests {
         assert!(
             actions.is_empty(),
             "a powered-down slider moved: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn festive_overlays_ask_for_no_frames_in_silence_but_move_with_sound() {
+        let ctx = test_context();
+        let mut scratch = ViewScratch::new();
+        let mut assets = AssetCache::new();
+        let mut silent = state();
+        silent.snow_animation = true;
+        silent.garland_animation = true;
+        silent.rainbow_wordmark = true;
+        silent.audio_active = false;
+        // Warm up to the settled window: the first frames settle egui's own state.
+        for _ in 0..3 {
+            frame(&ctx, &silent, &mut scratch, &mut assets, Vec::new());
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "a silent window with snow, garland and rainbow on asks for no frames"
+        );
+        scratch.festive.advance(0.5, false);
+        let rest = scratch.festive.elapsed();
+        for _ in 0..3 {
+            frame(&ctx, &silent, &mut scratch, &mut assets, Vec::new());
+        }
+        assert_eq!(
+            scratch.festive.elapsed(),
+            rest,
+            "the clock rests in silence"
+        );
+        assert!(!ctx.has_requested_repaint());
+
+        // With sound flowing the strip and the overlays move and the window asks for the next
+        // frame.
+        let mut playing = silent;
+        playing.audio_active = true;
+        playing.spectrum = [0.7; crossfx_core::NUM_SPECTRUM_BARS];
+        frame(&ctx, &playing, &mut scratch, &mut assets, Vec::new());
+        assert!(ctx.has_requested_repaint(), "sound asks for moving frames");
+        assert!(!scratch.visualizer.is_settled());
+    }
+
+    #[test]
+    fn less_motion_keeps_the_festive_overlays_still_with_sound_playing() {
+        let ctx = test_context();
+        let mut scratch = ViewScratch::new();
+        let mut assets = AssetCache::new();
+        let mut state = state();
+        state.snow_animation = true;
+        state.garland_animation = true;
+        state.rainbow_wordmark = true;
+        state.visualizer_style = crossfx_core::VisualizerStyle::Aurora;
+        state.reduced_motion = true;
+        state.audio_active = true;
+        state.spectrum = [0.7; crossfx_core::NUM_SPECTRUM_BARS];
+        scratch.festive.advance(0.25, false);
+        for _ in 0..3 {
+            frame(&ctx, &state, &mut scratch, &mut assets, Vec::new());
+        }
+        assert_eq!(
+            scratch.festive.elapsed(),
+            0.25,
+            "less motion freezes overlays"
+        );
+        assert_eq!(
+            state.effective_visualizer_style(),
+            crossfx_core::VisualizerStyle::Classic
         );
     }
 

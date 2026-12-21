@@ -46,6 +46,7 @@ use crate::layout;
 use crate::state::{NoticeLink, UiAction, UiResponse, UiState};
 use crate::theme::{FxColor, Palette};
 use crate::views::{self, ViewScratch, at, titlebar, window_origin, window_rect};
+use crate::widgets::{FESTIVE_FRAME_INTERVAL, festive};
 use crossfx_core::ViewMode;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
@@ -99,6 +100,12 @@ pub fn show(
 ) -> UiResponse {
     crate::typeface::sync(ui.ctx(), palette.is_windows());
     let origin = window_origin(ui);
+    let dt = ui.input(|i| i.stable_dt);
+    if state.ambient_motion_active(scratch.logo_fade > 0.0) {
+        scratch
+            .festive
+            .advance(dt, state.audio_active && state.power);
+    }
 
     ui.painter().rect_filled(
         window_rect(origin, ViewMode::Lite),
@@ -139,6 +146,27 @@ pub fn show(
             at(origin, layout::lite::notification()),
             &mut response,
         );
+    }
+
+    if state.snow_active() || state.garland_active() {
+        let window = window_rect(origin, ViewMode::Lite);
+        let active = state.audio_active && state.power;
+        if state.snow_active() {
+            festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
+        }
+        if state.garland_active() {
+            festive::paint_garland(
+                ui,
+                window,
+                origin.y + layout::TITLE_BAR_HEIGHT + layout::TITLE_BAR_DIVIDER_HEIGHT,
+                scratch.festive.garland_phase(),
+                active,
+                palette,
+            );
+        }
+    }
+    if state.ambient_motion_active(scratch.logo_fade > 0.0) {
+        ui.ctx().request_repaint_after(FESTIVE_FRAME_INTERVAL);
     }
 
     response
@@ -363,6 +391,36 @@ mod tests {
         })
         .drop_without_applying_deltas();
         actions
+    }
+
+    #[test]
+    fn festive_overlays_in_lite_ask_for_no_frames_in_silence_but_move_with_sound() {
+        let ctx = test_context();
+        let mut scratch = ViewScratch::new();
+        let mut assets = AssetCache::new();
+        let mut silent = state();
+        silent.snow_animation = true;
+        silent.garland_animation = true;
+        silent.rainbow_wordmark = true;
+        silent.audio_active = false;
+        for _ in 0..3 {
+            frame(&ctx, &silent, &mut scratch, &mut assets, Vec::new());
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "silent Lite asks for no festive frames"
+        );
+        scratch.festive.advance(0.5, false);
+        let rest = scratch.festive.elapsed();
+        for _ in 0..3 {
+            frame(&ctx, &silent, &mut scratch, &mut assets, Vec::new());
+        }
+        assert_eq!(scratch.festive.elapsed(), rest);
+
+        let mut playing = silent;
+        playing.audio_active = true;
+        frame(&ctx, &playing, &mut scratch, &mut assets, Vec::new());
+        assert!(ctx.has_requested_repaint(), "sound moves Lite's overlays");
     }
 
     #[test]

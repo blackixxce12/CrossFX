@@ -9,6 +9,7 @@
 mod cadence;
 pub mod combo;
 pub mod equalizer;
+pub mod festive;
 pub mod icon_button;
 pub mod power_button;
 pub mod slider;
@@ -18,6 +19,7 @@ pub mod wordmark;
 pub use cadence::Refresh;
 pub use combo::FxComboBox;
 pub use equalizer::{EqInteraction, EqLayout, EqualizerWidget};
+pub use festive::{FESTIVE_FRAME_INTERVAL, FestiveAnimation};
 pub use icon_button::IconButton;
 pub use power_button::PowerButton;
 pub use slider::{Fidelity, FxSlider, Track};

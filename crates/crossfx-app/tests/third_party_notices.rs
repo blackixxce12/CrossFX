@@ -704,8 +704,82 @@ fn generate() -> String {
         out.push_str(&group.text);
         out.push('\n');
     }
+    out.push_str(COLOUR_SCHEME_NOTICES);
     out
 }
+
+/// The attributions and licences of the community colour schemes CrossFX's optional themes are
+/// adapted from, appended to the generated crate notices. The names are kept as the projects
+/// write them; the copyright lines and licences are taken from each upstream project's licence
+/// file (Gruvbox's `package.json` and README, which ship no licence file, say MIT/X11 and name
+/// Pavel Pertsev as author).
+const COLOUR_SCHEME_NOTICES: &str = r#"
+
+================================================================================
+Colour schemes
+================================================================================
+
+CrossFX's optional colour themes are adapted from these community colour schemes. Their names
+are kept with the authors' and projects' attributions. Only colour values are adapted to
+CrossFX's 27-colour theme table; no upstream code is included. CrossFX's default dark/light
+palette and its Christmas theme are CrossFX's own.
+
+  Nord — Sven Greb (nordtheme), MIT
+    https://github.com/nordtheme/nord
+    Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
+
+  Gruvbox — Pavel Pertsev (morhetz), MIT
+    https://github.com/morhetz/gruvbox
+    Copyright (c) Pavel Pertsev
+    Source of the licence: the project's package.json ("license": "MIT", author "Pavel
+    Pertsev") and README ("License [MIT/X11]"); the repository ships no LICENSE file.
+
+  Dracula — Zeno Rocha and the Dracula Theme contributors, MIT
+    https://github.com/dracula/dracula-theme
+    Copyright (c) 2023 Dracula Theme
+
+  Tokyo Night — Folke Lemaitre (folke), Apache-2.0
+    https://github.com/folke/tokyonight.nvim
+    Licensed under the Apache License, Version 2.0 (the "License"); you may not use this
+    file except in compliance with the License. You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+    Unless required by applicable law or agreed to in writing, software distributed under the
+    License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+    KIND, either express or implied. See the License for the specific language governing
+    permissions and limitations under the License.
+
+  Rosé Pine — Rosé Pine, MIT
+    https://github.com/rose-pine/rose-pine-theme
+    Copyright (c) 2023 Rosé Pine
+
+  Kanagawa — Tommaso Laurenzi (rebelot), MIT
+    https://github.com/rebelot/kanagawa.nvim
+    Copyright (c) 2021 Tommaso Laurenzi
+
+  Everforest — sainnhe, MIT
+    https://github.com/sainnhe/everforest
+    Copyright (c) 2019 sainnhe
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"#;
 
 /// Whether the environment variable `name` is `1`.
 fn set(name: &str) -> bool {
@@ -778,9 +852,36 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         "  arboard ",
         "  clipboard-win ",
         "  smithay-clipboard ",
+        // The community colour schemes the optional themes are adapted from.
+        "Nord — Sven Greb (nordtheme), MIT",
+        "Gruvbox — Pavel Pertsev (morhetz), MIT",
+        "Dracula — Zeno Rocha and the Dracula Theme contributors, MIT",
+        "Tokyo Night — Folke Lemaitre (folke), Apache-2.0",
+        "Rosé Pine — Rosé Pine, MIT",
+        "Kanagawa — Tommaso Laurenzi (rebelot), MIT",
+        "Everforest — sainnhe, MIT",
     ] {
         assert!(text.contains(needed), "the file does not have {needed}");
     }
+    // The copyright lines of the colour schemes, exactly as their upstream licences write them
+    // (the accented é of Rosé Pine included).
+    for line in [
+        "Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)",
+        "Copyright (c) Pavel Pertsev",
+        "Copyright (c) 2023 Dracula Theme",
+        "Copyright (c) 2023 Rosé Pine",
+        "Copyright (c) 2021 Tommaso Laurenzi",
+        "Copyright (c) 2019 sainnhe",
+    ] {
+        assert!(
+            text.contains(line),
+            "the notices do not have the line {line:?}"
+        );
+    }
+    assert!(
+        !text.contains("Copyright (c) 2023 Rose Pine"),
+        "the Rosé Pine copyright line lost its accent"
+    );
     // The texts that sit below a crate's top folder and cover what it compiles in: the Unicode
     // tables of regex-syntax, a file of rfd's, and the protocol files the Wayland bindings are
     // generated from.

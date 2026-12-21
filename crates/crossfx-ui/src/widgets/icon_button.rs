@@ -27,6 +27,7 @@
 
 use crate::assets::{AssetCache, FxImage, NUM_IMAGES};
 use crate::theme::{self, FxColor, Palette};
+#[cfg(test)]
 use crossfx_core::ThemeMode;
 use egui::{Color32, CursorIcon, Id, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
@@ -124,15 +125,12 @@ pub fn hit_rect(rect: Rect, min_size: f32) -> Rect {
     ))
 }
 
-/// Paint one themed SVG so that it exactly fills `rect`, at `opacity`.
-///
-/// The caller decides `rect`: pass [`fitted_rect`] for JUCE's aspect-preserving `centred`
-/// placement, or the raw destination for its `stretchToFit`.
-pub fn paint_image(
+/// Paint `image` into `rect` using palette-aware tinting for custom theme presets.
+pub fn paint_image_palette(
     ui: &Ui,
     rect: Rect,
     image: FxImage,
-    theme: ThemeMode,
+    palette: Palette,
     assets: &mut AssetCache,
     opacity: f32,
 ) {
@@ -140,7 +138,7 @@ pub fn paint_image(
         return;
     }
     let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
-    if let Some(texture) = assets.texture(ui.ctx(), image, theme, rect.size()) {
+    if let Some(texture) = assets.texture_for_palette(ui.ctx(), image, palette, rect.size()) {
         ui.painter().image(texture.id(), rect, UV_FULL, tint);
     }
 }
@@ -280,7 +278,7 @@ impl<'a> IconButton<'a> {
         };
 
         let art = fitted_rect(image_bounds(rect, edge_indent), art_size(image));
-        paint_image(ui, art, image, palette.mode(), assets, opacity);
+        paint_image_palette(ui, art, image, palette, assets, opacity);
 
         if enabled {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
