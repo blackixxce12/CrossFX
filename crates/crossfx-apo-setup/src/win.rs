@@ -428,8 +428,18 @@ fn reg_set_bytes(
     kind: REG_VALUE_TYPE,
     bytes: &[u8],
 ) -> Result<(), OsError> {
-    let (handle, _) = reg_create(root, subkey, KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WRITE)
-        .map_err(|code| OsError::new("RegCreateKeyExW", code))?;
+    // An existing key is opened with KEY_SET_VALUE only: MMDevices endpoint keys allow setting
+    // values but deny KEY_CREATE_SUB_KEY / KEY_WRITE (RegCreateKeyExW would fail access denied).
+    let handle = match reg_open(root, subkey, KEY_SET_VALUE)
+        .map_err(|code| OsError::new("RegOpenKeyExW", code))?
+    {
+        Some(handle) => handle,
+        None => {
+            reg_create(root, subkey, KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WRITE)
+                .map_err(|code| OsError::new("RegCreateKeyExW", code))?
+                .0
+        }
+    };
     let value = wide(name);
     let status =
         unsafe { RegSetValueExW(handle, PCWSTR(value.as_ptr()), Some(0), kind, Some(bytes)) };
