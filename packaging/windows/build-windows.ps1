@@ -279,7 +279,6 @@ function Invoke-Tool([string]$file, [string[]]$arguments, [string]$log, [string]
         ArgumentList = $line
         WorkingDirectory = $directory
         NoNewWindow = $true
-        Wait = $true
         PassThru = $true
     }
     if ($log) {
@@ -287,6 +286,12 @@ function Invoke-Tool([string]$file, [string[]]$arguments, [string]$log, [string]
         $start.RedirectStandardError = "$log.err"
     }
     $process = Start-Process @start
+    # Do not use Start-Process -Wait: it waits for the whole process tree, and MSVC's
+    # mspdbsrv.exe stays alive for its idle timeout after cargo returns, adding ~15 minutes
+    # to every cargo build on the CI runner. Open the process handle first so ExitCode stays
+    # readable after WaitForExit, which waits for cargo itself only.
+    $null = $process.Handle
+    $process.WaitForExit()
     if ($log) {
         # ISCC and wix both write UTF-8 into a redirected stream.
         foreach ($output in @($log, "$log.err")) {
