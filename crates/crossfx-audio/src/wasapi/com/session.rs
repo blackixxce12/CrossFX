@@ -96,6 +96,7 @@ pub(crate) fn own_session() -> Option<u32> {
 /// session it runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionProcess {
+    pub(crate) pid: u32,
     pub(crate) exe: String,
     pub(crate) session: u32,
 }
@@ -138,6 +139,7 @@ pub(crate) fn processes() -> Option<Vec<SessionProcess>> {
             continue;
         };
         processes.push(SessionProcess {
+            pid: entry.ProcessId,
             exe: exe.to_owned(),
             session: entry.SessionId,
         });

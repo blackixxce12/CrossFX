@@ -2166,6 +2166,7 @@ impl App {
                 .is_some_and(|preset| preset.name == name);
             if Some(name.as_str()) == rule_name.as_deref() {
                 if same_heard {
+                    self.clear_rule_failures();
                     if self.apps.rule_override.is_some() {
                         self.apps.rule_override = None;
                         self.refresh_rule_ui();
@@ -2173,6 +2174,7 @@ impl App {
                 } else {
                     match self.load_preset(index) {
                         Ok(_) => {
+                            self.clear_rule_failures();
                             self.apps.rule_override = None;
                             self.notify(Message::preset_selected(&name));
                             self.refresh_rule_ui();
@@ -2192,6 +2194,7 @@ impl App {
             } else {
                 match self.load_preset(index) {
                     Ok(_) => {
+                        self.clear_rule_failures();
                         self.apps.rule_override = Some(name.clone());
                         self.notify(Message::preset_selected(&name));
                         self.refresh_rule_ui();
@@ -2309,34 +2312,39 @@ impl App {
     /// dropped Dynamic Boost's reading of the programme so a full boost played for a second and a
     /// half after each change. The music lane fits every preset onto the user's band count, so
     /// there it is a voice preset of another ladder that clears it.
-    fn select_preset(&mut self, index: usize) {
+    fn select_preset(&mut self, index: usize) -> bool {
         let Some(name) = self
             .state
             .presets
             .get(index)
             .map(|entry| entry.name.clone())
         else {
-            return;
+            return false;
         };
         if self.apps.glide.is_some() {
             self.finish_glide();
         }
         let lane = self.state.direction;
-        match self.load_preset_at(index, true) {
+        let loaded = match self.load_preset_at(index, true) {
             Ok(_) => {
+                self.clear_rule_failures();
                 // `"Preset: "` + name on every change (`FxController.cpp:1101`).
                 self.notify(Message::preset_selected(&name));
                 self.adopt_preset(lane, &name);
+                true
             }
             Err(per_app::PresetLoadError::SaveFailed(preset)) => {
                 self.raise_notice(tr_args("Could not save %s", &[preset.as_str()]));
+                false
             }
             Err(per_app::PresetLoadError::Load(name, err)) => {
                 log::warn!("could not load preset {name}: {err}");
                 self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                false
             }
-        }
+        };
         self.note_presets();
+        loaded
     }
 
     /// Load the edit direction's preset `index` from its store and record it as the user's own:
@@ -2753,10 +2761,16 @@ impl App {
     /// starts the clock again.
     fn autosave_unsaved_presets(&mut self) {
         for lane in DeviceDirection::ALL {
-            if let Some(preset) = self.unsaved_lane_preset(lane)
-                && !self.autosave_lane_preset(&preset)
-            {
-                self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
+            if let Some(preset) = self.unsaved_lane_preset(lane) {
+                if self.autosave_lane_preset(&preset) {
+                    // The edits of the output lane are safe now: a rule switch that refused
+                    // because it could not stash them may try again.
+                    if lane == DeviceDirection::Output {
+                        self.clear_rule_failures();
+                    }
+                } else {
+                    self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
+                }
             }
         }
     }
@@ -2860,7 +2874,7 @@ impl App {
                 Ok(_) => {
                     // The edits that could not be stashed are gone, so a refused automatic
                     // switch may go ahead now.
-                    self.apps.rule_stash_failed = false;
+                    self.clear_rule_failures();
                     self.refresh_rule_ui();
                     self.note_presets();
                     self.tend_app_rule(Instant::now());
@@ -2933,11 +2947,25 @@ impl App {
                         && rule_was.as_deref() != Some(name.as_str())
                     {
                         self.apps.rule_override = None;
-                        self.tend_app_rule(Instant::now());
+                        // Deleting the hand pick is the user's explicit action: the rule's preset
+                        // resumes at once, bypassing the waits and with no glide or automatic-
+                        // switch record, and the selection follows it.
+                        self.tend_app_rule_explicit(Instant::now());
                         if was_own {
                             self.adopt_next_own_after_delete(lane, index);
                         }
-                        if self.state.selected_preset.is_none() && !self.state.presets.is_empty() {
+                        let rule_at = self.app_rule_preset().and_then(|rule_name| {
+                            self.state
+                                .presets
+                                .iter()
+                                .position(|preset| preset.name == rule_name)
+                        });
+                        if let Some(at) = rule_at {
+                            self.state.selected_preset = Some(at);
+                        } else if self.app_rule_in_force().is_none()
+                            && self.state.selected_preset.is_none()
+                            && !self.state.presets.is_empty()
+                        {
                             let at = self
                                 .device_preset_index()
                                 .unwrap_or_else(|| index.min(self.state.presets.len() - 1));

@@ -733,6 +733,7 @@ fn demo_settings(platform: Platform, tab: SettingsTab, parity: WindowsParity) ->
         name: binary.to_owned(),
         running,
         in_force: false,
+        hidden_input_rule: false,
         lanes: lanes
             .iter()
             .map(|&(direction, preset)| AppLane {

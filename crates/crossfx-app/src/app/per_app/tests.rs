@@ -2895,6 +2895,321 @@ mod windows_rule_tests {
     }
 
     #[test]
+    fn deleting_an_override_under_a_rule_takes_the_explicit_path_under_ui_waits() {
+        let (mut app, engine, _dir) = started();
+        // The rule's own user preset and a hand pick of another user preset.
+        select_output(&mut app, "Gaming");
+        app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+        select_output(&mut app, "Gaming");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        app.handle(&[UiAction::SavePresetAs("Mine".to_owned())]);
+        app.settings.output_preset = "Music".to_owned();
+        app.settings_dirty = true;
+        rule(&mut app, &battlefield(), "RulePreset");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("RulePreset"));
+        select_output(&mut app, "Mine");
+        assert_eq!(app.app_rule_override(), Some("Mine"));
+        assert_eq!(heard(&app), Some("Mine"));
+        // The menu/confirm is open, the window has focus with an edit in progress and the
+        // output is sounding: an automatic switch would wait 2-60 s and glide.
+        app.state.output_active = true;
+        app.state.audio_active = true;
+        app.set_window_focused(true);
+        app.set_rule_control_held(true, t + Duration::from_millis(10));
+        app.set_preset_dialog_open(true, t + Duration::from_millis(10));
+        app.note_rule_edit(t + Duration::from_millis(10));
+        app.apps.last_auto_switch = None;
+
+        app.handle(&[UiAction::DeletePreset]);
+        assert_eq!(
+            heard(&app),
+            Some("RulePreset"),
+            "the rule's preset resumes at once"
+        );
+        assert_eq!(app.app_rule_override(), None);
+        assert_eq!(app.app_rule_in_force(), Some(&battlefield()));
+        assert!(
+            app.apps.glide.is_none(),
+            "no 1 s glide on the explicit path"
+        );
+        assert!(
+            app.apps.last_auto_switch.is_none(),
+            "deleting the override is not an automatic switch"
+        );
+        assert!(app.auto_switch_refusal(Instant::now()).is_none());
+        assert_eq!(
+            app.state.preset().map(|preset| preset.name.as_str()),
+            Some("RulePreset"),
+            "the selection follows the rule's preset, not the neighbour"
+        );
+        assert_eq!(app.state.rule_app.as_deref(), Some("Battlefield 6"));
+        assert_eq!(
+            engine.params().expect("published"),
+            app.played_params(),
+            "the engine runs the rule's preset now"
+        );
+        assert!(
+            (engine.params().expect("published").effect(Effect::Bass) - 0.6).abs() < 0.02,
+            "{:?}",
+            engine.params().expect("published").effect(Effect::Bass)
+        );
+        let doc = crate::commands::status_document(&app);
+        assert_eq!(doc.output.preset.as_deref(), Some("RulePreset"));
+        assert_eq!(doc.preset, "RulePreset");
+        let status = doc.output.app_rule.expect("the rule stays in force");
+        assert_eq!(status.app, "Battlefield 6");
+        assert_eq!(status.preset, "RulePreset");
+        assert_eq!(status.own_preset, "Music");
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Recovery {
+        Undo,
+        Save,
+        Select,
+        Autosave,
+    }
+
+    #[test]
+    fn a_failed_stash_latch_clears_on_undo_save_select_and_autosave() {
+        for recovery in [
+            Recovery::Undo,
+            Recovery::Save,
+            Recovery::Select,
+            Recovery::Autosave,
+        ] {
+            let (mut app, _engine, dir) = started();
+            select_output(&mut app, "Gaming");
+            app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "RulePreset");
+            rule(&mut app, &brave(), "Volume Boost");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            assert_eq!(heard(&app), Some("RulePreset"), "{recovery:?}");
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            assert!(app.state.preset().is_some_and(|p| p.modified));
+            block_autosave(dir.path());
+            // Brave becomes wanted: the automatic switch cannot stash RulePreset's edits.
+            force(&mut app, Some(brave()), t + Duration::from_millis(100));
+            assert!(app.apps.rule_stash_failed, "{recovery:?}");
+            assert_eq!(heard(&app), Some("RulePreset"), "{recovery:?}");
+            assert_eq!(
+                app.app_rule_in_force(),
+                Some(&battlefield()),
+                "{recovery:?}"
+            );
+            assert_eq!(
+                app.rule_deadline(t + Duration::from_secs(1)),
+                None,
+                "{recovery:?}: the failed latch stops automatic switching"
+            );
+            // The disk is writable again; the operation clears the latch and the switch runs.
+            std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+            match recovery {
+                Recovery::Undo => {
+                    app.handle(&[UiAction::UndoPresetChanges]);
+                    assert!(!app.apps.rule_stash_failed, "{recovery:?}");
+                    assert_eq!(heard(&app), Some("Volume Boost"), "{recovery:?}");
+                }
+                Recovery::Save => {
+                    app.handle(&[UiAction::SavePreset]);
+                    assert!(!app.apps.rule_stash_failed, "{recovery:?}");
+                    app.poll_audio_at(t + Duration::from_secs(1));
+                    assert_eq!(heard(&app), Some("Volume Boost"), "{recovery:?}");
+                }
+                Recovery::Select => {
+                    select_output(&mut app, "Volume Boost");
+                    assert!(!app.apps.rule_stash_failed, "{recovery:?}");
+                    app.poll_audio_at(t + Duration::from_secs(1));
+                    assert_eq!(heard(&app), Some("Volume Boost"), "{recovery:?}");
+                }
+                Recovery::Autosave => {
+                    let due = app.autosave_due.expect("an edit is due to autosave");
+                    app.poll_audio_at(due + Duration::from_secs(1));
+                    assert!(!app.apps.rule_stash_failed, "{recovery:?}");
+                    assert_eq!(heard(&app), Some("Volume Boost"), "{recovery:?}");
+                }
+            }
+            assert_eq!(app.app_rule_in_force(), Some(&brave()), "{recovery:?}");
+            assert_eq!(app.settings().output_preset, "Music", "{recovery:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_stash_giving_way_clears_on_ordinary_undo_and_preset_select() {
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Undo,
+            Select,
+        }
+        for action in [Action::Undo, Action::Select] {
+            let (mut app, _engine, dir) = started();
+            select_output(&mut app, "Gaming");
+            app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "RulePreset");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            block_autosave(dir.path());
+            // Nobody is wanted: giving way to the user's own cannot stash RulePreset either,
+            // and because no rule is wanted the rule state ends at once.
+            force(&mut app, None, t + Duration::from_millis(100));
+            assert!(app.apps.rule_stash_failed, "{action:?}");
+            assert_eq!(app.app_rule_in_force(), None, "{action:?}");
+            assert_eq!(heard(&app), Some("RulePreset"), "{action:?}");
+            std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+            match action {
+                Action::Undo => app.handle(&[UiAction::UndoPresetChanges]),
+                Action::Select => select_output(&mut app, "Gaming"),
+            }
+            assert!(
+                !app.apps.rule_stash_failed,
+                "{action:?}: the ordinary operation clears the latch"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_stash_failure_clears_when_no_output_preset_is_modified() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(heard(&app), Some("Gaming"));
+        // A latch left behind after its unsaved edits were already cleared clears itself on
+        // the next automatic pass.
+        app.apps.rule_stash_failed = true;
+        app.tend_app_rule(t + Duration::from_secs(1));
+        assert!(!app.apps.rule_stash_failed);
+    }
+
+    #[test]
+    fn a_failed_load_latch_clears_on_a_successful_save() {
+        let (mut app, _engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        rule(&mut app, &brave(), "Volume Boost");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        std::fs::remove_file(dir.path().join("factory").join("Volume Boost.fac"))
+            .expect("remove Volume Boost");
+        force(&mut app, Some(brave()), t + Duration::from_millis(100));
+        assert_eq!(app.apps.rule_load_failed.as_deref(), Some("Volume Boost"));
+        assert_eq!(heard(&app), Some("Music"));
+        assert_eq!(app.app_rule_in_force(), None);
+        assert_eq!(app.rule_deadline(t + Duration::from_secs(1)), None);
+        // Saving the preset under the missing name gives Brave's rule a preset that loads.
+        app.handle(&[UiAction::SavePresetAs("Volume Boost".to_owned())]);
+        assert!(
+            app.apps.rule_load_failed.is_none(),
+            "a successful save clears the latch"
+        );
+        app.poll_audio_at(t + Duration::from_secs(1));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.app_rule_in_force(), Some(&brave()));
+    }
+
+    #[test]
+    fn status_own_preset_uses_the_actual_fallback_when_the_setting_is_empty_or_stale() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        let first = app.state.presets[0].name.clone();
+        app.settings.output_preset = String::new();
+        let doc = crate::commands::status_document(&app);
+        let status = doc.output.app_rule.expect("output.app_rule");
+        assert_eq!(status.own_preset, first, "empty setting falls back");
+        assert_eq!(
+            status.own_preset,
+            app.user_own_output_preset().unwrap_or_default()
+        );
+        app.settings.output_preset = "Gone".to_owned();
+        let doc = crate::commands::status_document(&app);
+        let status = doc.output.app_rule.expect("output.app_rule");
+        assert_eq!(status.own_preset, first, "stale setting falls back");
+        assert_eq!(
+            status.own_preset,
+            app.user_own_output_preset().unwrap_or_default()
+        );
+        let report = crate::commands::status_report(&app);
+        assert!(report.contains(&format!("own preset: {first}")), "{report}");
+    }
+
+    #[test]
+    fn a_running_application_with_only_an_unused_input_rule_can_still_be_forgotten() {
+        let (mut app, engine, _dir) = started();
+        let by_name = key("", "Discord", "");
+        app.set_app_preset(&by_name, IN, Some("Headset"))
+            .expect("set");
+        play(&mut app, &engine, vec![stream(1, IN, &discord())]);
+        let row = app
+            .app_rows()
+            .into_iter()
+            .find(|row| row.name == "Discord")
+            .expect("Discord's row");
+        assert_eq!(row.lanes.len(), 1, "one output combo on Windows");
+        assert_eq!(row.lanes[0].direction, OUT);
+        assert_eq!(row.lanes[0].preset, None);
+        assert!(row.hidden_input_rule);
+        assert!(row.can_forget(), "the hidden input rule gives the ✕ work");
+        let mut pane = app.settings_state();
+        app.handle_settings(&SettingsAction::ForgetApp(row.app.clone()), &mut pane);
+        assert_eq!(app.app_rules().preset_for(&by_name, IN), None);
+        let row = app
+            .app_rows()
+            .into_iter()
+            .find(|row| row.name == "Discord")
+            .expect("still running, so still listed");
+        assert!(!row.hidden_input_rule);
+        assert!(!row.can_forget(), "nothing left to forget");
+    }
+
+    #[test]
+    fn windows_app_routed_follows_the_rule_in_force_once() {
+        let (mut app, _engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        assert_eq!(
+            routed_events(&app.drain_events()),
+            [(battlefield(), OUT, Some("Gaming".to_owned()))]
+        );
+        // Repeated unchanged words and passes say nothing new.
+        force(
+            &mut app,
+            Some(battlefield()),
+            t + Duration::from_millis(100),
+        );
+        app.tend_app_rule(t + Duration::from_millis(200));
+        assert!(routed_events(&app.drain_events()).is_empty());
+        // A hand pick plays while the rule's own route stays the one in force.
+        select_output(&mut app, "Volume Boost");
+        assert!(routed_events(&app.drain_events()).is_empty());
+        // Changing the rule's preset changes the route once; ending the rule clears it once.
+        app.set_app_preset(&battlefield(), OUT, Some("Volume Boost"))
+            .expect("rule");
+        assert_eq!(
+            routed_events(&app.drain_events()),
+            [(battlefield(), OUT, Some("Volume Boost".to_owned()))]
+        );
+        force(&mut app, None, t + Duration::from_secs(1));
+        assert_eq!(
+            routed_events(&app.drain_events()),
+            [(battlefield(), OUT, None)]
+        );
+        assert!(routed_events(&app.drain_events()).is_empty());
+    }
+
+    #[test]
     fn a_rule_key_renamed_to_its_description_keeps_the_override_and_deadline_clear() {
         let (mut app, engine, _dir) = started();
         let old = fallback();

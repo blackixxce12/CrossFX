@@ -372,8 +372,9 @@ force.
   preset and Delete of the rule's own preset ends its rules and brings your own back; Reset
   Presets reloads the preset heard. Setting a device's preset in Output Device Preference makes
   it your own silently while a rule stays in force. `--preset` while a rule is in force plays the
-  pick and says until when; `--undo` and `--overwrite` are refused for 3 seconds after an automatic
-  switch, with the new preset's name, and their reply always names the preset acted on.
+  pick and says until when; `--undo_preset` and `--overwrite_preset` are refused for 3 seconds
+  after an automatic switch, with the new preset's name, and their reply always names the preset
+  acted on.
 - **Desk checks and limits.** `--app-preset APP=PRESET`, `--list-apps` and `--watch` work as on
   Linux; `--preset` and the other preset options reply as above. `--app-input-preset` is refused
   on Windows ("presets for applications that record are not available on Windows"); an input rule

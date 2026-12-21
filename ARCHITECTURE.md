@@ -2273,21 +2273,25 @@ layout change, and the window shows the target preset at once. An edit, a pick, 
 microphone (`sync_params_from_state`), an explicit rule change or a failed load ends the glide at
 its target; the glide works whichever lane the window edits — while the microphone is shown the
 output controls are swapped in quietly and the microphone's controls and snapshot stay untouched.
-A failed stash or failed load leaves the old glide intact (the old glide lands at its target) and
-a failed load ends the rule to the user's own preset with the "Could not load %s" notice once.
+A failed stash keeps the old glide intact (the old glide lands at its target); a failed load
+finishes the old glide at its target, ends the rule to the user's own preset and shows the
+"Could not load %s" notice once.
 Detaching the output lane or switching the power off ends the rule and override at once without a
 glide and brings the user's own preset back; a stale `AppInForce(Some)` from before the detach is
 ignored. A hand pick while a rule is in force plays as an override until the application gives way
 or another takes over; notice W4 names the application and pointing to Settings > Applications,
 picking the rule's own preset again ends it, Save as new plays as an override, Rename follows the
-rules and the override, Delete of the override resumes the rule's preset and Delete of the rule's
-preset ends its rules and brings the own preset back, Reset reloads the heard preset, and a
-device's preset set in Output Device Preference becomes the own one silently while the rule stays
-in force. Overwrite and Undo carry the lane and preset name they were offered for in the window,
-menus and tray; `--undo` and `--overwrite` have no name to carry, are refused for 3 s after an
-automatic switch with notice W6 naming the new preset, and their reply always names the preset
-acted on. Keys are compared by application identity (`same_app`), so a name that changes from a
-provisional program name to the executable's `FileDescription` keeps the override, the rule, the
+rules and the override, Delete of the override resumes the rule's preset at once on the explicit
+path (no waits, no glide, not recorded as an automatic switch) and Delete of the rule's preset
+ends its rules and brings the own preset back, Reset reloads the heard preset, and a device's
+preset set in Output Device Preference becomes the own one silently while the rule stays in
+force. Overwrite and Undo carry the lane and preset name they were offered for in the window,
+menus and tray; `--undo_preset` and `--overwrite_preset` have no name to carry, are refused for
+3 s after an automatic switch with notice W6 naming the new preset, and their reply always names
+the preset acted on. A failed stash or failed load latches the rule switch until the edits are
+gone or an explicit successful operation or autosave clears it. Keys are compared by application
+identity (`same_app`), so a name that changes from a provisional program name to the executable's
+`FileDescription` keeps the override, the rule, the
 deadline and the override's name metadata; on adoption the rule's key is renamed (or a provisional
 rule with no choice is dropped rather than shadowing a general name-only rule, which is never
 narrowed) and the store is saved and routes resolved at once. A stream replacement sends the full
@@ -2312,8 +2316,9 @@ its long help says so. `--preset` while a rule is in force plays the pick and pr
 --json` keeps the top-level `preset` the plain preset name with optional `*` (no application
 suffix; `state.preset_label_plain`), keeps `output.preset` the preset heard, and adds
 `output.app_rule`: `null`, or `{ app, binary, preset, own_preset }` where `preset` is the rule's
-own preset even during a hand pick and `own_preset` is the user's own; the text form adds
-`app rule: Gaming, for Battlefield 6 (own preset: Music)`. On Windows `AppStream.route` stays
+own preset even during a hand pick and `own_preset` is the user's own (falling back to the
+device's remembered or the first output preset when the setting is empty or stale); the text
+form adds `app rule: Gaming, for Battlefield 6 (own preset: Music)`. On Windows `AppStream.route` stays
 `null`; `apps[].routed.output` (and `--list-apps`) is computed from the rule in force and names
 its preset while it is in force, even during a hand pick, matching `app_routed`; `--watch` keeps
 its `preset` and `app_routed` events, the latter meaning that application's preset is in force.

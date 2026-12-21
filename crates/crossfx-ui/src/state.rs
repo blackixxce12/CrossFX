@@ -116,7 +116,7 @@ pub const RULE_BY_APP_OVERRIDE_NOTICE: &str =
     "This preset plays until %s stops. To change it for good, open Settings > Applications.";
 /// W5: the empty Applications list on Windows.
 pub const RULE_BY_APP_NO_APPS: &str = "No application has played through CrossFX yet";
-/// W6: --undo and --overwrite refused just after an automatic switch.
+/// W6: --undo_preset and --overwrite_preset refused just after an automatic switch.
 pub const RULE_BY_APP_JUST_CHANGED: &str =
     "The preset has just changed to %s. Nothing was saved or undone.";
 /// W7: the sound mode selector's short App presets line on Windows.

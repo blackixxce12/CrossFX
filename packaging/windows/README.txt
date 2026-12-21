@@ -133,9 +133,10 @@ application whose rule is in force.
   Scripts and limits. --app-preset APP=PRESET, --list-apps and --watch work as on Linux;
   --app-input-preset is refused on Windows ("presets for applications that record are not
   available on Windows") and an input rule already in apps.toml is kept and never used. --preset
-  while a rule is in force plays the pick and says until when (W4); --undo and --overwrite are
-  refused for 3 seconds after an automatic switch (W6: "The preset has just changed to %s.
-  Nothing was saved or undone.") and their reply always names the preset acted on. --status adds
+  while a rule is in force plays the pick and says until when (W4); --undo_preset and
+  --overwrite_preset are refused for 3 seconds after an automatic switch (W6: "The preset has
+  just changed to %s. Nothing was saved or undone.") and their reply always names the preset
+  acted on. --status adds
   output.app_rule (app, binary, preset, own_preset) and the text line "app rule: Gaming, for
   Battlefield 6 (own preset: Music)"; its top-level preset stays the plain preset name with
   optional "*". apps[].routed.output and --list-apps name the rule's own preset while it is in
@@ -695,9 +696,10 @@ Windows одновременно работает один шаблон («В Wi
   --app-input-preset в Windows отклоняется («presets for applications that record are not available
   on Windows»), а правило ввода, уже записанное в apps.toml, сохраняется и не используется.
   --preset при действующем правиле включает ручной выбор и пишет, до какого момента он действует;
-  --undo и --overwrite отклоняются на 3 секунды после автоматической смены («Шаблон только что
-  сменился на «%s». Ничего не сохранено и не отменено.»), а их ответ всегда называет шаблон, с
-  которым они работали. --status добавляет output.app_rule (app, binary, preset, own_preset) и
+  --undo_preset и --overwrite_preset отклоняются на 3 секунды после автоматической смены («Шаблон
+  только что сменился на «%s». Ничего не сохранено и не отменено.»), а их ответ всегда называет
+  шаблон, с которым они работали. --status добавляет output.app_rule (app, binary, preset,
+  own_preset) и
   строку «app rule: Gaming, for Battlefield 6 (own preset: Music)»; его верхнеуровневый preset —
   просто имя шаблона с возможной «*». apps[].routed.output и --list-apps называют собственный
   шаблон правила, пока правило действует (маршруты потоков остаются null); --watch сохраняет

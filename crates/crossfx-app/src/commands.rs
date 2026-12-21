@@ -670,8 +670,8 @@ fn next_device(app: &App, lane: DeviceDirection) -> Option<usize> {
 /// name the other lane has is almost certainly that lane's preset, so the message says how to
 /// reach it.
 fn run_preset(app: &mut App, command: &PresetCommand) -> Outcome {
-    // --undo and --overwrite have no name to carry: refused for 3 s after an automatic switch,
-    // with the new preset's name (item 3.6, design S §4.1).
+    // --undo_preset and --overwrite_preset have no name to carry: refused for 3 s after an
+    // automatic switch, with the new preset's name (item 3.6, design S §4.1).
     if matches!(command, PresetCommand::Overwrite | PresetCommand::Undo)
         && let Some(refusal) = app.auto_switch_refusal(std::time::Instant::now())
     {
@@ -2659,10 +2659,7 @@ pub fn status_document(app: &App) -> StatusDocument {
                         app: key.display().to_owned(),
                         binary: key.binary.clone(),
                         preset: app.app_rule_preset().unwrap_or_default().to_owned(),
-                        own_preset: app
-                            .settings()
-                            .preset_for_direction(DeviceDirection::Output)
-                            .to_owned(),
+                        own_preset: app.user_own_output_preset().unwrap_or_default(),
                     })
                 })
                 .flatten(),

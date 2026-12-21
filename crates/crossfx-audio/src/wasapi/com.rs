@@ -1264,7 +1264,15 @@ impl SessionWatch {
             followed,
         } = self;
         let own = own_pid();
-        let own_session = session::session_of(own);
+        let own_session = session::own_session();
+        // One WTS scan gives every session without opening another process.
+        let processes = session::processes();
+        let session_of = |pid: u32| {
+            processes
+                .as_ref()
+                .and_then(|list| list.iter().find(|process| process.pid == pid))
+                .map(|process| process.session)
+        };
         let mut listed = Vec::new();
         let mut out = Vec::new();
         // SAFETY: the manager is alive (owned by `self`); the enumerator and every session read
@@ -1283,13 +1291,7 @@ impl SessionWatch {
                 let Some(pid) = session_pid(&control) else {
                     continue;
                 };
-                if !session_is_foreign_app(
-                    system_sounds,
-                    pid,
-                    own,
-                    own_session,
-                    session::session_of(pid),
-                ) {
+                if !session_is_foreign_app(system_sounds, pid, own, own_session, session_of(pid)) {
                     continue;
                 }
                 let Ok(state) = session.GetState() else {

@@ -132,9 +132,9 @@ time follows the application in charge (design S). It reads the settings and fil
   now say application presets are not available in APO mode. `--app-preset APP=PRESET` and
   `--list-apps` work on Windows, and `--app-input-preset` is refused there with "presets for
   applications that record are not available on Windows". `--preset` while a rule is in force
-  plays the pick as an override and says until when; `--undo` and `--overwrite` are refused for
-  3 seconds after an automatic switch with notice W6, and their reply always names the preset
-  they acted on. `--status` keeps the top-level `preset` the plain preset name (with `*` for
+  plays the pick as an override and says until when; `--undo_preset` and `--overwrite_preset` are
+  refused for 3 seconds after an automatic switch with notice W6, and their reply always names the
+  preset they acted on. `--status` keeps the top-level `preset` the plain preset name (with `*` for
   unsaved changes) and adds `output.app_rule` (`app`, `binary`, `preset`, `own_preset`), with the
   text line `app rule: Gaming, for Battlefield 6 (own preset: Music)`; `apps[].routed.output` on
   Windows is the rule's own preset while it is in force, even during a hand pick (stream routes

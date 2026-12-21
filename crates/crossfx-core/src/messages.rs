@@ -1296,9 +1296,9 @@ pub enum AudioToUi {
     /// when that set changes.
     AppStreams(Vec<AppStream>),
     /// The application whose own preset is in force on Windows, or `None` for the user's own
-    /// preset (item 3.6, design S: one preset at a time). Sent when the choice changes, and once
-    /// with the first report. Never sent on Linux, where rules move streams onto routes and each
-    /// stream's `route` says so.
+    /// preset (item 3.6, design S: one preset at a time). Sent when the choice changes; the
+    /// first report sends it only when somebody is in force, not for an initial `None`. Never
+    /// sent on Linux, where rules move streams onto routes and each stream's `route` says so.
     AppInForce(Option<AppKey>),
     /// How the sound mode resolves now (Windows only): the user's choice, the entry that runs, the
     /// choice's reason when it cannot run (notice N7), and each entry's availability and reason —

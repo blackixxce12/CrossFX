@@ -101,6 +101,44 @@ fn no_meter_is_read_without_rules_and_who_plays_is_still_reported() {
 }
 
 #[test]
+fn a_repeated_unchanged_rule_list_does_not_wake_the_chooser_or_read_sessions() {
+    let (mut h, endpoint) = watching();
+    let game = key("game.exe");
+    h.fake().names.insert(100, "game.exe".to_owned());
+    h.fake()
+        .app_sessions
+        .insert(endpoint, vec![sound(100, true, loud())]);
+    let rules = vec![rule_route(&game)];
+    h.send(UiToAudio::SetAppRoutes(rules.clone()));
+    let messages = h.messages();
+    assert!(
+        in_force(&messages)
+            .iter()
+            .any(|app| app.as_ref().is_some_and(|app| app.binary == "game.exe")),
+        "{messages:?}"
+    );
+    h.fake().playback_asked = 0;
+    h.fake().playback_meters_asked = 0;
+    // The same rule list with other parameters (they are the route's, not the chooser's).
+    let mut same_rules = rules;
+    same_rules[0].params = RouteParams::Output(DspParams {
+        num_bands: 5,
+        ..DspParams::default()
+    });
+    h.send(UiToAudio::SetAppRoutes(same_rules));
+    assert_eq!(h.fake().playback_asked, 0, "the chooser was not woken");
+    assert_eq!(
+        h.fake().playback_meters_asked,
+        0,
+        "sessions were not asked again"
+    );
+    assert!(
+        h.messages().is_empty(),
+        "no AppInForce or AppStreams was sent again"
+    );
+}
+
+#[test]
 fn a_rule_reads_meters_and_puts_the_playing_app_in_force() {
     let (mut h, endpoint) = watching();
     let game = key("game.exe");

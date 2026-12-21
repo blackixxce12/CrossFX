@@ -150,11 +150,12 @@ pub(super) struct AppPresets {
     /// A preset picked by hand while a rule is in force: plays until the application gives way
     /// or another takes over; `None` otherwise.
     pub(super) rule_override: Option<String>,
-    /// The last automatic switch, and the preset it changed to, for the 3 s refusal of `--undo`
-    /// and `--overwrite`.
+    /// The last automatic switch, and the preset it changed to, for the 3 s refusal of
+    /// `--undo_preset` and `--overwrite_preset`.
     pub(super) last_auto_switch: Option<(Instant, String)>,
     /// An automatic switch was refused because stashing the unsaved edits failed; kept until a
-    /// rule, the store, the word from the engine or the power changes.
+    /// rule, the store, the word from the engine or the power changes, or until the edits are
+    /// gone or a successful explicit operation/autosave clears the way.
     pub(super) rule_stash_failed: bool,
     /// The target preset whose load failed automatically, to avoid retrying it every frame.
     pub(super) rule_load_failed: Option<String>,
@@ -674,11 +675,16 @@ impl App {
                     self.apps.rule_in_force.as_ref().is_some_and(|key| {
                         rules.rule(key).is_some_and(|own| std::ptr::eq(own, rule))
                     });
+                // On Windows an input rule stays in the store unused and has no combo; it is
+                // still a rule the ✕ can forget, even when the application is running.
+                let hidden_input_rule = !crossfx_core::PLATFORM.app_presets_at_once
+                    && rule.has_preset(DeviceDirection::Input);
                 AppRow {
                     app: rule.key.clone(),
                     name: rule.key.display().to_owned(),
                     running: listed.is_running(),
                     in_force,
+                    hidden_input_rule,
                     lanes: lanes
                         .into_iter()
                         .map(|direction| AppLane {
@@ -1472,7 +1478,8 @@ impl App {
         Some(tr_args(RULE_BY_APP_TOOLTIP, &[app.as_str()]))
     }
 
-    /// W6 refusal text for `--undo` and `--overwrite` within 3 s of an automatic switch.
+    /// W6 refusal text for `--undo_preset` and `--overwrite_preset` within 3 s of an automatic
+    /// switch.
     #[must_use]
     pub fn auto_switch_refusal(&self, now: Instant) -> Option<String> {
         let (at, name) = self.apps.last_auto_switch.as_ref()?;
@@ -1552,7 +1559,7 @@ impl App {
 
     /// The user's own output preset: what `output_preset` holds if the store still has it, else
     /// the current output device's remembered preset, else the first output preset.
-    pub(super) fn user_own_output_preset(&self) -> Option<String> {
+    pub(crate) fn user_own_output_preset(&self) -> Option<String> {
         let own = self
             .settings
             .preset_for_direction(DeviceDirection::Output)
@@ -1734,9 +1741,35 @@ impl App {
         self.refresh_rule_ui();
     }
 
+    /// Clear the rule-switch failure latches so a pending automatic switch can try again.
+    pub(super) fn clear_rule_failures(&mut self) {
+        self.apps.rule_stash_failed = false;
+        self.apps.rule_load_failed = None;
+    }
+
+    /// Whether the output lane's selected preset still has unsaved edits (on screen or parked
+    /// while the microphone is shown).
+    fn output_preset_is_modified(&self) -> bool {
+        if self.state.direction == DeviceDirection::Output {
+            self.state.preset().is_some_and(|preset| preset.modified)
+        } else {
+            self.lane_controls[lane_index(DeviceDirection::Output)]
+                .as_ref()
+                .and_then(|controls| {
+                    controls
+                        .selected_preset
+                        .and_then(|at| controls.presets.get(at))
+                })
+                .is_some_and(|preset| preset.modified)
+        }
+    }
+
     fn tend_app_rule_with(&mut self, now: Instant, explicit: bool) {
         if !crossfx_core::PLATFORM.app_presets || crossfx_core::PLATFORM.app_presets_at_once {
             return;
+        }
+        if self.apps.rule_stash_failed && !self.output_preset_is_modified() {
+            self.apps.rule_stash_failed = false;
         }
         if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
             return;
@@ -1923,7 +1956,7 @@ impl App {
     /// With `allow_glide` and sound playing on the output lane, the parameter change glides over
     /// 1 s while the microphone (whichever lane the window edits) stays untouched; otherwise the
     /// usual 20 ms path publishes it at once. `record_auto_switch` says whether this is an
-    /// automatic switch that arms the 3 s refusal of `--undo` and `--overwrite`.
+    /// automatic switch that arms the 3 s refusal of `--undo_preset` and `--overwrite_preset`.
     // The rule switch's pieces are all needed at the call sites; bundling them would hide which
     // path is automatic and which is explicit.
     #[allow(clippy::too_many_arguments)]
@@ -2098,7 +2131,9 @@ impl App {
         if !crossfx_core::PLATFORM.app_presets || crossfx_core::PLATFORM.app_presets_at_once {
             return None;
         }
-        if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
+        if (self.apps.rule_stash_failed && self.output_preset_is_modified())
+            || self.apps.rule_load_failed.is_some()
+        {
             return None;
         }
         let heard = self.output_heard_name_pub();

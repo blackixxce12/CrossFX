@@ -68,11 +68,9 @@ use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
     LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
-    BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
-    PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble,
-    RULE_BY_APP_FRONT, RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET,
-    SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, RULE_BY_APP_FRONT, RULE_BY_APP_HEADING,
+    RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
+    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -931,6 +929,9 @@ pub struct AppRow {
     /// Whether its own preset is in force on Windows: the dot is filled for this application
     /// there (item 3.6, design S §6).
     pub in_force: bool,
+    /// Whether the store also holds a rule this pane does not show — on Windows an input rule is
+    /// kept but unused and has no combo; it still gives the ✕ something to forget.
+    pub hidden_input_rule: bool,
     /// A combo per direction the application has used, outputs first — both when that is not
     /// known — each with the preset chosen for it.
     pub lanes: Vec<AppLane>,
@@ -947,12 +948,15 @@ pub struct AppLane {
 }
 
 impl AppRow {
-    /// Whether the ✕ has anything to forget: the row of an application that is not running, or
-    /// a preset of its own. A running application that follows CrossFX's preset both ways is
-    /// remembered again the moment it is forgotten, so its ✕ would do nothing, and it has none.
+    /// Whether the ✕ has anything to forget: the row of an application that is not running, a
+    /// preset of its own in a shown lane, or a hidden input rule on Windows. A running
+    /// application that follows CrossFX's preset in every lane it has rules in is remembered
+    /// again the moment it is forgotten, so its ✕ would do nothing, and it has none.
     #[must_use]
     pub fn can_forget(&self) -> bool {
-        !self.running || self.lanes.iter().any(|lane| lane.preset.is_some())
+        !self.running
+            || self.hidden_input_rule
+            || self.lanes.iter().any(|lane| lane.preset.is_some())
     }
 
     /// How many lines the row takes: one per combo, and one for a row with none.
@@ -10302,6 +10306,7 @@ mod tests {
                     name: "Battlefield 6".into(),
                     running: true,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, Some("Gaming"))],
                 },
                 AppRow {
@@ -10309,6 +10314,7 @@ mod tests {
                     name: "Discord".into(),
                     running: true,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, None), lane(IN, Some("Headset"))],
                 },
                 AppRow {
@@ -10316,6 +10322,7 @@ mod tests {
                     name: "Firefox".into(),
                     running: true,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, None)],
                 },
                 AppRow {
@@ -10323,6 +10330,7 @@ mod tests {
                     name: "Brave".into(),
                     running: false,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, Some("Volume Boost"))],
                 },
                 AppRow {
@@ -10330,6 +10338,7 @@ mod tests {
                     name: "Spotify".into(),
                     running: false,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, None), lane(IN, None)],
                 },
                 AppRow {
@@ -10337,6 +10346,7 @@ mod tests {
                     name: "Chromium".into(),
                     running: false,
                     in_force: false,
+                    hidden_input_rule: false,
                     lanes: vec![lane(OUT, Some("Loudness"))],
                 },
             ],
@@ -10358,6 +10368,7 @@ mod tests {
                 name,
                 running: index % 5 == 0,
                 in_force: false,
+                hidden_input_rule: false,
                 lanes: match index % 3 {
                     0 => vec![lane(OUT, Some("Music"))],
                     1 => vec![lane(IN, Some("Clean"))],
@@ -10630,6 +10641,12 @@ mod tests {
         let can: Vec<bool> = state.apps.iter().map(AppRow::can_forget).collect();
         // Firefox is running and follows CrossFX's preset: forgetting it would change nothing.
         assert_eq!(can, [true, true, false, true, true, true]);
+        // A running application with only an unseen input rule (Windows keeps it, unused) has
+        // something to forget though its shown lane follows CrossFX's preset.
+        let mut hidden = state.apps[2].clone();
+        assert!(!hidden.can_forget());
+        hidden.hidden_input_rule = true;
+        assert!(hidden.can_forget());
     }
 
     #[test]
@@ -14271,9 +14288,7 @@ mod tests {
         assert!(actions.is_empty(), "scrolling asked for {actions:?}");
     }
 
-    #[test]
     // ---- the assistant (MCP) pane -------------------------------------------------------------
-
     #[test]
     fn the_assistant_pane_paints_its_warning_snippet_and_controls_and_returns_their_actions() {
         let mut state = SettingsState {

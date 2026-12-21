@@ -293,6 +293,7 @@ fn app_row(
         name: name.to_owned(),
         running,
         in_force: false,
+        hidden_input_rule: false,
         lanes: lanes
             .iter()
             .map(|&(direction, preset)| AppLane {
