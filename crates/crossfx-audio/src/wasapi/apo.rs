@@ -99,6 +99,30 @@ const PKEY_DEVICE_FORMAT: &str = "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0";
 /// The capture endpoint root under `MMDevices\Audio`.
 const CAPTURE_ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 
+/// Channel count from the endpoint `Properties` device format. MMDevices stores a binary
+/// property as a serialized PROPVARIANT (`VT_BLOB`, 8-byte header) followed by the
+/// `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE`; a plain `WAVEFORMATEX` is accepted too.
+fn capture_format_channels(bytes: &[u8]) -> Option<u32> {
+    fn at(bytes: &[u8], start: usize) -> Option<u32> {
+        let s = bytes.get(start..start.checked_add(18)?)?;
+        let tag = u16::from_le_bytes([s[0], s[1]]);
+        if !matches!(tag, 1 | 3 | 0xFFFE) {
+            return None;
+        }
+        let channels = u32::from(u16::from_le_bytes([s[2], s[3]]));
+        (1..=64).contains(&channels).then_some(channels)
+    }
+    let propvariant = bytes.len() >= 8
+        && bytes[0] == 0x41
+        && bytes[1..4] == [0, 0, 0]
+        && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == 1;
+    if propvariant {
+        at(bytes, 8)
+    } else {
+        at(bytes, 0)
+    }
+}
+
 /// A registry FX value as the helper reads it (`FxValue` in `crossfx-apo-setup`): absent,
 /// wrong type/unreadable (malformed, fail closed), or present with its parsed value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1009,14 +1033,10 @@ fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
     let format_channels = match props_query(PKEY_DEVICE_FORMAT) {
         Err(_) => FxValue::Malformed,
         Ok(None) => FxValue::Absent,
-        Ok(Some((kind, bytes)))
-            if kind == windows::Win32::System::Registry::REG_BINARY && bytes.len() >= 18 =>
-        {
-            let channels = u32::from(u16::from_le_bytes([bytes[2], bytes[3]]));
-            if (1..=64).contains(&channels) {
-                FxValue::Present(channels)
-            } else {
-                FxValue::Malformed
+        Ok(Some((kind, bytes))) if kind == windows::Win32::System::Registry::REG_BINARY => {
+            match capture_format_channels(&bytes) {
+                Some(channels) => FxValue::Present(channels),
+                None => FxValue::Malformed,
             }
         }
         Ok(Some(_)) => FxValue::Malformed,
@@ -2833,5 +2853,20 @@ mod tests {
         assert!(broken.facts.registration_present);
         assert!(!broken.com_ok);
         assert!(broken.missing_context.is_empty());
+    }
+
+    #[test]
+    fn device_format_channels_skip_the_serialized_propvariant_header() {
+        let mut blob = vec![0x41, 0, 0, 0, 1, 0, 0, 0];
+        blob.extend_from_slice(&[
+            0xFE, 0xFF, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0, 0, 0,
+        ]);
+        assert_eq!(capture_format_channels(&blob), Some(2));
+        assert_eq!(capture_format_channels(&blob[8..]), Some(2));
+        blob[10] = 4;
+        assert_eq!(capture_format_channels(&blob), Some(4));
+        blob.truncate(20);
+        assert_eq!(capture_format_channels(&blob), None);
+        assert_eq!(capture_format_channels(&[1, 0, 1]), None);
     }
 }
