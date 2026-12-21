@@ -687,6 +687,16 @@ pub struct Settings {
         skip_serializing_if = "crate::speed::serde_fields::is_strength_default"
     )]
     pub speed_reverb_strength: u8,
+    /// Slowed + Reverb's reverb type and its six acoustic sliders
+    /// ([`crate::ReverbConfig`]): RT60, pre-delay, damping, high-pass, low-pass and stereo width.
+    /// The seventh slider is [`Settings::speed_reverb_strength`]. Written only when not the
+    /// default Hall; a file this version cannot read costs only the bad field, never the file.
+    #[serde(
+        default,
+        deserialize_with = "crate::speed::serde_fields::reverb_config",
+        skip_serializing_if = "crate::ReverbConfig::is_default"
+    )]
+    pub speed_reverb_config: crate::ReverbConfig,
 
     /// The global keyboard shortcuts, `[hotkeys]` ([`crate::hotkeys`]). Nothing is set by default,
     /// and the table is written only when something is. Read without ever failing; 1.1.0 and 1.0
@@ -802,6 +812,7 @@ impl Default for Settings {
             speed_rate_speed: crate::speed::SPEED_DEFAULT,
             speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
+            speed_reverb_config: crate::ReverbConfig::default(),
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
             device_notices: Vec::new(),
@@ -1239,6 +1250,7 @@ impl Settings {
         self.speed_rate_slowed_reverb = rates.slowed_reverb;
         self.speed_reverb_strength =
             crate::ReverbStrength::new(self.speed_reverb_strength).percent();
+        self.speed_reverb_config = self.speed_reverb_config.sanitised();
         if !self.speed_mode_remember {
             self.speed_mode = crate::SpeedMode::Original;
         }
@@ -1419,6 +1431,29 @@ impl Settings {
         let changed = percent != self.speed_reverb_strength;
         self.speed_reverb_strength = percent;
         changed
+    }
+
+    /// Slowed + Reverb's reverb type and acoustic sliders.
+    #[must_use]
+    pub const fn reverb_config(&self) -> crate::ReverbConfig {
+        self.speed_reverb_config
+    }
+
+    /// Set the reverb type and acoustic sliders, clamped to their finite ranges. Whether
+    /// anything changed.
+    pub fn set_reverb_config(&mut self, config: crate::ReverbConfig) -> bool {
+        let clean = config.sanitised();
+        let changed = clean != self.speed_reverb_config;
+        self.speed_reverb_config = clean;
+        changed
+    }
+
+    /// The reverb stage the output lane plays for Slowed + Reverb: the legacy calibrated Hall at
+    /// the strength for the default Hall, or the resolved custom snapshot for any other choice.
+    #[must_use]
+    pub fn mode_reverb(&self) -> crate::ModeReverb {
+        self.speed_reverb_config
+            .to_mode_reverb(self.speed_reverb_strength)
     }
 
     /// Whether a lane comes up at start. The microphone's does when [`Settings::input_enabled`]

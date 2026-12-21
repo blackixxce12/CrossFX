@@ -76,10 +76,14 @@ use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
 use crossfx_core::audio_mode::Entry;
 use crossfx_core::enhancers::Finding;
+use crossfx_core::reverb::{
+    DAMPING_RANGE_HZ, HIGH_PASS_RANGE_HZ, LOW_PASS_RANGE_HZ, PRE_DELAY_RANGE_MS, RT60_RANGE,
+    STEREO_WIDTH_RANGE,
+};
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
-    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode,
-    WindowsLook, WindowsParity,
+    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, ReverbAlgorithm, ReverbConfig,
+    Settings, SpeedMode, WindowsLook, WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -1337,7 +1341,7 @@ impl SettingsState {
 }
 
 /// Something the user did in the Settings window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SettingsAction {
     /// A tab button was pressed. Plain radio behaviour (`FxSettingsDialog.cpp:131-163`).
     SelectTab(SettingsTab),
@@ -1524,6 +1528,8 @@ pub enum SettingsAction {
     SetSpeedRate { mode: SpeedMode, hundredths: u32 },
     /// Slowed + Reverb's reverb strength, per cent.
     SetReverbStrength(u8),
+    /// Slowed + Reverb's reverb type and acoustic sliders.
+    SetReverbConfig(ReverbConfig),
     /// «Запоминать режим скорости после перезапуска».
     SetSpeedRemember(bool),
     /// «Установить скрипт для браузера…», «Обновить скрипт для браузера…» or «Установить
@@ -5258,10 +5264,180 @@ pub enum BrowserItem {
     Defaults,
     /// «Запоминать режим скорости после перезапуска».
     RememberSwitch,
+    /// The five reverb types, in [`ReverbAlgorithm::ALL`] order.
+    ReverbAlgorithm,
+    /// One of the six acoustic sliders of the chosen reverb type (the seventh is the strength).
+    ReverbSlider(ReverbField),
+    /// The reset button for the chosen reverb type's defaults.
+    ReverbReset,
     /// The install, check and copy-link buttons.
     Buttons,
     /// The gap between two groups.
     Gap,
+}
+
+/// The six acoustic sliders of Slowed + Reverb's chosen type; the seventh slider is the existing
+/// reverb strength (wet/dry mix) above them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbField {
+    /// Decay time RT60, seconds.
+    Rt60,
+    /// Pre-delay, milliseconds.
+    PreDelay,
+    /// Damping corner, Hz.
+    Damping,
+    /// Low cut (high-pass) corner, Hz.
+    LowCut,
+    /// High cut (low-pass) corner, Hz.
+    HighCut,
+    /// Stereo width multiplier.
+    StereoWidth,
+}
+
+/// The configuration the reverb controls show and edit: the stored one, except for the
+/// untouched default Hall, whose values are the effective legacy Hall resolution for the
+/// current strength and tuning (`CROSSFX_HALL_TUNE`: RT60 decay, pre-delay, damping, high-pass,
+/// low-pass and width) rather than the stored 2.64 s placeholder and default constants. Reading
+/// it keeps the displayed value honest; editing a slider starts from it, so the first edit of
+/// another field keeps the decaying tail and acoustic corners it had instead of jumping to
+/// 2.64 s or the untuned defaults. (`wet_db` has no field in `ReverbConfig`: the custom curve
+/// always uses the standard strength mapping; the dev tuning variable's `wet_db` belongs to
+/// the legacy Hall path alone.)
+fn effective_reverb_config(settings: &Settings) -> ReverbConfig {
+    let config = settings.reverb_config();
+    if config.is_default() {
+        let strength = settings.reverb_strength().percent();
+        let resolved = config.resolve(strength);
+        ReverbConfig {
+            algorithm: ReverbAlgorithm::Hall,
+            rt60_s: resolved.rt60_s,
+            pre_delay_ms: resolved.pre_delay_ms,
+            damping_hz: resolved.damping_hz,
+            hp_hz: resolved.hp_hz,
+            lp_hz: resolved.lp_hz,
+            stereo_width: resolved.stereo_width,
+        }
+    } else {
+        config
+    }
+}
+
+impl ReverbField {
+    /// The six fields, top to bottom.
+    pub const ALL: [Self; 6] = [
+        Self::Rt60,
+        Self::PreDelay,
+        Self::Damping,
+        Self::LowCut,
+        Self::HighCut,
+        Self::StereoWidth,
+    ];
+
+    /// The caption, a translation key.
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Rt60 => "Decay (RT60)",
+            Self::PreDelay => "Pre-delay",
+            Self::Damping => "Damping",
+            Self::LowCut => "Low cut",
+            Self::HighCut => "High cut",
+            Self::StereoWidth => "Stereo width",
+        }
+    }
+
+    fn range(self) -> std::ops::RangeInclusive<f64> {
+        let to_f64 = |range: std::ops::RangeInclusive<f32>| {
+            f64::from(*range.start())..=f64::from(*range.end())
+        };
+        match self {
+            Self::Rt60 => to_f64(RT60_RANGE),
+            Self::PreDelay => to_f64(PRE_DELAY_RANGE_MS),
+            Self::Damping => to_f64(DAMPING_RANGE_HZ),
+            Self::LowCut => to_f64(HIGH_PASS_RANGE_HZ),
+            Self::HighCut => to_f64(LOW_PASS_RANGE_HZ),
+            Self::StereoWidth => to_f64(STEREO_WIDTH_RANGE),
+        }
+    }
+
+    fn step(self) -> f64 {
+        match self {
+            Self::Rt60 => 0.01,
+            Self::PreDelay => 1.0,
+            Self::Damping => 1.0,
+            Self::LowCut => 10.0,
+            Self::HighCut => 100.0,
+            Self::StereoWidth => 0.05,
+        }
+    }
+
+    fn get(self, config: &ReverbConfig) -> f64 {
+        f64::from(match self {
+            Self::Rt60 => config.rt60_s,
+            Self::PreDelay => config.pre_delay_ms,
+            Self::Damping => config.damping_hz,
+            Self::LowCut => config.hp_hz,
+            Self::HighCut => config.lp_hz,
+            Self::StereoWidth => config.stereo_width,
+        })
+    }
+
+    fn set(self, mut config: ReverbConfig, value: f64) -> ReverbConfig {
+        #[allow(clippy::cast_possible_truncation)]
+        let value = value as f32;
+        match self {
+            Self::Rt60 => config.rt60_s = value,
+            Self::PreDelay => config.pre_delay_ms = value,
+            Self::Damping => config.damping_hz = value,
+            Self::LowCut => config.hp_hz = value,
+            Self::HighCut => config.lp_hz = value,
+            Self::StereoWidth => config.stereo_width = value,
+        }
+        config.sanitised()
+    }
+
+    fn value_text(self, config: &ReverbConfig) -> String {
+        match self {
+            Self::Rt60 => format!("{:.2} s", config.rt60_s),
+            Self::PreDelay => format!("{:.0} ms", config.pre_delay_ms),
+            Self::Damping => format!("{:.0} Hz", config.damping_hz),
+            Self::LowCut => format!("{:.0} Hz", config.hp_hz),
+            Self::HighCut => format!("{:.0} Hz", config.lp_hz),
+            Self::StereoWidth => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let percent = (config.stereo_width * 100.0).round().clamp(0.0, 200.0) as u8;
+                crate::speed::percent_text(percent)
+            }
+        }
+    }
+}
+
+/// The five equal segments of the reverb-type selector in its row, in
+/// [`ReverbAlgorithm::ALL`] order.
+#[must_use]
+pub fn reverb_algorithm_segments(row: Rect) -> [(ReverbAlgorithm, Rect); 5] {
+    let width = row.width() / 5.0;
+    let mut at = 0.0_f32;
+    ReverbAlgorithm::ALL.map(|algorithm| {
+        let left = row.left() + width * at;
+        at += 1.0;
+        (
+            algorithm,
+            Rect::from_min_max(pos2(left, row.top()), pos2(left + width, row.bottom())),
+        )
+    })
+}
+
+/// The reset button's rectangle in a row of `width`.
+#[must_use]
+pub fn reverb_reset_rect(ctx: &Context, label: &str, row: Rect) -> Rect {
+    Rect::from_min_size(
+        row.min,
+        vec2(
+            browser_button_width(ctx, label, row.width()),
+            BROWSER_BUTTON_HEIGHT,
+        ),
+    )
 }
 
 /// A button of the pane's button row.
@@ -5405,11 +5581,11 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
     items
 }
 
-/// Items 2 and 3 of the pane, with the gap under them: the speed of each rate mode and the
-/// reverb's strength, and remembering.
+/// Items 2 and 3 of the pane, with the gap under them: the speed of each rate mode, the reverb's
+/// strength and the chosen type's acoustic sliders, and remembering.
 fn browser_mode_items(tr: Translate<'_>) -> Vec<BrowserItem> {
     let text = |text: String, tone| BrowserItem::Text { text, tone };
-    vec![
+    let mut items = vec![
         text(tr(SPEED_PICKER_CAPTION), BrowserTone::Heading),
         BrowserItem::Picker,
         BrowserItem::QuickValues,
@@ -5422,7 +5598,13 @@ fn browser_mode_items(tr: Translate<'_>) -> Vec<BrowserItem> {
         BrowserItem::RememberSwitch,
         text(tr(REMEMBER_SPEED_MODE_NOTE), BrowserTone::Note),
         BrowserItem::Gap,
-    ]
+        text(tr("Reverb type"), BrowserTone::Heading),
+        BrowserItem::ReverbAlgorithm,
+    ];
+    items.extend(ReverbField::ALL.into_iter().map(BrowserItem::ReverbSlider));
+    items.push(BrowserItem::ReverbReset);
+    items.push(BrowserItem::Gap);
+    items
 }
 
 /// Item 4 of the pane: what the script is doing, and what is wrong with it.
@@ -5658,6 +5840,9 @@ pub fn browser_layout(
             BrowserItem::QuickValues => BROWSER_QUICK_HEIGHT,
             BrowserItem::RateValue | BrowserItem::StrengthValue => BROWSER_VALUE_HEIGHT,
             BrowserItem::RateSlider | BrowserItem::StrengthSlider => BROWSER_SLIDER_HEIGHT,
+            BrowserItem::ReverbAlgorithm => BROWSER_PICKER_HEIGHT,
+            BrowserItem::ReverbSlider(_) => BROWSER_VALUE_HEIGHT + 2.0 + BROWSER_SLIDER_HEIGHT,
+            BrowserItem::ReverbReset => BROWSER_BUTTON_HEIGHT,
             BrowserItem::Defaults => BROWSER_BUTTON_HEIGHT,
             BrowserItem::Buttons => {
                 let row = Rect::from_min_size(pos2(origin.x, 0.0), vec2(width, 0.0));
@@ -5927,6 +6112,119 @@ fn browser_item(
                         crossfx_core::ReverbStrength::DEFAULT.percent(),
                     ));
                 }
+            }
+        }
+        BrowserItem::ReverbAlgorithm => {
+            let current = settings.reverb_config().algorithm;
+            let painter = ui.painter().clone();
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                palette.color(FxColor::ControlBackground),
+            );
+            for (algorithm, segment) in reverb_algorithm_segments(rect) {
+                let selected = algorithm == current;
+                let label = tr(algorithm.label());
+                let hit = ui.interact(
+                    segment,
+                    id.with(("reverb-alg", algorithm.key())),
+                    Sense::click(),
+                );
+                hit.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &label)
+                });
+                if selected {
+                    painter.rect_filled(
+                        segment.shrink(2.0),
+                        CornerRadius::same(5),
+                        palette.color(FxColor::ImageButton),
+                    );
+                } else if hit.hovered() {
+                    painter.rect_filled(
+                        segment.shrink(2.0),
+                        CornerRadius::same(5),
+                        palette.color(FxColor::MenuHighlightBackground),
+                    );
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                draw_fitted(
+                    &painter,
+                    &label,
+                    crate::theme::semibold(12.0),
+                    if selected { strong } else { text_colour },
+                    segment.shrink2(vec2(4.0, 0.0)),
+                    Align2::CENTER_CENTER,
+                );
+                if hit.clicked() && !selected {
+                    response.push(SettingsAction::SetReverbConfig(
+                        ReverbConfig::for_algorithm(algorithm),
+                    ));
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, palette.divider()),
+                StrokeKind::Inside,
+            );
+        }
+        BrowserItem::ReverbSlider(field) => {
+            let stored = settings.reverb_config();
+            let config = effective_reverb_config(settings);
+            let caption = tr(field.caption());
+            let shown_value = field.value_text(&config);
+            let value_rect =
+                Rect::from_min_size(rect.min, vec2(rect.width(), BROWSER_VALUE_HEIGHT));
+            browser_value_line(ui, value_rect, &caption, &shown_value, palette);
+            let slider_rect = Rect::from_min_size(
+                pos2(rect.left(), value_rect.bottom() + 2.0),
+                vec2(rect.width(), BROWSER_SLIDER_HEIGHT),
+            );
+            let current = field.get(&config);
+            let range = field.range();
+            let step = field.step();
+            let start = *range.start();
+            // Start on the slider's own step grid so its first frame does not round the
+            // configured value and report that rounding as a user change.
+            let mut value = start + ((current - start) / step).round() * step;
+            let (changed, accessible_value) = ui
+                .scope_builder(UiBuilder::new().max_rect(slider_rect), |ui| {
+                    ui.spacing_mut().slider_width = slider_rect.width();
+                    let slider = egui::Slider::new(&mut value, range)
+                        .step_by(step)
+                        .show_value(false);
+                    let slider_response = ui.add(slider);
+                    slider_response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::slider(true, value, &caption);
+                        info.current_text_value = Some(shown_value.clone());
+                        info
+                    });
+                    (slider_response.changed(), value)
+                })
+                .inner;
+            if changed {
+                // From the default Hall the first edit materialises the effective RT60 (the
+                // strength's decay) on `config` before applying this field's new value.
+                let next = field.set(config, accessible_value);
+                if next != stored {
+                    response.push(SettingsAction::SetReverbConfig(next));
+                }
+            }
+        }
+        BrowserItem::ReverbReset => {
+            let label = tr("Reset reverb defaults");
+            let button = reverb_reset_rect(ui.ctx(), &label, rect);
+            if TextButton::new(&label)
+                .show(ui, button, palette, id.with("reverb-reset"))
+                .clicked()
+            {
+                let algorithm = settings.reverb_config().algorithm;
+                response.push(SettingsAction::SetReverbConfig(
+                    ReverbConfig::for_algorithm(algorithm),
+                ));
+                response.push(SettingsAction::SetReverbStrength(
+                    crossfx_core::ReverbStrength::DEFAULT.percent(),
+                ));
             }
         }
         BrowserItem::Buttons => {
@@ -11476,33 +11774,35 @@ mod tests {
         let mut state = browser_state(Platform::LINUX);
         state.browser = silent();
         let items = browser_items(&english, &state);
-        let kinds: Vec<&BrowserItem> = items
+        let kinds: Vec<BrowserItem> = items
             .iter()
             .filter(|item| !matches!(item, BrowserItem::Text { .. } | BrowserItem::Gap))
+            .cloned()
             .collect();
-        assert_eq!(
-            kinds,
-            [
-                &BrowserItem::ShowSwitch,
-                &BrowserItem::Picker,
-                &BrowserItem::QuickValues,
-                &BrowserItem::RateValue,
-                &BrowserItem::RateSlider,
-                &BrowserItem::StrengthValue,
-                &BrowserItem::StrengthSlider,
-                &BrowserItem::Defaults,
-                &BrowserItem::RememberSwitch,
-                &BrowserItem::Buttons,
-            ]
-        );
+        let mut expected = vec![
+            BrowserItem::ShowSwitch,
+            BrowserItem::Picker,
+            BrowserItem::QuickValues,
+            BrowserItem::RateValue,
+            BrowserItem::RateSlider,
+            BrowserItem::StrengthValue,
+            BrowserItem::StrengthSlider,
+            BrowserItem::Defaults,
+            BrowserItem::RememberSwitch,
+            BrowserItem::ReverbAlgorithm,
+        ];
+        expected.extend(ReverbField::ALL.into_iter().map(BrowserItem::ReverbSlider));
+        expected.extend([BrowserItem::ReverbReset, BrowserItem::Buttons]);
+        assert_eq!(kinds, expected);
         let lines = texts(&items);
         assert_eq!(lines[0], SHOW_SPEED_MODES_NOTE);
         assert_eq!(lines[1], SPEED_PICKER_CAPTION);
         assert_eq!(lines[2], REMEMBER_SPEED_MODE_NOTE);
+        assert_eq!(lines[3], "Reverb type");
         // Silent for days: the status line, then the short checklist of §5.3.
-        assert_eq!(lines[3], "The browser script has been silent for days: 4");
-        assert_eq!(lines[4], SCRIPT_CHECKLIST);
-        assert!(lines[5..10].iter().all(|line| line.starts_with("• ")));
+        assert_eq!(lines[4], "The browser script has been silent for days: 4");
+        assert_eq!(lines[5], SCRIPT_CHECKLIST);
+        assert!(lines[6..11].iter().all(|line| line.starts_with("• ")));
         // The notes after the buttons, the managers line first and the reverb's scope last.
         let notes = &lines[lines.len() - 7..];
         assert_eq!(
@@ -11942,5 +12242,278 @@ mod tests {
             clip.contains_rect(rect.shrink(0.5)) && clip.bottom() <= body.bottom() + 0.5,
             "{rect:?} in {clip:?}"
         );
+    }
+
+    // ---- the reverb type and its seven controls (item 3.10, 1.2) -----------------------------
+
+    /// The settings' reverb controls show the strength's RT60 for the default Hall, not the
+    /// stored 2.64 s placeholder, and materialise it on the first edit.
+    #[test]
+    fn the_default_hall_shows_and_materialises_the_strengths_rt60() {
+        let mut settings = Settings::default();
+        for (strength, shown, rt60) in [
+            (10_u8, "2.19 s", 2.189_f32),
+            (50, "2.64 s", 2.64),
+            (100, "3.46 s", 3.456),
+        ] {
+            settings.speed_reverb_strength = strength;
+            let config = effective_reverb_config(&settings);
+            let expected = settings.reverb_config().resolve(strength).rt60_s;
+            assert!((expected - rt60).abs() < 0.01, "{strength}: {expected}");
+            assert!(
+                (ReverbField::Rt60.get(&config) - f64::from(expected)).abs() < 1e-6,
+                "{strength}: shown RT60"
+            );
+            assert_eq!(ReverbField::Rt60.value_text(&config), shown, "{strength}");
+            // Editing another slider from the default Hall keeps the current decay: the
+            // materialised config resolves to the same RT60 as the legacy Hall did.
+            let next = ReverbField::PreDelay.set(config, 40.0);
+            assert!(!next.is_default());
+            assert_eq!(next.pre_delay_ms, 40.0);
+            assert_eq!(next.rt60_s, expected, "{strength}: materialised RT60");
+            // Every other acoustic field is the resolved legacy Hall value too (dev tuning).
+            let resolved = settings.reverb_config().resolve(strength);
+            assert_eq!(next.damping_hz, resolved.damping_hz, "{strength}");
+            assert_eq!(next.hp_hz, resolved.hp_hz, "{strength}");
+            assert_eq!(next.lp_hz, resolved.lp_hz, "{strength}");
+            assert_eq!(next.stereo_width, resolved.stereo_width, "{strength}");
+            let after = next.resolve(strength).rt60_s;
+            assert!(
+                (f64::from(after) - f64::from(expected)).abs() < 1e-5,
+                "{strength}: decay jumped from {expected} to {after}"
+            );
+            assert!(
+                (f64::from(next.resolve(strength).wet_db)
+                    - f64::from(settings.reverb_config().resolve(strength).wet_db))
+                .abs()
+                    < 1e-5,
+                "{strength}: wet level changed"
+            );
+        }
+        // A stored custom config is shown as stored, never replaced by the strength's RT60.
+        settings.speed_reverb_config = ReverbConfig {
+            algorithm: ReverbAlgorithm::Plate,
+            rt60_s: 1.25,
+            ..ReverbConfig::for_algorithm(ReverbAlgorithm::Plate)
+        };
+        let config = effective_reverb_config(&settings);
+        assert_eq!(config, settings.reverb_config());
+        assert_eq!(ReverbField::Rt60.value_text(&config), "1.25 s");
+    }
+
+    /// A wheel scroll over the browser column in `window`; gives the scroll time to settle.
+    fn browser_wheel(window: &mut Window, state: &SettingsState, delta_y: f32) {
+        let body = browser_body_rect(shown_pane());
+        let over = body.center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        };
+        window.frame(state, vec![egui::Event::PointerMoved(over)]);
+        window.frame(state, vec![egui::Event::PointerMoved(over), wheel]);
+        for _ in 0..30 {
+            window.frame(state, Vec::new());
+        }
+    }
+
+    /// The painted rectangle of `wanted` in the browser pane's body, if it is in sight now.
+    fn painted_in_browser(
+        window: &mut Window,
+        state: &SettingsState,
+        wanted: &str,
+    ) -> Option<Rect> {
+        let body = browser_body_rect(shown_pane());
+        let (_, shapes) = window.frame(state, Vec::new());
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == wanted => {
+                let rect = text.visual_bounding_rect();
+                (body.contains(rect.center()) && clipped.clip_rect.contains(rect.center()))
+                    .then_some(rect)
+            }
+            _ => None,
+        })
+    }
+
+    /// Scroll the browser column down until `wanted` is painted in sight with its row's slider
+    /// clear of the column's bottom edge; its rectangle.
+    fn scroll_browser_to(window: &mut Window, state: &SettingsState, wanted: &str) -> Rect {
+        let body = browser_body_rect(shown_pane());
+        for _ in 0..80 {
+            if let Some(rect) = painted_in_browser(window, state, wanted)
+                && rect.center().y > body.top() + 20.0
+                && rect.center().y < body.bottom() - 70.0
+            {
+                return rect;
+            }
+            browser_wheel(window, state, -80.0);
+        }
+        panic!("{wanted:?} never came into sight");
+    }
+
+    #[test]
+    fn the_reverb_type_and_all_six_sliders_and_reset_ask_for_their_changes() {
+        let mut state = browser_state(Platform::WINDOWS);
+        state.browser = connected();
+        let mut window = Window::new(ThemeMode::Dark);
+        // The five algorithm segments: a click on another type sends that type's defaults; the
+        // selected one sends nothing.
+        let _ = scroll_browser_to(&mut window, &state, &tr("Room"));
+        for algorithm in ReverbAlgorithm::ALL {
+            let label = tr(algorithm.label());
+            let rect = scroll_browser_to(&mut window, &state, &label);
+            let actions = window.click(&state, rect.center());
+            if algorithm == ReverbAlgorithm::Hall {
+                assert!(actions.is_empty(), "selected type: {actions:?}");
+            } else {
+                assert_eq!(
+                    actions,
+                    [SettingsAction::SetReverbConfig(
+                        ReverbConfig::for_algorithm(algorithm)
+                    )],
+                    "{algorithm:?}"
+                );
+            }
+        }
+        // Each of the six acoustic sliders changes its own field on a click on its track, and
+        // from the default Hall the config it sends keeps the current effective RT60.
+        let effective_rt60 = state.settings.reverb_config().resolve(50).rt60_s;
+        for field in ReverbField::ALL {
+            let caption = tr(field.caption());
+            let caption_rect = scroll_browser_to(&mut window, &state, &caption);
+            let item = browser_rect(&state, &BrowserItem::ReverbSlider(field));
+            let at = pos2(
+                item.left() + item.width() * 0.82,
+                caption_rect.center().y + 21.0,
+            );
+            let actions = window.click(&state, at);
+            let configs: Vec<ReverbConfig> = actions
+                .into_iter()
+                .map(|action| match action {
+                    SettingsAction::SetReverbConfig(config) => config,
+                    other => panic!("{field:?}: unexpected action {other:?}"),
+                })
+                .collect();
+            assert!(!configs.is_empty(), "{field:?}: no SetReverbConfig");
+            for config in configs {
+                assert_ne!(
+                    config,
+                    state.settings.reverb_config(),
+                    "{field:?}: unchanged config"
+                );
+                assert!(
+                    (config.rt60_s - effective_rt60).abs() < 1e-4 || field == ReverbField::Rt60,
+                    "{field:?}: RT60 jumped from {effective_rt60} to {}",
+                    config.rt60_s
+                );
+                assert_eq!(config.algorithm, ReverbAlgorithm::Hall, "{field:?}");
+                if field != ReverbField::Rt60 {
+                    let old = field.get(&state.settings.reverb_config());
+                    let new = field.get(&config);
+                    assert!((new - old).abs() > 1e-4, "{field:?}: {old} -> {new}");
+                } else {
+                    assert!(
+                        (config.rt60_s - state.settings.reverb_config().rt60_s).abs() > 1e-4,
+                        "Rt60 did not move"
+                    );
+                }
+            }
+        }
+        // Reset: the current type's defaults and strength 50.
+        let mut changed = state.clone();
+        changed.settings.speed_reverb_config = ReverbConfig {
+            rt60_s: 0.95,
+            pre_delay_ms: 120.0,
+            ..ReverbConfig::for_algorithm(ReverbAlgorithm::Plate)
+        };
+        changed.settings.speed_reverb_strength = 70;
+        let label = tr("Reset reverb defaults");
+        let rect = scroll_browser_to(&mut window, &changed, &label);
+        assert_eq!(
+            window.click(&changed, rect.center()),
+            [
+                SettingsAction::SetReverbConfig(ReverbConfig::for_algorithm(
+                    ReverbAlgorithm::Plate
+                )),
+                SettingsAction::SetReverbStrength(50),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_custom_type_at_strength_ten_and_hundred_shows_and_sends_the_effective_rt60() {
+        let mut state = browser_state(Platform::WINDOWS);
+        state.browser = connected();
+        for (strength, shown, wanted) in [(10_u8, "2.19 s", 2.189_f32), (100, "3.46 s", 3.456)] {
+            let mut window = Window::new(ThemeMode::Dark);
+            state.settings.speed_reverb_strength = strength;
+            let caption = tr("Decay (RT60)");
+            let caption_rect = scroll_browser_to(&mut window, &state, &caption);
+            let (_, shapes) = window.frame(&state, Vec::new());
+            assert!(
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => text.galley.text() == shown,
+                    _ => false,
+                }),
+                "{strength}: {shown} is painted"
+            );
+            // First edit of a *different* slider: the sent config keeps the strength's RT60.
+            let pre_caption = tr("Pre-delay");
+            let pre_rect = scroll_browser_to(&mut window, &state, &pre_caption);
+            let item = browser_rect(&state, &BrowserItem::ReverbSlider(ReverbField::PreDelay));
+            let actions = window.click(
+                &state,
+                pos2(
+                    item.left() + item.width() * 0.75,
+                    pre_rect.center().y + 21.0,
+                ),
+            );
+            let config = actions
+                .into_iter()
+                .find_map(|action| match action {
+                    SettingsAction::SetReverbConfig(config) => Some(config),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{strength}: no SetReverbConfig"));
+            assert!(
+                (config.rt60_s - wanted).abs() < 0.01,
+                "{strength}: sent RT60 {} against {wanted}",
+                config.rt60_s
+            );
+            assert!(
+                (config.rt60_s - 2.64).abs() > 0.1,
+                "{strength}: sent the stored 2.64 placeholder"
+            );
+            // Keep the caption_rect use (rt60 row was in sight).
+            assert!(caption_rect.height() > 0.0);
+        }
+    }
+
+    #[test]
+    fn an_off_grid_stored_reverb_config_asks_for_nothing_on_the_first_frames() {
+        let mut state = browser_state(Platform::WINDOWS);
+        state.browser = connected();
+        state.settings.speed_reverb_config = ReverbConfig {
+            algorithm: ReverbAlgorithm::Plate,
+            rt60_s: 1.234,
+            pre_delay_ms: 12.7,
+            damping_hz: 7_777.7,
+            hp_hz: 123.4,
+            lp_hz: 12_345.0,
+            stereo_width: 0.77,
+        };
+        let mut window = Window::new(ThemeMode::Dark);
+        for _ in 0..4 {
+            let (actions, _) = window.frame(&state, Vec::new());
+            assert!(actions.is_empty(), "first frames asked for {actions:?}");
+        }
+        // Scrolling through the whole column, every slider's first frame is still silent.
+        for _ in 0..30 {
+            browser_wheel(&mut window, &state, -800.0);
+        }
+        let (actions, _) = window.frame(&state, Vec::new());
+        assert!(actions.is_empty(), "scrolling asked for {actions:?}");
     }
 }

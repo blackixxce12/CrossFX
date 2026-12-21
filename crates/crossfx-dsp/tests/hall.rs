@@ -77,6 +77,25 @@ fn engaged(sample_rate: f32, strength: u8, tuning: HallTuning) -> Hall {
     hall
 }
 
+fn engaged_custom(
+    sample_rate: f32,
+    algorithm: crossfx_core::ReverbAlgorithm,
+    strength: u8,
+) -> Hall {
+    let config = crossfx_core::ReverbConfig::for_algorithm(algorithm);
+    let mut hall = Hall::new(sample_rate);
+    hall.set_mode(config.to_mode_reverb(strength));
+    hall.settle();
+    hall
+}
+
+fn engaged_params(sample_rate: f32, mode: ModeReverb) -> Hall {
+    let mut hall = Hall::new(sample_rate);
+    hall.set_mode(mode);
+    hall.settle();
+    hall
+}
+
 fn interleave(mono: &[f32], channels: usize) -> Vec<f32> {
     mono.iter()
         .flat_map(|&s| std::iter::repeat_n(s, channels))
@@ -383,8 +402,8 @@ fn disengaging_lets_the_tail_ring_out_without_a_click_and_stops_after_it() {
         transition <= bound,
         "disengaging stepped by {transition}, the engaged sound by {bound}"
     );
-    // Stopped at the latest 1.5 × RT60 after the switch (3.46 s at 100 %), and from then on the
-    // tone is untouched: the dry gain is back on exactly 1.
+    // The wet fades within 0.3 s; certainly by the old 1.5 × RT60 upper bound (3.46 s at 100 %),
+    // from then on the tone is untouched: the dry gain is back on exactly 1.
     assert!(!hall.is_active());
     let ring = (1.5 * reverb::rt60_from_decay(f64::from(reverb::decay(100))) * 48_000.0) as usize;
     let after = 48_000 * 3 + ring + 480;
@@ -588,8 +607,9 @@ fn engaged_from_rest_the_wet_fades_in_over_a_hundred_ms() {
 
 #[test]
 fn disengaging_fades_the_feed_into_the_tank_over_twenty_ms() {
-    // An impulse 480 frames after the switch, half way down the feed's fade, against the same
-    // impulse into a stage still engaged: its tail is the feed's value there times the other's.
+    // An impulse 480 frames after the switch, part way down the feed's fade, against the same
+    // impulse into a stage still engaged: its tail is the feed's value there, while the wet gain
+    // itself glides down over the stopped tail's 0.3 s.
     let frames = 9_600;
     let mut impulse = vec![0.0_f32; frames * 2];
     impulse[960] = 1.0;
@@ -603,12 +623,14 @@ fn disengaging_fades_the_feed_into_the_tank_over_twenty_ms() {
     off.process(&mut fed, 2);
 
     let feed = 1.0 - 481.0 / 960.0;
+    let stop = (48_000.0 * crossfx_dsp::effects::hall::STOPPED_SECONDS).round() as usize;
     let ratios = wet_ratios(&reference, &fed, 481);
     assert!(ratios.len() > 1_000, "too little wet to compare");
     for (n, ratio) in ratios {
+        let wet = (1.0 - (n + 1) as f32 / stop as f32).max(0.0);
         assert!(
-            (ratio - feed).abs() < 1e-3,
-            "frame {n}: {ratio} of the engaged tail, the feed is at {feed}"
+            (ratio - feed * wet).abs() < 1e-3,
+            "frame {n}: {ratio} of the engaged tail, the feed is at {feed} and the wet at {wet}"
         );
     }
 }
@@ -1004,6 +1026,184 @@ fn mono_folds_both_wet_sides_into_the_one_channel_at_the_strengths_level() {
 }
 
 #[test]
+fn mono_custom_reverb_keeps_the_strengths_wet_level_at_every_width_and_type() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let frames = 48_000 * 4;
+    let input = pink(frames, 48_000.0, 0.1, 29);
+    let skip = 48_000 * 2;
+    for algorithm in ReverbAlgorithm::ALL {
+        let base = ReverbConfig::for_algorithm(algorithm);
+        // The untouched default Hall is the legacy path; a changed rt60 makes it Custom while
+        // every other slider stays at that type's defaults.
+        let base = if algorithm == ReverbAlgorithm::Hall {
+            ReverbConfig {
+                rt60_s: 2.5,
+                ..base
+            }
+        } else {
+            base
+        };
+        let mut reference: Option<Vec<f32>> = None;
+        for width in [0.0_f32, 1.0, 2.0, base.stereo_width] {
+            let config = ReverbConfig {
+                stereo_width: width,
+                ..base
+            };
+            let mut hall = Hall::new(48_000.0);
+            hall.set_mode(config.to_mode_reverb(50));
+            hall.settle();
+            let mut mono = input.clone();
+            run(&mut hall, &mut mono, 1, 480);
+            if let Some(first) = &reference {
+                assert_eq!(
+                    &mono, first,
+                    "{algorithm:?} width {width}: mono output must not depend on stereo width"
+                );
+            } else {
+                reference = Some(mono.clone());
+            }
+            let wet: Vec<f32> = mono
+                .iter()
+                .zip(&input)
+                .skip(skip)
+                .map(|(m, x)| m - x * DRY_GAIN)
+                .collect();
+            let dry: Vec<f32> = input.iter().skip(skip).map(|x| x * DRY_GAIN).collect();
+            let level = 20.0 * (rms(&wet) / rms(&dry)).log10();
+            let wanted = f64::from(HallTuning::DEFAULT.wet_db(50));
+            assert!(
+                (level - wanted).abs() <= 0.8,
+                "{algorithm:?} width {width}: wet {level:.2} dB against {wanted:.2} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_types_run_in_mono_5_1_and_7_1_keeping_surround_channels_dry() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    const FL: usize = 0;
+    const FR: usize = 1;
+    const FC: usize = 2;
+    let frames = 24_000;
+    let mut noise = Noise(37);
+    for algorithm in ReverbAlgorithm::ALL {
+        let base = ReverbConfig::for_algorithm(algorithm);
+        let config = if algorithm == ReverbAlgorithm::Hall {
+            ReverbConfig {
+                rt60_s: 2.2,
+                ..base
+            }
+        } else {
+            base
+        };
+        for (channels, surround) in [(1_usize, false), (6, true), (8, true)] {
+            let mut hall = Hall::new(48_000.0);
+            if surround {
+                hall.set_front_pair(Some((FL, FR)));
+                hall.set_centre_channel(Some(FC));
+            }
+            hall.set_mode(config.to_mode_reverb(65));
+            hall.settle();
+            let input: Vec<f32> = (0..frames * channels)
+                .map(|_| noise.white() * 0.25)
+                .collect();
+            let mut buffer = input.clone();
+            run(&mut hall, &mut buffer, channels, 480);
+            assert!(
+                buffer.iter().all(|s| s.is_finite()),
+                "{algorithm:?}, {channels} ch: non-finite"
+            );
+            assert!(
+                peak(&buffer) < 3.0,
+                "{algorithm:?}, {channels} ch: peak {}",
+                peak(&buffer)
+            );
+            assert_ne!(buffer, input, "{algorithm:?}, {channels} ch: no wet at all");
+            if surround {
+                assert_ne!(
+                    channel(&buffer, channels, FL),
+                    channel(&input, channels, FL),
+                    "{algorithm:?}, {channels} ch: front left has wet"
+                );
+                for index in 2..channels {
+                    assert_eq!(
+                        channel(&buffer, channels, index),
+                        channel(&input, channels, index),
+                        "{algorithm:?}, {channels} ch: channel {index} was touched"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_custom_settings_stay_safe_in_mono_5_1_and_7_1() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let frames = 12_000;
+    for algorithm in ReverbAlgorithm::ALL {
+        for extreme in [
+            ReverbConfig {
+                algorithm,
+                rt60_s: 0.2,
+                pre_delay_ms: 0.0,
+                damping_hz: 1_000.0,
+                hp_hz: 1_000.0,
+                lp_hz: 2_000.0,
+                stereo_width: 0.0,
+            },
+            ReverbConfig {
+                algorithm,
+                rt60_s: 6.0,
+                pre_delay_ms: 200.0,
+                damping_hz: 16_000.0,
+                hp_hz: 20.0,
+                lp_hz: 20_000.0,
+                stereo_width: 2.0,
+            },
+        ] {
+            for (channels, surround) in [(1_usize, false), (6, true), (8, true)] {
+                let mut hall = Hall::new(48_000.0);
+                if surround {
+                    hall.set_front_pair(Some((0, 1)));
+                    hall.set_centre_channel(Some(2));
+                }
+                hall.set_mode(extreme.to_mode_reverb(if extreme.rt60_s < 1.0 { 100 } else { 10 }));
+                hall.settle();
+                let mut noise = Noise(51 + u64::from(algorithm.to_u8()) + channels as u64);
+                let input: Vec<f32> = (0..frames * channels)
+                    .map(|_| noise.white() * 0.2)
+                    .collect();
+                let mut buffer = input.clone();
+                run(&mut hall, &mut buffer, channels, 480);
+                assert!(
+                    buffer.iter().all(|s| s.is_finite()),
+                    "{algorithm:?}, {channels} ch, rt60 {}: non-finite",
+                    extreme.rt60_s
+                );
+                assert!(
+                    peak(&buffer) < 4.0,
+                    "{algorithm:?}, {channels} ch, rt60 {}: peak {}",
+                    extreme.rt60_s,
+                    peak(&buffer)
+                );
+                if surround {
+                    for index in 2..channels {
+                        assert_eq!(
+                            channel(&buffer, channels, index),
+                            channel(&input, channels, index),
+                            "{algorithm:?}, {channels} ch, rt60 {}: channel {index} touched",
+                            extreme.rt60_s
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn on_surround_only_the_front_pair_gets_the_wet_and_the_centre_feeds_the_tank() {
     const FL: usize = 0;
     const FR: usize = 1;
@@ -1377,6 +1577,475 @@ fn a_route_engine_without_the_hall_plays_a_hall_snapshot_as_off() {
 
 // ---- cost ------------------------------------------------------------------------------------
 
+// ---- custom types and their sliders ----------------------------------------------------------
+
+fn custom_impulse_response(
+    sample_rate: f32,
+    config: crossfx_core::ReverbConfig,
+    strength: u8,
+    seconds: f32,
+) -> Vec<f32> {
+    let frames = (sample_rate * seconds) as usize;
+    let mut hall = Hall::new(sample_rate);
+    hall.set_mode(config.to_mode_reverb(strength));
+    hall.settle();
+    let mut buffer = vec![0.0_f32; frames * 2];
+    buffer[0] = 1.0;
+    buffer[1] = 1.0;
+    run(&mut hall, &mut buffer, 2, 512);
+    buffer[0] = 0.0;
+    buffer[1] = 0.0;
+    buffer
+}
+
+fn custom_rt60_mid(sample_rate: f32, config: crossfx_core::ReverbConfig, strength: u8) -> f64 {
+    let response = custom_impulse_response(sample_rate, config, strength, 10.0);
+    (octave_rt60(&response, sample_rate, 500.0) + octave_rt60(&response, sample_rate, 1_000.0))
+        / 2.0
+}
+
+fn custom_wet_level_db(
+    sample_rate: f32,
+    config: crossfx_core::ReverbConfig,
+    strength: u8,
+    seconds: f32,
+) -> f64 {
+    let frames = (sample_rate * seconds) as usize;
+    let input = pink(frames, sample_rate, 0.1, 7);
+    let mut hall = Hall::new(sample_rate);
+    hall.set_mode(config.to_mode_reverb(strength));
+    hall.settle();
+    let mut buffer = interleave(&input, 2);
+    run(&mut hall, &mut buffer, 2, 512);
+    let skip = (sample_rate * 2.0) as usize;
+    let (mut wet, mut dry) = (0.0_f64, 0.0_f64);
+    for (n, &x) in input.iter().enumerate().skip(skip) {
+        let d = f64::from(x) * f64::from(DRY_GAIN);
+        for side in 0..2 {
+            let w = f64::from(buffer[n * 2 + side]) - d;
+            wet += w * w;
+            dry += d * d;
+        }
+    }
+    10.0 * (wet / dry).log10()
+}
+
+#[test]
+fn the_five_types_measure_their_rt60_targets_and_order_from_room_to_cathedral() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let mut measured = Vec::new();
+    for algorithm in ReverbAlgorithm::ALL {
+        let config = ReverbConfig::for_algorithm(algorithm);
+        let rt60 = custom_rt60_mid(48_000.0, config, 50);
+        println!(
+            "{algorithm:?}: target {:.2} s, measured {rt60:.2} s",
+            config.rt60_s
+        );
+        assert!(
+            (rt60 - f64::from(config.rt60_s)).abs() <= 0.2,
+            "{algorithm:?}: measured {rt60:.2} s against target {:.2} s",
+            config.rt60_s
+        );
+        measured.push((algorithm, rt60));
+    }
+    // Room < Plate < Hall < Ambient < Cathedral.
+    let order = [
+        ReverbAlgorithm::Room,
+        ReverbAlgorithm::Plate,
+        ReverbAlgorithm::Hall,
+        ReverbAlgorithm::Ambient,
+        ReverbAlgorithm::Cathedral,
+    ];
+    for pair in order.windows(2) {
+        let a = measured.iter().find(|(alg, _)| *alg == pair[0]).unwrap().1;
+        let b = measured.iter().find(|(alg, _)| *alg == pair[1]).unwrap().1;
+        assert!(
+            a < b,
+            "{:?} {a:.2} not shorter than {:?} {b:.2}",
+            pair[0],
+            pair[1]
+        );
+    }
+    // The RT60 slider moves the measured tail: Room set to 1.60 s lands near it.
+    let longer = ReverbConfig {
+        rt60_s: 1.6,
+        ..ReverbConfig::for_algorithm(ReverbAlgorithm::Room)
+    };
+    let rt60 = custom_rt60_mid(48_000.0, longer, 50);
+    assert!(
+        (rt60 - 1.6).abs() <= 0.25,
+        "Room at 1.6 s measured {rt60:.2}"
+    );
+}
+
+#[test]
+fn the_five_types_keep_the_strengths_wet_level_and_stay_bounded() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    for algorithm in ReverbAlgorithm::ALL {
+        let config = ReverbConfig::for_algorithm(algorithm);
+        let level = custom_wet_level_db(48_000.0, config, 50, 4.0);
+        println!("{algorithm:?}: wet {level:.2} dB at 50 %");
+        assert!(
+            (level + 4.0).abs() <= 0.8,
+            "{algorithm:?}: wet level {level:.2} dB against -4 dB"
+        );
+    }
+    // Moving the cut sliders keeps the full-band pink level on the wet_db target: the wet gain
+    // compensates the high-pass and low-pass response (the same correction the page applies).
+    let cut = ReverbConfig {
+        hp_hz: 600.0,
+        lp_hz: 4_000.0,
+        ..ReverbConfig::for_algorithm(ReverbAlgorithm::Plate)
+    };
+    let level = custom_wet_level_db(48_000.0, cut, 50, 4.0);
+    assert!(
+        (level + 4.0).abs() <= 1.0,
+        "cut sliders moved the wet level to {level:.2} dB"
+    );
+    // The strength slider spans its curve smoothly at the ends.
+    let strong = custom_wet_level_db(
+        48_000.0,
+        ReverbConfig::for_algorithm(ReverbAlgorithm::Plate),
+        100,
+        4.0,
+    );
+    let weak = custom_wet_level_db(
+        48_000.0,
+        ReverbConfig::for_algorithm(ReverbAlgorithm::Room),
+        10,
+        4.0,
+    );
+    assert!((strong + 0.25).abs() <= 1.2, "100 % wet {strong:.2} dB");
+    assert!((weak + 7.0).abs() <= 1.2, "10 % wet {weak:.2} dB");
+}
+
+#[test]
+fn custom_sliders_steer_pre_delay_width_and_tail_independently() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let base = ReverbConfig::for_algorithm(ReverbAlgorithm::Room);
+    let first_wet = |config: ReverbConfig| {
+        let response = custom_impulse_response(48_000.0, config, 50, 0.4);
+        channel(&response, 2, 0)
+            .iter()
+            .position(|s| s.abs() > 1e-9)
+            .expect("a wet tail")
+    };
+    let short = first_wet(base);
+    let late = first_wet(ReverbConfig {
+        pre_delay_ms: 120.0,
+        ..base
+    });
+    let delta = late as i64 - short as i64;
+    let expected = ((120.0 - base.pre_delay_ms) * 48.0).round() as i64;
+    assert!(
+        (delta - expected).abs() <= 48,
+        "pre-delay moved the wet by {delta} frames, expected ~{expected}"
+    );
+    // Width 0 gives a mono wet (identical sides); width 2 is wider than width 1 and finite.
+    let mono = custom_impulse_response(
+        48_000.0,
+        ReverbConfig {
+            stereo_width: 0.0,
+            ..base
+        },
+        50,
+        0.4,
+    );
+    let side_max = |response: &[f32]| {
+        response
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| (frame[0] - frame[1]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(side_max(&mono) < 1e-5, "width 0 still has a stereo side");
+    let natural = custom_impulse_response(48_000.0, base, 50, 0.4);
+    let wide = custom_impulse_response(
+        48_000.0,
+        ReverbConfig {
+            stereo_width: 2.0,
+            ..base
+        },
+        50,
+        0.4,
+    );
+    assert!(side_max(&wide) > side_max(&natural));
+    assert!(wide.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn switching_between_all_five_types_is_click_free() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let sequence = [
+        ReverbAlgorithm::Room,
+        ReverbAlgorithm::Plate,
+        ReverbAlgorithm::Ambient,
+        ReverbAlgorithm::Cathedral,
+        ReverbAlgorithm::Hall,
+    ];
+    let mut hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
+    let out = tone_through(&mut hall, 6.5, |hall, block| {
+        if block >= 100 && block % 100 == 0 && block <= 500 {
+            let algorithm = sequence[(block - 100) / 100];
+            let mode = ReverbConfig::for_algorithm(algorithm).to_mode_reverb(50);
+            hall.set_mode(mode);
+        }
+    });
+    // Steady stretches: before the first switch and the last half-second of each type.
+    let mut bound = step_bound(&out[..100 * 480]);
+    for segment in 0..5 {
+        let start = (segment * 100 + 50) * 480;
+        bound = bound.max(step_bound(&out[start..start + 50 * 480]));
+    }
+    for switch in 1..=5 {
+        let at = switch * 100 * 480;
+        let transition = largest_step(&out[at - 1..at + 50 * 480]);
+        assert!(
+            transition <= bound * 1.05,
+            "type switch {switch}: stepped by {transition} against steady {bound}"
+        );
+    }
+    assert!(hall.is_engaged());
+}
+
+#[test]
+fn dragging_each_slider_is_click_free() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let base = ReverbConfig::for_algorithm(ReverbAlgorithm::Plate);
+    // A steady tone at one fixed setting tags its own largest per-frame step over the last
+    // second: a pure 220 Hz tone plus its wet can have a steeper slope than another setting's.
+    let steady_bound = |config: ReverbConfig, strength: u8| {
+        let mut hall = engaged_params(48_000.0, config.to_mode_reverb(strength));
+        let out = tone_through(&mut hall, 2.0, |_, _| {});
+        step_bound(&out[48_000..])
+    };
+    let base_bound = steady_bound(base, 50);
+    let changes = [
+        (
+            "rt60",
+            ReverbConfig {
+                rt60_s: 2.4,
+                ..base
+            },
+            50,
+        ),
+        (
+            "pre-delay",
+            ReverbConfig {
+                pre_delay_ms: 160.0,
+                ..base
+            },
+            50,
+        ),
+        (
+            "damping",
+            ReverbConfig {
+                damping_hz: 3_000.0,
+                ..base
+            },
+            50,
+        ),
+        (
+            "high-pass",
+            ReverbConfig {
+                hp_hz: 700.0,
+                ..base
+            },
+            50,
+        ),
+        (
+            "low-pass",
+            ReverbConfig {
+                lp_hz: 3_500.0,
+                ..base
+            },
+            50,
+        ),
+        (
+            "stereo width",
+            ReverbConfig {
+                stereo_width: 1.8,
+                ..base
+            },
+            50,
+        ),
+        ("strength", base, 100),
+    ];
+    for (name, target, strength) in changes {
+        let mut hall = engaged_params(48_000.0, base.to_mode_reverb(50));
+        let out = tone_through(&mut hall, 3.5, |hall, block| {
+            if block == 100 {
+                hall.set_mode(target.to_mode_reverb(strength));
+            }
+        });
+        let bound = base_bound.max(steady_bound(target, strength));
+        let transition = largest_step(&out[100 * 480 - 1..]);
+        let at = out[100 * 480 - 1..]
+            .windows(2)
+            .enumerate()
+            .max_by(|a, b| (a.1[1] - a.1[0]).abs().total_cmp(&(b.1[1] - b.1[0]).abs()))
+            .map(|(n, _)| 100 * 480 - 1 + n)
+            .unwrap_or(0);
+        assert!(
+            transition <= bound * 1.05,
+            "{name}: stepped by {transition} against steady {bound} at frame {at} (block {})",
+            at / 480
+        );
+        assert!(hall.is_engaged());
+    }
+    // A drag sends a new value every audio block: slide every slider to another value at once,
+    // a block apart, while earlier glides are still running.
+    let finish = ReverbConfig {
+        rt60_s: 2.2,
+        pre_delay_ms: 180.0,
+        damping_hz: 2_800.0,
+        hp_hz: 650.99,
+        lp_hz: 3_200.0,
+        stereo_width: 1.9,
+        ..base
+    };
+    let mut hall = engaged_params(48_000.0, base.to_mode_reverb(50));
+    let out = tone_through(&mut hall, 4.5, |hall, block| {
+        if (100..130).contains(&block) {
+            let t = (block - 100 + 1) as f32 / 30.0;
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            let config = ReverbConfig {
+                rt60_s: mix(base.rt60_s, finish.rt60_s),
+                pre_delay_ms: mix(base.pre_delay_ms, finish.pre_delay_ms),
+                damping_hz: mix(base.damping_hz, finish.damping_hz),
+                hp_hz: mix(base.hp_hz, finish.hp_hz),
+                lp_hz: mix(base.lp_hz, finish.lp_hz),
+                stereo_width: mix(base.stereo_width, finish.stereo_width),
+                ..base
+            };
+            hall.set_mode(config.to_mode_reverb(50));
+        }
+    });
+    // Moving the pre-delay and cuts at once sweeps the wet's phase against the dry tone, so the
+    // sum's own slope can pass through constructive alignment steeper than either endpoint's
+    // steady stretch. A click is an isolated jump: its second difference spikes. The waveform's
+    // curvature stays at the tone's own scale throughout a smooth drag.
+    let bend = |signal: &[f32]| {
+        signal
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let steady_bend = {
+        let mut hall = engaged_params(48_000.0, base.to_mode_reverb(50));
+        let before = tone_through(&mut hall, 2.0, |_, _| {});
+        let before = bend(&before[48_000..]);
+        let mut hall = engaged_params(48_000.0, finish.to_mode_reverb(50));
+        let after = tone_through(&mut hall, 2.0, |_, _| {});
+        before.max(bend(&after[48_000..]))
+    };
+    let transition_bend = bend(&out[100 * 480 - 1..250 * 480]);
+    assert!(
+        transition_bend <= steady_bend * 1.25,
+        "simultaneous slider drag bent by {transition_bend} against steady {steady_bend}"
+    );
+    assert!(hall.is_engaged());
+}
+
+#[test]
+fn turning_off_any_type_or_the_legacy_hall_fades_the_tail_within_four_tenths() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let modes = ReverbAlgorithm::ALL
+        .into_iter()
+        .map(|algorithm| ReverbConfig::for_algorithm(algorithm).to_mode_reverb(70))
+        .chain([ModeReverb::Hall { strength: 70 }]);
+    for mode in modes {
+        let mut hall = engaged_params(48_000.0, mode);
+        let mut music = interleave(&pink(48_000, 48_000.0, 0.2, 5), 2);
+        run(&mut hall, &mut music, 2, 480);
+        hall.set_mode(ModeReverb::Off);
+        assert!(hall.is_active());
+        let frames = (48_000.0_f64 * 0.4).round() as usize;
+        let mut block = vec![0.0_f32; 2 * 480];
+        let mut elapsed = 0_usize;
+        let mut last_sound = 0_usize;
+        while hall.is_active() && elapsed < frames {
+            hall.process(&mut block, 2);
+            if block.iter().any(|s| *s != 0.0) {
+                last_sound = elapsed + 480;
+            }
+            block.fill(0.0);
+            elapsed += 480;
+        }
+        assert!(
+            last_sound <= frames,
+            "{mode:?}: tail still audible at {last_sound} frames"
+        );
+        assert!(!hall.is_active(), "{mode:?}: still active after 0.4 s");
+    }
+    // Through the click test with a tone: no step at the switch, and dry-only after 0.4 s.
+    for custom in [false, true] {
+        let mode = if custom {
+            ReverbConfig::for_algorithm(ReverbAlgorithm::Cathedral).to_mode_reverb(100)
+        } else {
+            ModeReverb::Hall { strength: 100 }
+        };
+        let mut hall = engaged_params(48_000.0, mode);
+        let out = tone_through(&mut hall, 3.0, |hall, block| {
+            if block == 100 {
+                hall.set_mode(ModeReverb::Off);
+            }
+        });
+        let bound = step_bound(&out[..100 * 480]);
+        let transition = largest_step(&out[100 * 480 - 1..140 * 480]);
+        assert!(
+            transition <= bound,
+            "mode off stepped by {transition} against {bound} ({mode:?})"
+        );
+        let after = 140 * 480;
+        let input = peak_tone(3 * 48_000);
+        assert_eq!(
+            &out[after..],
+            &input[after..],
+            "{mode:?}: dry-only after 0.4 s"
+        );
+    }
+}
+
+#[test]
+fn every_type_is_stable_and_bounded_at_every_rate() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    for algorithm in ReverbAlgorithm::ALL {
+        for rate in [44_100.0_f32, 48_000.0, 96_000.0, 192_000.0] {
+            let mut hall = engaged_custom(rate, algorithm, 70);
+            let frames = (rate * 0.25) as usize;
+            let mut noise = Noise(31 + u64::from(algorithm.to_u8()));
+            let mut buffer: Vec<f32> = (0..frames * 2).map(|_| noise.white() * 0.4).collect();
+            run(&mut hall, &mut buffer, 2, 512);
+            assert!(
+                buffer.iter().all(|s| s.is_finite()),
+                "{algorithm:?} at {rate}: non-finite"
+            );
+            assert!(
+                peak(&buffer) < 4.0,
+                "{algorithm:?} at {rate}: peak {}",
+                peak(&buffer)
+            );
+            let mut silence = vec![0.0_f32; frames * 2];
+            run(&mut hall, &mut silence, 2, 512);
+            assert!(silence.iter().all(|s| s.is_finite()));
+        }
+    }
+    // Longest type at its longest slider and widest stereo remains bounded.
+    let long = ReverbConfig {
+        rt60_s: *crossfx_core::reverb::RT60_RANGE.end(),
+        stereo_width: *crossfx_core::reverb::STEREO_WIDTH_RANGE.end(),
+        ..ReverbConfig::for_algorithm(ReverbAlgorithm::Cathedral)
+    };
+    let mut hall = engaged_params(48_000.0, long.to_mode_reverb(100));
+    let mut noise = Noise(7);
+    let mut buffer: Vec<f32> = (0..48_000 * 2).map(|_| noise.white() * 0.3).collect();
+    run(&mut hall, &mut buffer, 2, 512);
+    assert!(buffer.iter().all(|s| s.is_finite()));
+    assert!(peak(&buffer) < 4.0);
+}
+
 #[test]
 fn the_stage_costs_a_small_share_of_a_block() {
     // 10 ms blocks at 48 kHz stereo, as the lanes run them. The research bench measured ~38 ns a
@@ -1398,4 +2067,54 @@ fn the_stage_costs_a_small_share_of_a_block() {
     println!("Hall: {median_ns_per_frame:.1} ns a stereo frame, {share:.3} % of a 10 ms block");
     let budget = if cfg!(debug_assertions) { 50.0 } else { 1.0 };
     assert!(share < budget, "{share:.3} % of the block");
+}
+
+#[test]
+fn custom_modes_cost_a_small_share_of_a_block() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let custom_hall = ReverbConfig {
+        rt60_s: 2.5,
+        ..ReverbConfig::for_algorithm(ReverbAlgorithm::Hall)
+    };
+    let mut modes: Vec<(String, ModeReverb)> = vec![
+        ("legacy-hall".to_owned(), ModeReverb::Hall { strength: 50 }),
+        ("custom-hall".to_owned(), custom_hall.to_mode_reverb(50)),
+    ];
+    for algorithm in ReverbAlgorithm::ALL {
+        if algorithm != ReverbAlgorithm::Hall {
+            let config = ReverbConfig::for_algorithm(algorithm);
+            modes.push((format!("{algorithm:?}"), config.to_mode_reverb(50)));
+        }
+    }
+    let wide = ReverbConfig {
+        algorithm: ReverbAlgorithm::Cathedral,
+        rt60_s: 6.0,
+        pre_delay_ms: 200.0,
+        damping_hz: 16_000.0,
+        hp_hz: 20.0,
+        lp_hz: 8_000.0,
+        stereo_width: 2.0,
+    };
+    modes.push(("cathedral-extreme".to_owned(), wide.to_mode_reverb(100)));
+
+    let input = interleave(&pink(48_000, 48_000.0, 0.2, 43), 2);
+    let mut block = vec![0.0; 960];
+    let budget = if cfg!(debug_assertions) { 50.0 } else { 1.0 };
+    for (label, mode) in modes {
+        let mut hall = engaged_params(48_000.0, mode);
+        let mut times = Vec::new();
+        for chunk in input.as_chunks::<960>().0.iter().cycle().take(250) {
+            block.copy_from_slice(chunk);
+            let start = std::time::Instant::now();
+            hall.process(&mut block, 2);
+            times.push(start.elapsed().as_nanos() as f64);
+        }
+        times.sort_by(f64::total_cmp);
+        let median_ns_per_frame = times[times.len() / 2] / 480.0;
+        let share = median_ns_per_frame * 480.0 / 10_000_000.0 * 100.0;
+        println!(
+            "{label}: {median_ns_per_frame:.1} ns a stereo frame, {share:.3} % of a 10 ms block"
+        );
+        assert!(share < budget, "{label}: {share:.3} % of the block");
+    }
 }

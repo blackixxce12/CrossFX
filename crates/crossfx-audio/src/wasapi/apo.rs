@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
-    APO_BLOB_MAX_LEN, APO_BLOB_MINOR, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON,
+    APO_BLOB_MAX_LEN, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON,
     APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM,
     APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN,
     APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128,
@@ -1048,14 +1048,15 @@ pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
 // Guard disengage and session state
 // -------------------------------------------------------------------------------------------------
 
-/// The disengaged blob a guard writes: `engaged = false`, generation 1, a live lease stamp.
+/// The disengaged blob a guard writes: `engaged = false`, generation 1, a live lease stamp, and
+/// the minimal v1.0 minor (an empty snapshot needs no reverb extension).
 pub(crate) fn disengage_blob(now_ft: u64) -> ApoControlBlob {
     ApoControlBlob {
         engaged: false,
         generation: 1,
         renewed_at: now_ft,
         lease_ms: APO_LEASE_MS,
-        minor: APO_BLOB_MINOR,
+        minor: crossfx_core::apo::APO_BLOB_MINOR_V1_0,
         ..ApoControlBlob::default()
     }
 }
@@ -1223,7 +1224,7 @@ impl ApoSession {
             reset_filter_seq: self.reset_filter_seq,
             events: self.events,
             params,
-            minor: APO_BLOB_MINOR,
+            minor: crossfx_core::apo::required_blob_minor(&params),
             budget_frames: 0,
         }
     }
@@ -1461,6 +1462,43 @@ mod tests {
     }
 
     #[test]
+    fn written_blobs_carry_the_minimal_minor_for_their_fields() {
+        let session = ApoSession::default();
+        let ft = 134_000_000_000_000_000_u64;
+        let configured = |algorithm| {
+            let config = crossfx_core::ReverbConfig::for_algorithm(algorithm);
+            DspParams {
+                mode_reverb: config.to_mode_reverb(50),
+                ..DspParams::default()
+            }
+        };
+        let hall = session.next_blob(
+            true,
+            DspParams {
+                mode_reverb: crossfx_core::messages::ModeReverb::Hall { strength: 50 },
+                ..DspParams::default()
+            },
+            ft,
+        );
+        assert_eq!(hall.minor, crossfx_core::apo::APO_BLOB_MINOR_V1_0);
+        let bytes = encode_apo_blob(&hall);
+        assert_eq!(bytes.len(), 372);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
+        let off = session.next_blob(false, DspParams::default(), ft);
+        assert_eq!(off.minor, crossfx_core::apo::APO_BLOB_MINOR_V1_0);
+        assert_eq!(encode_apo_blob(&off).len(), 372);
+        let custom = session.next_blob(
+            true,
+            configured(crossfx_core::ReverbAlgorithm::Cathedral),
+            ft,
+        );
+        assert_eq!(custom.minor, crossfx_core::apo::APO_BLOB_MINOR_V1_1);
+        let bytes = encode_apo_blob(&custom);
+        assert_eq!(bytes.len(), 404);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 1);
+    }
+
+    #[test]
     fn build_numbers_and_braced_guids_parse_as_the_probe_needs() {
         assert_eq!(
             parse_build_number(&RegValue::Sz(" 26300 ".to_owned())),
@@ -1502,6 +1540,8 @@ mod tests {
         let ft = 134_000_000_000_000_000_u64;
         let blob = disengage_blob(ft);
         let bytes = encode_apo_blob(&blob);
+        assert_eq!(bytes.len(), 372, "the guard's disengaged blob is v1.0");
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
         let decoded = crossfx_core::apo::decode_apo_blob(&bytes).expect("decodes");
         assert!(!decoded.engaged);
         assert_eq!(decoded.generation, 1);

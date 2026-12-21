@@ -842,4 +842,102 @@ mod tests {
             "unmute must restore processed audio: peak {peak}"
         );
     }
+
+    #[test]
+    fn custom_reverb_types_process_and_turn_off_within_four_tenths() {
+        use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+        let mut shell = DspShell::try_new().expect("shell");
+        shell.lock_format(48_000.0, 2, 0x3);
+        let frames = 480_usize; // 10 ms blocks
+        let mut blob = test_blob(
+            true,
+            DspParams {
+                mode_reverb: ModeReverb::Off,
+                ..DspParams::default()
+            },
+        );
+        let mut buf = vec![0.0_f32; frames * 2];
+        let mut generation = 1_u32;
+        for algorithm in ReverbAlgorithm::ALL {
+            let config = ReverbConfig::for_algorithm(algorithm);
+            blob.params.mode_reverb = config.to_mode_reverb(70);
+            blob.generation = generation;
+            generation += 1;
+            for block in 0..12 {
+                for f in 0..frames {
+                    let s = ((block * frames + f) as f32 * 0.05).sin() * 0.25;
+                    buf[f * 2] = s;
+                    buf[f * 2 + 1] = s;
+                }
+                shell.process_block(&mut buf, frames, true, &blob);
+                assert!(
+                    buf.iter().all(|s| s.is_finite()),
+                    "{algorithm:?} block {block}: non-finite output"
+                );
+            }
+            assert!(shell.is_processing(), "{algorithm:?}");
+            assert!(
+                shell.engine.hall().is_engaged(),
+                "{algorithm:?}: the custom reverb is engaged"
+            );
+        }
+        // Slider drag on one type and a type switch while it sounds.
+        let mut custom = ReverbConfig::for_algorithm(ReverbAlgorithm::Plate);
+        custom.rt60_s = 2.1;
+        custom.pre_delay_ms = 140.3;
+        custom.damping_hz = 4_000.0;
+        custom.hp_hz = 500.0;
+        custom.lp_hz = 4_000.0;
+        custom.stereo_width = 1.8;
+        blob.params.mode_reverb = custom.to_mode_reverb(85);
+        blob.generation = generation;
+        generation += 1;
+        for block in 0..12 {
+            for f in 0..frames {
+                let s = ((block * frames + f) as f32 * 0.05).sin() * 0.25;
+                buf[f * 2] = s;
+                buf[f * 2 + 1] = s;
+            }
+            shell.process_block(&mut buf, frames, true, &blob);
+            assert!(buf.iter().all(|s| s.is_finite()));
+        }
+        // Turning the custom reverb off fades its tail and stops the stage within 0.32 s; the
+        // output past 0.4 s is dry only and finite.
+        blob.params.mode_reverb = ModeReverb::Off;
+        blob.generation = generation;
+        for block in 0..40 {
+            for f in 0..frames {
+                let s = ((block * frames + f) as f32 * 0.05).sin() * 0.25;
+                buf[f * 2] = s;
+                buf[f * 2 + 1] = s;
+            }
+            shell.process_block(&mut buf, frames, true, &blob);
+            assert!(buf.iter().all(|s| s.is_finite()), "off block {block}");
+        }
+        assert!(
+            !shell.engine.hall().is_active(),
+            "the custom reverb's tail must be gone within 0.4 s"
+        );
+        // A tail-stop event through slot 3 while a custom type plays is accepted too.
+        let cathedral = ReverbConfig::for_algorithm(ReverbAlgorithm::Cathedral);
+        blob.params.mode_reverb = cathedral.to_mode_reverb(50);
+        blob.generation += 1;
+        for _ in 0..4 {
+            buf.fill(0.1);
+            assert!(shell.process_block(&mut buf, frames, true, &blob));
+        }
+        blob.events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED] = 7;
+        let mut stopped = vec![0.0_f32; frames * 2];
+        for _ in 0..40 {
+            shell.process_block(&mut stopped, frames, true, &blob);
+            assert!(
+                stopped.iter().all(|s| s.is_finite()),
+                "tail-stop blocks stay finite"
+            );
+        }
+        assert_eq!(
+            shell.last_events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED],
+            7
+        );
+    }
 }

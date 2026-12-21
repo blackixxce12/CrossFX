@@ -363,6 +363,9 @@ pub enum SpeedReverbTrouble {
     NoOutputLane,
     /// Linux: every browser stream is on a per-application route.
     BrowserNotOnLane,
+    /// Windows APO mode: the effect cannot apply the chosen custom reverb type (an older APO or
+    /// one not processing).
+    ApoCannotApplyReverb,
 }
 
 /// What the window knows of the browser script (the application's `BrowserStatus`, design

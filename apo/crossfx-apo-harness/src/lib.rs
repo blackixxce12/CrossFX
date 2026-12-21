@@ -21,7 +21,8 @@ mod tests {
         APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID,
         APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState,
         ApoControlBlob, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128,
-        MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
+        MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_blob, decode_apo_heartbeat, decode_apo_meters,
+        encode_apo_blob,
     };
     use crossfx_core::messages::{DspParams, ModeReverb};
     use crossfx_dsp::Engine;
@@ -1166,6 +1167,74 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_clamps_a_future_minor_and_resets_the_version_without_a_blob() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let config =
+            crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Plate);
+        let params = DspParams {
+            mode_reverb: config.to_mode_reverb(50),
+            ..DspParams::default()
+        };
+        // A blob from a newer APO with the same major and a future minor's tail: the known v1.1
+        // prefix must decode, and the heartbeat must report only the minor this build knows.
+        let mut future = blob_bytes(true, 1, params);
+        future[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        future.extend_from_slice(&[0x5A; 8]);
+        let future_body_len = (future.len() - 16) as u32;
+        future[8..12].copy_from_slice(&future_body_len.to_le_bytes());
+        assert_eq!(decode_apo_blob(&future).expect("known prefix").minor, 2);
+        let f = make_fixture(
+            "{0.0.0.00000000}.{eeeeeeee-1111-2222-3333-444444444444}",
+            MODE_DEFAULT,
+            Some(future),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 1
+        });
+        assert_eq!(hb.applied_major, 1);
+        assert_eq!(
+            hb.applied_minor,
+            crossfx_core::apo::APO_BLOB_KNOWN_MINOR,
+            "a v1.0 reader reports the known minor, never the future number"
+        );
+        assert_eq!(
+            crossfx_core::apo::APO_BLOB_KNOWN_MINOR,
+            crossfx_core::apo::APO_BLOB_MINOR_V1_1
+        );
+
+        // The blob disappears: the heartbeat forgets the previously applied version.
+        f.store_state.lock().unwrap().user_blob = None;
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state != ApoAckState::Processing && hb.applied_major == 0 && hb.applied_minor == 0
+        });
+        assert_eq!(hb.state, ApoAckState::PassThrough);
+
+        // A valid minor 1 blob is applied again, then a malformed one resets the pair too.
+        let mut valid = blob_bytes(true, 2, params);
+        valid[6..8].copy_from_slice(&1_u16.to_le_bytes());
+        f.store_state.lock().unwrap().user_blob = Some(valid);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 2
+        });
+        assert_eq!((hb.applied_major, hb.applied_minor), (1, 1));
+        f.store_state.lock().unwrap().user_blob = Some(vec![1, 2, 3, 4, 5]);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state != ApoAckState::Processing && hb.applied_major == 0 && hb.applied_minor == 0
+        });
+        assert_eq!(hb.state, ApoAckState::PassThrough);
+
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
     fn init_v1_and_zero_mode_v2_v3_are_default_and_processing() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let params = DspParams {
@@ -1450,6 +1519,67 @@ mod tests {
         drop((apo, cfg, rt, fmt, desc, desc2));
         unsafe { outer_release(outer.cast::<c_void>()) };
         drop(guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn custom_reverb_blob_reaches_the_apo_and_turning_it_off_is_safe() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let config =
+            crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Cathedral);
+        let mut params = DspParams {
+            mode_reverb: config.to_mode_reverb(75),
+            ..DspParams::default()
+        };
+        let f = make_fixture(
+            "{0.0.0.00000000}.{dddddddd-1111-2222-3333-444444444444}",
+            MODE_DEFAULT,
+            Some(blob_bytes(true, 1, params)),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 1
+        });
+        assert_eq!(
+            hb.applied_minor,
+            crossfx_core::apo::APO_BLOB_MINOR_V1_1,
+            "the custom reverb extension arrives as v1.1"
+        );
+        let frames = 480_usize;
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i as f32) * 0.04).sin() * 0.2)
+            .collect();
+        let mut output = vec![0.0_f32; frames * 2];
+        for block in 0..12 {
+            output.fill(0.0);
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+            assert!(
+                output.iter().all(|s| s.is_finite()),
+                "custom reverb block {block}: non-finite output"
+            );
+        }
+        // Turn the reverb off through the same wire and keep processing: the fade-out must not
+        // fault or emit non-finite samples.
+        params.mode_reverb = ModeReverb::Off;
+        f.store_state.lock().unwrap().user_blob = Some(blob_bytes(true, 2, params));
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.applied_generation == 2);
+        assert_eq!(hb.state, ApoAckState::Processing);
+        for block in 0..45 {
+            output.fill(0.0);
+            let flags = run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+            assert_eq!(flags.0, BUFFER_VALID.0, "block {block}");
+            assert!(
+                output.iter().all(|s| s.is_finite()),
+                "off block {block}: non-finite output"
+            );
+        }
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

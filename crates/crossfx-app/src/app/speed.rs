@@ -132,6 +132,11 @@ pub enum ReverbReason {
     BrowserNotOnLane,
     /// The power is off: no reverb without the limiter (answer 9.4).
     PowerOff,
+    /// Windows APO mode: a Custom reverb type needs a v1.1 blob (minor 1), and no fresh
+    /// Processing heartbeat with `applied_minor >= 1` proves the effect can apply it — an older
+    /// APO (minor 0), or one that is stale or passing through, would play without the chosen
+    /// type. The page's own reverb takes over meanwhile.
+    ApoCannotApplyReverb,
 }
 
 impl ReverbReason {
@@ -143,6 +148,7 @@ impl ReverbReason {
             Self::NoOutputLane => "no_output_lane",
             Self::BrowserNotOnLane => "browser_not_on_lane",
             Self::PowerOff => "power_off",
+            Self::ApoCannotApplyReverb => "apo_cannot_apply_reverb",
         }
     }
 }
@@ -219,7 +225,9 @@ pub(super) struct BrowserLink {
     stopping: Option<std::thread::JoinHandle<()>>,
     tx: Sender<BrowserEvent>,
     rx: Receiver<BrowserEvent>,
-    /// The gate's state as the server last said it.
+    /// The raw browser gate: some frame asks for CrossFX's own reverb now. Refreshed from the
+    /// server on every poll and deliberately independent of `crossfx_available`, so the APO
+    /// Custom handshake still sends its blob while the heartbeat has not yet proved minor 1.
     engaged: bool,
     /// Why the server is not listening although it should: `ports_busy`, `secrets_unreadable`.
     error: Option<&'static str>,
@@ -501,7 +509,35 @@ impl App {
         if cfg!(target_os = "linux") && self.browser_off_the_lane() {
             return Some(ReverbReason::BrowserNotOnLane);
         }
+        if self.apo_cannot_apply_the_reverb() {
+            return Some(ReverbReason::ApoCannotApplyReverb);
+        }
         None
+    }
+
+    /// Windows APO mode with a configured [`ModeReverb::Custom`] type: whether the effect has
+    /// not proved (a fresh Processing heartbeat carrying `applied_minor >= 1`) that it can apply
+    /// the v1.1 reverb extension. The default Hall (and Off) stay on the frozen v1.0 blob, which
+    /// every APO build reads.
+    fn apo_cannot_apply_the_reverb(&self) -> bool {
+        let effective_apo = self
+            .audio_mode
+            .as_ref()
+            .and_then(|resolution| resolution.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo);
+        if !effective_apo {
+            return false;
+        }
+        if !matches!(self.settings.mode_reverb(), ModeReverb::Custom(_)) {
+            return false;
+        }
+        !self.apo_status.as_ref().is_some_and(|snapshot| {
+            snapshot.fresh
+                && snapshot.processing
+                && snapshot.heartbeat.as_ref().is_some_and(|heartbeat| {
+                    heartbeat.applied_minor >= crossfx_core::apo::APO_BLOB_MINOR_V1_1
+                })
+        })
     }
 
     /// No engine, or the output lane switched off: nothing of the lane runs, and the reason is
@@ -544,7 +580,10 @@ impl App {
             return (ReverbState::Off, None);
         }
         let reason = self.crossfx_reverb_unavailable();
-        if self.mode_reverb() != ModeReverb::Off {
+        // Sending the selected Custom blob to an APO that has not yet proved minor 1 is
+        // deliberate (the new DLL needs that blob to report it), so the availability reason —
+        // not `mode_reverb()` alone — decides whether CrossFX's reverb is really On.
+        if reason.is_none() && self.mode_reverb() != ModeReverb::Off {
             return (ReverbState::On, None);
         }
         let in_page = self
@@ -559,19 +598,29 @@ impl App {
         }
     }
 
-    /// What the speakers' chain runs for the speed modes: the Hall at the strength while the
+    /// What the speakers' chain runs for the speed modes: the configured reverb (the legacy
+    /// Hall by default, or the chosen type and its sliders) at the current strength while the
     /// gate is up, the effective mode is Slowed + Reverb, CrossFX's reverb can sound and the
     /// power is on; off otherwise (design §4.5, answer 9.4).
+    ///
+    /// `ApoCannotApplyReverb` does not withhold the snapshot: a Custom type needs a v1.1 blob
+    /// (minor 1) on the wire before a new APO can decode it and report `applied_minor >= 1`, so
+    /// suppressing it until that heartbeat would deadlock the capability gate. An old v1.0 APO
+    /// reader safely takes the Custom tag as Off; the heartbeat gate only governs availability
+    /// (in-page fallback, `--status`, the window's reason).
     #[must_use]
     pub fn mode_reverb(&self) -> ModeReverb {
+        let unavailable = self.crossfx_reverb_unavailable();
+        let send_ok = match unavailable {
+            None | Some(ReverbReason::ApoCannotApplyReverb) => true,
+            Some(_) => false,
+        };
         if self.browser.engaged
             && self.state.power
             && self.effective_speed_mode() == SpeedMode::SlowedReverb
-            && self.crossfx_reverb_unavailable().is_none()
+            && send_ok
         {
-            ModeReverb::Hall {
-                strength: self.settings.reverb_strength().percent(),
-            }
+            self.settings.mode_reverb()
         } else {
             ModeReverb::Off
         }
@@ -581,13 +630,11 @@ impl App {
     fn browser_snapshot(&self) -> Snapshot {
         let mode = self.effective_speed_mode();
         let strength = self.settings.reverb_strength().percent();
+        let resolved = self.settings.reverb_config().resolve(strength);
         Snapshot {
             mode,
             rate: self.settings.speed_rates().rate(mode),
-            reverb: Some(ReverbParams::new(
-                strength,
-                &crossfx_core::reverb::HallTuning::current(),
-            )),
+            reverb: Some(ReverbParams::from_resolved(&resolved)),
             crossfx_available: self.crossfx_reverb_unavailable().is_none(),
         }
     }
@@ -779,6 +826,14 @@ impl App {
         }
     }
 
+    /// Set Slowed + Reverb's reverb type and acoustic sliders, clamped to their finite ranges.
+    pub fn set_reverb_config(&mut self, config: crossfx_core::ReverbConfig) {
+        if self.settings.set_reverb_config(config) {
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
     /// Remember the mode across restarts, or not (answer 9.5). Turning it off removes the stored
     /// mode at this save and never changes the current one.
     pub fn set_speed_mode_remember(&mut self, on: bool) {
@@ -909,6 +964,7 @@ impl App {
         pane.speed_rate_speed = live.speed_rate_speed;
         pane.speed_rate_slowed_reverb = live.speed_rate_slowed_reverb;
         pane.speed_reverb_strength = live.speed_reverb_strength;
+        pane.speed_reverb_config = live.speed_reverb_config;
     }
 
     // ------------------------------------------------------------------------------ the window
@@ -924,6 +980,9 @@ impl App {
                 ReverbReason::OriginalFxSound => Some(SpeedReverbTrouble::OriginalFxSound),
                 ReverbReason::NoOutputLane => Some(SpeedReverbTrouble::NoOutputLane),
                 ReverbReason::BrowserNotOnLane => Some(SpeedReverbTrouble::BrowserNotOnLane),
+                ReverbReason::ApoCannotApplyReverb => {
+                    Some(SpeedReverbTrouble::ApoCannotApplyReverb)
+                }
                 // Never said by `crossfx_reverb_unavailable`: with the power off the mode is
                 // Normal.
                 ReverbReason::PowerOff => None,
@@ -1240,10 +1299,16 @@ impl App {
         self.keep_the_server_as_wanted(now);
         if let Some(server) = &self.browser.server {
             server.publish(self.browser_snapshot());
-        } else {
-            self.browser.engaged = false;
         }
         self.take_browser_events(now);
+        // Keep the raw gate, not the served `crossfx_engaged`: the latter falls while
+        // `crossfx_available` is false, which would withhold the Custom APO blob that proves
+        // the capability. A stopped server leaves no gate up.
+        self.browser.engaged = self
+            .browser
+            .server
+            .as_ref()
+            .is_some_and(Server::wants_reverb);
         let silent = self.tend_the_script(now);
         self.reflect_speed();
         self.speed_notices(now);

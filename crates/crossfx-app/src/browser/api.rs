@@ -57,41 +57,68 @@ pub const POLL_MS: u32 = 500;
 /// The largest count a report may carry; larger values are clamped (versions are not).
 pub const COUNT_MAX: u16 = 999;
 
-/// The reverb parameters served in Slowed + Reverb: the strength and what the Hall plays at it
-/// ([`crossfx_core::reverb::HallTuning::settings`]), so that the in-page reverb follows the
-/// strength slider and a tuning override with no script change (design §2.3).
+/// The reverb parameters served in Slowed + Reverb: the type and all seven controls, so that
+/// the in-page reverb follows the settings sliders and the tuning override with no script change
+/// (design §2.3). The default Hall keeps the same values and rounding as 1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ReverbParams {
-    /// The strength, 10–100 % (informational for the script).
+    /// The acoustic type's canonical key: `room`, `hall`, `plate`, `ambient` or `cathedral`.
+    pub algorithm: &'static str,
+    /// The strength / wet-dry mix, 10–100 % (informational for the script).
     pub strength: u8,
     /// Pre-delay, ms.
     pub pre_ms: f32,
     /// High-pass corner, Hz.
     pub hp_hz: f32,
+    /// Wet low-pass corner, Hz; at or above 19500 it is bypassed.
+    pub lp_hz: f32,
     /// Damping corner, Hz.
     pub damp_hz: f32,
-    /// The tail length of the Hall's effective decay, s.
+    /// The tail length of the effective decay, s.
     pub rt60_s: f32,
-    /// The Hall's effective wet level, dB (−12–0; the page caps its own at −1).
+    /// The effective wet level, dB (−12–0; the page caps its own at −1).
     pub wet_db: f32,
+    /// Stereo width multiplier (1 is natural).
+    pub stereo_width: f32,
 }
 
 impl ReverbParams {
-    /// The parameters at `strength` under `tuning`, rounded for the wire.
+    fn round(value: f32, places: i32) -> f32 {
+        let scale = 10_f32.powi(places);
+        (value * scale).round() / scale
+    }
+
+    /// The parameters at `strength` under `tuning` (the legacy default Hall), rounded for the
+    /// wire.
     #[must_use]
     pub fn new(strength: u8, tuning: &crossfx_core::reverb::HallTuning) -> Self {
         let settings = tuning.settings(strength);
-        let round = |value: f32, places: i32| {
-            let scale = 10_f32.powi(places);
-            (value * scale).round() / scale
-        };
         Self {
+            algorithm: crossfx_core::ReverbAlgorithm::Hall.key(),
             strength: crossfx_core::reverb::clamp_strength(strength),
-            pre_ms: round(settings.pre_ms, 1),
-            hp_hz: round(settings.hp_hz, 1),
-            damp_hz: round(settings.damp_hz, 0),
-            rt60_s: round(settings.rt60_s, 2),
-            wet_db: round(settings.wet_db, 2),
+            pre_ms: Self::round(settings.pre_ms, 1),
+            hp_hz: Self::round(settings.hp_hz, 1),
+            lp_hz: 20_000.0,
+            damp_hz: Self::round(settings.damp_hz, 0),
+            rt60_s: Self::round(settings.rt60_s, 2),
+            wet_db: Self::round(settings.wet_db, 2),
+            stereo_width: 1.0,
+        }
+    }
+
+    /// The parameters of a resolved snapshot ([`crossfx_core::ReverbConfig::resolve`]).
+    #[must_use]
+    pub fn from_resolved(params: &crossfx_core::ReverbDspParams) -> Self {
+        Self {
+            algorithm: params.algorithm.key(),
+            strength: crossfx_core::reverb::clamp_strength(params.strength),
+            pre_ms: Self::round(params.pre_delay_ms, 1),
+            hp_hz: Self::round(params.hp_hz, 1),
+            lp_hz: Self::round(params.lp_hz, 1),
+            damp_hz: Self::round(params.damping_hz, 0),
+            rt60_s: Self::round(params.rt60_s, 2),
+            wet_db: Self::round(params.wet_db, 2),
+            stereo_width: Self::round(params.stereo_width, 2),
         }
     }
 }
@@ -691,12 +718,19 @@ impl Core {
             .any(|client| client.holds_gate(now_ms, self.mode_since))
     }
 
+    /// Whether some frame asks for CrossFX's own reverb now (the mode is Slowed + Reverb and
+    /// the raw gate is up), whatever `crossfx_available` says. The app's APO capability
+    /// handshake still sends the selected Custom blob while availability is unproved, so a new
+    /// DLL can apply it and report `applied_minor >= 1`; without this the gate would deadlock.
+    #[must_use]
+    pub fn wants_reverb(&self, now_ms: u64) -> bool {
+        self.served.mode == SpeedMode::SlowedReverb && self.gate(now_ms)
+    }
+
     /// Whether the Hall should be engaged: the gate is up, the mode is Slowed + Reverb and
     /// CrossFX's reverb can sound (with it unavailable, `crossfx_engaged` stays false, §4.6).
     fn wants_engaged(&self, now_ms: u64) -> bool {
-        self.served.mode == SpeedMode::SlowedReverb
-            && self.served.crossfx_available
-            && self.gate(now_ms)
+        self.wants_reverb(now_ms) && self.served.crossfx_available
     }
 
     /// Follow the gate: an edge changes `crossfx_engaged`, bumps `version` (never `mode_since`)

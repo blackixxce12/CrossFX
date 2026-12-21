@@ -552,6 +552,14 @@ impl Server {
         self.shared.core().new_nonce(kind, now)
     }
 
+    /// Whether some frame asks for CrossFX's own reverb now, ignoring `crossfx_available` (the
+    /// raw gate the APO Custom handshake needs; [`Core::wants_reverb`]).
+    #[must_use]
+    pub fn wants_reverb(&self) -> bool {
+        let now = self.shared.now_ms();
+        self.shared.core().wants_reverb(now)
+    }
+
     /// The server's part of the status.
     #[must_use]
     pub fn status(&self) -> BrowserStatus {

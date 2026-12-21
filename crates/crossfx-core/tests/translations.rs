@@ -33,7 +33,7 @@ use crossfx_core::audio_mode::{Entry, Reason};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
-    DeviceDirection, Effect, NoiseSuppressionOverride, SpeedMode, WindowsParity,
+    DeviceDirection, Effect, NoiseSuppressionOverride, ReverbAlgorithm, SpeedMode, WindowsParity,
 };
 
 /// The crates that draw text, relative to this one. Everything else passes strings *to* them.
@@ -121,6 +121,20 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("level.label()", &[]),
     // The speed modes (`SpeedMode::label`, item 3.10).
     ("mode.label()", &[]),
+    // The reverb types (`ReverbAlgorithm::label`, Slowed + Reverb).
+    ("algorithm.label()", &[]),
+    // The six acoustic reverb sliders (`ReverbField::caption` in `dialogs/settings.rs`).
+    (
+        "field.caption()",
+        &[
+            "Decay (RT60)",
+            "Pre-delay",
+            "Damping",
+            "Low cut",
+            "High cut",
+            "Stereo width",
+        ],
+    ),
     // The sound mode's entries and reasons (`Entry::label`, `Reason::label`, item 3.5;
     // `crossfx-ui/src/modes.rs`).
     ("entry.label()", &[]),
@@ -621,6 +635,11 @@ fn core_labels() -> BTreeSet<&'static str> {
     keys.extend(WindowsParity::ALL.iter().map(|level| level.label()));
     keys.extend(WindowsParity::ALL.iter().map(|level| level.hint()));
     keys.extend(SpeedMode::ALL.iter().map(|mode| mode.label()));
+    keys.extend(
+        ReverbAlgorithm::ALL
+            .iter()
+            .map(|algorithm| algorithm.label()),
+    );
     keys.extend(Entry::ALL.iter().map(|entry| entry.label()));
     keys.extend(Reason::ALL.iter().map(|reason| reason.label()));
     keys
@@ -949,6 +968,28 @@ fn every_port_table_adds_the_same_strings() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+#[test]
+fn no_port_translation_has_question_marks_where_other_characters_were_lost() {
+    // A broken encoding replaced non-ASCII letters with literal `?` (for example `ne mo?e`
+    // or `????`). A question mark belongs only where the English key itself asks a question,
+    // and two or more in a row are never a real translation.
+    let mut broken = Vec::new();
+    for language in &LANGUAGES[1..] {
+        let port = language.port_catalogue();
+        for key in port.keys() {
+            let value = port.get(key).unwrap_or_default();
+            if (!key.contains('?') && value.contains('?')) || value.contains("??") {
+                broken.push(format!("{}: {key:?} = {value:?}", language.code));
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "question marks replacing characters in port tables:\n  {}",
+        broken.join("\n  ")
+    );
 }
 
 #[test]

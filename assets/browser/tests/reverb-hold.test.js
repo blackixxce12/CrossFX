@@ -182,6 +182,48 @@ test('reverb strength: a drag rebuilds at most four times a second, never more t
   assert(Math.abs(bus.convolvers[0].rt60 - rt60) < 0.1, 'the last value wins: ' + bus.convolvers[0].rt60 + ' vs ' + rt60);
 });
 
+test('reverb strength: the rebuild throttle follows the impulse cost (FFT size), not a fixed 250 ms', function () {
+  var t = reverbBoot();
+  var gap = t.cf.debug().audio.rebuildGapMs;
+  assert.equal(gap(48000, 2.7), 250, '48 kHz / 2.7 s keeps the 250 ms floor');
+  assert.equal(gap(44100, 3.46), 250, '44.1 kHz / 3.46 s keeps the 250 ms floor');
+  assert(gap(96000, 3.46) >= 250 && gap(96000, 3.46) > gap(48000, 3.46), '96 kHz waits longer');
+  assert(gap(192000, 6) >= 800, '192 kHz / 6 s waits for its ~200 ms build: ' + gap(192000, 6));
+  assert(gap(192000, 6) > gap(96000, 6), 'longer still at the higher rate');
+  assert.equal(gap(NaN, 6), 250, 'bad rate keeps the floor');
+  assert.equal(gap(48000, -1), 250, 'bad rt60 keeps the floor');
+});
+
+test('reverb strength: dragging at 192 kHz and 6 s does not rebuild four times a second', function () {
+  var t = reverbBoot({ audio: { sampleRate: 192000 }, reverb: { rt60_s: 6 } });
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var bus = holdBus(t);
+  var initial = t.cf.debug().audio.builds;
+  var start = t.clock.t;
+  var rt60 = 6;
+  var maxLive = 0;
+  for (var i = 0; i < 50; i++) {
+    rt60 = Math.round((i % 2 === 0 ? 5.7 : 5.9) * 100) / 100;
+    serve(t, { reverb: { rt60_s: rt60 } });
+    el.fire('volumechange');
+    t.clock.advance(50);
+    var live = t.audio.liveConvolvers().length;
+    if (live > maxLive) maxLive = live;
+    assert(bus.convolvers.length <= 2, 'never three convolvers');
+  }
+  var seconds = (t.clock.t - start) / 1000;
+  var builds = t.cf.debug().audio.builds - initial;
+  // A fixed 250 ms gap would allow ~8 builds in 2.5 s; the cost-based gap allows at most ~3.
+  assert(builds <= Math.ceil(seconds * 1000 / 800) + 1, builds + ' builds in ' + seconds + ' s');
+  assert(builds >= 1, 'the drag still follows: ' + builds);
+  assert(maxLive <= 2);
+  t.clock.advance(3000);
+  bus = holdBus(t);
+  assert.equal(bus.convolvers.length, 1);
+  assert(Math.abs(bus.convolvers[0].rt60 - 5.9) < 0.1, 'the last value wins: ' + bus.convolvers[0].rt60);
+});
+
 test('reverb strength: a new hp_hz re-calibrates the convolver gain; a new pre_ms glides the delay', function () {
   var t = reverbBoot();
   playBlob(t);

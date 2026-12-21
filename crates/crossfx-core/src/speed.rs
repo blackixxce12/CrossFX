@@ -468,6 +468,12 @@ pub(crate) mod serde_fields {
         Ok(strength_from_toml(&value(d)?))
     }
 
+    pub(crate) fn reverb_config<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<crate::ReverbConfig, D::Error> {
+        Ok(crate::ReverbConfig::from_toml(&value(d)?))
+    }
+
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
     pub(crate) fn is_slowed_default(rate: &f64) -> bool {
         rate.to_bits() == SLOWED_DEFAULT.to_bits()

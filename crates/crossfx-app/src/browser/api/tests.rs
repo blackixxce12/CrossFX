@@ -381,11 +381,14 @@ fn a_mode_is_served_with_its_rate_and_the_reverb_only_in_slowed_reverb() {
     assert_eq!(body["mode"], "slowed_reverb");
     assert_eq!(body["rate"], 0.85);
     let reverb = &body["reverb"];
+    assert_eq!(reverb["algorithm"], "hall");
     assert_eq!(reverb["strength"], 50);
     assert_eq!(reverb["pre_ms"], 25.0);
     assert_eq!(reverb["hp_hz"], 180.0);
+    assert_eq!(reverb["lp_hz"], 20000.0);
     assert_eq!(reverb["damp_hz"], 9198.0);
     assert_eq!(reverb["wet_db"], -4.0);
+    assert_eq!(reverb["stereo_width"], 1.0);
     let rt60 = reverb["rt60_s"].as_f64().unwrap();
     assert!((2.3..=3.1).contains(&rt60), "{rt60}");
     assert_eq!(reverb["crossfx_available"], true);
@@ -407,6 +410,29 @@ fn a_mode_is_served_with_its_rate_and_the_reverb_only_in_slowed_reverb() {
     assert_eq!(body["mode"], "original");
     assert!(body["rate"].is_null());
     assert!(body.get("reverb").is_none());
+}
+
+#[test]
+fn a_custom_reverb_config_is_served_as_its_resolved_rounded_parameters() {
+    let config = crossfx_core::ReverbConfig {
+        rt60_s: 2.25,
+        pre_delay_ms: 12.3,
+        damping_hz: 10_500.0,
+        hp_hz: 220.0,
+        lp_hz: 15_000.0,
+        stereo_width: 1.25,
+        ..crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Plate)
+    };
+    let params = ReverbParams::from_resolved(&config.resolve(70));
+    assert_eq!(params.algorithm, "plate");
+    assert_eq!(params.strength, 70);
+    assert_eq!(params.rt60_s, 2.25);
+    assert_eq!(params.pre_ms, 12.3);
+    assert_eq!(params.damp_hz, 10_500.0);
+    assert_eq!(params.hp_hz, 220.0);
+    assert_eq!(params.lp_hz, 15_000.0);
+    assert_eq!(params.stereo_width, 1.25);
+    assert_eq!(params.wet_db, -2.5);
 }
 
 #[test]
