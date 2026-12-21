@@ -9,7 +9,7 @@ use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::process::Command;
 
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE_INFO, INSTALLSTATE_ABSENT, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle,
@@ -493,27 +493,39 @@ fn set_property(install: MSIHANDLE, name: &str, value: &str) -> bool {
 
 fn get_property(install: MSIHANDLE, name: &str) -> Option<String> {
     let name = wide(name);
-    // Room for a FILETIME in decimal, and more; a longer value (ERROR_MORE_DATA) is not one.
-    let mut buffer = [0_u16; 64];
-    let mut length = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: a NUL-terminated name and a buffer of the length given, which the call does not
-    // overrun; on return `length` holds the characters written, without the terminator.
-    let status = unsafe {
-        MsiGetPropertyW(
-            install,
-            PCWSTR(name.as_ptr()),
-            Some(PWSTR(buffer.as_mut_ptr())),
-            Some(&raw mut length),
-        )
-    };
-    if status != DONE {
-        return None;
+    // Room for a FILETIME in decimal; a longer value (ERROR_MORE_DATA) names the size needed in
+    // characters, so grow once and read it again (ApoUnhook's command line is longer than 64).
+    let mut buffer = vec![0_u16; 64];
+    loop {
+        let mut length = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: a NUL-terminated name and a buffer of the length given, which the call does not
+        // overrun; on return `length` holds the characters written, without the terminator, or
+        // the required size with the terminator on ERROR_MORE_DATA.
+        let status = unsafe {
+            MsiGetPropertyW(
+                install,
+                PCWSTR(name.as_ptr()),
+                Some(PWSTR(buffer.as_mut_ptr())),
+                Some(&raw mut length),
+            )
+        };
+        if status == ERROR_MORE_DATA.0 {
+            let needed = usize::try_from(length).ok()?.checked_add(1)?;
+            if needed <= buffer.len() {
+                return None;
+            }
+            buffer.resize(needed, 0);
+            continue;
+        }
+        if status != DONE {
+            return None;
+        }
+        let written = usize::try_from(length).ok()?;
+        return buffer
+            .get(..written)
+            .map(String::from_utf16_lossy)
+            .filter(|value| !value.is_empty());
     }
-    let written = usize::try_from(length).ok()?;
-    buffer
-        .get(..written)
-        .map(String::from_utf16_lossy)
-        .filter(|value| !value.is_empty())
 }
 
 /// A value under `HKLM\SOFTWARE\CrossFX` (64-bit view), `size` bytes of the type `flags` names.
