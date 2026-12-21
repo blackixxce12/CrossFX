@@ -21,7 +21,7 @@
 use crate::messages::{DspParams, ModeReverb};
 use crate::{Effect, eq};
 
-/// Minimum Windows build that ships the CAPX APO interfaces ([`IAudioSystemEffects3`],
+/// Minimum Windows build that ships the CAPX APO interfaces (`IAudioSystemEffects3`,
 /// `IAudioProcessingObjectNotifications`, `IAudioSystemEffectsPropertyStore`): Windows 11 21H2.
 pub const WIN11_MIN_BUILD: u32 = 22_000;
 

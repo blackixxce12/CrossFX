@@ -143,6 +143,9 @@ struct Fake {
     names: HashMap<u32, String>,
     /// The process list cannot be read ([`System::running`] `None`).
     processes_unknown: bool,
+    /// What input endpoints advertise for RAW capture ([`System::endpoint_raw_support`]);
+    /// missing means unknown (`None`).
+    raw_support: HashMap<String, Option<bool>>,
     /// The endpoints' master volume scalars ([`System::endpoint_scalar`]): none read by default.
     scalars: HashMap<String, f32>,
     /// The volume writes the engine made, in order.
@@ -374,6 +377,10 @@ impl Drop for LiveVolume {
 }
 
 impl System for Fake {
+    fn endpoint_raw_support(&mut self, id: &str) -> Option<bool> {
+        self.raw_support.get(id).copied().flatten()
+    }
+
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, AudioError> {
         if self.service_gone {
             return Err(AudioError::WindowsAudioUnavailable(
@@ -875,6 +882,7 @@ fn harness_kept(
         done: None,
         names: HashMap::new(),
         processes_unknown: false,
+        raw_support: HashMap::new(),
         scalars: HashMap::new(),
         scalar_writes: Vec::new(),
         levels: level::Levels::default(),
@@ -1178,6 +1186,104 @@ fn a_test_sound_goes_to_the_output_lane_with_silence_into_its_virtual_device() {
     assert!(h.engine.probe_silence.is_some());
     h.engine.stop_lane(OUT, Stop::Keep);
     assert!(h.engine.probe_silence.is_none());
+}
+
+/// K5 measurement requests on Windows: refused with the closed reason for another device
+/// (`OutputBusy`) or an empty microphone (`NoCapture`), nothing handed to the lane and no
+/// capture stream opened; `StopMeasure` is harmless when nothing measures.
+#[test]
+fn a_measurement_request_off_the_lane_or_without_a_microphone_is_refused_before_capture() {
+    use crossfx_core::calibration::{
+        Listening, MeasureKind, MeasureRefusal, MeasureRequest, Position,
+    };
+    let mut h = harness();
+    h.start();
+    let _ = h.messages();
+    let request = |generation: u32, device: &str, mic: &str| MeasureRequest {
+        generation,
+        device: device.to_owned(),
+        port: String::new(),
+        mic: mic.to_owned(),
+        kind: MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        },
+        listening: Listening::Speakers,
+        step: 0,
+    };
+    h.send(UiToAudio::Measure(request(1, &headphones().id, "mic")));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 1,
+        reason: MeasureRefusal::OutputBusy,
+    }));
+    h.send(UiToAudio::Measure(request(2, &speakers().id, "  ")));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 2,
+        reason: MeasureRefusal::NoCapture,
+    }));
+    assert!(h.engine.measure.is_none());
+    assert!(!h.engine.measurement_hold);
+    assert!(h.events.output.try_recv().is_err());
+    h.send(UiToAudio::StopMeasure { generation: 2 });
+    assert!(h.events.output.try_recv().is_err());
+    // Facts the engine itself enforces: a non-speakers listener answer, a Bluetooth microphone,
+    // and an endpoint that does not advertise RAW (Windows 10 / no property) each refuse with
+    // their closed reason before any capture stream is opened.
+    let mut request = request(3, &speakers().id, &microphone().id);
+    request.listening = Listening::Headphones;
+    h.send(UiToAudio::Measure(request));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 3,
+        reason: MeasureRefusal::NotSeparateSpeakers,
+    }));
+    let bt = Endpoint {
+        id: "{0.0.1.00000000}.{bluetooth-mic}".to_owned(),
+        enumerator: "BTHENUM".to_owned(),
+        ..microphone()
+    };
+    let bt_id = bt.id.clone();
+    h.engine.endpoints.push(bt);
+    h.send(UiToAudio::Measure(request_b(4, &speakers().id, &bt_id)));
+    assert!(
+        h.messages().contains(&AudioToUi::MeasureRefused {
+            generation: 4,
+            reason: MeasureRefusal::BluetoothMic,
+        }),
+        "Bluetooth microphone refused from endpoint facts"
+    );
+    h.engine
+        .system
+        .raw_support
+        .insert(microphone().id.clone(), Some(false));
+    h.send(UiToAudio::Measure(request_b(
+        5,
+        &speakers().id,
+        &microphone().id,
+    )));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 5,
+        reason: MeasureRefusal::MicNotRaw,
+    }));
+    assert!(h.engine.measure.is_none());
+    assert!(!h.engine.measurement_hold);
+}
+
+fn request_b(
+    generation: u32,
+    device: &str,
+    mic: &str,
+) -> crossfx_core::calibration::MeasureRequest {
+    use crossfx_core::calibration::{Listening, MeasureKind, MeasureRequest, Position};
+    MeasureRequest {
+        generation,
+        device: device.to_owned(),
+        port: String::new(),
+        mic: mic.to_owned(),
+        kind: MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        },
+        listening: Listening::Speakers,
+        step: 0,
+    }
 }
 
 #[test]

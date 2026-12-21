@@ -21,14 +21,22 @@
 //! * **The music is never moved up for it**: it fades out over 20 ms, 40 ms of silence follow, then
 //!   the probe, then the music comes back over 300 ms. The chain and the volume run on underneath.
 //!
-//! It joins the output lane after the volume and before the speakers stage, so a swap, a polarity
-//! and a level previewed in the window apply to it as they will to music. No device's volume is
-//! ever written: the gains are worked out from the lane's own volume.
+//! The channel check's sounds join the output lane after the volume and before the speakers
+//! stage, so a swap, a polarity and a level previewed in the window apply to them as they will to
+//! music. A microphone measurement's signal is the exception (K5, design §3.4): the lane calls
+//! [`Probe::process_split`], which fades the music but leaves it to pass through the speakers and
+//! room stages calibrated, and returns the raw measurement signal for the lane to add after the
+//! room stage, so saved calibration never feeds into a measurement and the music's fades incur
+//! no restart step. No device's volume is ever written: the gains are worked out from the lane's
+//! own volume.
 //!
 //! Real-time rules: fixed arrays, no allocation; [`Probe::set_rate`] computes the generator's
 //! normalisation, a bounded loop, when the format changes.
 
+use crossfx_core::calibration::{MEASURE_LONGEST, MeasureKind, Position, TIMING_GROUP};
+
 use crate::biquad::MAX_CHANNELS;
+use crate::measure;
 
 /// The generator's level, dBFS RMS.
 pub const LEVEL_DBFS: f64 = -14.0;
@@ -127,6 +135,29 @@ pub fn channel_gains(
     gains
 }
 
+/// Each channel's gain for a microphone measurement probe: one equal gain across every channel,
+/// `min(loudest slider, cap_db) × no Balance`, so Balance and per-channel volume ratios never
+/// colour the measured relative levels. Still respects the same common slider limit and cap as a
+/// channel check; muted or with every slider at 0, every gain is 0.
+#[must_use]
+pub fn measure_channel_gains(sliders: &[f32], cap_db: f32, muted: bool) -> [f32; MAX_CHANNELS] {
+    let mut gains = [0.0; MAX_CHANNELS];
+    let loudest = sliders
+        .iter()
+        .take(MAX_CHANNELS)
+        .map(|slider| slider.clamp(0.0, 1.0))
+        .filter(|slider| slider.is_finite())
+        .fold(0.0_f32, f32::max);
+    if muted || loudest <= 0.0 || !cap_db.is_finite() {
+        return gains;
+    }
+    let level = loudest.min(10_f32.powf(cap_db.min(0.0) / 20.0));
+    for gain in gains.iter_mut().take(sliders.len().min(MAX_CHANNELS)) {
+        *gain = level;
+    }
+    gains
+}
+
 /// What a request plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
@@ -137,6 +168,17 @@ pub enum ProbeKind {
     /// The phase page: two sounds on the front pair, one with the channel `invert` inverted, the
     /// first when `inverted_first`.
     Phase { invert: usize, inverted_first: bool },
+    /// A microphone measurement's signal (K5, design §5.2): the timing bursts or the bass sweep.
+    /// Never offered to the channel check's pages.
+    Measure(MeasureKind),
+}
+
+impl ProbeKind {
+    /// Whether this is a microphone measurement's signal.
+    #[must_use]
+    pub const fn is_measure(self) -> bool {
+        matches!(self, Self::Measure(_))
+    }
 }
 
 /// The bands of the noise.
@@ -325,11 +367,15 @@ pub struct Probe {
     /// Frames since the request was armed, and how many it may last in all.
     elapsed: u32,
     longest: u32,
+    /// The longest a measurement request may last ([`MEASURE_LONGEST`] in frames).
+    measure_longest: u32,
     /// The music's gain now, 0..=1.
     music: f64,
     /// Frames of the probe's own stop fade left, and its length: `None` while it is not stopping.
     stopping: Option<u32>,
     frames: Frames,
+    /// The lane's channel positions, for the measurement signals keyed by position.
+    positions: [Option<Position>; MAX_CHANNELS],
 }
 
 /// A sound that a new request replaced while it sounded: its generator goes on for
@@ -392,9 +438,11 @@ impl Probe {
             outgoing: None,
             elapsed: 0,
             longest: 1,
+            measure_longest: 1,
             music: 1.0,
             stopping: None,
             frames: Frames::at(48_000.0),
+            positions: [None; MAX_CHANNELS],
         };
         probe.set_rate(rate);
         probe
@@ -410,6 +458,7 @@ impl Probe {
         self.rate = rate;
         self.frames = Frames::at(rate);
         self.longest = ((LONGEST_SECONDS * rate) as u32).max(1);
+        self.measure_longest = (MEASURE_LONGEST.as_secs_f64() * rate) as u32;
         for band in [Band::Speaker, Band::Subwoofer, Band::Phase] {
             self.scales[band.index()] = Noise::scale_for(band, rate);
         }
@@ -422,22 +471,36 @@ impl Probe {
         self.front = front;
     }
 
+    /// The position of each of the lane's channels, for the measurement signals.
+    pub fn set_positions(&mut self, positions: &[Option<Position>]) {
+        let mut named = [None; MAX_CHANNELS];
+        for (slot, position) in named.iter_mut().zip(positions) {
+            *slot = *position;
+        }
+        self.positions = named;
+    }
+
     /// Play `kind` with these gains per channel ([`channel_gains`]). A request under way is
     /// replaced: the music's fade is already out, and a sound that sounds fades out over 20 ms
     /// under the new request's lead (`Outgoing`).
     pub fn arm(&mut self, kind: ProbeKind, gains: &[f32; MAX_CHANNELS]) {
-        self.outgoing = self.sounding().map(|(envelope, which)| Outgoing {
-            noise: self.noise,
-            kind: self.kind,
-            gains: self.playing_at,
-            which,
-            envelope,
-            left: self.frames.music_out,
-        });
+        self.outgoing = if self.kind.is_measure() || kind.is_measure() {
+            None
+        } else {
+            self.sounding().map(|(envelope, which)| Outgoing {
+                noise: self.noise,
+                kind: self.kind,
+                gains: self.playing_at,
+                which,
+                envelope,
+                left: self.frames.music_out,
+            })
+        };
         let band = match kind {
             ProbeKind::Channel(channel) if Some(channel) == self.lfe => Band::Subwoofer,
             ProbeKind::Channel(_) | ProbeKind::Front => Band::Speaker,
             ProbeKind::Phase { .. } => Band::Phase,
+            ProbeKind::Measure(_) => Band::Speaker,
         };
         self.kind = kind;
         self.gains = gains.map(|gain| {
@@ -512,19 +575,34 @@ impl Probe {
         self.stage == Stage::Idle
     }
 
-    /// The frames the request plays in all, at most [`LONGEST_SECONDS`].
+    /// The frames the request plays in all, at most [`LONGEST_SECONDS`] (or [`MEASURE_LONGEST`]
+    /// for a measurement signal).
     fn planned(&self) -> u32 {
         let lead = self.frames.music_out + self.frames.silence;
-        let sounds = match self.kind {
-            ProbeKind::Phase { .. } => 2 * self.frames.sound + self.frames.gap,
-            _ => self.frames.sound,
-        };
-        (lead + sounds).min(self.longest)
+        match self.kind {
+            ProbeKind::Measure(MeasureKind::Timing { channels }) => {
+                let count = measure::plan_len(&channels).clamp(1, TIMING_GROUP);
+                let sound = 2 * measure::timing_burst_frames(count, self.rate);
+                lead.saturating_add(u32::try_from(sound).unwrap_or(u32::MAX))
+                    .min(self.measure_longest)
+            }
+            ProbeKind::Measure(MeasureKind::Bass) => {
+                let sound = (measure::BASS_LENGTH_SECONDS * self.rate).round() as u32;
+                lead.saturating_add(sound.max(1)).min(self.measure_longest)
+            }
+            ProbeKind::Phase { .. } => {
+                (lead + 2 * self.frames.sound + self.frames.gap).min(self.longest)
+            }
+            _ => (lead + self.frames.sound).min(self.longest),
+        }
     }
 
     /// The envelope of the sound at `elapsed` frames and which of the phase page's sounds it is
     /// (0 or 1); `None` outside a sound.
     fn envelope(&self, elapsed: u32) -> Option<(f64, u8)> {
+        if self.kind.is_measure() {
+            return None;
+        }
         let lead = self.frames.music_out + self.frames.silence;
         let mut at = elapsed.checked_sub(lead)?;
         let mut which = 0;
@@ -557,6 +635,7 @@ impl Probe {
             ProbeKind::Front | ProbeKind::Phase { .. } => self
                 .front
                 .is_some_and(|(left, right)| channel == left || channel == right),
+            ProbeKind::Measure(_) => false,
         };
         if !on {
             return 0.0;
@@ -571,10 +650,163 @@ impl Probe {
         }
     }
 
+    /// How many bass-capable layout channels are actually sounding, for the coherent bass sweep's
+    /// normalisation (at least one, so the divisor is never zero).
+    fn active_bass_channels(&self, channels: usize) -> f64 {
+        (0..channels.min(MAX_CHANNELS))
+            .filter(|&channel| {
+                self.playing_at[channel] > 0.0
+                    && self.positions[channel].is_some_and(measure::is_bass_position)
+            })
+            .count()
+            .max(1) as f64
+    }
+
+    /// One channel's sample of the measurement signal at `frame` frames into the sound, times
+    /// the channel's gain and the stop fade. The identical bass sweep on several channels is
+    /// divided by the number of active bass channels, so the coherent sum heard by the
+    /// microphone stays at the generator's RMS rather than adding 3–9.5 dB.
+    fn measure_sample(&self, channel: usize, frame: u64, stop: f64, bass_channels: f64) -> f64 {
+        let gain = self.playing_at[channel];
+        if gain == 0.0 || stop <= 0.0 {
+            return 0.0;
+        }
+        let rate = self.rate;
+        let position = self.positions[channel];
+        let sample = match self.kind {
+            ProbeKind::Measure(MeasureKind::Timing { channels }) => {
+                let count = measure::plan_len(&channels).clamp(1, TIMING_GROUP);
+                let burst = measure::timing_burst_frames(count, rate);
+                if frame >= 2 * burst {
+                    0.0
+                } else {
+                    position.map_or(0.0, |position| {
+                        f64::from(measure::timing_sample_for_position(
+                            position,
+                            &channels,
+                            frame % burst,
+                            rate,
+                        ))
+                    })
+                }
+            }
+            ProbeKind::Measure(MeasureKind::Bass) => position.map_or(0.0, |position| {
+                f64::from(measure::bass_burst_sample(position, frame, rate)) / bass_channels
+            }),
+            _ => 0.0,
+        };
+        sample * gain * stop
+    }
+
+    /// One frame of a measurement request's shared state: changes `playing_at`, `music`,
+    /// `elapsed`, `stop`, and advances the stage; returns the signal frame index and stop gain.
+    fn advance_measure_frame(&mut self, channels: usize, planned: u32) -> (Option<u64>, f64) {
+        let out_step = 1.0 / f64::from(self.frames.music_out);
+        let back_step = 1.0 / f64::from(self.frames.music_back);
+        let lead = self.frames.music_out + self.frames.silence;
+        for channel in 0..channels {
+            let (now, ceiling) = (self.playing_at[channel], f64::from(self.ceiling[channel]));
+            if now != ceiling {
+                let step = self.steps[channel];
+                self.playing_at[channel] = if now > ceiling {
+                    (now - step).max(ceiling)
+                } else {
+                    (now + step).min(ceiling)
+                };
+            }
+        }
+        let mut sound_frame: Option<u64> = None;
+        let mut stop = 1.0_f64;
+        match self.stage {
+            Stage::Playing => {
+                self.music = (self.music - out_step).max(0.0);
+                if let Some(left) = &mut self.stopping {
+                    *left = left.saturating_sub(1);
+                    stop = f64::from(*left) / f64::from(self.frames.music_out);
+                }
+                if self.elapsed >= lead {
+                    sound_frame = Some(u64::from(self.elapsed - lead));
+                }
+                self.elapsed += 1;
+                // The music's fade is counted in whole frames; land it on exact silence at the
+                // end rather than leaving a floating-point crumb that would leak into a measurement.
+                if self.elapsed >= self.frames.music_out {
+                    self.music = 0.0;
+                }
+                if self.elapsed >= planned || self.stopping == Some(0) {
+                    self.stage = Stage::Returning;
+                    self.stopping = None;
+                }
+            }
+            Stage::Returning => {
+                self.music = (self.music + back_step).min(1.0);
+                if self.music >= 1.0 {
+                    self.stage = Stage::Idle;
+                }
+            }
+            Stage::Idle => {}
+        }
+        (sound_frame, stop)
+    }
+
+    /// The measurement signal's own path: the music faded around it, the signal per channel from
+    /// [`crate::measure`], its stop fade of 20 ms, and the music's return (all in place in
+    /// `buffer`, as [`Probe::process`]).
+    fn process_measure(&mut self, buffer: &mut [f32], channels: usize) {
+        let channels = channels.min(MAX_CHANNELS);
+        let planned = self.planned();
+        let bass_channels = self.active_bass_channels(channels);
+        for frame in buffer.chunks_exact_mut(channels) {
+            let (sound_frame, stop) = self.advance_measure_frame(channels, planned);
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let mut value = f64::from(*sample) * self.music;
+                if let Some(frame_index) = sound_frame {
+                    value += self.measure_sample(channel, frame_index, stop, bass_channels);
+                }
+                *sample = value as f32;
+            }
+        }
+    }
+
+    /// A measurement request split for the output lane: `music` is faded in place and keeps
+    /// passing through the lane's calibrated stages, while `signal` receives only the raw
+    /// measurement samples (zero outside the sound, zeroed here first). Non-measurement requests
+    /// run through [`Self::process`] on `music` and leave `signal` zero.
+    pub fn process_split(&mut self, music: &mut [f32], signal: &mut [f32], channels: usize) {
+        signal.fill(0.0);
+        if self.stage == Stage::Idle || channels == 0 {
+            return;
+        }
+        if !self.kind.is_measure() {
+            self.process(music, channels);
+            return;
+        }
+        let channels = channels.min(MAX_CHANNELS);
+        let frames = (music.len() / channels).min(signal.len() / channels);
+        let planned = self.planned();
+        let bass_channels = self.active_bass_channels(channels);
+        for index in 0..frames {
+            let base = index * channels;
+            let (sound_frame, stop) = self.advance_measure_frame(channels, planned);
+            for channel in 0..channels {
+                let position = base + channel;
+                music[position] = (f64::from(music[position]) * self.music) as f32;
+                if let Some(frame_index) = sound_frame {
+                    signal[position] =
+                        self.measure_sample(channel, frame_index, stop, bass_channels) as f32;
+                }
+            }
+        }
+    }
+
     /// Run over one interleaved block in place, after the volume: the music faded around the
     /// probe, the probe added. Returns at once while idle.
     pub fn process(&mut self, buffer: &mut [f32], channels: usize) {
         if self.stage == Stage::Idle || channels == 0 {
+            return;
+        }
+        if self.kind.is_measure() {
+            self.process_measure(buffer, channels);
             return;
         }
         let channels = channels.min(MAX_CHANNELS);
@@ -652,6 +884,7 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::measure::SWEEP_LEVEL_DBFS;
 
     fn gains_at(cap: f32, sliders: &[f32]) -> [f32; MAX_CHANNELS] {
         channel_gains(sliders, &[1.0; MAX_CHANNELS], cap, false)
@@ -942,5 +1175,237 @@ mod tests {
         probe.set_rate(44_100.0);
         assert!(probe.is_idle());
         assert!(run(&mut probe, 16, 2, 16, 0.5).iter().all(|x| *x == 0.5));
+    }
+
+    #[test]
+    fn a_measurement_signal_ends_by_itself_within_ten_seconds_and_stops_in_twenty_milliseconds() {
+        let mut probe = Probe::new(48_000.0);
+        probe.set_positions(&[Some(Position::FrontLeft), Some(Position::FrontRight)]);
+        let kind = ProbeKind::Measure(MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        });
+        assert!(kind.is_measure());
+        probe.arm(kind, &gains_at(-32.0, &[1.0, 1.0]));
+        let mut frames = 0;
+        let mut block = vec![0.0_f32; 2 * 512];
+        let mut peak = 0.0_f32;
+        while probe.is_playing() {
+            probe.process(&mut block, 2);
+            peak = block
+                .iter()
+                .fold(peak, |peak, &sample| peak.max(sample.abs()));
+            frames += 512;
+            assert!(frames as f64 <= MEASURE_LONGEST.as_secs_f64() * 48_000.0 + 512.0);
+        }
+        assert!(
+            peak <= 10_f32.powf(-32.0 / 20.0) * 0.6,
+            "under the cap: {peak}"
+        );
+        assert!(!probe.is_playing());
+        run(&mut probe, 48_000 / 2, 2, 512, 0.0);
+        assert!(probe.is_idle(), "the music returns and the probe rests");
+        // A stop fades the measurement signal out in 20 ms (silent from 961 frames on).
+        probe.arm(kind, &gains_at(-32.0, &[1.0, 1.0]));
+        run(&mut probe, 48_000, 2, 256, 0.0);
+        assert!(probe.is_playing());
+        probe.stop();
+        let out = run(&mut probe, 1200, 2, 64, 0.0);
+        assert!(out[2 * 961..].iter().all(|sample| *sample == 0.0));
+        // The bass sweep plays on FL and FR and is the same length, 4.9 s plus lead.
+        let bass = ProbeKind::Measure(MeasureKind::Bass);
+        assert!(bass.is_measure());
+        let mut probe = Probe::new(48_000.0);
+        probe.set_positions(&[Some(Position::FrontLeft), Some(Position::RearLeft)]);
+        probe.arm(bass, &gains_at(-32.0, &[1.0, 1.0]));
+        run(&mut probe, 48_000, 2, 480, 0.0);
+        let out = run(&mut probe, 48_000 * 6, 2, 480, 0.0);
+        assert!(out.chunks(2).any(|frame| frame[0].abs() > 1e-4));
+        assert!(out.chunks(2).all(|frame| frame[1].abs() == 0.0));
+        assert!(probe.is_idle());
+    }
+
+    #[test]
+    fn measurement_gains_are_equal_and_ignore_the_channel_ratios_and_balance() {
+        let sliders = [1.0, 0.25, 0.5, 1.0];
+        let gains = measure_channel_gains(&sliders, -18.0, false);
+        let expected = 10.0_f32.powf(-18.0 / 20.0);
+        for &gain in &gains[..4] {
+            assert!((gain - expected).abs() < 1e-6, "{gain} vs {expected}");
+        }
+        assert_eq!(measure_channel_gains(&sliders, -18.0, true), [0.0; 8]);
+        assert_eq!(measure_channel_gains(&[0.0, 0.0], 0.0, false), [0.0; 8]);
+        // Even with very unequal channel sliders the gains stay equal to one another (the
+        // measurement is relative, so common level cancels); the cap bounds the common level.
+        let uneven = measure_channel_gains(&[0.01, 0.5], -18.0, false);
+        assert!((uneven[0] - uneven[1]).abs() < 1e-7);
+        assert!((uneven[0] - expected).abs() < 1e-6);
+        let quiet = measure_channel_gains(&[0.01, 0.5], 0.0, false);
+        assert!((quiet[0] - quiet[1]).abs() < 1e-7);
+    }
+
+    #[test]
+    fn the_coherent_bass_sweep_is_scaled_by_active_bass_channels_and_stays_at_its_rms() {
+        // Three bass-capable channels (FL, FR, LFE) plus a non-bass FC: the sum on FL+FR+LFE
+        // has the same RMS as the single-channel generator (not +9.5 dB), and FC is silent.
+        let rate = 48_000.0;
+        let mut probe = Probe::new(rate);
+        probe.set_positions(&[
+            Some(Position::FrontLeft),
+            Some(Position::FrontRight),
+            Some(Position::Lfe),
+            Some(Position::FrontCentre),
+        ]);
+        let gains = measure_channel_gains(&[1.0, 1.0, 1.0, 1.0], 0.0, false);
+        probe.arm(ProbeKind::Measure(MeasureKind::Bass), &gains);
+        let frames = (rate * 5.2) as usize;
+        let mut sum_rms = 0.0_f64;
+        let mut count = 0usize;
+        let mut block = vec![0.0_f32; 4 * 480];
+        let mut total = 0usize;
+        let lead = (MUSIC_OUT_SECONDS + SILENCE_SECONDS) * rate;
+        let sweep_start = lead + 0.6 * rate;
+        let sweep_end = sweep_start + 3.9 * rate;
+        while total < frames {
+            probe.process(&mut block, 4);
+            for (index, frame) in block.as_chunks::<4>().0.iter().enumerate() {
+                let at = (total + index) as f64;
+                if at >= sweep_start && at < sweep_end {
+                    let mixed = f64::from(frame[0]) + f64::from(frame[1]) + f64::from(frame[2]);
+                    assert_eq!(frame[3], 0.0, "FC is not a bass channel");
+                    sum_rms += mixed * mixed;
+                    count += 1;
+                }
+            }
+            total += 480;
+        }
+        let rms_db = 10.0 * (sum_rms / count as f64).log10();
+        assert!(
+            (rms_db - SWEEP_LEVEL_DBFS).abs() < 0.5,
+            "summed bass RMS {rms_db} dBFS vs {SWEEP_LEVEL_DBFS}"
+        );
+    }
+
+    #[test]
+    fn every_measurement_step_cap_mute_and_block_size_obeys_the_safety_limits() {
+        // Measured signals use the same caps as the channel check: -46 dBFS..-28 dBFS for
+        // headphones, -32..0 dBFS for speakers (the last step is 0 dB), in every block size,
+        // and never above the lane volume; a muted lane plays nothing.
+        let rate = 48_000.0;
+        let peak = 10_f32.powf(PEAK_DBFS as f32 / 20.0);
+        let timing = ProbeKind::Measure(MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        });
+        let bass = ProbeKind::Measure(MeasureKind::Bass);
+        let positions = [
+            Some(Position::FrontLeft),
+            Some(Position::FrontRight),
+            Some(Position::Lfe),
+        ];
+        for listening in [Listening::Headphones, Listening::Speakers] {
+            for step in 0..=listening.last_step() {
+                let cap = cap_db(listening, step);
+                let cap_gain = 10_f32.powf(cap / 20.0);
+                for slider in [0.3_f32, 1.0_f32] {
+                    let sliders = [slider; 8];
+                    let gains = measure_channel_gains(&sliders, cap, false);
+                    for &gain in &gains[..3] {
+                        assert!(gain <= cap_gain + 1e-7, "{listening:?} {step} {slider}");
+                        assert!(gain <= slider + 1e-7, "{listening:?} {step} {slider}");
+                    }
+                    // One representative block size per step, both kinds on alternating caps,
+                    // plus the 0 dB speaker cap explicitly.
+                    if !(step == listening.last_step() || step == 0) {
+                        continue;
+                    }
+                    let block = match step % 3 {
+                        0 => 17,
+                        1 => 480,
+                        _ => 4096,
+                    };
+                    for kind in [timing, bass] {
+                        let mut probe = Probe::new(rate);
+                        probe.set_positions(&positions);
+                        probe.arm(kind, &gains);
+                        let frames = (MEASURE_LONGEST.as_secs_f64() * rate) as usize + 1;
+                        let mut out = vec![0.0_f32; frames * 3];
+                        for chunk in out.chunks_mut(block * 3) {
+                            probe.process(chunk, 3);
+                        }
+                        for (frame_index, frame) in out.as_chunks::<3>().0.iter().enumerate() {
+                            for (channel, &value) in frame.iter().enumerate() {
+                                assert!(
+                                    value.abs() <= peak * gains[channel] + 1e-5,
+                                    "{listening:?} {cap} {slider} {block} {kind:?} frame {frame_index} ch {channel}: {value}"
+                                );
+                                assert!(
+                                    value.is_finite(),
+                                    "{listening:?} {cap} {kind:?} non-finite"
+                                );
+                            }
+                        }
+                        assert!(probe.is_idle(), "the measurement ended by itself");
+                    }
+                }
+            }
+        }
+        // Muted or zero volume: no gain, hence no sound at all.
+        assert_eq!(measure_channel_gains(&[1.0; 8], 0.0, true), [0.0; 8]);
+        assert_eq!(measure_channel_gains(&[0.0; 8], 0.0, false), [0.0; 8]);
+        // Zero dBFS cap is a legal speaker step: the loudest signal still stays under the peak
+        // ceiling (-3 dBFS), not at full scale.
+        let mut probe = Probe::new(rate);
+        probe.set_positions(&positions);
+        probe.arm(
+            ProbeKind::Measure(MeasureKind::Bass),
+            &measure_channel_gains(&[1.0; 8], 0.0, false),
+        );
+        let mut out = vec![0.0_f32; 3 * 5 * 48_000];
+        for chunk in out.chunks_mut(3 * 480) {
+            probe.process(chunk, 3);
+        }
+        let loudest = out
+            .iter()
+            .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+        assert!(loudest <= 1.0 / 3.0 + 1e-5, "{loudest}");
+    }
+
+    #[test]
+    fn split_measurement_keeps_music_for_calibration_and_returns_the_raw_signal_separately() {
+        let mut probe = Probe::new(48_000.0);
+        probe.set_positions(&[Some(Position::FrontLeft), Some(Position::FrontRight)]);
+        let gains = measure_channel_gains(&[0.5; 8], -20.0, false);
+        probe.arm(
+            ProbeKind::Measure(MeasureKind::Timing {
+                channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+            }),
+            &gains,
+        );
+        let mut music = vec![0.4_f32; 2 * 480];
+        let mut signal = vec![9.0_f32; 2 * 480];
+        probe.process_split(&mut music, &mut signal, 2);
+        // During the 20 ms music fade the music is attenuated, the raw signal is still zero
+        // (the burst starts after the 60 ms lead), and `signal` was zeroed first.
+        assert!(music[1] < 0.4 && music[1] > 0.0, "{}", music[1]);
+        assert!(signal.iter().all(|&value| value == 0.0));
+        // Finish the remaining 10 ms of the music's fade; the next blocks are past the burst's
+        // 60 ms lead, where the raw signal is at its equal gain on both channels while the music
+        // stays at exact zero.
+        music.fill(0.4);
+        probe.process_split(&mut music, &mut signal, 2);
+        let mut seen = false;
+        for step in 0..120 {
+            music.fill(0.4);
+            probe.process_split(&mut music, &mut signal, 2);
+            assert!(
+                music.iter().all(|&value| value == 0.0),
+                "step {step}: stage={:?} music={} first={:?}",
+                probe.stage,
+                probe.music,
+                &music[..4]
+            );
+            assert!(signal.iter().all(|&value| value.abs() <= 0.25));
+            seen |= signal.iter().any(|&value| value.abs() > 0.01);
+        }
+        assert!(seen);
     }
 }

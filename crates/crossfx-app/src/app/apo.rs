@@ -7,6 +7,9 @@
 //! caller and the window must stay responsive; the result comes back through a channel and is
 //! acted on in [`App::poll_apo_helper`] (`crate::app::App::poll_audio`). Tests replace the runner
 //! and the registry reader with seams of their own, so no test raises a prompt or writes HKCU.
+//! Off Windows the helper itself does not exist; the controller seam is still compiled for the
+//! cross-platform tests, so the Windows-only pieces are allowed to rest there.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::time::Duration;
 

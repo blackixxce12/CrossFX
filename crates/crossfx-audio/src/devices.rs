@@ -815,6 +815,9 @@ pub struct DeviceInfo {
     pub form_factor: FormFactor,
     /// Playback device (`Audio/Sink`) or capture device (`Audio/Source`).
     pub direction: DeviceDirection,
+    /// A `Audio/Source/Virtual` capture node (a null source, another program's loopback): listed
+    /// as an input like any other for processing, but refused for microphone measurement.
+    pub virtual_source: bool,
 }
 
 impl DeviceInfo {
@@ -830,7 +833,9 @@ impl DeviceInfo {
     /// says otherwise.
     #[must_use]
     pub fn from_props<'a>(object_id: u32, get: &impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
-        let direction = direction_of_media_class(get("media.class")?)?;
+        let media_class = get("media.class")?;
+        let direction = direction_of_media_class(media_class)?;
+        let virtual_source = media_class == VIRTUAL_SOURCE_MEDIA_CLASS;
         let name = get("node.name")?.to_owned();
         if name.is_empty() {
             // `sndDeviceHandleToSoundDevices` skips entries with an empty id
@@ -883,6 +888,7 @@ impl DeviceInfo {
             positions,
             form_factor,
             direction,
+            virtual_source,
         };
         device.classify_bluetooth();
         Some(device)
@@ -1023,6 +1029,37 @@ impl DeviceInfo {
         cards
             .iter()
             .any(|card| card.owns(self.card_id, self.bluez_address.as_deref()))
+    }
+
+    /// Real input-endpoint facts for the measurement refusals: Bluetooth from the node's/card's
+    /// bluez properties, built-in from the technical node name of an internal PCI/platform
+    /// capture (never from a localized description), a PipeWire echo-canceller's source, and a
+    /// virtual capture node (`Audio/Source/Virtual`). RAW support is not a Linux fact (capture is
+    /// raw by construction).
+    #[must_use]
+    pub fn input_facts(&self) -> Option<crossfx_core::messages::InputDeviceFacts> {
+        if self.direction != DeviceDirection::Input {
+            return None;
+        }
+        let name = self.name.to_ascii_lowercase();
+        let description = self.description.to_ascii_lowercase();
+        let bluetooth = self.bluez.is_bluetooth() || self.bluez_headset;
+        let built_in = !bluetooth
+            && (name.starts_with("alsa_input.pci-")
+                || name.starts_with("alsa_input.platform-")
+                || name.starts_with("alsa_input.acpi-"));
+        let echo_cancel = name.contains("echo-cancel")
+            || name.contains("echo_cancel")
+            || description.contains("echo-cancel")
+            || description.contains("echo_cancel");
+        Some(crossfx_core::messages::InputDeviceFacts {
+            node_name: self.name.clone(),
+            bluetooth,
+            built_in,
+            raw_supported: None,
+            echo_cancel,
+            virtual_node: self.virtual_source,
+        })
     }
 
     /// Project into the type the GUI consumes over [`crossfx_core::messages::AudioToUi`].
@@ -1962,6 +1999,7 @@ mod tests {
             direction,
             profile_device: None,
             available: true,
+            virtual_source: false,
         }
     }
 
@@ -4668,5 +4706,66 @@ mod tests {
             &ranked(&[HEADSET_MIC, DMIC]),
         );
         assert_eq!(selection.target, DMIC);
+    }
+
+    #[test]
+    fn input_facts_use_technical_nodes_not_localized_names_for_built_in_bluetooth_and_echo_cancel()
+    {
+        // An internal PCI/platform capture is built-in whatever its localized description says.
+        let intel = DeviceInfo {
+            description: "Набор микрофонов (Intel Smart Sound)".to_owned(),
+            ..source(
+                "alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source",
+                2,
+            )
+        };
+        let facts = intel.input_facts().expect("an input");
+        assert!(facts.built_in && !facts.bluetooth && !facts.echo_cancel);
+        assert_eq!(
+            facts.raw_supported, None,
+            "Linux capture is raw by construction"
+        );
+        // A USB webcam named like a built-in array is not built-in.
+        let webcam = DeviceInfo {
+            description: "Intel Smart Sound Microphone Array".to_owned(),
+            ..source("alsa_input.usb-046d_C920-03.analog-stereo", 2)
+        };
+        let facts = webcam.input_facts().unwrap();
+        assert!(!facts.built_in);
+        // A Bluetooth headset (WH-1000XM4) is Bluetooth from its bluez facts, never built-in.
+        let bt = DeviceInfo {
+            description: "Микрофон (WH-1000XM4)".to_owned(),
+            bluez_headset: true,
+            ..source("bluez_input.38_18_4C_A0_11_22.headset-head-unit", 1)
+        };
+        let facts = bt.input_facts().unwrap();
+        assert!(facts.bluetooth && !facts.built_in);
+        // A PipeWire echo-canceller's virtual source is marked as such and refused.
+        let ec = DeviceInfo {
+            description: "Echo Cancellation".to_owned(),
+            ..source("alsa_input.echo-cancel-capture", 2)
+        };
+        let facts = ec.input_facts().unwrap();
+        assert!(facts.echo_cancel && !facts.built_in);
+        // Outputs have no input facts.
+        assert!(
+            sink("alsa_output.pci-0000_00_1f.3.analog-stereo", 2)
+                .input_facts()
+                .is_none()
+        );
+        // An Audio/Source/Virtual node is a real virtual source fact, unlike a hardware source.
+        let virtual_source = DeviceInfo::from_props(91, &|key: &str| match key {
+            "media.class" => Some(VIRTUAL_SOURCE_MEDIA_CLASS),
+            "node.name" => Some("easyeffects_source"),
+            "node.description" => Some("Easy Effects Source"),
+            _ => None,
+        })
+        .expect("a virtual source");
+        assert!(virtual_source.virtual_source);
+        let facts = virtual_source.input_facts().expect("an input");
+        assert!(facts.virtual_node && !facts.echo_cancel && !facts.built_in);
+        let real = source("alsa_input.usb-046d_C920-03.analog-stereo", 2);
+        assert!(!real.virtual_source);
+        assert!(!real.input_facts().unwrap().virtual_node);
     }
 }

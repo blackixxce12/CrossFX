@@ -40,8 +40,15 @@ follows the program you are listening to.
 
 ### More calibration
 
-- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
-- The delay of each speaker typed in by hand, for those who know their distances.
+Shipped in CrossFX 1.2.0: manual speaker delays (0–20 ms, with latency note) and microphone
+measurement of relative channel level/arrival delay plus five-position room bass cuts (30–300 Hz,
+up to six cuts, cuts only). The limits are documented in README and ARCHITECTURE: separate speakers
+only, no headphones, RAW microphone required on Windows, APO mode has no calibration in 1.2.0, no
+dips boosted, no subwoofer arrival measurement by microphone and no full-range microphone
+correction without a calibrated microphone file.
+
+Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
+correction, the AutoEq database download, and subwoofer alignment.
 
 ### A newer driver
 

@@ -1080,6 +1080,14 @@ pub enum UiToAudio {
     /// End the test sound with a 20 ms fade: the window's stop button, Escape, another page, the
     /// window closed or hidden.
     StopProbe,
+    /// A microphone measurement (K5, design §5.2): the output lane plays the measurement's signal
+    /// while the engine captures the chosen microphone RAW. Unlike [`Self::PlayProbe`] the engine
+    /// owns both the capture and the probe atomically. Answered with [`AudioToUi::Measurement`]
+    /// when the analysis finishes, or with [`AudioToUi::MeasureRefused`] when it cannot start.
+    Measure(crate::calibration::MeasureRequest),
+    /// End a measurement in progress: the lane fades the signal out in 20 ms and the capture is
+    /// dropped. `generation` names the request being stopped.
+    StopMeasure { generation: u32 },
     /// logind's `PrepareForSleep`: `true` when the system is about to sleep, `false` when it has
     /// resumed (U13).
     ///
@@ -1191,6 +1199,22 @@ pub enum AudioToUi {
         generation: u32,
         reason: crate::calibration::ProbeRefusal,
     },
+    /// A measurement ([`UiToAudio::Measure`]) could not start: the window says why. `generation`
+    /// is the request's.
+    MeasureRefused {
+        generation: u32,
+        reason: crate::calibration::MeasureRefusal,
+    },
+    /// A measurement ([`UiToAudio::Measure`]) finished: its analysis, or why it gave no usable
+    /// result (design §5.3). `generation` is the request's.
+    Measurement {
+        generation: u32,
+        outcome: Result<crate::calibration::MeasureOutcome, crate::calibration::MeasureFault>,
+    },
+    /// Real input-endpoint facts for the calibration wizard's measurement refusals, one per input
+    /// device the engine lists; sent when they change. The app never infers them from localized
+    /// descriptions.
+    InputDeviceFacts(Vec<InputDeviceFacts>),
     /// The real device and port the output lane plays on, which the calibration window keeps its
     /// entry under (`(device, port)`, the port empty where there is none); `None` while it plays
     /// on none. Sent when it changes.
@@ -1328,6 +1352,28 @@ pub enum AsideEnd {
     /// played nothing to the real device: it processes nothing, and without CrossFX nothing would
     /// be heard (the owner's answer of 2026-12-16).
     NotProcessing,
+}
+
+/// Real endpoint facts of one input device, propagated by the engine for the measurement
+/// refusals (K5): never inferred by the app from localized device names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputDeviceFacts {
+    /// The device's [`crate::AudioDevice::name`].
+    pub node_name: String,
+    /// On a Bluetooth link (Linux bluez facts, Windows BTH enumerator).
+    pub bluetooth: bool,
+    /// The computer's own built-in microphone or array (Windows array on HDAUDIO/INTELAUDIO/ACPI,
+    /// Linux internal PCI/platform capture node).
+    pub built_in: bool,
+    /// Whether the endpoint advertises RAW capture; `None` on Linux (RAW by construction) or
+    /// when unknown.
+    pub raw_supported: Option<bool>,
+    /// A Linux echo-canceller's virtual source (monitor/echo-cancel nodes refused like virtual
+    /// nodes).
+    pub echo_cancel: bool,
+    /// A virtual capture node (`Audio/Source/Virtual` on Linux; a virtual endpoint/cable on
+    /// Windows), refused for measurement like any other virtual node.
+    pub virtual_node: bool,
 }
 
 /// What the endpoint of the input lane's microphone says ([`AudioToUi::Microphone`]).

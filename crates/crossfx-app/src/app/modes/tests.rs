@@ -21,7 +21,6 @@ use crate::App;
 use crate::audio_link::{AudioLink, FakeEngine};
 use crate::cli::Command;
 use crate::commands::run;
-#[cfg(windows)]
 use crate::events::AppEvent;
 
 /// A headless controller whose settings file is a 1.0 one (no A9 record yet) unless `record`.
@@ -88,7 +87,6 @@ fn status_text(app: &mut App) -> String {
     run(app, &[Command::Status { json: false }]).stdout
 }
 
-#[cfg(windows)]
 fn notices(events: &[AppEvent]) -> Vec<String> {
     events
         .iter()
@@ -903,6 +901,7 @@ fn registered_apo_facts() -> ModeFacts {
     facts
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     let mut a = app(Some(UpgradeNotice::Checked));
@@ -979,6 +978,7 @@ fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
     let mut a = app(Some(UpgradeNotice::Checked));

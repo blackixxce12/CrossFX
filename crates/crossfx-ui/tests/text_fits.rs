@@ -2020,3 +2020,202 @@ fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
         );
     }
 }
+
+#[test]
+fn every_language_fits_the_output_calibration_window_pages_including_delays_and_measurement() {
+    use crossfx_ui::dialogs::output_calibration::{
+        CAPPED_TRIM, ChannelRow, DelayRow, DelayView, Listener, MeasureStage, MeasureView, MicRow,
+        ONLY_PEAKS, OcPage, OutputCalibrationDialog, OutputCalibrationView, PlaceRow, SWITCH_DELAY,
+        SWITCH_ROOM, TimingRow,
+    };
+    let palette = Palette::new(ThemeMode::Dark);
+    let audit =
+        |window: String, size: Vec2, draw: &mut dyn FnMut(&mut egui::Ui, Rect, &mut AssetCache)| {
+            let mut assets = AssetCache::new();
+            let outer = Rect::from_min_size(Pos2::ZERO, size);
+            let painted = paint(size, &[], |ui| draw(ui, outer, &mut assets));
+            problems(&window, size, &painted, |p| designed_cut(&window, p))
+        };
+    let base = |page: OcPage| -> OutputCalibrationView {
+        OutputCalibrationView {
+            device: i18n::tr("Speakers (Realtek(R) Audio)"),
+            page,
+            saved: Some(format!(
+                "{}; {}",
+                i18n::tr("Channel check"),
+                i18n::tr(SWITCH_DELAY)
+            )),
+            saved_off: false,
+            channel_check: Some(true),
+            profile: Some(true),
+            others: vec![i18n::tr("Headphones (USB)"), i18n::tr("HDMI")],
+            notes: Vec::new(),
+            suggested: Some(Listener::SeparateSpeakers),
+            channels: vec![
+                ChannelRow {
+                    label: i18n::tr("Front left"),
+                    heard: None,
+                    level_db: -1.5,
+                    lowest_db: -6.0,
+                    front: true,
+                    adjustable: true,
+                },
+                ChannelRow {
+                    label: i18n::tr("Front right"),
+                    heard: None,
+                    level_db: 0.0,
+                    lowest_db: -6.0,
+                    front: true,
+                    adjustable: true,
+                },
+            ],
+            current: None,
+            playing: false,
+            can_louder: true,
+            answerable: true,
+            message: None,
+            offer_swap: false,
+            phase_answerable: false,
+            phase_offer: false,
+            centre_db: 0.0,
+            mono: false,
+            sides_known: true,
+            socket_shared: true,
+            speakers: true,
+            socket_tick: None,
+            can_next: true,
+            measure_open: true,
+            profile_page: None,
+            timing_room: true,
+            timing_only_headphones: false,
+            timing_editable: true,
+            timing_blocked_note: None,
+            delay_switch: Some(true),
+            room_switch: Some(true),
+            delays_page: None,
+            measure_page: None,
+        }
+    };
+    let measure_base = || -> OutputCalibrationView {
+        let mut view = base(OcPage::Measure);
+        view.measure_page = Some(MeasureView {
+            stage: MeasureStage::Setup,
+            mics: (0..8)
+                .map(|index| MicRow {
+                    label: format!("{} {index} (USB)", i18n::tr("Microphone")),
+                    selected: index == 0,
+                })
+                .collect(),
+            playing: false,
+            can_louder: false,
+            can_measure: true,
+            can_again: false,
+            no_mic: false,
+            timing_rows: Vec::new(),
+            timing_note: None,
+            timing_can_next: false,
+            places: Vec::new(),
+            bass_done: false,
+            bass_notes: Vec::new(),
+            bass_cuts: Vec::new(),
+            curve_before: Vec::new(),
+            curve_after: Vec::new(),
+            bass_can_next: false,
+        });
+        view
+    };
+    let views = || -> Vec<(String, OutputCalibrationView)> {
+        let mut start = base(OcPage::Start);
+        start.notes = vec![i18n::tr(SWITCH_ROOM)];
+        let mut delays = base(OcPage::Delays);
+        delays.delays_page = Some(DelayView {
+            rows: (0..8)
+                .map(|index| DelayRow {
+                    label: format!("{} {index}", i18n::tr("Speaker")),
+                    ms: index as f32 * 1.25,
+                })
+                .collect(),
+            added_ms: 8.75,
+        });
+        let setup = measure_base();
+        let mut timing = measure_base();
+        if let Some(measure) = timing.measure_page.as_mut() {
+            measure.stage = MeasureStage::Timing;
+            measure.can_measure = false;
+            measure.can_again = true;
+            measure.can_louder = true;
+            measure.timing_rows = (0..7)
+                .map(|index| TimingRow {
+                    label: format!("{} {index}", i18n::tr("Speaker")),
+                    level: "\u{2212}3.0 dB".to_owned(),
+                    delay: "1.20 ms \u{2248} 41.2 cm".to_owned(),
+                    quality: "SNR 40 dB".to_owned(),
+                })
+                .collect();
+            measure.timing_note = Some(i18n::tr(CAPPED_TRIM));
+            measure.timing_can_next = true;
+        }
+        let mut bass = measure_base();
+        if let Some(measure) = bass.measure_page.as_mut() {
+            measure.stage = MeasureStage::Bass;
+            measure.can_measure = false;
+            measure.can_louder = true;
+            measure.places = (1..=5)
+                .map(|index| PlaceRow {
+                    label: i18n::tr_args("Place %s", &[&index.to_string()]),
+                    done: index % 2 == 0,
+                    active: index == 4,
+                })
+                .collect();
+        }
+        let mut result = measure_base();
+        if let Some(measure) = result.measure_page.as_mut() {
+            measure.stage = MeasureStage::Bass;
+            measure.can_measure = false;
+            measure.can_louder = true;
+            measure.places = (1..=5)
+                .map(|index| PlaceRow {
+                    label: i18n::tr_args("Place %s", &[&index.to_string()]),
+                    done: true,
+                    active: false,
+                })
+                .collect();
+            measure.bass_done = true;
+            measure.bass_notes = vec![i18n::tr(ONLY_PEAKS)];
+            measure.bass_cuts = (0..6)
+                .map(|index| {
+                    i18n::tr_args(
+                        "%s Hz: cut %s dB, Q %s",
+                        &[&format!("{}", 40 + index * 20), "4", "4.0"],
+                    )
+                })
+                .collect();
+            measure.curve_before = vec![(20.0, -6.0), (60.0, 0.0), (300.0, -8.0)];
+            measure.curve_after = vec![(20.0, -6.0), (60.0, -4.5), (300.0, -9.0)];
+            measure.bass_can_next = true;
+        }
+        vec![
+            ("start".to_owned(), start),
+            ("delays".to_owned(), delays),
+            ("measure setup".to_owned(), setup),
+            ("measure timing".to_owned(), timing),
+            ("measure bass".to_owned(), bass),
+            ("measure bass result".to_owned(), result),
+        ]
+    };
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (name, view) in views() {
+            let size = view.window_size();
+            found.extend(audit(
+                format!("{code} output calibration {name}"),
+                size,
+                &mut |ui, outer, assets| {
+                    let _ = OutputCalibrationDialog::new(&view)
+                        .show(ui, outer, palette, assets, "fits");
+                },
+            ));
+        }
+        found
+    });
+}

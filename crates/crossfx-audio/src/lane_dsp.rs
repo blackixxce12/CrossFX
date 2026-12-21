@@ -112,17 +112,20 @@
 //! scratch is sized once for the worst case and never resized. The methods that build or drop
 //! heap — [`InputDsp::set_spec`] above all — are main-loop only and say so.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    CalibrationSpec, Listening, OutputCalibration, PROBE_FLOWING, PROBE_START_LIMIT, Position,
-    ProbeArm, ProbePhase, ProbeReport, ProbeSound,
+    CalibrationSpec, Listening, MeasureKind, OutputCalibration, POSITIONS, PROBE_FLOWING,
+    PROBE_START_LIMIT, Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound, TimingSpec,
 };
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
 use crossfx_dsp::probe::{Probe, ProbeKind};
+use crossfx_dsp::room::{RoomDesigned, RoomEq};
 use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChainSpec, ChannelSide, InputEngine};
 use triple_buffer::{Input, Output, TripleBuffer};
@@ -197,6 +200,15 @@ impl LaneDsp {
         match self {
             Self::Output(dsp) => Some(dsp),
             Self::Input(_) => None,
+        }
+    }
+
+    /// The output lane's shared probe-report link, for the engine's measurement workflow; the
+    /// input lane has none and returns a default (always `Idle`).
+    pub(crate) fn probe_status_link(&self) -> ProbeReportLink {
+        match self {
+            Self::Output(dsp) => dsp.probe_status.clone(),
+            Self::Input(_) => ProbeReportLink::default(),
         }
     }
 
@@ -285,11 +297,11 @@ impl LaneDsp {
             && let Some(arm) = waiting
         {
             dsp.waiting = Some(arm);
-            dsp.report = ProbeReport {
+            dsp.set_report(ProbeReport {
                 generation: arm.generation,
                 phase: ProbePhase::Waiting,
                 slider_limits: false,
-            };
+            });
         }
     }
 
@@ -440,6 +452,7 @@ impl LaneDsp {
     /// Hand `meters` to the GUI through this lane's own buffer, without running the chain (the
     /// APO mode's synthetic meters, read from the effect's CAPX `Volatile` store). The output
     /// lane only; whether this was it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn write_synthetic_meters(&mut self, meters: Meters) -> bool {
         match self {
             Self::Output(dsp) => {
@@ -454,6 +467,7 @@ impl LaneDsp {
     /// without applying either to the chain. Main loop / control thread only, and only while no
     /// stream holds this DSP (in APO mode the output lane has no stream): the APO blob writer
     /// takes its parameters and event counters from here. `None` for the input lane.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn read_output_snapshot(
         &mut self,
         on_event: &mut impl FnMut(DspEvent),
@@ -628,6 +642,10 @@ pub(crate) struct OutputDsp {
     events: Receiver<DspEvent>,
     /// Interleaved de-serialisation buffer, sized for the worst case and never resized.
     scratch: Vec<f32>,
+    /// The raw microphone measurement signal split out of the probe, added after the speakers
+    /// and room stages so saved calibration never feeds back into a measurement while the music's
+    /// fades stay calibrated. Preallocated like `scratch`, never resized.
+    measure_signal: Vec<f32>,
     /// The newest snapshot's `mute`, as of the last [`Self::refresh`]. See the module's "Mute".
     muted: bool,
     /// The engine's own mute for the lane, as of the last [`LaneDsp::set_system_mute`].
@@ -654,7 +672,7 @@ pub(crate) struct OutputDsp {
     /// The channel check's test sound, after the volume. Boxed as the engine is.
     probe: Box<Probe>,
     /// What the test sound playing was armed with: its cap, and the volume and gains then.
-    probe_armed: ProbeArmed,
+    probe_armed: Box<ProbeArmed>,
     /// A test sound asked for and waiting for packets to have flowed ([`PROBE_FLOWING`]).
     waiting: Option<ProbeArm>,
     /// What the window is told of the newest request, through the meters.
@@ -666,8 +684,24 @@ pub(crate) struct OutputDsp {
     rate: f32,
     /// The front pair of the layout, which "In the middle" and the phase page play on.
     front: Option<(usize, usize)>,
-    /// The speakers: swap, polarity, level. The lane's last stage.
+    /// The speakers: swap, polarity, level and delays.
     speakers: Box<Speakers>,
+    /// The room bass cuts (K5), directly after the speakers stage.
+    room: Box<RoomEq>,
+    /// The lane's channels as positions, for the measurement signals keyed by position.
+    positions: [Option<Position>; CHANNELS],
+    /// The probe sounding now is a microphone measurement's: its raw signal is added after the
+    /// speakers and room stages so saved calibration never feeds back into a measurement, while
+    /// the music's fade around it remains calibrated.
+    measure_probe: bool,
+    /// The newest probe request is a microphone measurement's; kept through its post-roll tail so
+    /// a mute there still marks the report `Muted` instead of leaving a truncated capture to
+    /// decode as if it had ended normally. Cleared when another request is asked for, the probe
+    /// is stopped or dropped, or a new pair begins.
+    measure_report: bool,
+    /// A wait-free copy of [`Self::report`] the engine control thread can poll while a
+    /// microphone measurement follows the lane's actual probe phase.
+    probe_status: ProbeReportLink,
 }
 
 impl OutputDsp {
@@ -694,6 +728,7 @@ impl OutputDsp {
             meters,
             events,
             scratch: worst_case_scratch(),
+            measure_signal: worst_case_scratch(),
             muted: false,
             system_muted: false,
             boost: Boost::new(),
@@ -705,7 +740,7 @@ impl OutputDsp {
             calibration: TripleBuffer::new(&LaneCalibration::default()).split().1,
             calibrated: 0,
             probe: Box::new(Probe::new(f64::from(DEFAULT_SAMPLE_RATE))),
-            probe_armed: ProbeArmed::default(),
+            probe_armed: Box::default(),
             waiting: None,
             report: ProbeReport::default(),
             flowing: 0,
@@ -716,6 +751,14 @@ impl OutputDsp {
                 f64::from(DEFAULT_SAMPLE_RATE),
                 MIN_CHANNELS as usize,
             )),
+            room: Box::new(RoomEq::new(
+                f64::from(DEFAULT_SAMPLE_RATE),
+                MIN_CHANNELS as usize,
+            )),
+            positions: [None; CHANNELS],
+            measure_probe: false,
+            measure_report: false,
+            probe_status: ProbeReportLink::default(),
         }
     }
 
@@ -724,6 +767,7 @@ impl OutputDsp {
         self.soft_stop.set_format(sample_rate, channels);
         self.probe.set_rate(f64::from(sample_rate));
         self.speakers.set_format(f64::from(sample_rate), channels);
+        self.room.set_format(f64::from(sample_rate), channels);
         self.rate = sample_rate;
     }
 
@@ -744,6 +788,11 @@ impl OutputDsp {
         self.speakers.set_positions(&named[..len]);
         self.probe
             .set_layout(positions.lfe_index(), positions.front_pair());
+        self.probe.set_positions(&named[..len]);
+        self.positions = [None; CHANNELS];
+        for (slot, position) in self.positions.iter_mut().zip(named.iter().take(len)) {
+            *slot = *position;
+        }
         self.front = positions.front_pair();
     }
 
@@ -755,7 +804,14 @@ impl OutputDsp {
     ///
     /// Returns whether it plays, and whether the volume rather than the cap set its level.
     pub(crate) fn arm_probe(&mut self, kind: ProbeKind, cap_db: f32) -> (bool, bool) {
-        let (gains, muted) = self.probe_gains(cap_db);
+        let measure = kind.is_measure();
+        self.measure_probe = measure;
+        self.measure_report = measure;
+        let (gains, muted) = if measure {
+            self.measure_probe_gains(cap_db)
+        } else {
+            self.probe_gains(cap_db)
+        };
         let channels = self.engine.channels();
         let sliders = &self.tail.target[..channels];
         let loudest = sliders
@@ -767,13 +823,29 @@ impl OutputDsp {
         let slider_limits = loudest <= 10_f32.powf(cap_db.min(0.0) / 20.0);
         if !muted {
             self.probe.arm(kind, &gains);
-            self.probe_armed = ProbeArmed {
+            *self.probe_armed = ProbeArmed {
                 cap_db,
                 sliders: self.tail.target,
                 gains,
+                measure,
             };
         }
         (!muted, slider_limits)
+    }
+
+    /// The measurement probe's equal gains ([`crossfx_dsp::probe::measure_channel_gains`]): no
+    /// Balance and no per-channel ratio, only the common safe slider/cap level.
+    fn measure_probe_gains(&self, cap_db: f32) -> ([f32; CHANNELS], bool) {
+        let muted = self.muted || self.system_muted;
+        let channels = self.engine.channels();
+        let sliders = &self.tail.target[..channels];
+        let gains = crossfx_dsp::probe::measure_channel_gains(sliders, cap_db, muted);
+        (gains, muted)
+    }
+
+    fn set_report(&mut self, report: ProbeReport) {
+        self.report = report;
+        self.probe_status.store(report);
     }
 
     /// The test sound's gain on each channel under `cap_db` at the volume and Balance as they
@@ -800,7 +872,21 @@ impl OutputDsp {
     /// volume and Balance now allow under its cap, and its armed gain scaled by how far the slider
     /// came down since — whichever is lower. Never above what it was armed with.
     fn limit_probe(&mut self) {
-        let (mut gains, _) = self.probe_gains(self.probe_armed.cap_db);
+        let armed = &self.probe_armed;
+        let cap_db = armed.cap_db;
+        if armed.measure {
+            // A measurement keeps one equal gain across all channels: a slider change lowers or
+            // keeps the common level, never skewing one channel against another (Balance and
+            // per-channel ratios stay out). Never above what the probe was armed with.
+            let (now, _) = self.measure_probe_gains(cap_db);
+            let mut gains = [0.0_f32; CHANNELS];
+            for (channel, gain) in gains.iter_mut().enumerate() {
+                *gain = now[channel].min(armed.gains[channel]);
+            }
+            self.probe.limit(&gains);
+            return;
+        }
+        let (mut gains, _) = self.probe_gains(cap_db);
         let armed = &self.probe_armed;
         for (channel, gain) in gains.iter_mut().enumerate() {
             let (now, then) = (
@@ -820,8 +906,11 @@ impl OutputDsp {
     /// Stop the test sound, with a 20 ms fade, and drop one still waiting. Real-time safe.
     pub(crate) fn stop_probe(&mut self) {
         self.probe.stop();
+        self.measure_report = false;
         if self.waiting.take().is_some() {
-            self.report.phase = ProbePhase::Dropped;
+            let mut report = self.report;
+            report.phase = ProbePhase::Dropped;
+            self.set_report(report);
         }
     }
 
@@ -840,7 +929,9 @@ impl OutputDsp {
         // «Like the original FxSound LLC» with sound plays no calibration (design §3.5).
         self.speakers
             .set_original(params.compat == DspCompat::Windows);
-        // The profile comes designed for the lane's rate (`CalibrationFeed`): no design runs here.
+        self.room.set_original(params.compat == DspCompat::Windows);
+        // The profile, the delay frames and the room coefficients come designed for the lane's
+        // rate (`CalibrationFeed`): no design runs here.
         let calibration = self.calibration.read();
         if calibration.generation != self.calibrated {
             let spec = &calibration.spec;
@@ -850,6 +941,8 @@ impl OutputDsp {
                 spec.compare,
             );
             self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
+            self.speakers.set_delays(calibration.delays.as_ref());
+            self.room.set_designed(calibration.room.as_ref());
             self.calibrated = calibration.generation;
         }
         self.drain_events();
@@ -870,21 +963,27 @@ impl OutputDsp {
     /// One playing or waiting is replaced: its sound is cut under the music's fade, which is out.
     pub(crate) fn ask_probe(&mut self, arm: ProbeArm) {
         if self.report.phase == ProbePhase::Waiting && self.report.generation != arm.generation {
-            self.report.phase = ProbePhase::Dropped;
+            let mut report = self.report;
+            report.phase = ProbePhase::Dropped;
+            self.set_report(report);
         }
         self.waiting = Some(arm);
-        self.report = ProbeReport {
+        self.measure_report = false;
+        self.set_report(ProbeReport {
             generation: arm.generation,
             phase: ProbePhase::Waiting,
             slider_limits: false,
-        };
+        });
     }
 
     /// A new pair, or the lane's DSP handed to another: a test sound waiting is dropped unheard
     /// (design §4.4), and the lane has not been running.
     fn forget_probe(&mut self) {
+        self.measure_report = false;
         if self.waiting.take().is_some() || self.report.phase == ProbePhase::Playing {
-            self.report.phase = ProbePhase::Dropped;
+            let mut report = self.report;
+            report.phase = ProbePhase::Dropped;
+            self.set_report(report);
         }
         self.flowing = 0;
         self.last_block = None;
@@ -912,28 +1011,45 @@ impl OutputDsp {
             let flowed = (PROBE_FLOWING.as_secs_f64() * f64::from(self.rate)).round() as u64;
             if now.saturating_duration_since(arm.asked) > PROBE_START_LIMIT {
                 self.waiting = None;
-                self.report.phase = ProbePhase::Dropped;
+                let mut report = self.report;
+                report.phase = ProbePhase::Dropped;
+                self.set_report(report);
             } else if self.flowing >= flowed {
                 self.waiting = None;
                 let Some(kind) = self.probe_kind(arm.sound) else {
-                    self.report.phase = ProbePhase::Dropped;
+                    let mut report = self.report;
+                    report.phase = ProbePhase::Dropped;
+                    self.set_report(report);
                     return;
                 };
+                // The arm's explicit measurement flag must agree with the sound kind: a
+                // mismatched arm is dropped rather than letting a measurement bypass calibration
+                // or a channel check be treated as raw.
+                if arm.measure != kind.is_measure() {
+                    let mut report = self.report;
+                    report.phase = ProbePhase::Dropped;
+                    self.set_report(report);
+                    return;
+                }
                 let listening = match arm.listening {
                     Listening::Headphones => crossfx_dsp::probe::Listening::Headphones,
                     Listening::Speakers => crossfx_dsp::probe::Listening::Speakers,
                 };
                 let cap = crossfx_dsp::probe::cap_db(listening, arm.step);
                 let (armed, slider_limits) = self.arm_probe(kind, cap);
-                self.report.slider_limits = slider_limits;
-                self.report.phase = if armed {
+                let mut report = self.report;
+                report.slider_limits = slider_limits;
+                report.phase = if armed {
                     ProbePhase::Playing
                 } else {
                     ProbePhase::Muted
                 };
+                self.set_report(report);
             }
         } else if !self.probe.is_playing() {
-            self.report.phase = ProbePhase::Ended;
+            let mut report = self.report;
+            report.phase = ProbePhase::Ended;
+            self.set_report(report);
         }
     }
 
@@ -960,6 +1076,31 @@ impl OutputDsp {
                         inverted_first,
                     })
             }
+            ProbeSound::Measure(kind) => self.measure_probe_kind(kind),
+        }
+    }
+
+    /// A measurement signal the lane can play (`None` when a named position or every bass
+    /// position is missing from the layout).
+    fn measure_probe_kind(&self, kind: MeasureKind) -> Option<ProbeKind> {
+        let channels = self.engine.channels();
+        let has = |position: Position| self.positions[..channels].contains(&Some(position));
+        match kind {
+            MeasureKind::Timing { channels: plan } => {
+                let positions: Vec<Position> = plan.iter().flatten().copied().collect();
+                if positions.is_empty()
+                    || positions.len() > crossfx_core::calibration::TIMING_GROUP
+                    || positions.iter().any(|position| !has(*position))
+                {
+                    return None;
+                }
+                Some(ProbeKind::Measure(kind))
+            }
+            MeasureKind::Bass => self.positions[..channels]
+                .iter()
+                .flatten()
+                .any(|position| crossfx_dsp::measure::is_bass_position(*position))
+                .then_some(ProbeKind::Measure(kind)),
         }
     }
 
@@ -1009,9 +1150,22 @@ impl OutputDsp {
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         self.tend_the_room();
         self.tend_probe(block.len() / (size_of::<f32>() * channels.max(1)));
-        // A mute ends a test sound (design §4.4); a slider turned down turns it down.
+        // A mute ends a test sound (design §4.4); a slider turned down turns it down. A
+        // microphone measurement's mute is a refusal: say `Muted` at once, mid-signal or in the
+        // post-roll tail, rather than letting `tend_probe` report a normal `Ended` over a
+        // truncated capture.
         if self.muted || self.system_muted {
             self.probe.stop();
+            if self.measure_report
+                && !matches!(
+                    self.report.phase,
+                    ProbePhase::Muted | ProbePhase::Dropped | ProbePhase::Idle
+                )
+            {
+                let mut report = self.report;
+                report.phase = ProbePhase::Muted;
+                self.set_report(report);
+            }
         } else if self.probe.is_playing() {
             self.limit_probe();
         }
@@ -1039,8 +1193,27 @@ impl OutputDsp {
             before.fill(0.0);
             self.tail.apply(faded, channels);
         }
-        self.probe.process(scratch, channels);
-        self.speakers.process(scratch, channels);
+        if self.measure_probe {
+            // The measurement probe's raw signal is added after the room stage, while the music
+            // (faded out around the burst and back afterwards) keeps passing through the
+            // calibrated speakers and room stages: no whole-block bypass and no restart step.
+            let len = scratch.len();
+            self.measure_signal[..len].fill(0.0);
+            self.probe
+                .process_split(scratch, &mut self.measure_signal[..len], channels);
+            self.speakers.process(scratch, channels);
+            self.room.process(scratch, channels);
+            for (sample, raw) in scratch.iter_mut().zip(&self.measure_signal[..len]) {
+                *sample += *raw;
+            }
+            if self.probe.is_idle() {
+                self.measure_probe = false;
+            }
+        } else {
+            self.probe.process(scratch, channels);
+            self.speakers.process(scratch, channels);
+            self.room.process(scratch, channels);
+        }
         Some(scratch)
     }
 }
@@ -1052,6 +1225,51 @@ struct ProbeArmed {
     cap_db: f32,
     sliders: [f32; CHANNELS],
     gains: [f32; CHANNELS],
+    /// A microphone measurement's probe: equal gains, no Balance.
+    measure: bool,
+}
+
+/// A thread-safe, wait-free copy of the output lane's newest [`ProbeReport`], for the engine's
+/// control thread while a microphone measurement follows the actual probe phase. The lane stores
+/// it on every report change; the control thread loads it without blocking.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProbeReportLink(Arc<AtomicU64>);
+
+impl ProbeReportLink {
+    const PHASE_SHIFT: u32 = 32;
+    const SLIDER_BIT: u32 = 36;
+
+    pub(crate) fn store(&self, report: ProbeReport) {
+        let phase = match report.phase {
+            ProbePhase::Idle => 0_u64,
+            ProbePhase::Waiting => 1,
+            ProbePhase::Playing => 2,
+            ProbePhase::Ended => 3,
+            ProbePhase::Dropped => 4,
+            ProbePhase::Muted => 5,
+        };
+        let packed = u64::from(report.generation)
+            | (phase << Self::PHASE_SHIFT)
+            | (u64::from(report.slider_limits) << Self::SLIDER_BIT);
+        self.0.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn load(&self) -> ProbeReport {
+        let packed = self.0.load(Ordering::Acquire);
+        let phase = match (packed >> Self::PHASE_SHIFT) & 0x7 {
+            1 => ProbePhase::Waiting,
+            2 => ProbePhase::Playing,
+            3 => ProbePhase::Ended,
+            4 => ProbePhase::Dropped,
+            5 => ProbePhase::Muted,
+            _ => ProbePhase::Idle,
+        };
+        ProbeReport {
+            generation: (packed & 0xffff_ffff) as u32,
+            phase,
+            slider_limits: (packed >> Self::SLIDER_BIT) & 1 != 0,
+        }
+    }
 }
 
 /// How long the output lane may stand still with a tail in the Slowed + Reverb Hall before that
@@ -1503,7 +1721,40 @@ impl ChainHandover {
 pub(crate) struct LaneCalibration {
     pub(crate) spec: CalibrationSpec,
     pub(crate) designed: Option<crossfx_dsp::correction::Designed>,
+    /// Delay frames per position, already normalised to the earliest channel (design §3.2):
+    /// designed for the lane's rate here on the control side. `None` when nothing is delayed.
+    pub(crate) delays: Option<[u32; POSITIONS]>,
+    /// The room cuts designed for the lane's rate (design §3.3). `None` when there are none.
+    pub(crate) room: Option<RoomDesigned>,
     pub(crate) generation: u64,
+}
+
+/// The delay frames of a timing part at `rate` for the lane's `layout`: each position rounded to
+/// its nearest frame, the earliest position's delay subtracted from all, so adding the same
+/// delay to every channel adds no latency (design §3.2). `None` when nothing is delayed.
+fn delay_frames(
+    timing: &TimingSpec,
+    rate: f64,
+    layout: crossfx_core::calibration::Layout,
+) -> Option<[u32; POSITIONS]> {
+    let rate = rate.max(1.0);
+    let round = |ms: f32| -> u32 { (f64::from(ms) * rate / 1000.0).round().max(0.0) as u32 };
+    let in_layout: Vec<Position> = layout.positions().iter().flatten().copied().collect();
+    let positions: Vec<Position> = if in_layout.is_empty() {
+        Position::ALL.to_vec()
+    } else {
+        in_layout
+    };
+    let earliest = positions
+        .iter()
+        .map(|position| round(timing.delays_ms[position.index()]))
+        .min()
+        .unwrap_or(0);
+    let mut frames = [0_u32; POSITIONS];
+    for (slot, &ms) in frames.iter_mut().zip(&timing.delays_ms) {
+        *slot = round(ms).saturating_sub(earliest);
+    }
+    frames.iter().any(|&frame| frame > 0).then_some(frames)
 }
 
 pub(crate) struct CalibrationFeed {
@@ -1569,6 +1820,8 @@ impl CalibrationFeed {
     pub(crate) fn set_layout(&mut self, positions: &crate::devices::ChannelMap) {
         let (named, len) = positions.calibration_positions();
         self.layout = crossfx_core::calibration::Layout::new(&named[..len]);
+        // The delays are normalised over the layout's positions; a new layout may change them.
+        self.publish();
     }
 
     /// The place the output lane plays on, once after it changed: what the engine tells the
@@ -1636,10 +1889,33 @@ impl CalibrationFeed {
                     .and_then(|index| u16::try_from(index).ok())
             })
         };
+        let in_layout: Vec<Position> = self.layout.positions().iter().flatten().copied().collect();
+        let positions: Vec<Position> = if in_layout.is_empty() {
+            Position::ALL.to_vec()
+        } else {
+            in_layout
+        };
+        let timing = self.written.delays.is_some_and(|delays| {
+            positions
+                .iter()
+                .any(|position| delays[position.index()] > 0)
+        });
+        let added_latency_ms = self.written.delays.map_or(0.0, |delays| {
+            let longest = positions
+                .iter()
+                .map(|position| delays[position.index()])
+                .max()
+                .unwrap_or(0);
+            let rate = self.rate.unwrap_or(48_000.0).max(1.0);
+            (f64::from(longest) * 1000.0 / rate) as f32
+        });
         crossfx_core::calibration::Playing {
             entry,
             profile: self.written.spec.profile.is_some(),
             speakers: self.written.spec.speakers.is_some(),
+            timing,
+            room: self.written.room.is_some_and(|room| !room.is_neutral()),
+            added_latency_ms,
             preview,
             compare: self.written.spec.compare,
             layout: self.layout,
@@ -1670,10 +1946,27 @@ impl CalibrationFeed {
             }
             _ => None,
         };
-        if spec != self.written.spec || designed != self.written.designed {
+        let delays = match (spec.timing, self.rate) {
+            (Some(timing), Some(rate)) => delay_frames(&timing, rate, self.layout),
+            _ => None,
+        };
+        let room = match (spec.room, self.rate) {
+            (Some(room), Some(rate)) => {
+                let designed = RoomDesigned::for_rate(&room, rate);
+                (!designed.is_neutral()).then_some(designed)
+            }
+            _ => None,
+        };
+        if spec != self.written.spec
+            || designed != self.written.designed
+            || delays != self.written.delays
+            || room != self.written.room
+        {
             self.written = LaneCalibration {
                 spec,
                 designed,
+                delays,
+                room,
                 generation: self.written.generation + 1,
             };
             self.writer.write(self.written);
@@ -2415,6 +2708,7 @@ pub(crate) mod tests {
             listening: Listening::Headphones,
             step: 0,
             asked,
+            measure: false,
         });
     }
 
@@ -4556,5 +4850,490 @@ pub(crate) mod tests {
                 .and_then(|input| input.install_echo(None)),
         );
         assert!(!phase(dsp, 10), "the canceller gone");
+    }
+
+    /// A zero-filled block of 480 stereo frames, little-endian f32, for tests that only listen to
+    /// the probe.
+    fn silence_block() -> Vec<u8> {
+        vec![0_u8; 480 * 2 * size_of::<f32>()]
+    }
+
+    #[test]
+    fn the_delays_are_normalised_reported_with_their_latency_and_designed_for_the_rate() {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.calibration.set_layout(&layout);
+        let mut entry = OutputCalibration::new("card", "");
+        entry.timing_on = true;
+        entry.delays_ms.insert("FL".to_owned(), 3.0);
+        entry.delays_ms.insert("FR".to_owned(), 1.0);
+        entry.room_on = true;
+        entry.room_cuts.push("PK 63 -6.0 4.0".to_owned());
+        wired.calibration.set_table(vec![entry]);
+        wired.calibration.set_place(Some(("card", "")));
+        wired.calibration.set_rate(48_000.0);
+        let handed = *wired.calibration.handed();
+        let delays = handed.delays.expect("normalised frames by position");
+        // 3 ms = 144 frames, 1 ms = 48: the earliest channel's 48 frames are subtracted.
+        assert_eq!(delays[Position::FrontLeft.index()], 96);
+        assert_eq!(delays[Position::FrontRight.index()], 0);
+        assert!(
+            handed.room.is_some(),
+            "the room cuts come designed for the lane's rate"
+        );
+        let playing = wired.calibration.playing();
+        assert!(playing.timing, "the delay lines delay a channel");
+        assert!(playing.room, "the room stage lowers a cut");
+        assert!(!playing.speakers);
+        assert!(
+            (playing.added_latency_ms - 2.0).abs() < 1e-4,
+            "{}",
+            playing.added_latency_ms
+        );
+
+        // The lane takes them: a new pair lands the delay and the room cuts at once.
+        wired.lanes.output.set_layout(&layout);
+        wired.lanes.output.begin_pair();
+        let _ = run_block(&mut wired.lanes.output, 0);
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        assert_eq!(dsp.speakers.delays(), &[96, 0]);
+        assert!(dsp.room.is_active());
+        // A rate change designs again on the control side.
+        wired.calibration.set_rate(96_000.0);
+        let handed = *wired.calibration.handed();
+        assert_eq!(
+            handed.delays.expect("still designed")[Position::FrontLeft.index()],
+            192
+        );
+    }
+
+    #[test]
+    fn a_measurement_probe_bypasses_saved_calibration_while_it_plays_and_calibration_resumes_after()
+    {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.calibration.set_layout(&layout);
+        wired.lanes.output.set_layout(&layout);
+        let mut entry = OutputCalibration::new("card", "");
+        entry.speakers_on = true;
+        entry.levels_db.insert("FL".to_owned(), -6.0);
+        entry.timing_on = true;
+        entry.delays_ms.insert("FL".to_owned(), 2.0);
+        entry.room_on = true;
+        entry.room_cuts.push("PK 63 -12.0 4.0".to_owned());
+        wired.calibration.set_table(vec![entry]);
+        wired.calibration.set_place(Some(("card", "")));
+        wired.calibration.set_rate(48_000.0);
+        wired.lanes.output.begin_pair();
+        wired.lanes.output.set_volume(&[1.0; CHANNELS]);
+
+        let plan = [Some(Position::FrontLeft), Some(Position::FrontRight), None];
+        let sound = ProbeSound::Measure(MeasureKind::Timing { channels: plan });
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        dsp.ask_probe(ProbeArm {
+            generation: 11,
+            sound,
+            listening: Listening::Speakers,
+            step: 0,
+            asked: Instant::now(),
+            measure: true,
+        });
+        // Let packets flow (300 ms) so the request can start; the next block is its first.
+        let zeros = silence_block();
+        for _ in 0..29 {
+            wired.lanes.output.refresh();
+            wired.lanes.output.process_bytes(&zeros, 2).expect("fits");
+        }
+        let mut playing_frames = 0_u64;
+        let mut factors: Vec<f32> = Vec::new();
+        let mut non_zero = 0usize;
+        let mut ended = false;
+        let burst = crossfx_dsp::measure::timing_burst_frames(2, 48_000.0);
+        // Probe lead: 20 ms music fade + 40 ms silence.
+        let lead = 2_880_u64;
+        for _ in 0..900 {
+            wired.lanes.output.refresh();
+            let block = wired
+                .lanes
+                .output
+                .process_bytes(&zeros, 2)
+                .expect("fits")
+                .to_vec();
+            let phase = probe_report(&wired).phase;
+            if phase == ProbePhase::Playing {
+                for frame in 0..480_usize {
+                    let total = playing_frames + frame as u64;
+                    if total < lead {
+                        continue;
+                    }
+                    let sound_frame = total - lead;
+                    if sound_frame >= 2 * burst {
+                        continue;
+                    }
+                    let burst_frame = sound_frame % burst;
+                    let left = crossfx_dsp::measure::timing_sample_for_position(
+                        Position::FrontLeft,
+                        &plan,
+                        burst_frame,
+                        48_000.0,
+                    );
+                    let right = crossfx_dsp::measure::timing_sample_for_position(
+                        Position::FrontRight,
+                        &plan,
+                        burst_frame,
+                        48_000.0,
+                    );
+                    let (actual_left, actual_right) = (block[frame * 2], block[frame * 2 + 1]);
+                    if left.abs() > 0.02 {
+                        factors.push(actual_left / left);
+                        non_zero += 1;
+                    }
+                    if right.abs() > 0.02 {
+                        factors.push(actual_right / right);
+                        non_zero += 1;
+                    }
+                }
+                playing_frames += 480;
+            } else if phase == ProbePhase::Ended {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the measurement probe ends by itself");
+        assert!(
+            non_zero > 500,
+            "the raw measurement signal was heard: {non_zero}"
+        );
+        // Every sample of both channels matches the raw signal at a single gain: no −6 dB cut on
+        // FL and no 2 ms delay (either would make FL miss the signal at these frames).
+        let first = factors[0];
+        for &factor in &factors {
+            assert!(
+                (factor - first).abs() < 2e-3 * first.abs().max(1e-3),
+                "calibration leaked into the probe: {factor} vs {first}"
+            );
+        }
+        assert!(first > 0.0, "the probe is heard");
+
+        // After the measurement, the saved calibration plays again: FL 6 dB down (and delayed by
+        // two cycles of the 1 kHz tone, so its level is the same as without the delay).
+        for index in 0..12 {
+            let block = run_block(&mut wired.lanes.output, 100 + index);
+            if index == 11 {
+                let ratio = left_over_right(&block);
+                assert!(
+                    (ratio - 0.501).abs() < 0.02,
+                    "calibration did not resume: {ratio}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measurement_probes_need_their_positions_in_the_layout() {
+        let (mut lanes, _) = lanes_for_tests();
+        lanes.output.set_format(48_000.0, 2);
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        lanes.output.set_layout(&layout);
+        let Some(dsp) = lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        let timing = ProbeSound::Measure(MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        });
+        assert!(dsp.probe_kind(timing).is_some());
+        let missing = ProbeSound::Measure(MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontCentre), None],
+        });
+        assert!(
+            dsp.probe_kind(missing).is_none(),
+            "no centre channel in the layout"
+        );
+        assert!(
+            dsp.probe_kind(ProbeSound::Measure(MeasureKind::Bass))
+                .is_some()
+        );
+        let mono = crate::devices::ChannelMap::parse("MONO").expect("a layout");
+        lanes.output.set_format(48_000.0, 1);
+        lanes.output.set_layout(&mono);
+        let Some(dsp) = lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        assert!(
+            dsp.probe_kind(ProbeSound::Measure(MeasureKind::Bass))
+                .is_none(),
+            "a mono layout has no bass-capable position"
+        );
+    }
+
+    #[test]
+    fn a_probe_arm_whose_measure_flag_disagrees_with_the_sound_is_dropped() {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.lanes.output.set_layout(&layout);
+        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
+        for (generation, sound, measure) in [
+            (
+                51,
+                ProbeSound::Measure(MeasureKind::Timing {
+                    channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+                }),
+                false,
+            ),
+            (52, ProbeSound::Channel(0), true),
+        ] {
+            wired
+                .lanes
+                .output
+                .as_output_mut()
+                .expect("output")
+                .ask_probe(ProbeArm {
+                    generation,
+                    sound,
+                    listening: Listening::Speakers,
+                    step: 0,
+                    asked: Instant::now(),
+                    measure,
+                });
+            for index in 0..32 {
+                let _ = run_block(&mut wired.lanes.output, index);
+            }
+            assert_eq!(
+                probe_report(&wired).phase,
+                ProbePhase::Dropped,
+                "{sound:?} measure={measure}"
+            );
+        }
+    }
+    #[test]
+    fn measurement_music_fade_is_calibrated_and_resumes_without_a_step() {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.calibration.set_layout(&layout);
+        wired.lanes.output.set_layout(&layout);
+        let mut entry = OutputCalibration::new("card", "");
+        entry.speakers_on = true;
+        entry.levels_db.insert("FL".to_owned(), -6.0);
+        wired.calibration.set_table(vec![entry]);
+        wired.calibration.set_place(Some(("card", "")));
+        wired.calibration.set_rate(48_000.0);
+        wired.lanes.output.begin_pair();
+        wired.lanes.output.set_volume(&[1.0; CHANNELS]);
+        let sound = ProbeSound::Measure(MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
+        });
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        dsp.ask_probe(ProbeArm {
+            generation: 41,
+            sound,
+            listening: Listening::Speakers,
+            step: 0,
+            asked: Instant::now(),
+            measure: true,
+        });
+        let ratio = |block: &[f32]| left_over_right(block);
+        // While the probe waits for flowing packets, music plays calibrated.
+        let mut index = 0;
+        while probe_report(&wired).phase != ProbePhase::Playing {
+            let block = run_block(&mut wired.lanes.output, index);
+            index += 1;
+            if probe_report(&wired).phase == ProbePhase::Playing {
+                // This block is the first Playing block: the 20 ms music fade runs in it,
+                // through the calibrated speakers stage, with the measurement signal still in
+                // its lead (not started until 60 ms).
+                assert!(peak(&block) > 0.01);
+                assert!(
+                    (ratio(&block) - 0.501).abs() < 0.02,
+                    "music fade bypassed calibration: {}",
+                    ratio(&block)
+                );
+            }
+            assert!(index < 100);
+        }
+        // Try to outlast the measurement, checking the music's return stays calibrated and
+        // never restarts the stages with a discontinuity.
+        let mut previous = None;
+        for _ in 0..900 {
+            let _ = run_block(&mut wired.lanes.output, index);
+            index += 1;
+            if probe_report(&wired).phase == ProbePhase::Ended {
+                // Once ended, the returning music is calibrated too.
+                for _ in 0..4 {
+                    let block = run_block(&mut wired.lanes.output, index);
+                    index += 1;
+                    let end = ratio(&block);
+                    assert!((end - 0.501).abs() < 0.02, "return retargeted: {end}");
+                    previous = Some(block);
+                }
+                break;
+            }
+        }
+        assert!(previous.is_some(), "the probe ended");
+    }
+
+    #[test]
+    fn measurement_probe_gains_are_equal_despite_balance_and_uneven_lane_volume() {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.calibration.set_layout(&layout);
+        wired.lanes.output.set_layout(&layout);
+        wired.calibration.set_place(Some(("card", "")));
+        wired.calibration.set_rate(48_000.0);
+        wired.lanes.output.begin_pair();
+        let mut volumes = [1.0_f32; CHANNELS];
+        volumes[0] = 1.0;
+        volumes[1] = 0.25;
+        wired.lanes.output.set_volume(&volumes);
+        wired.params.write(DspParams {
+            balance: -9.0,
+            ..DspParams::default()
+        });
+        let plan = [Some(Position::FrontLeft), Some(Position::FrontRight), None];
+        let sound = ProbeSound::Measure(MeasureKind::Timing { channels: plan });
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        dsp.ask_probe(ProbeArm {
+            generation: 42,
+            sound,
+            listening: Listening::Speakers,
+            step: 0,
+            asked: Instant::now(),
+            measure: true,
+        });
+        let zeros = silence_block();
+        for _ in 0..29 {
+            wired.lanes.output.refresh();
+            wired.lanes.output.process_bytes(&zeros, 2).expect("fits");
+        }
+        let mut playing_frames = 0_u64;
+        let mut factors = Vec::new();
+        let lead = 2_880_u64;
+        let burst = crossfx_dsp::measure::timing_burst_frames(2, 48_000.0);
+        for _ in 0..900 {
+            wired.lanes.output.refresh();
+            let block = wired
+                .lanes
+                .output
+                .process_bytes(&zeros, 2)
+                .expect("fits")
+                .to_vec();
+            if probe_report(&wired).phase == ProbePhase::Playing {
+                for frame in 0..480_usize {
+                    let total = playing_frames + frame as u64;
+                    if total < lead {
+                        continue;
+                    }
+                    let sound_frame = total - lead;
+                    if sound_frame >= 2 * burst {
+                        continue;
+                    }
+                    let burst_frame = sound_frame % burst;
+                    let left = crossfx_dsp::measure::timing_sample_for_position(
+                        Position::FrontLeft,
+                        &plan,
+                        burst_frame,
+                        48_000.0,
+                    );
+                    let right = crossfx_dsp::measure::timing_sample_for_position(
+                        Position::FrontRight,
+                        &plan,
+                        burst_frame,
+                        48_000.0,
+                    );
+                    let (actual_left, actual_right) = (block[frame * 2], block[frame * 2 + 1]);
+                    if left.abs() > 0.02 {
+                        factors.push(actual_left / left);
+                    }
+                    if right.abs() > 0.02 {
+                        factors.push(actual_right / right);
+                    }
+                }
+                playing_frames += 480;
+            } else if probe_report(&wired).phase == ProbePhase::Ended {
+                break;
+            }
+        }
+        assert!(factors.len() > 500, "heard both channels");
+        let first = factors[0];
+        for &factor in &factors {
+            assert!(
+                (factor - first).abs() < 2e-3 * first.abs().max(1e-3),
+                "Balance or channel volume leaked into the probe: {factor} vs {first}"
+            );
+        }
+        assert!(first > 0.0);
+    }
+
+    #[test]
+    fn a_measurement_probe_reports_muted_when_muted_mid_signal_or_in_its_tail() {
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        let arm = |wired: &mut Wired, generation: u32| {
+            wired.lanes.output.set_layout(&layout);
+            wired.lanes.output.set_volume(&[1.0; CHANNELS]);
+            wired
+                .lanes
+                .output
+                .as_output_mut()
+                .expect("output")
+                .ask_probe(ProbeArm {
+                    generation,
+                    sound: ProbeSound::Measure(MeasureKind::Bass),
+                    listening: Listening::Speakers,
+                    step: 0,
+                    asked: Instant::now(),
+                    measure: true,
+                });
+        };
+
+        // Mid-signal: the lane reports Muted at once instead of waiting out the planned end and
+        // handing a truncated capture to the decoder.
+        let mut signal = wired();
+        arm(&mut signal, 71);
+        let mut index = 0;
+        while probe_report(&signal).phase != ProbePhase::Playing {
+            run_block(&mut signal.lanes.output, index);
+            index += 1;
+            assert!(index < 100, "the measurement starts");
+        }
+        for _ in 0..5 {
+            run_block(&mut signal.lanes.output, index);
+            index += 1;
+        }
+        assert_eq!(probe_report(&signal).phase, ProbePhase::Playing);
+        signal.params.write(busy_output_params(true));
+        run_block(&mut signal.lanes.output, index);
+        let report = probe_report(&signal);
+        assert_eq!((report.generation, report.phase), (71, ProbePhase::Muted));
+        run_block(&mut signal.lanes.output, index + 1);
+        assert_eq!(probe_report(&signal).phase, ProbePhase::Muted);
+
+        // In the post-roll tail, after the probe has gone idle: a mute there still invalidates the
+        // capture (`Muted`, not `Ended`).
+        let mut tail = wired();
+        arm(&mut tail, 72);
+        let mut index = 0;
+        while probe_report(&tail).phase != ProbePhase::Ended {
+            run_block(&mut tail.lanes.output, index);
+            index += 1;
+            assert!(index < 700, "the measurement probe ends by itself");
+        }
+        for _ in 0..60 {
+            run_block(&mut tail.lanes.output, index);
+            index += 1;
+        }
+        assert_eq!(probe_report(&tail).phase, ProbePhase::Ended);
+        tail.params.write(busy_output_params(true));
+        run_block(&mut tail.lanes.output, index);
+        let report = probe_report(&tail);
+        assert_eq!((report.generation, report.phase), (72, ProbePhase::Muted));
+        run_block(&mut tail.lanes.output, index + 1);
+        assert_eq!(probe_report(&tail).phase, ProbePhase::Muted);
     }
 }

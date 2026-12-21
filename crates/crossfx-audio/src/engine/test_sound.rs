@@ -180,6 +180,12 @@ const SOUND_LONGEST: Duration = Duration::from_millis(
 /// [`UiToAudio::PlayProbe`]: refused, or handed to the output lane with a stream of silence to run
 /// it (module docs).
 pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
+    // A channel-check test sound replaces any measurement under way, as on Windows
+    // (`wasapi::test_sound::play_probe` interrupts it first).
+    if shared.measure.is_some() {
+        super::measure::abandon(shared);
+        stop(shared, now);
+    }
     let lane = shared.lanes.get(DeviceDirection::Output);
     let format = lane.nodes.as_ref().map(|nodes| nodes.format);
     let target = lane
@@ -213,6 +219,10 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
         listening: request.listening,
         step: request.step,
         asked: now,
+        measure: matches!(
+            request.sound,
+            crossfx_core::calibration::ProbeSound::Measure(_)
+        ),
     };
     if let Some(events) = shared.lane_events.get(DeviceDirection::Output)
         && events.try_send(DspEvent::Probe(arm)).is_err()
@@ -241,6 +251,56 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
         // The lane plays the sound anyway if something else plays into it; otherwise the window
         // says, after its wait, that the sound could not be played.
         Err(error) => log::warn!("calibration: no stream of silence for the test sound: {error}"),
+    }
+}
+
+/// Keep the output lane running with a stream of silence for `longest` from `now`: what a
+/// measurement probe needs so the lane plays its bursts even with no player running.
+pub(super) fn hold_silence(shared: &mut Shared, now: Instant, longest: Duration) {
+    let ends = now + longest;
+    if let Some(silence) = shared.probe_silence.as_mut() {
+        silence.ends = ends;
+        return;
+    }
+    let format = shared
+        .lanes
+        .get(DeviceDirection::Output)
+        .nodes
+        .as_ref()
+        .map(|nodes| nodes.format);
+    let target = shared
+        .lanes
+        .get(DeviceDirection::Output)
+        .nodes
+        .as_ref()
+        .map(|nodes| (nodes.target.clone(), nodes.target_serial));
+    let Some(core) = shared.session.as_ref().map(|session| session.core.clone()) else {
+        return;
+    };
+    let Some(format) = format else {
+        return;
+    };
+    match Silence::start(&core, &format, ends) {
+        Ok(silence) => shared.probe_silence = Some(silence),
+        Err(error) => log::warn!("calibration: no stream of silence for the measurement: {error}"),
+    }
+    shared.probe_live = target.map(|(target, serial)| Live {
+        target,
+        serial,
+        until: ends,
+    });
+}
+
+/// Watch the real output device while a measurement plays, so a device that rises above 100 %
+/// stops it too (`stop_above_full`).
+pub(super) fn watch_measurement(shared: &mut Shared, until: Instant) {
+    let lane = shared.lanes.get(DeviceDirection::Output);
+    if let Some(nodes) = lane.nodes.as_ref() {
+        shared.probe_live = Some(Live {
+            target: nodes.target.clone(),
+            serial: nodes.target_serial,
+            until,
+        });
     }
 }
 
@@ -278,13 +338,14 @@ pub(super) fn stop_above_full(shared: &mut Shared, now: Instant) {
         .is_some_and(|live| now < live.until && above_full(shared, &live.target, live.serial));
     if rose {
         log::info!("calibration: the device rose above 100 %; the test sound stops");
+        super::measure::abandon(shared);
         stop(shared, now);
     }
 }
 
 /// Whether the real output device `target` (its `node.name` and `object.serial`) stands above
 /// 100 % on its active port.
-fn above_full(shared: &Shared, target: &str, serial: Option<u64>) -> bool {
+pub(super) fn above_full(shared: &Shared, target: &str, serial: Option<u64>) -> bool {
     shared
         .devices
         .iter()

@@ -327,6 +327,7 @@ impl Endpoint {
             positions: ChannelMap::default_for(2),
             form_factor: self.form_factor(),
             direction: self.direction,
+            virtual_source: false,
         }
     }
 }
@@ -1531,6 +1532,40 @@ pub(crate) mod tests {
         assert!(!with(array, "USB", IN).is_built_in_array(), "a webcam");
         assert!(!with("", "HDAUDIO", IN).is_built_in_array());
         assert!(!with(array, "HDAUDIO", OUT).is_built_in_array());
+    }
+
+    #[test]
+    fn localized_names_never_turn_a_usb_or_bluetooth_microphone_into_the_computers_own_array() {
+        // A Bluetooth headset (WH-1000XM4) with a localized friendly name: Bluetooth is read from
+        // the enumerator, never from words in a localized description, and it is not a built-in
+        // array whatever its name says.
+        let bt = Endpoint {
+            enumerator: "BTHENUM".to_owned(),
+            jack_subtype: "{DFF21BE5-F70F-11D0-B917-00A0C9223196}".to_owned(),
+            friendly_name: "Микрофон (WH-1000XM4)".to_owned(),
+            description: "WH-1000XM4".to_owned(),
+            ..microphone()
+        };
+        assert!(bt.is_bluetooth());
+        assert!(!bt.is_built_in_array());
+        // An Intel Smart Sound array on Intel's DSP bus with a localized description is built-in
+        // from its jack subtype and bus, not from the name.
+        let intel = Endpoint {
+            enumerator: "INTELAUDIO".to_owned(),
+            jack_subtype: "{DFF21BE5-F70F-11D0-B917-00A0C9223196}".to_owned(),
+            friendly_name: "Набор микрофонов (Intel Smart Sound)".to_owned(),
+            description: "Intel Smart Sound".to_owned(),
+            ..microphone()
+        };
+        assert!(intel.is_built_in_array());
+        // A USB webcam array with the same localized-looking description is not built-in.
+        let usb = Endpoint {
+            enumerator: "USB".to_owned(),
+            jack_subtype: "{DFF21BE5-F70F-11D0-B917-00A0C9223196}".to_owned(),
+            friendly_name: "Микрофон (USB-камера)".to_owned(),
+            ..microphone()
+        };
+        assert!(!usb.is_built_in_array());
     }
 
     #[test]

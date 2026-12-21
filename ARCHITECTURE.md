@@ -1743,14 +1743,19 @@ channels are the front pair.
 ### The output calibration (1.1.4)
 
 Each real output device, and on Linux each port of it, can carry a calibration
-(`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile and
-the speakers' sides, polarity and levels. Three stages in `crossfx-dsp` play it, on Linux, on
-Windows and in a later APO alike:
+(`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile, the
+speakers' sides, polarity and levels, per-position delays (`timing_on`, `delays_ms`, K3) and room
+bass cuts (`room_on`, `room_cuts`, K5). The stages in `crossfx-dsp` play it, on Linux and Windows:
 
 ```
-decode ─► soft stop ─► boost ─► [ profile ─► the chain above ] ─► mute ─► volume, fade in
-       ─► test sound ─► speakers ─► ring
+decode → soft stop → boost → [ profile → the chain above ] → mute → volume/fade → test sound
+       → speakers (swap, polarity, level, delays) → room (bass cuts) → ring
 ```
+
+A microphone measurement's probe takes a split path in the lane: `Probe::process_split` keeps the
+music faded in place through `speakers` and `room` (calibrated, no whole-block bypass or restart
+step) and returns the raw measurement samples to be added after `room`, so saved calibration never
+feeds back into a measurement.
 
 - **Profile** (`correction.rs`), the chain's first stage, in front of the presets: up to 20 peak
   and shelf filters with Q, in the RBJ forms AutoEq and Equalizer APO use, with `f64` coefficients
@@ -1768,14 +1773,88 @@ decode ─► soft stop ─► boost ─► [ profile ─► the chain above ] �
   -2 dBFS, each channel's gain `slider_ch / max(slider) x min(max(slider), cap) x balance`, the cap
   -46 to -28 dB for headphones (or no answer) and -32 to 0 dB for speakers by the user's answer, in
   6 dB steps. A sound lasts 1.5 s and ends by itself; no request outlives 3.6 s. The music fades out
-  for it and back over 300 ms, never up. No device's volume is read or written.
-- **Speakers** (`speakers.rs`), last: front pair swapped, polarity, cuts by position (front pair to
-  -6 dB, the rest to -12), never by index. Swap and polarity change in a 10 ms dip; a level that
-  rises outside the calibration window does so at most 3 dB a second.
+  for it and back over 300 ms, never up. No device's volume is read or written. A microphone
+  measurement probe uses equal gains on every channel (`measure_channel_gains`: no Balance and no
+  per-channel ratio), the same caps and steps, and the same 20 ms fades.
+- **Speakers** (`speakers.rs`): front pair swapped, polarity, cuts by position (front pair to -6 dB,
+  the rest to -12), never by index, and one exact delay line per position (at most 4096 frames,
+  capped at 20 ms at the lane's rate; delays are stored in millisecond precision and normalised by
+  subtracting the earliest layout position's delay, so the added latency is max minus min and is
+  reported as `added_latency_ms`). Swap and polarity change in a 10 ms dip; a level that rises
+  outside the calibration window does so at most 3 dB a second.
+- **Room** (`room.rs`): up to six RBJ peaking cuts in 30–300 Hz, -12 to 0 dB, Q 0.5–8, `f64`
+  coefficients and state, same cuts on every channel including LFE; cuts only, never boosts;
+  changes crossfade over 30 ms; a new pair/reset lands from zero state; switching to the original
+  sound or restarting retargets to the newest cut set without getting stuck on an outgoing bank.
 
 With nothing calibrated every stage returns before touching a sample: the chain is bit for bit what
 it was (a unit test on 1 to 8 channels at five rates; the parity script is unchanged). At «Like the
 original FxSound LLC» with sound both stages are off.
+
+**Speaker delays and microphone measurement (K3/K5).** Manual delays are entered per layout
+position on the Delays page (0–20 ms, range-validated; out-of-range text keeps the last valid
+value; accessible per-position name includes the translated "Delay, ms" label), and the page shows
+`max - min` added latency. Measurements are started with `UiToAudio::Measure(MeasureRequest)` and
+`StopMeasure { generation }`; the engine answers with `AudioToUi::Measurement` or `MeasureRefused`.
+The measurement signal generator and decoder are pure in `crossfx_dsp::measure`:
+
+- Timing burst: 0.70 s lead, per position a 0.23 s restart marker (2 ms click + 30 ms gated 1 kHz
+  burst at -14 dBFS RMS), a 1.0 s sweep 200 Hz-8 kHz at -14 dBFS RMS (peak -10.99 dBFS, under the
+  -3 dBFS ceiling), 50 ms gap, closing marker and 50 ms tail; two runs back to back, at most
+  9.58 s. Bass burst: 0.6 s lead, 4.0 s sweep 20–300 Hz at -14 dBFS RMS, closing marker at 4.65 s
+  (clear of the sweep's 4.60 s end and its 40 ms post segment), 4.9 s total; identical signal on
+  active bass-capable positions (FL, FR, LFE) scaled by their count so the coherent sum stays at
+  the same RMS.
+- The capture worker is a temporary RAW-only stream (`wasapi/measure.rs` on Windows, with COM
+  apartment alive through the stream and no processed fallback; `engine/measure.rs` on Linux with a
+  PipeWire capture client that refuses monitor, CrossFX, Bluetooth, echo-cancel and virtual
+  (`Audio/Source/Virtual`) sources). A lock-free 16-second capture ring (`measure_session.rs`)
+  receives channel 0 only: it holds the worst allowed three-position timing run — 0.3 s pre-roll,
+  the full 3 s wait for the probe to start plus polling slack, the 60 ms lead, 9.58 s of signal
+  and the 1.5 s post-roll (about 14.9 s) — without dropping its start. Opening has a 3 s deadline
+  and `Worker::drop`/cancel detaches a hung open instead of joining. Pre-roll 300 ms, probe armed
+  only after the lane reports it is actually `Playing` for this generation, collection only after
+  the lane reports `Ended` plus 1.5 s post-roll; dropped ring frames refuse the capture.
+  `StopMeasure` cancels the worker and sends `StopProbe` without an outcome. A mute during a
+  measurement sets the lane's report to `Muted`: mid-signal it is refused with `OutputMuted`; in
+  the post-roll tail it finishes the awaiting attempt as `Interrupted` instead of decoding a
+  truncated capture. Sleep, mode/device/place change or a test sound cancel the worker, send
+  `StopProbe` and clear `measurement_hold`, reporting a generation-matched `Measure(Interrupted)`
+  (a test sound asked on Linux also abandons any measurement through `measure::abandon`).
+  `measurement_hold` is the integration hook reserved for hooks that mix the computer's sound
+  into the microphone or reroute either lane on their own; nothing else reads it in this build.
+  Transport/analysis runs on a worker thread and the supervisor polls its result channel without
+  blocking; the wizard has a 30 s UI safety deadline and stops a hung attempt.
+- Clock ratio is fitted from repeated restart markers (|ratio - 1| <= 2,000 ppm; residual <= 20 ppm
+  over span `period * (runs - 1)`; bass, with two markers on one path, is constrained by the ratio
+  and opening/closing level checks only). Arrivals come from the peak of the deconvolved impulse
+  response's analytic envelope (parabolic interpolation; the design's earlier -20 dB leading-edge
+  wording was corrected, since peak and edge shift together and peak interpolation avoids
+  band-limited edge ripple). SNR uses Hann-windowed band power `2*sum|X|^2/(nfft*sum w^2)` per slot
+  and is carried per position in `TimingReading::snr_db`; "Louder" is offered only while TooNoisy or
+  SNR < 30 dB and the lane volume does not limit this generation. Refusals: clipping, SNR < 20 dB,
+  drift, missing marker, second arrival within 3 ms/4 dB, gain moved (opening/closing markers,
+  between runs, across timing groups via the repeated reference `marker_db`, or gross bass-position
+  marker spread), repeat disagreement (1 dB/0.1 ms), queue overflow/early stop. Timing groups repeat
+  one fixed reference channel (FL when present, else first measured) in every group for a common
+  timeline; a bass position whose marker conflicts is refused alone for Repeat. Room analysis
+  power-averages the five positions after median-marker normalisation, detects peaks 3 dB over a
+  1-octave baseline on the 377-point grid ending above 300 Hz, keeps at most six 1/3-octave-spaced
+  cuts, gain -min(12, round0.5(excess+1)) dB, Q = 2.5 fc / -3 dB bandwidth clamped 0.5–8, Fc to
+  0.5 Hz. Retries/MeasureAgain/Louder/Back apply trims from the pre-measurement baseline (no
+  accumulation; zero trim removes an old trim; failure/rollback restores baseline; Back to Start
+  ends the preview).
+- **Limits and availability.** K3/K5 need separate speakers (no headphones or built-in-speaker
+  measurement), are unavailable in APO mode and in «Like the original FxSound LLC» with sound, and
+  need a RAW microphone on Windows (Windows 10/absent property = honest `MicNotRaw`). The wizard and
+  `--status --json` (`output.calibration.measurement: {available, reason}`) share one pure
+  `measure_availability` policy; the engine repeats the authoritative checks it knows (listening
+  answer, lane/place, mute/sleep, APO/original, device effects, Bluetooth, Linux echo-cancel and
+  virtual (`Audio/Source/Virtual`) nodes, Windows RAW property). Built-in microphone refusal only
+  applies when the user answered "Speakers in a laptop or monitor", since localized endpoint names
+  cannot prove an output is built in. No full-range microphone correction without a calibrated
+  file, no dips boosted, no subwoofer arrival measurement by microphone. Presets and preset files
+  are unchanged; with calibration inactive the parity script stays bit-exact.
 
 The engine's control side holds the table (`lane_dsp::CalibrationFeed`, from
 `StartOptions::output_calibrations` and `UiToAudio::SetOutputCalibrations`) and writes the entry of
@@ -1783,8 +1862,12 @@ the device and port the output lane plays on through a triple buffer of the lane
 pair gets its DSP, so a pair plays its calibration from its first block: on Linux when a pair is
 built or switched and when the port changes under it, on Windows before an output stream starts.
 `UiToAudio::PreviewOutputCalibration` plays the calibration window's unsaved entry in its place.
-Per-application routes on Linux play no calibration. `--status` reports it (`output.calibration`),
-`--self-test` checks every profile at 44.1, 48, 96 and 192 kHz.
+Per-application routes on Linux play no calibration. `--status --json` reports it
+(`output.calibration`, with normalised delays, room cut count, `timing_active`/`room_active`,
+`added_latency_ms`, and `measurement: { available, reason }`; previews report unsaved/inactive
+consistently and delays as the lane applies them), the text status adds a `measurement:` line, and
+`--self-test` checks every profile, delay range (<= 4096 frames at 44.1–192 kHz) and room cut set
+(stability, no boost) at 44.1, 48, 96 and 192 kHz without playing anything.
 
 Cost, measured (release build, 10 ms blocks): a profile of 10 filters in stereo takes 0.14 % of a
 block at 48 kHz and 0.6 % at 192 kHz; 20 filters on 8 channels at 192 kHz, the worst case, 5.5 %.
@@ -1806,7 +1889,10 @@ pump counts a request as sound, so an idle lane starts and does not go idle unde
 silence path is untouched. On Linux it is `crossfx_probe`, a playback stream targeted at
 `crossfx_sink` (`engine/test_sound.rs`), one of CrossFX's own nodes, in no list of devices or
 applications; a request is refused while the real device's port stands above 100 % and a sound is
-stopped when it rises there. The window asks under the headphones' cap until the user answers
+stopped when it rises there. A channel-check test sound asked while a measurement is running
+abandons the measurement first on both engines (`test_sound::play` calls `measure::abandon` on
+Linux; Windows interrupts it in `play_probe`), so the two probes never overlap. The window asks
+under the headphones' cap until the user answers
 "speakers"; "Louder" and "I hear nothing" take one step at a time, and a volume leveller behind
 CrossFX keeps headphones at the first two. The phase page offers the polarity correction only after
 five picks of the inverted sound out of five, which a guesser makes once in 32 runs.

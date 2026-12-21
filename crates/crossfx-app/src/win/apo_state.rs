@@ -494,7 +494,7 @@ pub fn installed_helper_path() -> Option<std::path::PathBuf> {
 }
 
 /// Run the elevated helper as the user's administrator token and wait for it, bounded by
-/// [`crate::app::apo::APO_HELPER_TIMEOUT`]. No test calls this: the app's test constructors
+/// `crate::app::apo::APO_HELPER_TIMEOUT`. No test calls this: the app's test constructors
 /// replace it with a seam.
 pub fn run_helper(request: crate::app::apo::ApoHelperRequest) -> crate::app::apo::ApoHelperResult {
     use crate::app::apo::{APO_HELPER_TIMEOUT, ApoHelperResult, result_from_exit_code};

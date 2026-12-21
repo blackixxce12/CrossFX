@@ -11,7 +11,7 @@
 //!   [`os::Os`], with the write-ahead journal, CAS restore, rollback by run id, SEC-10 DLL
 //!   finalization and the D18 Audiosrv restart rule;
 //! - [`win`]: the real Windows calls (never called by tests); [`os`]: the trait and its data;
-//! - [`fake`] and `tests`: the in-memory system and the fault-injection tests.
+//! - `fake` and `tests`: the in-memory system and the fault-injection tests.
 //!
 //! The actionable set is compiled in: the CLSID, context GUID, property keys, mode GUIDs, DLL
 //! path (`<ProgramFiles>\CrossFX\crossfx_apo.dll`, Program Files by the known-folder API), journal
