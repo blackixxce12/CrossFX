@@ -309,8 +309,10 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Forbidden,
-        2,
-        "the render endpoint registry root the helper scans read-only (R4-D41)",
+        4,
+        "the render and capture endpoint registry roots the helper scans (read-only for the \
+         capture side), its comment on the serialized capture device format, and the comment \
+         explaining KEY_SET_VALUE on existing endpoint keys",
     ),
     (
         "crates/crossfx-apo-setup/src/win.rs",
@@ -346,9 +348,9 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-audio/src/wasapi/apo.rs",
         Rule::Forbidden,
-        2,
-        "a doc comment and the capture endpoint registry root the engine reads (never writes) \
-         to evaluate capture APO eligibility and removal",
+        3,
+        "doc comments and the capture endpoint registry root the engine reads (never writes) \
+         to evaluate capture APO eligibility, the serialized device format and removal",
     ),
     (
         "crates/crossfx-audio/src/wasapi/com.rs",
