@@ -5,7 +5,7 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] — 2026-12-21
+## [1.2.0] — 2026-12-22
 
 CrossFX 1.2.0 adds the **APO mode** on Windows 11: CrossFX's own audio effect now runs inside
 Windows' audio engine on the chosen speakers or headphones, with no virtual device and no cable

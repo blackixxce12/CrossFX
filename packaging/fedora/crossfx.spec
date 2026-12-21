@@ -408,7 +408,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
-* Mon Dec 21 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.0-1
+* Tue Dec 22 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.0-1
 - Update to 1.2.0: APO mode on Windows 11 for speakers and eligible microphones, preset by
   application, PC sound with the microphone, driver actions, calibration, themes, reverbs and
   assistant (MCP)
