@@ -86,8 +86,8 @@ pub const MOVE_SLIDER: &str = "Move the slider until the sound is in the middle.
 pub const LARGE_DIFFERENCE: &str = "The difference is large. Check where the speakers stand.";
 pub const BALANCE_OFF_CENTRE: &str =
     "Balance in CrossFX is not in the middle. The test sound follows it.";
-pub const PROCESSED_BY: &str = "%s is processing the sound of this device. Switch it off for the \
-                                check.";
+pub const PROCESSED_BY: &str = "%s is processing the sound of this device. Switch it off to \
+                                calibrate or measure.";
 pub const NO_HEADPHONES_HERE: &str = "I do not plug headphones into this device.";
 pub const SAME_FOR_HEADPHONES: &str =
     "Headphones plugged into this device may get the same calibration.";
@@ -135,6 +135,95 @@ pub const TOO_MANY_FILTERS: &str = "This profile has more than %s filters.";
 pub const NOT_A_PROFILE: &str = "This file is not a headphone profile.";
 pub const COULD_NOT_READ: &str = "CrossFX could not read this file.";
 
+// The speaker timing, room bass and microphone measurement pages (K3 and K5, design §2).
+pub const TIMING_ROOM: &str = "Speaker timing and room";
+pub const OPEN_DELAYS: &str = "Speaker delay…";
+pub const MEASURE_MIC: &str = "Measure with a microphone…";
+pub const SWITCH_DELAY: &str = "Speaker delay";
+pub const SWITCH_ROOM: &str = "Room correction";
+pub const NO_DELAYS_HEADPHONES: &str = "Speaker timing does not apply to headphones.";
+pub const DELAY_HINT: &str = "The farthest speaker needs no delay. Delay the nearer ones.";
+pub const DELAY_MS_LABEL: &str = "Delay, ms";
+pub const DELAY_NOTE: &str = "Delays add up to %s ms to what you hear.";
+pub const RESET: &str = "Reset";
+pub const MICROPHONE: &str = "Microphone";
+pub const MEASURE: &str = "Measure";
+pub const REPEAT: &str = "Repeat";
+pub const MEASURE_AGAIN: &str = "Measure again";
+pub const MEASURING: &str = "Measuring…";
+pub const MEASURE_INTRO: &str =
+    "Place the microphone where you listen, at ear height, point it at the centre speaker.";
+pub const BASS_HEADING: &str = "Room bass";
+pub const BASS_INTRO: &str = "Place the microphone at the place you listen from. You will move \
+                               it to 5 places around it, at least half a metre apart.";
+pub const PLACE_N: &str = "Place %s";
+pub const NO_BOOM: &str = "No strong boom in the bass was found.";
+pub const ONLY_PEAKS: &str = "Only peaks are lowered; dips are left alone. This works around \
+                              the places measured.";
+pub const CUT_ROW: &str = "%s Hz: cut %s dB, Q %s";
+pub const CAPPED_TRIM: &str = "A trim reached its limit. Check where the speakers stand.";
+pub const REFUSAL_SEPARATE: &str = "Microphone measurement is only for separate speakers.";
+pub const REFUSAL_NO_CAPTURE: &str = "The microphone cannot be opened for measurement.";
+pub const REFUSAL_BLUETOOTH: &str = "A Bluetooth microphone cannot be used for measurement.";
+pub const REFUSAL_BUILT_IN: &str =
+    "The computer's own microphone cannot be used to measure its built-in speakers.";
+pub const REFUSAL_NOT_RAW: &str =
+    "The microphone does not provide RAW capture without sound processing.";
+pub const REFUSAL_EFFECT: &str =
+    "Sound processing is active on this device. Switch it off for the measurement.";
+pub const REFUSAL_SOUND_MODE: &str = "Calibration and measurement are unavailable in the APO \
+                                       sound mode.";
+pub const REFUSAL_OUTPUT_BUSY: &str =
+    "The output is not playing through CrossFX on this device now.";
+pub const FAULT_TOO_NOISY: &str = "The recording is too noisy. Move closer or press Louder.";
+pub const FAULT_CLIPPED: &str = "The recording was too loud and clipped. Turn the microphone down.";
+pub const FAULT_DRIFT: &str = "The timing of the recording drifted. Try again.";
+pub const FAULT_MARKER: &str =
+    "The test sound was not recorded. Check the microphone and try again.";
+pub const FAULT_TWO_ARRIVALS: &str =
+    "The sound arrived twice with similar loudness. Move the microphone.";
+pub const FAULT_GAIN: &str =
+    "The microphone volume changed during the measurement. Do not touch it and try again.";
+pub const FAULT_REPEAT: &str = "The two measurements did not agree. Measure again.";
+pub const FAULT_INTERRUPTED: &str = "The measurement was interrupted.";
+
+/// The translated reason a measurement is unavailable ([`crossfx_core::calibration::
+/// MeasureRefusal`]).
+#[must_use]
+pub fn measure_refusal_text(reason: &crossfx_core::calibration::MeasureRefusal) -> String {
+    use crossfx_core::calibration::MeasureRefusal as R;
+    match reason {
+        R::NotSeparateSpeakers => tr(REFUSAL_SEPARATE),
+        R::NoCapture => tr(REFUSAL_NO_CAPTURE),
+        R::BluetoothMic => tr(REFUSAL_BLUETOOTH),
+        R::BuiltInMicForBuiltInSpeakers => tr(REFUSAL_BUILT_IN),
+        R::MicNotRaw => tr(REFUSAL_NOT_RAW),
+        R::DeviceEffectActive(product) if product.is_empty() => tr(REFUSAL_EFFECT),
+        R::DeviceEffectActive(product) => tr_args(PROCESSED_BY, &[product]),
+        R::SoundModeUnsupported => tr(REFUSAL_SOUND_MODE),
+        R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
+        R::OutputMuted => tr(SOUND_MUTED),
+        R::AboveFull => tr(ABOVE_FULL),
+    }
+}
+
+/// The translated reason a measurement attempt gave no result ([`crossfx_core::calibration::
+/// MeasureFault`]).
+#[must_use]
+pub fn measure_fault_text(fault: &crossfx_core::calibration::MeasureFault) -> String {
+    use crossfx_core::calibration::MeasureFault as F;
+    match fault {
+        F::TooNoisy { .. } => tr(FAULT_TOO_NOISY),
+        F::Clipped => tr(FAULT_CLIPPED),
+        F::Drift => tr(FAULT_DRIFT),
+        F::MarkerMissing => tr(FAULT_MARKER),
+        F::TwoArrivals => tr(FAULT_TWO_ARRIVALS),
+        F::GainMoved => tr(FAULT_GAIN),
+        F::RepeatMismatch => tr(FAULT_REPEAT),
+        F::Interrupted => tr(FAULT_INTERRUPTED),
+    }
+}
+
 /// What each channel is called, by its position's settings key (`crossfx_core::calibration::
 /// Position::name`); `None` for a position without a name of its own.
 #[must_use]
@@ -172,6 +261,22 @@ pub enum OcPage {
     Done,
     /// The headphone profile (K2), opened from the start page.
     Profile,
+    /// The manual speaker delays (K3), opened from the start page.
+    Delays,
+    /// The microphone measurement (K5): setup, timing results and room bass.
+    Measure,
+}
+
+/// The stage of the microphone measurement page (K5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MeasureStage {
+    /// Microphone choice and the start button.
+    #[default]
+    Setup,
+    /// The levels and arrival delays table.
+    Timing,
+    /// The five room bass places and, once all are measured, the cuts.
+    Bass,
 }
 
 /// Who listens, by the user's answer on the second page.
@@ -269,8 +374,108 @@ pub struct OutputCalibrationView {
     pub socket_tick: Option<bool>,
     /// "Next" (or "Save" on the last page) can be pressed.
     pub can_next: bool,
+    /// The start page's "Measure with a microphone…" can be pressed.
+    pub measure_open: bool,
     /// The headphone profile's page; `None` on the other pages.
     pub profile_page: Option<ProfileView>,
+    /// The start page shows the "Speaker timing and room" block.
+    pub timing_room: bool,
+    /// The start page hides the block with the line that timing does not apply to headphones.
+    pub timing_only_headphones: bool,
+    /// Manual delays and the timing switches can be edited (not in APO or the original sound
+    /// mode, where the lane does not run calibration).
+    pub timing_editable: bool,
+    /// Why timing/room editing is disabled: APO mode or the original sound; shown on the delay
+    /// page so a mode change never leaves it pretending to be active.
+    pub timing_blocked_note: Option<String>,
+    /// The switch of a saved delay part, when one is saved; and of a saved room part.
+    pub delay_switch: Option<bool>,
+    pub room_switch: Option<bool>,
+    /// The manual delay page; `None` on the other pages.
+    pub delays_page: Option<DelayView>,
+    /// The microphone measurement page; `None` on the other pages.
+    pub measure_page: Option<MeasureView>,
+}
+
+/// One channel's row on the manual delay page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelayRow {
+    pub label: String,
+    /// Delay, ms, 0.00–20.00.
+    pub ms: f32,
+}
+
+/// The manual delay page (K3).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DelayView {
+    pub rows: Vec<DelayRow>,
+    /// What the delays add to the heard sound after normalisation, ms (max − min).
+    pub added_ms: f32,
+}
+
+/// A microphone the user can pick for measuring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicRow {
+    pub label: String,
+    pub selected: bool,
+}
+
+/// One position's line in the timing results table; values are already formatted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimingRow {
+    pub label: String,
+    /// Relative level, e.g. "−2.5 dB".
+    pub level: String,
+    /// Arrival delay, e.g. "1.20 ms ≈ 41.2 cm".
+    pub delay: String,
+    /// Signal-to-noise ratio, e.g. "SNR 35 dB".
+    pub quality: String,
+}
+
+/// One of the five room bass places.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceRow {
+    pub label: String,
+    pub done: bool,
+    /// Measuring now.
+    pub active: bool,
+}
+
+/// The microphone measurement page (K5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasureView {
+    pub stage: MeasureStage,
+    /// The microphones the user can choose from.
+    pub mics: Vec<MicRow>,
+    /// A measurement is running (Stop and Louder are shown).
+    pub playing: bool,
+    /// "Louder" can do something.
+    pub can_louder: bool,
+    /// The setup page's "Measure" can be pressed.
+    pub can_measure: bool,
+    /// The setup page's "Measure again" can start timing over.
+    pub can_again: bool,
+    /// Setup stage: the microphone placeholder when none is picked.
+    pub no_mic: bool,
+    /// Timing results table.
+    pub timing_rows: Vec<TimingRow>,
+    /// A capped trim notice, translated.
+    pub timing_note: Option<String>,
+    /// The timing result is complete enough for "Next".
+    pub timing_can_next: bool,
+    /// The five room bass places.
+    pub places: Vec<PlaceRow>,
+    /// All five places are measured: the cuts and curves are shown.
+    pub bass_done: bool,
+    /// Notes under the bass result (no boom found; only peaks are lowered).
+    pub bass_notes: Vec<String>,
+    /// The cuts as formatted rows.
+    pub bass_cuts: Vec<String>,
+    /// Response before and after the cuts, `(Hz, dB)` from low to high.
+    pub curve_before: Vec<(f32, f32)>,
+    pub curve_after: Vec<(f32, f32)>,
+    /// Bass result is complete for "Next".
+    pub bass_can_next: bool,
 }
 
 /// The headphone profile's page (K2).
@@ -350,6 +555,26 @@ pub enum OcAction {
     SaveProfile,
     /// Drop the device's profile.
     RemoveProfile,
+    /// The start page's way to the manual delays.
+    OpenDelays,
+    /// The start page's way to the microphone measurement.
+    OpenMeasure,
+    /// The saved delay switch on the start page.
+    TimingOn(bool),
+    /// The saved room correction switch on the start page.
+    RoomOn(bool),
+    /// A channel's delay on the delay page, ms, by row.
+    Delay(usize, f32),
+    /// A channel's delay back to 0 ms, by row.
+    ResetDelay(usize),
+    /// Pick the microphone with this row index.
+    PickMic(usize),
+    /// Start the timing measurement (or restart it from setup).
+    MeasureStart,
+    /// Measure timing again from the results page.
+    MeasureAgain,
+    /// Measure (or repeat) the room bass place at this index (0..5).
+    MeasurePlace(usize),
 }
 
 /// Where things are, in points.
@@ -415,6 +640,7 @@ impl<'a> OutputCalibrationDialog<'a> {
             id: id.with(view.page),
             response: &mut response,
             y: content.top(),
+            next_button: 0,
         };
         page.small_line(&view.device, FxColor::DefaultText, layout::DEVICE_HEIGHT);
         match view.page {
@@ -425,6 +651,8 @@ impl<'a> OutputCalibrationDialog<'a> {
             OcPage::Middle => middle(&mut page, view),
             OcPage::Done => done(&mut page, view),
             OcPage::Profile => profile(&mut page, view),
+            OcPage::Delays => delays(&mut page, view),
+            OcPage::Measure => measure(&mut page, view),
         }
         // What a page draws keeps above its message and buttons, eight channels and all.
         #[cfg(test)]
@@ -455,6 +683,9 @@ struct Page<'u, 'r> {
     response: &'r mut DialogResponse<OcAction>,
     /// Where the next row starts.
     y: f32,
+    /// Distinguishes repeated buttons with the same label (e.g. eight Reset buttons or several
+    /// "Remove calibration" buttons) so their egui/AccessKit ids never collide.
+    next_button: u32,
 }
 
 impl Page<'_, '_> {
@@ -541,13 +772,27 @@ impl Page<'_, '_> {
 
     /// A button at `rect`, named for a screen reader, that emits `action`.
     fn button(&mut self, rect: Rect, label: &str, action: OcAction, enabled: bool) -> bool {
+        self.button_named(rect, label, label, action, enabled)
+    }
+
+    /// A button whose visible label may differ from its screen-reader name.
+    fn button_named(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        name: &str,
+        action: OcAction,
+        enabled: bool,
+    ) -> bool {
+        let salt = self.next_button;
+        self.next_button = self.next_button.wrapping_add(1);
         let response = TextButton::new(label).enabled(enabled).show(
             self.ui,
             rect,
             self.palette,
-            self.id.with(("button", label)),
+            self.id.with(("button", salt, name)),
         );
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
         let clicked = response.clicked();
         self.response.push_if(clicked, action);
         clicked
@@ -592,10 +837,25 @@ impl Page<'_, '_> {
     /// A tick box with its words; emits `action(!checked)` when pressed.
     fn tick(&mut self, label: &str, checked: bool, action: fn(bool) -> OcAction) {
         let rect = self.row(layout::ROW - 6.0);
+        self.tick_at(rect, label, checked, action, true);
+    }
+
+    /// A tick box at `rect`, for two switches sharing one row; `enabled` greys and disables it.
+    fn tick_at(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        checked: bool,
+        action: fn(bool) -> OcAction,
+        enabled: bool,
+    ) {
         let id = self.id.with(("tick", label));
         let response = self.ui.interact(rect, id, Sense::click());
-        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, label));
-        let colour = self.palette.color(FxColor::HighlightedText);
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, checked, label));
+        let colour = self
+            .palette
+            .color(FxColor::HighlightedText)
+            .gamma_multiply(if enabled { 1.0 } else { 0.35 });
         let side = 16.0;
         let tick = Align2::LEFT_CENTER.align_size_within_rect(Vec2::splat(side), rect);
         self.ui.painter().rect_stroke(
@@ -626,7 +886,8 @@ impl Page<'_, '_> {
             words,
             Align2::LEFT_CENTER,
         );
-        self.response.push_if(response.clicked(), action(!checked));
+        self.response
+            .push_if(enabled && response.clicked(), action(!checked));
     }
 
     /// A horizontal slider over `range` dB at `value`, named `label`; emits `action(new)` when
@@ -711,6 +972,48 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     }
     let open_profile = tr(OPEN_PROFILE);
     page.button_row(&[(open_profile.as_str(), OcAction::OpenProfile, true)]);
+    if view.timing_only_headphones {
+        page.words(&tr(NO_DELAYS_HEADPHONES), 1.0);
+    } else if view.timing_room {
+        page.small_line(&tr(TIMING_ROOM), FxColor::HighlightedText, 18.0);
+        let (delay_label, measure_label) = (tr(OPEN_DELAYS), tr(MEASURE_MIC));
+        page.button_row(&[
+            (
+                delay_label.as_str(),
+                OcAction::OpenDelays,
+                view.timing_editable,
+            ),
+            (
+                measure_label.as_str(),
+                OcAction::OpenMeasure,
+                view.measure_open && view.timing_editable,
+            ),
+        ]);
+        if view.delay_switch.is_some() || view.room_switch.is_some() {
+            // Full-width rows: translated switch captions in the longer languages do not fit a
+            // half-width tick beside another one.
+            if let Some(on) = view.delay_switch {
+                let rect = page.row(22.0);
+                page.tick_at(
+                    rect,
+                    &tr(SWITCH_DELAY),
+                    on,
+                    OcAction::TimingOn,
+                    view.timing_editable,
+                );
+            }
+            if let Some(on) = view.room_switch {
+                let rect = page.row(22.0);
+                page.tick_at(
+                    rect,
+                    &tr(SWITCH_ROOM),
+                    on,
+                    OcAction::RoomOn,
+                    view.timing_editable,
+                );
+            }
+        }
+    }
     for note in &view.notes {
         page.words(note, 2.0);
     }
@@ -1099,6 +1402,419 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
 
 /// The profile's curve in `rect`: 20 Hz to 20 kHz on a logarithmic scale, ±12 dB, a line at 0 dB
 /// and faint ones at 100 Hz, 1 kHz and 10 kHz.
+/// The manual speaker delays page (K3, design §2.1).
+fn delays(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
+    page.heading(&tr(TIMING_ROOM));
+    page.words(&tr(DELAY_HINT), 2.0);
+    if let Some(note) = &view.timing_blocked_note {
+        page.words(note, 2.0);
+    }
+    let delay_label = tr(DELAY_MS_LABEL);
+    if let Some(delays) = &view.delays_page {
+        page.small_line(&delay_label, FxColor::DefaultText, 16.0);
+        let reset = tr(RESET);
+        let reset_width = page.label_width(&reset);
+        for (index, row) in delays.rows.iter().enumerate() {
+            let line = page.row(23.0);
+            let label_rect = Rect::from_min_max(line.min, pos2(line.left() + 150.0, line.bottom()));
+            draw_truncated(
+                page.ui.painter(),
+                &row.label,
+                small_font(),
+                page.palette.color(FxColor::DefaultText),
+                label_rect,
+                Align2::LEFT_CENTER,
+            );
+            let reset_rect = Rect::from_min_max(
+                pos2(line.right() - reset_width, line.top()),
+                pos2(line.right(), line.bottom()),
+            );
+            let cm_width = 84.0;
+            let cm_rect = Rect::from_min_max(
+                pos2(reset_rect.left() - layout::GAP - cm_width, line.top()),
+                pos2(reset_rect.left() - layout::GAP, line.bottom()),
+            );
+            draw_truncated(
+                page.ui.painter(),
+                &format!("≈ {:.1} cm", row.ms * 34.3),
+                small_font(),
+                page.palette.color(FxColor::DefaultText),
+                cm_rect,
+                Align2::RIGHT_CENTER,
+            );
+            let field_rect = Rect::from_min_max(
+                pos2(label_rect.right() + 4.0, line.top()),
+                pos2(cm_rect.left() - layout::GAP, line.bottom()),
+            );
+            let mut ms = row.ms;
+            let accessible = format!("{}: {}", row.label, delay_label);
+            let response = if view.timing_editable {
+                // No `.range` clamp here: an out-of-range typed value is emitted as typed and
+                // the state machine rejects it, keeping the last valid delay instead of
+                // clamping to 0 or 20 ms. `.update_while_editing(false)` commits on Enter or
+                // focus loss, when parsing has produced the value. A per-row id keeps all eight
+                // fields distinct in egui and AccessKit.
+                page.ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("delay_ms", index))
+                            .max_rect(field_rect)
+                            .layout(egui::Layout::centered_and_justified(
+                                egui::Direction::TopDown,
+                            )),
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut ms)
+                                    .speed(0.01)
+                                    .fixed_decimals(2)
+                                    .update_while_editing(false)
+                                    .suffix(" ms"),
+                            )
+                        },
+                    )
+                    .inner
+            } else {
+                page.ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("delay_ms", index))
+                            .max_rect(field_rect)
+                            .layout(egui::Layout::centered_and_justified(
+                                egui::Direction::TopDown,
+                            )),
+                        |ui| {
+                            ui.add_enabled(
+                                false,
+                                egui::DragValue::new(&mut ms)
+                                    .range(0.0..=20.0)
+                                    .speed(0.01)
+                                    .fixed_decimals(2)
+                                    .suffix(" ms"),
+                            )
+                        },
+                    )
+                    .inner
+            };
+            response.widget_info(|| {
+                WidgetInfo::labeled(Role::TextInput, view.timing_editable, &accessible)
+            });
+            if view.timing_editable && response.changed() {
+                page.response.push(OcAction::Delay(index, ms));
+            }
+            page.button(
+                reset_rect,
+                &reset,
+                OcAction::ResetDelay(index),
+                view.timing_editable,
+            );
+        }
+        let note = tr_args(DELAY_NOTE, &[&format!("{:.2}", delays.added_ms)]);
+        page.words(&note, 2.0);
+    }
+    let (back, next) = (tr(BACK), tr(NEXT));
+    page.footer(
+        &[(back.as_str(), OcAction::Back, true)],
+        &[(next.as_str(), OcAction::Next, view.timing_editable)],
+    );
+}
+
+/// The microphone measurement page (K5, design §2.2).
+fn measure(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
+    let Some(measure) = &view.measure_page else {
+        return;
+    };
+    match measure.stage {
+        MeasureStage::Setup => {
+            page.heading(&tr(MEASURE_MIC));
+            page.words(&tr(PAUSE_OTHER), 1.0);
+            if measure.mics.is_empty() || measure.no_mic {
+                page.words(&tr(REFUSAL_NO_CAPTURE), 2.0);
+            } else {
+                page.small_line(&tr(MICROPHONE), FxColor::HighlightedText, 16.0);
+                let selected_index = measure.mics.iter().position(|row| row.selected);
+                let selected_label = selected_index
+                    .map(|index| measure.mics[index].label.as_str())
+                    .unwrap_or("");
+                let row = page.row(24.0);
+                let combo_id = page.id.with("measure_mic");
+                let mut picked = selected_index;
+                let response = page
+                    .ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                        ui.add_enabled_ui(!measure.playing, |ui| {
+                            egui::ComboBox::from_id_salt(combo_id)
+                                .width(row.width())
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(220.0)
+                                        .show(ui, |ui| {
+                                            for (index, mic) in measure.mics.iter().enumerate() {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut picked,
+                                                        Some(index),
+                                                        &mic.label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    picked = Some(index);
+                                                }
+                                            }
+                                        });
+                                });
+                        });
+                    });
+                let mic_name = format!("{}: {}", tr(MICROPHONE), selected_label);
+                response.response.widget_info(|| {
+                    WidgetInfo::labeled(Role::ComboBox, !measure.playing, &mic_name)
+                });
+                if let Some(index) = picked.filter(|index| Some(*index) != selected_index) {
+                    page.response.push(OcAction::PickMic(index));
+                }
+            }
+            page.words(&tr(MEASURE_INTRO), 2.0);
+            let (back, measure_label) = (tr(BACK), tr(MEASURE));
+            page.footer(
+                &[(back.as_str(), OcAction::Back, true)],
+                &[(
+                    measure_label.as_str(),
+                    OcAction::MeasureStart,
+                    measure.can_measure && !measure.playing,
+                )],
+            );
+        }
+        MeasureStage::Timing => {
+            page.heading(&tr(TIMING_ROOM));
+            for row in &measure.timing_rows {
+                page.small_line(
+                    &format!(
+                        "{}  {}  {}  {}",
+                        row.label, row.level, row.delay, row.quality
+                    ),
+                    FxColor::DefaultText,
+                    18.0,
+                );
+            }
+            if let Some(note) = &measure.timing_note {
+                page.words(note, 2.0);
+            }
+            if measure.playing || measure.can_louder {
+                let (stop, louder) = (tr(STOP), tr(LOUDER));
+                page.button_row(&[
+                    (stop.as_str(), OcAction::Stop, measure.playing),
+                    (
+                        louder.as_str(),
+                        OcAction::Louder,
+                        measure.can_louder && !measure.playing,
+                    ),
+                ]);
+            }
+            let (back, again, next) = (tr(BACK), tr(MEASURE_AGAIN), tr(NEXT));
+            page.footer(
+                &[
+                    (back.as_str(), OcAction::Back, true),
+                    (
+                        again.as_str(),
+                        OcAction::MeasureAgain,
+                        measure.can_again && !measure.playing,
+                    ),
+                ],
+                &[(
+                    next.as_str(),
+                    OcAction::Next,
+                    measure.timing_can_next && !measure.playing,
+                )],
+            );
+        }
+        MeasureStage::Bass => {
+            page.heading(&tr(BASS_HEADING));
+            if !measure.bass_done {
+                page.words(&tr(BASS_INTRO), 2.0);
+                let measure_label = tr(MEASURE);
+                let repeat_label = tr(REPEAT);
+                for (index, place) in measure.places.iter().enumerate() {
+                    let row = page.row(24.0);
+                    draw_truncated(
+                        page.ui.painter(),
+                        &place.label,
+                        small_font(),
+                        page.palette.color(FxColor::DefaultText),
+                        row,
+                        Align2::LEFT_CENTER,
+                    );
+                    let label = if place.done {
+                        repeat_label.as_str()
+                    } else {
+                        measure_label.as_str()
+                    };
+                    let width = page.label_width(label);
+                    let rect = Rect::from_min_max(
+                        pos2(row.right() - width, row.top()),
+                        pos2(row.right(), row.bottom()),
+                    );
+                    page.button(
+                        rect,
+                        label,
+                        OcAction::MeasurePlace(index),
+                        !measure.playing && !place.active,
+                    );
+                }
+                if measure.playing || measure.can_louder {
+                    let (stop, louder) = (tr(STOP), tr(LOUDER));
+                    page.button_row(&[
+                        (stop.as_str(), OcAction::Stop, measure.playing),
+                        (
+                            louder.as_str(),
+                            OcAction::Louder,
+                            measure.can_louder && !measure.playing,
+                        ),
+                    ]);
+                }
+            } else {
+                // After all five places, any single place can still be measured again on the
+                // result screen (design §2.2: Repeat for one place); the cuts are recomputed
+                // once the new result arrives.
+                let repeat = tr(REPEAT);
+                let row = page.row(24.0);
+                let label_width = page.label_width(&repeat).min(row.width() / 3.0);
+                let label_rect =
+                    Rect::from_min_max(row.min, pos2(row.left() + label_width, row.bottom()));
+                draw_truncated(
+                    page.ui.painter(),
+                    &repeat,
+                    small_font(),
+                    page.palette.color(FxColor::DefaultText),
+                    label_rect,
+                    Align2::LEFT_CENTER,
+                );
+                let start = row.left() + label_width + layout::GAP;
+                let room = (row.right() - start).max(0.0);
+                let gap = 4.0;
+                let width = ((room - gap * 4.0) / 5.0).max(1.0);
+                for (index, place) in measure.places.iter().enumerate() {
+                    let rect = Rect::from_min_max(
+                        pos2(start + index as f32 * (width + gap), row.top()),
+                        pos2(start + index as f32 * (width + gap) + width, row.bottom()),
+                    );
+                    let visible = format!("{}", index + 1);
+                    let name = format!("{} {}", repeat, place.label);
+                    page.button_named(
+                        rect,
+                        &visible,
+                        &name,
+                        OcAction::MeasurePlace(index),
+                        !measure.playing,
+                    );
+                }
+                if measure.playing || measure.can_louder {
+                    let (stop, louder) = (tr(STOP), tr(LOUDER));
+                    page.button_row(&[
+                        (stop.as_str(), OcAction::Stop, measure.playing),
+                        (
+                            louder.as_str(),
+                            OcAction::Louder,
+                            measure.can_louder && !measure.playing,
+                        ),
+                    ]);
+                }
+                for note in &measure.bass_notes {
+                    page.words(note, 2.0);
+                }
+                for cut in &measure.bass_cuts {
+                    page.small_line(cut, FxColor::DefaultText, 16.0);
+                }
+                let top = page.y;
+                let bottom = page.buttons_top() - layout::MESSAGE_HEIGHT - layout::GAP;
+                if bottom - top > 20.0 && !measure.curve_before.is_empty() {
+                    let rect = Rect::from_min_max(
+                        pos2(page.content.left() + layout::MARGIN, top),
+                        pos2(page.content.right() - layout::MARGIN, bottom),
+                    );
+                    curve_pair(
+                        page.ui,
+                        rect,
+                        page.palette,
+                        &measure.curve_before,
+                        &measure.curve_after,
+                    );
+                    page.y = bottom;
+                }
+            }
+            let (back, next) = (tr(BACK), tr(NEXT));
+            page.footer(
+                &[(back.as_str(), OcAction::Back, true)],
+                &[(
+                    next.as_str(),
+                    OcAction::Next,
+                    measure.bass_can_next && !measure.playing,
+                )],
+            );
+        }
+    }
+}
+
+/// Two curves in one box (before: dim, after: highlighted), Hz on a logarithmic x from 20 to 300.
+fn curve_pair(
+    ui: &mut Ui,
+    rect: Rect,
+    palette: Palette,
+    before: &[(f32, f32)],
+    after: &[(f32, f32)],
+) {
+    let mut low = f32::INFINITY;
+    let mut high = f32::NEG_INFINITY;
+    for &(hz, db) in before.iter().chain(after) {
+        if hz > 0.0 && hz.is_finite() && db.is_finite() {
+            low = low.min(db);
+            high = high.max(db);
+        }
+    }
+    if !low.is_finite() {
+        return;
+    }
+    if high - low < 12.0 {
+        let middle = 0.5 * (high + low);
+        low = middle - 6.0;
+        high = middle + 6.0;
+    }
+    let map = |points: &[(f32, f32)]| -> Vec<egui::Pos2> {
+        points
+            .iter()
+            .filter(|(hz, db)| *hz > 0.0 && hz.is_finite() && db.is_finite())
+            .map(|&(hz, db)| {
+                let x = (hz.clamp(20.0, 300.0) / 20.0).log10() / (300.0_f32 / 20.0).log10();
+                let y = (db - low) / (high - low);
+                pos2(
+                    rect.left() + x.clamp(0.0, 1.0) * rect.width(),
+                    rect.bottom() - y.clamp(0.0, 1.0) * rect.height(),
+                )
+            })
+            .collect()
+    };
+    let before_points = map(before);
+    let after_points = map(after);
+    let painter = ui.painter();
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, palette.color(FxColor::DefaultText).gamma_multiply(0.3)),
+        StrokeKind::Inside,
+    );
+    if before_points.len() >= 2 {
+        painter.add(egui::Shape::line(
+            before_points,
+            Stroke::new(1.0, palette.color(FxColor::DefaultText).gamma_multiply(0.7)),
+        ));
+    }
+    if after_points.len() >= 2 {
+        painter.add(egui::Shape::line(
+            after_points,
+            Stroke::new(2.0, palette.color(FxColor::HighlightedText)),
+        ));
+    }
+}
+
 fn curve(page: &mut Page<'_, '_>, rect: Rect, points: &[(f32, f32)]) {
     const LOWEST_HZ: f32 = 20.0;
     const HIGHEST_HZ: f32 = 20_000.0;
@@ -1244,6 +1960,65 @@ mod tests {
             speakers: true,
             socket_tick: Some(false),
             can_next: true,
+            measure_open: true,
+            timing_room: true,
+            timing_only_headphones: false,
+            timing_editable: true,
+            timing_blocked_note: None,
+            delay_switch: Some(true),
+            room_switch: Some(true),
+            delays_page: (page == OcPage::Delays).then(|| DelayView {
+                rows: vec![
+                    DelayRow {
+                        label: "Front left".to_owned(),
+                        ms: 1.25,
+                    },
+                    DelayRow {
+                        label: "Front right".to_owned(),
+                        ms: 0.0,
+                    },
+                ],
+                added_ms: 1.25,
+            }),
+            measure_page: (page == OcPage::Measure).then(|| MeasureView {
+                stage: MeasureStage::Setup,
+                mics: vec![
+                    MicRow {
+                        label: "Microphone (USB)".to_owned(),
+                        selected: true,
+                    },
+                    MicRow {
+                        label: "Microphone Array".to_owned(),
+                        selected: false,
+                    },
+                ],
+                playing: false,
+                can_louder: true,
+                can_measure: true,
+                can_again: true,
+                no_mic: false,
+                timing_rows: vec![TimingRow {
+                    label: "Front left".to_owned(),
+                    level: "0.0 dB".to_owned(),
+                    delay: "0.00 ms".to_owned(),
+                    quality: "SNR 40 dB".to_owned(),
+                }],
+                timing_note: None,
+                timing_can_next: true,
+                places: (1..=5)
+                    .map(|index| PlaceRow {
+                        label: format!("Place {index}"),
+                        done: false,
+                        active: false,
+                    })
+                    .collect(),
+                bass_done: false,
+                bass_notes: Vec::new(),
+                bass_cuts: Vec::new(),
+                curve_before: Vec::new(),
+                curve_after: Vec::new(),
+                bass_can_next: false,
+            }),
             profile_page: (page == OcPage::Profile).then(|| ProfileView {
                 name: "Made-up Headphones".to_owned(),
                 curve: (0..200)
@@ -1262,7 +2037,7 @@ mod tests {
         }
     }
 
-    const PAGES: [OcPage; 7] = [
+    const PAGES: [OcPage; 9] = [
         OcPage::Start,
         OcPage::Listening,
         OcPage::Sides,
@@ -1270,6 +2045,8 @@ mod tests {
         OcPage::Middle,
         OcPage::Done,
         OcPage::Profile,
+        OcPage::Delays,
+        OcPage::Measure,
     ];
 
     #[test]
@@ -1363,6 +2140,118 @@ mod tests {
         assert_eq!(actions, [OcAction::Escape]);
     }
 
+    /// The delay page with eight channels, and the measurement page in its timing, bass and
+    /// bass-result stages with the most rows they can have (including the result screen's Stop
+    /// and Louder row), fit the window in both palettes without running into the message area.
+    #[test]
+    fn delay_and_measurement_stages_fit_eight_channels_and_six_cuts() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        let ctx = super::super::tests::test_context();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut assets = AssetCache::new();
+            let draw = |view: &OutputCalibrationView, assets: &mut AssetCache| {
+                super::super::tests::frame(&ctx, |ui| {
+                    let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+                    let response = OutputCalibrationDialog::new(view).show(
+                        ui,
+                        outer,
+                        Palette::new(mode),
+                        assets,
+                        "test",
+                    );
+                    assert!(response.actions.is_empty());
+                });
+            };
+            let mut delays = sample(OcPage::Delays);
+            delays.delays_page = Some(DelayView {
+                rows: (0..8)
+                    .map(|index| DelayRow {
+                        label: format!("Speaker {index}"),
+                        ms: index as f32,
+                    })
+                    .collect(),
+                added_ms: 7.0,
+            });
+            draw(&delays, &mut assets);
+            let mut timing = sample(OcPage::Measure);
+            timing.measure_page = Some(MeasureView {
+                stage: MeasureStage::Timing,
+                mics: Vec::new(),
+                playing: false,
+                can_louder: true,
+                can_measure: false,
+                can_again: true,
+                no_mic: false,
+                timing_rows: (0..8)
+                    .map(|index| TimingRow {
+                        label: format!("Speaker {index}"),
+                        level: "\u{2212}3.0 dB".to_owned(),
+                        delay: "1.20 ms ≈ 41.2 cm".to_owned(),
+                        quality: "SNR 40 dB".to_owned(),
+                    })
+                    .collect(),
+                timing_note: Some(CAPPED_TRIM.to_owned()),
+                timing_can_next: true,
+                places: Vec::new(),
+                bass_done: false,
+                bass_notes: Vec::new(),
+                bass_cuts: Vec::new(),
+                curve_before: Vec::new(),
+                curve_after: Vec::new(),
+                bass_can_next: false,
+            });
+            draw(&timing, &mut assets);
+            let mut bass = sample(OcPage::Measure);
+            bass.measure_page = Some(MeasureView {
+                stage: MeasureStage::Bass,
+                mics: Vec::new(),
+                playing: false,
+                can_louder: true,
+                can_measure: false,
+                can_again: false,
+                no_mic: false,
+                timing_rows: Vec::new(),
+                timing_note: None,
+                timing_can_next: false,
+                places: (1..=5)
+                    .map(|index| PlaceRow {
+                        label: format!("Place {index}"),
+                        done: index % 2 == 0,
+                        active: false,
+                    })
+                    .collect(),
+                bass_done: false,
+                bass_notes: Vec::new(),
+                bass_cuts: Vec::new(),
+                curve_before: Vec::new(),
+                curve_after: Vec::new(),
+                bass_can_next: false,
+            });
+            draw(&bass, &mut assets);
+            let mut result = bass.clone();
+            if let Some(measure) = result.measure_page.as_mut() {
+                measure.bass_done = true;
+                measure.bass_notes = vec![ONLY_PEAKS.to_owned()];
+                measure.bass_cuts = (0..6)
+                    .map(|index| format!("{} Hz: cut 4.5 dB, Q 4.0", 40 + index * 20))
+                    .collect();
+                measure.curve_before = vec![(20.0, -6.0), (60.0, 0.0), (300.0, -8.0)];
+                measure.curve_after = vec![(20.0, -6.0), (60.0, -4.5), (300.0, -9.0)];
+                measure.bass_can_next = true;
+                measure.can_louder = true;
+            }
+            draw(&result, &mut assets);
+            let mut busy = result.clone();
+            if let Some(measure) = busy.measure_page.as_mut() {
+                measure.playing = true;
+                measure.can_louder = false;
+                measure.bass_can_next = false;
+            }
+            draw(&busy, &mut assets);
+        }
+    }
+
     /// The start page of an entry whose switches are both off offers to remove it, and the middle
     /// page of channels without names draws without a centre slider and with no slider for a
     /// channel without a position.
@@ -1439,6 +2328,11 @@ mod tests {
                     HEADPHONE_PROFILE,
                     CHANNEL_CHECK,
                     NO_HEADPHONES_HERE,
+                    TIMING_ROOM,
+                    BASS_HEADING,
+                    SWITCH_DELAY,
+                    SWITCH_ROOM,
+                    MEASURE_MIC,
                 ] {
                     let text = say(key);
                     if one_line(&text, normal_font()) > across - 30.0 {
@@ -1452,7 +2346,7 @@ mod tests {
                     say(SIDES_SWAPPED),
                     say("Front left")
                 );
-                let notes: [(&str, String, usize); 21] = [
+                let notes: [(&str, String, usize); 31] = [
                     (NOTHING_SAVED, say(NOTHING_SAVED), 1),
                     (SAVED_OFF, say(SAVED_OFF), 2),
                     (NO_SIDES, say(NO_SIDES), 2),
@@ -1478,6 +2372,23 @@ mod tests {
                     (SPEAKERS_TOO, say(SPEAKERS_TOO), 2),
                     (PROFILE_STEP_1, say(PROFILE_STEP_1), 3),
                     (PROFILE_STEP_2, say(PROFILE_STEP_2), 3),
+                    (NO_DELAYS_HEADPHONES, say(NO_DELAYS_HEADPHONES), 1),
+                    (DELAY_HINT, say(DELAY_HINT), 2),
+                    (DELAY_NOTE, say(DELAY_NOTE).replace("%s", "1.25"), 2),
+                    (MEASURE_INTRO, say(MEASURE_INTRO), 2),
+                    (BASS_INTRO, say(BASS_INTRO), 2),
+                    (NO_BOOM, say(NO_BOOM), 2),
+                    (ONLY_PEAKS, say(ONLY_PEAKS), 2),
+                    (PLACE_N, say(PLACE_N).replace("%s", "5"), 1),
+                    (
+                        CUT_ROW,
+                        say(CUT_ROW)
+                            .replace("%s", "63.0")
+                            .replacen("%s", "4.5", 1)
+                            .replace("%s", "5.2"),
+                        1,
+                    ),
+                    (CAPPED_TRIM, say(CAPPED_TRIM), 2),
                 ];
                 for (key, text, lines) in &notes {
                     if rows(text, small_font(), across) > *lines {
@@ -1509,6 +2420,26 @@ mod tests {
                     TOO_MANY_FILTERS.to_owned(),
                     say(TOO_MANY_FILTERS).replace("%s", "20"),
                 ));
+                for key in [
+                    REFUSAL_SEPARATE,
+                    REFUSAL_NO_CAPTURE,
+                    REFUSAL_BLUETOOTH,
+                    REFUSAL_BUILT_IN,
+                    REFUSAL_NOT_RAW,
+                    REFUSAL_EFFECT,
+                    REFUSAL_SOUND_MODE,
+                    REFUSAL_OUTPUT_BUSY,
+                    FAULT_TOO_NOISY,
+                    FAULT_CLIPPED,
+                    FAULT_DRIFT,
+                    FAULT_MARKER,
+                    FAULT_TWO_ARRIVALS,
+                    FAULT_GAIN,
+                    FAULT_REPEAT,
+                    FAULT_INTERRUPTED,
+                ] {
+                    messages.push((key.to_owned(), say(key)));
+                }
                 for (key, text) in &messages {
                     if rows(text, small_font(), across) > 2 {
                         problems.push(format!("{code}: the message {key:?} needs three lines"));
@@ -1520,7 +2451,7 @@ mod tests {
                     (one_line(&say(key), font.clone()) + 2.0 * layout::BUTTON_PADDING)
                         .max(layout::BUTTON_MIN)
                 };
-                let button_rows: [(&str, Vec<&str>); 9] = [
+                let button_rows: [(&str, Vec<&str>); 12] = [
                     (
                         "the sides' answers",
                         vec![ON_THE_LEFT, ON_THE_RIGHT, IN_THE_MIDDLE, HEAR_NOTHING],
@@ -1542,6 +2473,12 @@ mod tests {
                         vec![REMOVE_PROFILE, "Cancel", "Save"],
                     ),
                     ("the footer's pair", vec![BACK, NEXT]),
+                    ("the timing block's buttons", vec![OPEN_DELAYS, MEASURE_MIC]),
+                    ("the measurement footer", vec![BACK, MEASURE_AGAIN, NEXT]),
+                    (
+                        "the measurement's buttons",
+                        vec![MEASURE, REPEAT, RESET, MEASURE_AGAIN],
+                    ),
                 ];
                 for (what, keys) in &button_rows {
                     let used: f32 = keys.iter().map(|key| button(key)).sum::<f32>()
@@ -1606,5 +2543,57 @@ mod tests {
             super::super::outer_size(layout::CONTENT_SIZE),
             layout::WINDOW_SIZE
         );
+    }
+    /// Many microphones are offered through a scrollable combo (never truncated to four), and
+    /// the bass result screen offers a Repeat control for each of the five places.
+    #[test]
+    fn many_microphones_and_the_bass_repeat_row_fit_the_measure_page() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        let ctx = super::super::tests::test_context();
+        let mut assets = AssetCache::new();
+        let draw = |view: &OutputCalibrationView, assets: &mut AssetCache| {
+            super::super::tests::frame(&ctx, |ui| {
+                let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+                let response = OutputCalibrationDialog::new(view).show(
+                    ui,
+                    outer,
+                    Palette::new(ThemeMode::Dark),
+                    assets,
+                    "test",
+                );
+                assert!(response.actions.is_empty());
+            });
+        };
+        let mut setup = sample(OcPage::Measure);
+        if let Some(measure) = setup.measure_page.as_mut() {
+            measure.mics = (0..12)
+                .map(|index| MicRow {
+                    label: format!("Microphone {index} (USB Audio Device)"),
+                    selected: index == 3,
+                })
+                .collect();
+        }
+        draw(&setup, &mut assets);
+        let mut result = sample(OcPage::Measure);
+        if let Some(measure) = result.measure_page.as_mut() {
+            measure.stage = MeasureStage::Bass;
+            measure.bass_done = true;
+            measure.bass_notes = vec![ONLY_PEAKS.to_owned()];
+            measure.bass_cuts = (0..6)
+                .map(|index| format!("{} Hz: cut 4.5 dB, Q 4.0", 40 + index * 20))
+                .collect();
+            measure.curve_before = vec![(20.0, -6.0), (60.0, 0.0), (300.0, -8.0)];
+            measure.curve_after = vec![(20.0, -6.0), (60.0, -4.5), (300.0, -9.0)];
+            measure.bass_can_next = true;
+            measure.places = (1..=5)
+                .map(|index| PlaceRow {
+                    label: format!("Place {index}"),
+                    done: true,
+                    active: false,
+                })
+                .collect();
+        }
+        draw(&result, &mut assets);
     }
 }

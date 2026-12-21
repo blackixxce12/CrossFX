@@ -3615,6 +3615,40 @@ noise_floor_db = -48.0
     }
 
     #[test]
+    fn held_merge_keeps_new_calibration_fields_and_later_keys_in_entries() {
+        let base = toml::to_string_pretty(&Settings::default()).expect("defaults");
+        let mut session = Settings::default();
+        let mut entry = crate::calibration::OutputCalibration::new("A", "");
+        entry.timing_on = true;
+        entry.delays_ms.insert("FL".to_owned(), 1.5);
+        entry.room_on = true;
+        entry.room_cuts.push("PK 63 -4.5 5.2".to_owned());
+        session.output_calibrations.push(entry);
+        let ours = toml::to_string_pretty(&session).expect("session");
+        let theirs = "\
+power = true
+
+[[output_calibrations]]
+device = \"A\"
+name = \"Speakers\"
+speakers_on = true
+timing_on = false
+room_on = false
+future_key = 7
+";
+        let merged = crate::held::merge(&base, &ours, theirs, &Settings::KEYED).expect("TOML");
+        let read: Settings = toml::from_str(&merged).expect("merged settings");
+        let entry = read.output_calibrations.first().expect("the entry");
+        assert_eq!(entry.name, "Speakers");
+        assert!(entry.speakers_on);
+        assert!(entry.timing_on);
+        assert_eq!(entry.delays_ms.get("FL"), Some(&1.5));
+        assert!(entry.room_on);
+        assert_eq!(entry.room_cuts, ["PK 63 -4.5 5.2"]);
+        assert_eq!(entry.extra.get("future_key"), Some(&toml::Value::from(7)));
+    }
+
+    #[test]
     fn the_devices_left_quiet_are_written_only_when_there_are_any_and_read_without_failing() {
         let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
         // As 1.1.1 writes its file, and a file with the list empty again.

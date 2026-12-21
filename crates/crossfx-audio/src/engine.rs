@@ -2324,6 +2324,18 @@ struct Shared {
     /// The test sound last handed to the output lane, while it may still play: what a device that
     /// rises above 100 % stops (`test_sound::stop_above_full`).
     probe_live: Option<test_sound::Live>,
+    /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
+    /// that mix the computer's sound into the microphone or re-route either lane on their own
+    /// must consult, staying quiet while it is `true`. Set only by the measurement request and
+    /// cleared when it ends or is stopped; nothing else in this build reads it yet.
+    measurement_hold: bool,
+    /// The measurement in flight (K5): its temporary PipeWire capture worker and workflow phase.
+    measure: Option<crate::measure_session::Measurement>,
+    /// The output lane's wait-free probe report, for the measurement workflow to follow the
+    /// actual probe phase rather than a fixed timer.
+    probe_status: lane_dsp::ProbeReportLink,
+    /// The input devices' real endpoint facts last sent to the GUI.
+    last_input_facts: Vec<crossfx_core::messages::InputDeviceFacts>,
     /// The per-application routes (`docs/0.4.0-apps.md`, `route_pairs`): the rules the app sent,
     /// the routes each lane runs for them, and what the `default` metadata says about where each
     /// application's stream goes. The rules are kept across reconnects; the routes belong to the
@@ -2391,6 +2403,10 @@ impl Shared {
             lane_events: PerDirection::default(),
             probe_silence: None,
             probe_live: None,
+            measurement_hold: false,
+            measure: None,
+            probe_status: lane_dsp::ProbeReportLink::default(),
+            last_input_facts: Vec::new(),
             routes: route_pairs::Routes::new(crate::app_routes::ROUTE_IDLE),
         }
     }
@@ -2665,6 +2681,7 @@ pub(crate) fn run(config: Config) {
     // Both lanes' DSP starts on the main loop; each goes out to a NODE 1 when its lane gets a
     // pair of nodes and comes back through its own recycle channel when the pair goes.
     let (mut dsp, handover) = lane_dsp::build(params, input_params, meters, events);
+    let probe_status = dsp.output.probe_status_link();
     // The output calibration's table, with the output lane listening to it from its first pair.
     let (calibration, reader) = lane_dsp::CalibrationFeed::new(output_calibrations);
     dsp.output.listen_to_calibration(reader);
@@ -2690,6 +2707,7 @@ pub(crate) fn run(config: Config) {
         // ranking, nor be built, or take the default, when the app is about to say it must not.
         state.target_volumes = remembered_volumes(target_volumes);
         state.calibration = calibration;
+        state.probe_status = probe_status;
         start_ranked(&mut state, device_priority);
         start_lanes(&mut state, output_enabled, want_default);
         state.routes.set_idle(route_idle);
@@ -2979,6 +2997,10 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         }
         UiToAudio::PlayProbe(request) => test_sound::play(shared, &request, Instant::now()),
         UiToAudio::StopProbe => test_sound::stop(shared, Instant::now()),
+        UiToAudio::Measure(request) => measure::start(shared, &request, Instant::now()),
+        UiToAudio::StopMeasure { generation } => {
+            measure::stop_generation(shared, Some(generation), Instant::now());
+        }
         UiToAudio::SystemSleeping(true) => go_to_sleep(shared, Instant::now()),
         UiToAudio::SystemSleeping(false) => wake_up(shared, Instant::now()),
         UiToAudio::KeepInputAwake(awake) => keep_input_awake(shared, awake),
@@ -3336,6 +3358,7 @@ fn detach_lane(shared: &mut Shared, direction: DeviceDirection) {
 /// be heard either, and one that is off hears nothing anyway. A second `true` before a `false`
 /// changes nothing — the sleep began with the first.
 fn go_to_sleep(shared: &mut Shared, now: Instant) {
+    measure::interrupt(shared, now);
     if shared.asleep_since.is_none() {
         log::info!("the system is going to sleep: both lanes fall silent until it wakes");
         shared.asleep_since = Some(now);
@@ -3928,6 +3951,7 @@ fn supervise(shared: &Rc<RefCell<Shared>>, context: &pw::context::ContextRc) {
         let now = Instant::now();
         give_up_on_sleep(&mut guard, now);
         test_sound::tend(&mut guard, now);
+        measure::tend(&mut guard, now);
 
         // 4. Each lane on its own: its streams' errors, its format check, its rules, its
         //    published delay.
@@ -5841,6 +5865,9 @@ fn drop_nodes(shared: &mut Shared, direction: DeviceDirection) {
 /// §21.5 requires. For the cases where the pair is not coming back as it was: the lane detached,
 /// or its rules ended in an error. Only this lane's default is handed back.
 fn teardown_nodes(shared: &mut Shared, direction: DeviceDirection) {
+    if direction == DeviceDirection::Output && shared.measure.is_some() {
+        measure::interrupt(shared, Instant::now());
+    }
     release_default(shared, direction);
     drop_nodes(shared, direction);
     // Whatever pair comes next attaches afresh, and claims afresh. A default the user had given
@@ -8325,6 +8352,11 @@ fn publish(shared: &mut Shared) {
             shared.notify(AudioToUi::Devices(devices));
             shared.delivery.list_sent();
         }
+        let facts = published_input_facts(shared);
+        if facts != shared.last_input_facts {
+            shared.last_input_facts.clone_from(&facts);
+            shared.notify(AudioToUi::InputDeviceFacts(facts));
+        }
     }
 
     publish_app_streams(shared);
@@ -8535,7 +8567,27 @@ fn published_devices(shared: &Shared) -> Vec<AudioDevice> {
     published
 }
 
+/// The input devices' real endpoint facts, in the same stable order as the published input
+/// devices (by description).
+fn published_input_facts(shared: &Shared) -> Vec<crossfx_core::messages::InputDeviceFacts> {
+    let mut facts: Vec<(String, crossfx_core::messages::InputDeviceFacts)> = shared
+        .devices
+        .iter()
+        .filter_map(|device| {
+            device
+                .input_facts()
+                .map(|facts| (device.description.clone(), facts))
+        })
+        .collect();
+    facts.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.node_name.cmp(&b.1.node_name))
+    });
+    facts.into_iter().map(|(_, facts)| facts).collect()
+}
+
 mod fades;
+mod measure;
 mod route_pairs;
 mod test_sound;
 
@@ -15684,6 +15736,7 @@ mod tests {
             listening: Listening::Headphones,
             step: 0,
             asked: Instant::now(),
+            measure: false,
         });
         let phase = |data: &SinkData| {
             data.dsp
@@ -15755,6 +15808,7 @@ mod tests {
             listening: Listening::Headphones,
             step: 0,
             asked: Instant::now(),
+            measure: false,
         });
         let phase = |data: &SinkData| {
             data.dsp
@@ -16112,5 +16166,56 @@ mod tests {
         );
         assert!(!kept_running(at(700), 8_192, 48_000), "and not more");
         assert!(!kept_running(at(0), 256, 0), "no rate yet: never");
+    }
+
+    #[test]
+    fn linux_measurement_resolves_only_real_known_microphones() {
+        use crossfx_core::calibration::MeasureRefusal;
+        let mut shared = shared_for_tests();
+        for (id, class, name) in [
+            (
+                1,
+                devices::SOURCE_MEDIA_CLASS,
+                "alsa_input.usb-046d_C920-03",
+            ),
+            (2, devices::VIRTUAL_SOURCE_MEDIA_CLASS, "easyeffects_source"),
+            (
+                3,
+                devices::SOURCE_MEDIA_CLASS,
+                "alsa_input.echo-cancel-capture",
+            ),
+            (4, devices::SOURCE_MEDIA_CLASS, "crossfx_input"),
+        ] {
+            let device = DeviceInfo::from_props(id, &|key: &str| match key {
+                "media.class" => Some(class),
+                "node.name" => Some(name),
+                "node.description" => Some(name),
+                _ => None,
+            })
+            .expect("a source");
+            shared.devices.push(device);
+        }
+        assert_eq!(
+            measure::resolve_mic(&shared, "alsa_input.usb-046d_C920-03"),
+            Ok("alsa_input.usb-046d_C920-03".to_owned())
+        );
+        assert_eq!(
+            measure::resolve_mic(&shared, "easyeffects_source"),
+            Err(MeasureRefusal::NoCapture),
+            "a virtual source refused"
+        );
+        assert_eq!(
+            measure::resolve_mic(&shared, "alsa_input.echo-cancel-capture"),
+            Err(MeasureRefusal::NoCapture),
+            "an echo-canceller source refused"
+        );
+        assert_eq!(
+            measure::resolve_mic(&shared, "crossfx_input"),
+            Err(MeasureRefusal::NoCapture)
+        );
+        assert_eq!(
+            measure::resolve_mic(&shared, "missing"),
+            Err(MeasureRefusal::NoCapture)
+        );
     }
 }

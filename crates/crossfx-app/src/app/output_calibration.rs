@@ -12,10 +12,10 @@
 use std::time::Instant;
 
 use super::App;
-use crate::output_calibration::{Command, Context, Wizard, tooltip};
+use crate::output_calibration::{Command, Context, MicOption, Wizard, tooltip};
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{OutputCalibration, ProbeRefusal};
-use crossfx_core::enhancers::ShownKind;
+use crossfx_core::enhancers::{OutputFacts, ShownKind};
 use crossfx_core::messages::{DspCompat, UiToAudio};
 use crossfx_ui::dialogs::output_calibration::{OcAction, OutputCalibrationView};
 
@@ -119,6 +119,34 @@ impl App {
         }
     }
 
+    /// The engine refused a measurement request (K5).
+    pub(crate) fn output_calibration_measure_refused(
+        &mut self,
+        generation: u32,
+        reason: crossfx_core::calibration::MeasureRefusal,
+    ) {
+        if let Some(wizard) = self.output_calibration.as_mut() {
+            let commands = wizard.measure_refused(generation, reason);
+            self.carry_out_output_calibration(commands);
+        }
+    }
+
+    /// A measurement finished (K5): its readings update the draft, any further timing group is
+    /// sent, and the preview follows.
+    pub(crate) fn output_calibration_measured(
+        &mut self,
+        generation: u32,
+        outcome: Result<
+            crossfx_core::calibration::MeasureOutcome,
+            crossfx_core::calibration::MeasureFault,
+        >,
+    ) {
+        if let Some(wizard) = self.output_calibration.as_mut() {
+            let commands = wizard.measured(generation, outcome);
+            self.carry_out_output_calibration(commands);
+        }
+    }
+
     /// The output lane's place changed: the window, if it was for another, goes.
     pub(crate) fn calibration_place_heard(&mut self, place: Option<(String, String)>) {
         let stays = place.as_ref().is_some_and(|(device, port)| {
@@ -160,6 +188,58 @@ impl App {
         self.carry_out_output_calibration(commands);
     }
 
+    /// The pure availability facts for microphone measurement, for `--status` and diagnostics.
+    /// Built from the same endpoint/enhancer facts as the wizard's context, never from the
+    /// wizard's listener state (unknown here, so the status assumes separate speakers unless the
+    /// output's own form factor says headphones/headset, and never claims the built-in-speaker
+    /// refusal because only the user's answer can establish that).
+    #[must_use]
+    pub(crate) fn calibration_measurement_availability(
+        &self,
+    ) -> crossfx_core::calibration::MeasureAvailability {
+        use crossfx_core::calibration::{MeasureAvailability, MeasureMicFacts};
+        let params = self.played_params();
+        let device = self
+            .calibration_place
+            .as_ref()
+            .map(|(device, _)| device.as_str());
+        let listed = device.and_then(|device| {
+            self.state
+                .devices
+                .iter()
+                .find(|known| known.direction == DeviceDirection::Output && known.name == device)
+        });
+        let separate_speakers = listed.is_none_or(|known| {
+            let kind = known.form_factor.to_ascii_lowercase();
+            !(kind.contains("headphone") || kind.contains("headset"))
+        });
+        let facts = device.and_then(|device| self.device_effects().facts.as_ref()?.output(device));
+        let (processed_by, leveller) = processing_facts(facts);
+        let (mics, default_mic) = self.calibration_mics();
+        let effective = default_mic
+            .as_deref()
+            .and_then(|name| mics.iter().find(|mic| mic.name == name))
+            .or_else(|| mics.first());
+        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo);
+        MeasureAvailability {
+            separate_speakers,
+            sound_mode_supported: !apo && params.compat != DspCompat::Windows,
+            output_busy: self.calibration_place.is_none(),
+            muted: params.mute,
+            processed_by,
+            leveller,
+            built_in_speakers: false,
+            mic: effective.map(|mic| MeasureMicFacts {
+                bluetooth: mic.bluetooth,
+                built_in: mic.built_in,
+                virtual_node: mic.virtual_node,
+                echo_cancel: mic.echo_cancel,
+                raw_supported: mic.raw_supported,
+            }),
+        }
+    }
+
     /// What Settings ▸ Audio's "Calibrate…" says in its tooltip; `None` while the output lane
     /// plays on no device, when the button is grey.
     #[must_use]
@@ -169,10 +249,59 @@ impl App {
             .map(|(device, port)| tooltip(&self.settings.output_calibrations, device, port))
     }
 
-    /// The power and whether «Like the original FxSound LLC» plays its own sound.
-    fn sound_state(&self) -> (bool, bool) {
+    /// The power, whether «Like the original FxSound LLC» plays its own sound, the mute, and
+    /// the effective sound mode (driver/cable/APO): any change interrupts a sound or
+    /// measurement.
+    fn sound_state(&self) -> (bool, bool, bool, Option<crossfx_core::audio_mode::Entry>) {
         let params = self.played_params();
-        (params.power, params.compat == DspCompat::Windows)
+        let mode = self.audio_mode.as_ref().and_then(|mode| mode.effective);
+        (
+            params.power,
+            params.compat == DspCompat::Windows,
+            params.mute,
+            mode,
+        )
+    }
+
+    /// The microphones the measurement page offers: every input device the app lists, with the
+    /// real endpoint facts the engine propagated (`InputDeviceFacts`), never guessed from
+    /// localized descriptions, and the default one.
+    fn calibration_mics(&self) -> (Vec<MicOption>, Option<String>) {
+        let mics: Vec<MicOption> = self
+            .state
+            .devices
+            .iter()
+            .filter(|known| known.direction == DeviceDirection::Input)
+            .map(|known| {
+                let facts = self
+                    .input_device_facts
+                    .iter()
+                    .find(|facts| facts.node_name == known.name)
+                    .cloned()
+                    .unwrap_or_default();
+                MicOption {
+                    name: known.name.clone(),
+                    label: if known.description.is_empty() {
+                        known.name.clone()
+                    } else {
+                        known.description.clone()
+                    },
+                    bluetooth: facts.bluetooth,
+                    built_in: facts.built_in,
+                    virtual_node: known.is_virtual || facts.virtual_node,
+                    echo_cancel: facts.echo_cancel,
+                    raw_supported: facts.raw_supported,
+                }
+            })
+            .collect();
+        let default = self
+            .state
+            .devices
+            .iter()
+            .find(|known| known.direction == DeviceDirection::Input && known.is_default)
+            .map(|known| known.name.clone())
+            .or_else(|| mics.first().map(|mic| mic.name.clone()));
+        (mics, default)
     }
 
     fn output_calibration_context(&self, device: &str) -> Context {
@@ -188,14 +317,10 @@ impl App {
             .facts
             .as_ref()
             .and_then(|facts| facts.output(device));
-        let kinds = facts.map(crossfx_core::enhancers::OutputFacts::shown_kinds);
-        let processing = kinds.as_ref().is_some_and(|kinds| !kinds.is_empty());
-        let processed_by = facts
-            .filter(|_| processing)
-            .and_then(|facts| facts.products.first().cloned());
-        let leveller = kinds
-            .as_ref()
-            .is_some_and(|kinds| kinds.contains(&ShownKind::VolumeLevelling));
+        let (processed_by, leveller) = processing_facts(facts);
+        let (mics, default_mic) = self.calibration_mics();
+        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo);
         Context {
             table: self.settings.output_calibrations.clone(),
             name,
@@ -207,6 +332,10 @@ impl App {
             processed_by,
             leveller,
             ask_socket: cfg!(windows) && !self.has_headphones_sibling(device),
+            mics,
+            default_mic,
+            muted: params.mute,
+            measure_mode_unsupported: apo,
         }
     }
 
@@ -238,6 +367,10 @@ impl App {
             match command {
                 Command::Play(request) => self.send(UiToAudio::PlayProbe(request)),
                 Command::Stop => self.send(UiToAudio::StopProbe),
+                Command::Measure(request) => self.send(UiToAudio::Measure(request)),
+                Command::StopMeasure { generation } => {
+                    self.send(UiToAudio::StopMeasure { generation });
+                }
                 Command::Preview(entry) => self.send(UiToAudio::PreviewOutputCalibration {
                     entry: entry.map(Box::new),
                     compare: false,
@@ -284,6 +417,24 @@ impl App {
     }
 }
 
+/// How the window reads an output's active effects for the measurement availability: the product
+/// that processes it (an empty name when an effect is active but no product is known, so the
+/// refusal is still made and shown with the generic sentence) and whether a volume leveller runs.
+fn processing_facts(facts: Option<&OutputFacts>) -> (Option<String>, bool) {
+    let Some(facts) = facts else {
+        return (None, false);
+    };
+    let kinds = facts.shown_kinds();
+    if kinds.is_empty() {
+        return (None, false);
+    }
+    let processed_by = facts.products.first().cloned().unwrap_or_default();
+    (
+        Some(processed_by),
+        kinds.contains(&ShownKind::VolumeLevelling),
+    )
+}
+
 /// The card's name an endpoint's description ends in, in brackets.
 fn card_of(description: &str) -> Option<&str> {
     let open = description.find('(')?;
@@ -293,7 +444,8 @@ fn card_of(description: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::card_of;
+    use super::{card_of, processing_facts};
+    use crossfx_core::enhancers::{Kind, OutputFacts};
 
     #[test]
     fn a_cards_name_is_what_its_endpoints_names_end_in() {
@@ -302,5 +454,39 @@ mod tests {
             Some("Realtek(R) Audio")
         );
         assert_eq!(card_of("Speakers"), None);
+    }
+
+    #[test]
+    fn an_active_effect_without_a_product_still_refuses_with_an_empty_name() {
+        let facts = |kinds: Vec<Kind>, products: &[&str]| OutputFacts {
+            kinds: Some(kinds),
+            products: products
+                .iter()
+                .map(|product| (*product).to_owned())
+                .collect(),
+            ..OutputFacts::default()
+        };
+        assert_eq!(processing_facts(None), (None, false));
+        assert_eq!(
+            processing_facts(Some(&facts(Vec::new(), &["Realtek"]))),
+            (None, false),
+            "installed but not running is not processing"
+        );
+        assert_eq!(
+            processing_facts(Some(&facts(vec![Kind::Equalizer], &[]))),
+            (Some(String::new()), false),
+            "an active effect with no known product is still refused"
+        );
+        assert_eq!(
+            processing_facts(Some(&facts(vec![Kind::LoudnessEqualizer], &[]))),
+            (Some(String::new()), true)
+        );
+        assert_eq!(
+            processing_facts(Some(&facts(
+                vec![Kind::Equalizer],
+                &["Realtek Audio Console"]
+            ))),
+            (Some("Realtek Audio Console".to_owned()), false)
+        );
     }
 }

@@ -2399,9 +2399,54 @@ pub struct CalibrationStatus {
     pub preamp_db: Option<f64>,
     /// Whether the speakers part plays: swap, polarity or a level.
     pub speakers_active: bool,
+    /// The delays playing, ms by position, when the delay part plays; empty otherwise.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delays: std::collections::BTreeMap<String, f32>,
+    /// Whether the delay lines play.
+    pub timing_active: bool,
+    /// How many room cuts play; 0 when the room part rests or is off.
+    pub room_cuts: usize,
+    /// Whether the room bass stage lowers anything.
+    pub room_active: bool,
+    /// What the delays add to what is heard: max − min delay after normalisation, ms.
+    pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
     /// `low_rate`, `compare` or `refused`; `null` otherwise.
     pub reason: Option<&'static str>,
+    /// Whether microphone measurement is available for this device and microphone, and why not:
+    /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
+    pub measurement: MeasurementStatus,
+}
+
+/// `output.calibration.measurement` in `--status --json`: whether a microphone measurement could
+/// start now, and the closed `MeasureRefusal::code` when not.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MeasurementStatus {
+    pub available: bool,
+    pub reason: Option<&'static str>,
+}
+
+impl MeasurementStatus {
+    /// From the shared pure availability facts.
+    #[must_use]
+    pub fn of(facts: &crossfx_core::calibration::MeasureAvailability) -> Self {
+        let refusal = crossfx_core::calibration::measure_availability(facts);
+        Self {
+            available: refusal.is_none(),
+            reason: refusal
+                .as_ref()
+                .map(crossfx_core::calibration::MeasureRefusal::code),
+        }
+    }
+
+    /// The value of the text status's `measurement:` line.
+    #[must_use]
+    pub fn line(&self) -> String {
+        match self.reason {
+            None => "available".to_owned(),
+            Some(reason) => format!("unavailable ({reason})"),
+        }
+    }
 }
 
 impl CalibrationStatus {
@@ -2415,13 +2460,18 @@ impl CalibrationStatus {
         original: bool,
         rate: u32,
     ) -> Self {
+        // A preview is unsaved: its entry is not in the table (`playing.entry` is None), so
+        // entry-dependent fields stay consistent (saved false, no active parts with empty data)
+        // instead of reporting timing/room active with no delays or cuts.
         let entry = playing
             .entry
             .and_then(|index| table.get(usize::from(index)));
+        let preview = playing.preview;
+        let profile_playing = playing.profile && entry.is_some() && !preview;
         let spec = entry.and_then(|entry| entry.profile_spec().ok().flatten());
         let design = spec
             .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
-        let reason = if !playing.profile {
+        let reason = if !profile_playing {
             None
         } else if original {
             Some("original_sound")
@@ -2436,18 +2486,56 @@ impl CalibrationStatus {
         } else {
             None
         };
+        // Delays as the lane applies them: normalised by subtracting the earliest layout
+        // position's delay; only positions actually delayed (> 0) are listed.
+        let delays = if playing.timing && !original && !preview {
+            entry
+                .map(|entry| normalised_delays(&entry.delays_ms, playing.layout))
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let timing_active = !delays.is_empty();
+        let room_cuts = if playing.room && !original && !preview {
+            entry
+                .and_then(|entry| entry.room_spec().ok().flatten())
+                .map_or(0, |room| room.cuts().len())
+        } else {
+            0
+        };
         Self {
-            saved: playing.entry.is_some() || playing.preview,
-            profile: playing
-                .profile
+            saved: playing.entry.is_some(),
+            profile: profile_playing
                 .then(|| entry.map(|entry| entry.profile.clone()).unwrap_or_default()),
-            profile_active: playing.profile && reason.is_none(),
+            profile_active: profile_playing && reason.is_none(),
             preamp_db: design
-                .filter(|_| playing.profile)
+                .filter(|_| profile_playing)
                 .map(|design| (design.preamp_db * 10.0).round() / 10.0),
-            speakers_active: playing.speakers && !original,
+            speakers_active: playing.speakers && !original && !preview && entry.is_some(),
+            delays,
+            timing_active,
+            room_cuts,
+            room_active: room_cuts > 0,
+            added_latency_ms: if timing_active {
+                playing.added_latency_ms
+            } else {
+                0.0
+            },
             reason,
+            measurement: MeasurementStatus {
+                available: true,
+                reason: None,
+            },
         }
+    }
+
+    /// Fill in the measurement availability from the shared pure policy (status/diagnostics).
+    pub fn with_measurement(
+        mut self,
+        facts: &crossfx_core::calibration::MeasureAvailability,
+    ) -> Self {
+        self.measurement = MeasurementStatus::of(facts);
+        self
     }
 
     /// The `calibration:` line of the text status.
@@ -2468,12 +2556,48 @@ impl CalibrationStatus {
         if self.speakers_active {
             parts.push("channels checked".to_owned());
         }
+        if self.timing_active {
+            parts.push(format!("delays +{:.2} ms", self.added_latency_ms));
+        }
+        if self.room_active {
+            parts.push(format!("room {} cuts", self.room_cuts));
+        }
         if parts.is_empty() {
             "none".to_owned()
         } else {
             parts.join(", ")
         }
     }
+}
+
+/// The delays as the lane plays them for `layout`: each delay minus the earliest layout
+/// position's delay, with positions at 0 left out. A missing layout checks every named position.
+fn normalised_delays(
+    delays: &std::collections::BTreeMap<String, f32>,
+    layout: crossfx_core::calibration::Layout,
+) -> std::collections::BTreeMap<String, f32> {
+    use crossfx_core::calibration::Position;
+    let positions: Vec<Position> = {
+        let in_layout: Vec<Position> = layout.positions().iter().flatten().copied().collect();
+        if in_layout.is_empty() {
+            Position::ALL.to_vec()
+        } else {
+            in_layout
+        }
+    };
+    let delay_of =
+        |position: &Position| -> f32 { delays.get(position.name()).copied().unwrap_or(0.0) };
+    let earliest = positions.iter().map(delay_of).fold(f32::INFINITY, f32::min);
+    if !earliest.is_finite() {
+        return std::collections::BTreeMap::new();
+    }
+    positions
+        .iter()
+        .filter_map(|position| {
+            let normalised = delay_of(position) - earliest;
+            (normalised > 0.0).then(|| (position.name().to_owned(), normalised))
+        })
+        .collect()
 }
 
 /// The input lane: a [`LaneStatus`] and the noise suppression in force.
@@ -2557,6 +2681,7 @@ pub fn status_document(app: &App) -> StatusDocument {
                     app.windows_parity().sound(),
                     status.sample_rate,
                 )
+                .with_measurement(&app.calibration_measurement_availability())
             }),
         }
     };
@@ -2860,6 +2985,7 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
     }
     if let Some(calibration) = &doc.output.calibration {
         let _ = writeln!(out, "calibration: {}", calibration.line());
+        let _ = writeln!(out, "measurement: {}", calibration.measurement.line());
     }
     if microphone {
         let _ = writeln!(out, "input_preset: {}", preset(&doc.input.lane));
@@ -5614,6 +5740,116 @@ mod tests {
         assert_eq!(
             resting.line(),
             "Some Headphones (resting: low_rate), channels checked"
+        );
+    }
+
+    #[test]
+    fn the_status_reports_delays_and_room_cuts_and_they_rest_with_the_original_sound() {
+        use crossfx_core::calibration::{OutputCalibration, Playing};
+        let mut entry = OutputCalibration::new("dev", "");
+        entry.timing_on = true;
+        entry.delays_ms.insert("FL".to_owned(), 3.0);
+        entry.delays_ms.insert("FR".to_owned(), 1.0);
+        entry.room_on = true;
+        entry.room_cuts.push("PK 63 -6 4".to_owned());
+        let table = [entry];
+        let playing = Playing {
+            entry: Some(0),
+            timing: true,
+            room: true,
+            added_latency_ms: 2.0,
+            ..Playing::default()
+        };
+        // Without a layout every named position counts, so the missing ones sit at 0 and the
+        // entry's own values are already normalised.
+        let status = CalibrationStatus::of(playing, &table, true, false, 48_000);
+        assert!(status.timing_active && status.room_active);
+        assert_eq!(status.room_cuts, 1);
+        assert!((status.added_latency_ms - 2.0).abs() < 1e-6);
+        assert_eq!(status.delays.get("FL"), Some(&3.0));
+        assert_eq!(status.delays.get("FR"), Some(&1.0));
+        // With the lane's stereo layout, delays are reported as the lane applies them:
+        // min-subtracted, zero omitted.
+        let stereo = crossfx_core::calibration::Layout::new(&[
+            Some(crossfx_core::calibration::Position::FrontLeft),
+            Some(crossfx_core::calibration::Position::FrontRight),
+        ]);
+        let status = CalibrationStatus::of(
+            Playing {
+                layout: stereo,
+                ..playing
+            },
+            &table,
+            true,
+            false,
+            48_000,
+        );
+        assert_eq!(status.delays.get("FL"), Some(&2.0));
+        assert_eq!(status.delays.get("FR"), None);
+        let json = serde_json::to_value(&status).expect("JSON");
+        assert_eq!(json["timing_active"], true);
+        assert_eq!(json["room_cuts"], 1);
+        assert_eq!(json["delays"]["FL"], 2.0);
+        assert!(json["delays"].get("FR").is_none());
+        assert_eq!(status.line(), "delays +2.00 ms, room 1 cuts");
+        // «Like the original FxSound LLC» with sound switches calibration off.
+        let original = CalibrationStatus::of(playing, &table, true, true, 48_000);
+        assert!(!original.timing_active && !original.room_active);
+        assert_eq!(original.room_cuts, 0);
+        assert!(original.delays.is_empty());
+        assert_eq!(original.line(), "none");
+        // A saved entry whose parts are off plays nothing and reports nothing.
+        let off = CalibrationStatus::of(
+            Playing {
+                entry: Some(0),
+                ..Playing::default()
+            },
+            &table,
+            true,
+            false,
+            48_000,
+        );
+        assert!(!off.timing_active && !off.room_active);
+        let json = serde_json::to_value(&off).expect("JSON");
+        assert!(json.get("delays").is_none(), "empty delays are left out");
+        // A preview is unsaved and its entry is not in the table: active flags never claim
+        // data that is not there, and the measurement availability is reported separately.
+        let preview = CalibrationStatus::of(
+            Playing {
+                preview: true,
+                profile: true,
+                speakers: true,
+                timing: true,
+                room: true,
+                ..Playing::default()
+            },
+            &table,
+            true,
+            false,
+            48_000,
+        );
+        assert!(!preview.saved);
+        assert!(!preview.timing_active && !preview.room_active && !preview.speakers_active);
+        assert!(!preview.profile_active);
+        assert!(preview.delays.is_empty() && preview.room_cuts == 0);
+        let json = serde_json::to_value(&preview).expect("JSON");
+        assert_eq!(json["measurement"]["available"], true);
+        assert!(json["measurement"]["reason"].is_null());
+        let facts = crossfx_core::calibration::MeasureAvailability {
+            separate_speakers: true,
+            sound_mode_supported: true,
+            mic: Some(crossfx_core::calibration::MeasureMicFacts {
+                bluetooth: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let unavailable = status.with_measurement(&facts);
+        assert!(!unavailable.measurement.available);
+        assert_eq!(unavailable.measurement.reason, Some("bluetooth_mic"));
+        assert_eq!(
+            unavailable.measurement.line(),
+            "unavailable (bluetooth_mic)"
         );
     }
 

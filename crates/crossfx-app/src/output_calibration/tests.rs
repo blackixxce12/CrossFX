@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use crossfx_core::calibration::TimingResult;
 use crossfx_ui::dialogs::output_calibration::{SWAP_SIDES, USE_CORRECTION};
 
 const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
@@ -960,4 +961,1478 @@ fn a_new_profile_is_not_saved_when_the_table_is_full() {
         Some("Too many saved devices. Remove one first.")
     );
     assert_eq!(wizard.page(), OcPage::Profile);
+}
+
+/// A context with one separate microphone that can be measured (RAW unknown here; the engine
+/// would refuse `MicNotRaw' when it cannot open it RAW) and a default.
+fn mic_context() -> Context {
+    Context {
+        name: "Speakers (Realtek)".to_owned(),
+        form_factor: "Speakers".to_owned(),
+        mics: vec![MicOption {
+            name: "fifine".to_owned(),
+            label: "Microphone (FIFINE)".to_owned(),
+            ..MicOption::default()
+        }],
+        default_mic: Some("fifine".to_owned()),
+        ..Context::default()
+    }
+}
+
+fn open_with(layout: Layout, context: Context) -> (Wizard, Instant) {
+    let now = Instant::now();
+    (Wizard::open(DEVICE, "", layout, context, now), now)
+}
+
+/// Put the wizard on the measurement page with the listener answer "Separate speakers", as the
+/// start page's button does after asking the listening question.
+fn on_measure_page(context: Context) -> (Wizard, Instant) {
+    let (mut wizard, now) = open_with(stereo(), context);
+    wizard.act(OcAction::OpenMeasure, now);
+    // Listener was unanswered: the listening question opens first.
+    assert_eq!(wizard.page(), OcPage::Listening);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    assert_eq!(wizard.page(), OcPage::Measure);
+    (wizard, now)
+}
+
+fn measure_requests(commands: &[Command]) -> Vec<MeasureRequest> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Measure(request) => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_delay_page_edits_keeps_values_and_saves_with_the_entry() {
+    let (mut wizard, now) = open_with(stereo(), context());
+    let commands = wizard.act(OcAction::OpenDelays, now);
+    assert_eq!(wizard.page(), OcPage::Delays);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Preview(Some(_))))
+    );
+    let view = wizard.view();
+    let delays = view.delays_page.expect("delay page view");
+    assert_eq!(delays.rows.len(), 2);
+    assert_eq!(delays.rows[0].label, "Front left");
+    assert_eq!(delays.added_ms, 0.0);
+    // Type 1.50 ms on the left: stored, switch on, preview follows, note says 1.50 ms.
+    let commands = wizard.act(OcAction::Delay(0, 1.5), now);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Preview(Some(_))))
+    );
+    let draft = wizard.draft();
+    assert_eq!(draft.delays_ms.get("FL"), Some(&1.5));
+    assert!(draft.timing_on);
+    let view = wizard.view();
+    assert!((view.delays_page.as_ref().unwrap().added_ms - 1.5).abs() < 1e-6);
+    // Out of range and non-finite are refused, keeping the last valid value.
+    wizard.act(OcAction::Delay(0, 20.5), now);
+    wizard.act(OcAction::Delay(0, -1.0), now);
+    wizard.act(OcAction::Delay(0, f32::NAN), now);
+    assert_eq!(wizard.draft().delays_ms.get("FL"), Some(&1.5));
+    // Reset clears one channel.
+    wizard.act(OcAction::ResetDelay(0), now);
+    assert!(wizard.draft().delays_ms.is_empty());
+    assert!(!wizard.draft().timing_on);
+    // Next goes to Done with a preview, Save writes the delays and switches.
+    wizard.act(OcAction::Delay(1, 2.0), now);
+    let commands = wizard.act(OcAction::Next, now);
+    assert_eq!(wizard.page(), OcPage::Done);
+    assert!(commands.iter().any(|command| matches!(command, Command::Preview(Some(entry)) if entry.delays_ms.get("FR") == Some(&2.0))));
+    let commands = wizard.act(OcAction::Save, now);
+    let saved = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Save(entry) => Some(entry.clone()),
+            _ => None,
+        })
+        .expect("saved");
+    assert_eq!(saved.delays_ms.get("FR"), Some(&2.0));
+    assert!(saved.timing_on);
+}
+
+#[test]
+fn the_saved_switches_keep_their_values_when_switched_off_and_remove_clears_all() {
+    let mut entry = OutputCalibration::new(DEVICE, "");
+    entry.name = "Speakers (Realtek)".to_owned();
+    entry.timing_on = true;
+    entry.delays_ms.insert("FR".to_owned(), 1.25);
+    entry.room_on = true;
+    entry.room_cuts.push("PK 63 -4.5 5.2".to_owned());
+    let layout = stereo();
+    let context = Context {
+        table: vec![entry],
+        ..mic_context()
+    };
+    let (mut wizard, now) = open_with(layout, context);
+    let view = wizard.view();
+    assert!(view.timing_room && !view.timing_only_headphones);
+    assert_eq!(view.delay_switch, Some(true));
+    assert_eq!(view.room_switch, Some(true));
+    let commands = wizard.act(OcAction::TimingOn(false), now);
+    let saved = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Save(entry) => Some(entry.clone()),
+            _ => None,
+        })
+        .expect("stored");
+    assert!(!saved.timing_on);
+    assert_eq!(saved.delays_ms.get("FR"), Some(&1.25), "value kept");
+    assert!(saved.room_on);
+    let commands = wizard.act(OcAction::RoomOn(false), now);
+    let saved = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Save(entry) => Some(entry.clone()),
+            _ => None,
+        })
+        .expect("stored");
+    assert!(!saved.room_on);
+    assert_eq!(saved.room_cuts, ["PK 63 -4.5 5.2"]);
+    // Remove clears the whole entry, delays and cuts included.
+    let commands = wizard.act(OcAction::Remove, now);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Remove(_, _)))
+    );
+    assert!(wizard.draft().delays_ms.is_empty() && wizard.draft().room_cuts.is_empty());
+}
+
+#[test]
+fn headphones_hide_the_timing_block_with_one_line() {
+    let (mut wizard, now) = open_with(stereo(), context());
+    wizard.act(OcAction::Begin, now);
+    wizard.act(OcAction::Listen(Listener::Headphones), now);
+    wizard.act(OcAction::Back, now);
+    wizard.act(OcAction::Back, now);
+    let view = wizard.view();
+    assert_eq!(wizard.page(), OcPage::Start);
+    assert!(view.timing_only_headphones);
+    assert!(!view.timing_room);
+    assert!(!view.measure_open);
+}
+
+#[test]
+fn a_timing_measurement_applies_cuts_and_delays_and_keeps_k1_and_k2() {
+    let mut saved = OutputCalibration::new(DEVICE, "");
+    saved.name = "Speakers (Realtek)".to_owned();
+    saved.speakers_on = true;
+    saved.swap_front = true;
+    saved.profile = "Example".to_owned();
+    saved.profile_on = true;
+    saved.filters.push("PK 1000 2 1".to_owned());
+    let context = Context {
+        table: vec![saved],
+        ..mic_context()
+    };
+    let (mut wizard, now) = on_measure_page(context);
+    let view = wizard.view();
+    let measure = view.measure_page.unwrap();
+    assert_eq!(measure.stage, MeasureStage::Setup);
+    assert!(measure.can_measure);
+    assert!(
+        measure
+            .mics
+            .iter()
+            .any(|mic| mic.selected && mic.label == "Microphone (FIFINE)")
+    );
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let request = measure_requests(&commands).pop().expect("timing request");
+    assert_eq!(request.mic, "fifine");
+    assert_eq!(request.listening, Listening::Speakers);
+    assert_eq!(
+        request.kind,
+        MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None]
+        }
+    );
+    assert_eq!(request.step, 0);
+    assert!(wizard.is_live());
+    let generation = request.generation;
+    let outcome = Ok(MeasureOutcome::Timing(TimingResult {
+        readings: vec![
+            TimingReading {
+                position: Position::FrontLeft,
+                level_db: 0.0,
+                delay_ms: 0.0,
+                snr_db: 36.0,
+            },
+            TimingReading {
+                position: Position::FrontRight,
+                level_db: -3.0,
+                delay_ms: 1.2,
+                snr_db: 36.0,
+            },
+        ],
+        snr_db: 36.0,
+        marker_db: -10.0,
+    }));
+    let commands = wizard.measured(generation, outcome);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Preview(Some(_))))
+    );
+    let draft = wizard.draft().clone();
+    assert_eq!(
+        draft.levels_db.get("FL"),
+        Some(&-3.0),
+        "quietest is the reference"
+    );
+    // FR arrives later (farthest), so it needs no delay; the earlier FL is delayed to meet it.
+    assert_eq!(draft.delays_ms.get("FL"), Some(&1.2));
+    assert!(
+        !draft.delays_ms.contains_key("FR"),
+        "the latest arrival needs no delay"
+    );
+    assert!(draft.timing_on);
+    assert_eq!(draft.filters, ["PK 1000 2 1"], "K2 profile preserved");
+    assert!(draft.swap_front, "K1 check preserved");
+    let view = wizard.view();
+    let measure = view.measure_page.unwrap();
+    assert_eq!(measure.stage, MeasureStage::Timing);
+    assert!(measure.timing_can_next);
+    assert_eq!(measure.timing_rows.len(), 2);
+    assert_eq!(measure.timing_rows[0].level, "0 dB");
+    assert_eq!(measure.timing_rows[1].level, "\u{2212}3 dB");
+    // Next opens the room bass stage.
+    wizard.act(OcAction::Next, now);
+    let measure = wizard.view().measure_page.unwrap();
+    assert_eq!(measure.stage, MeasureStage::Bass);
+    assert_eq!(measure.places.len(), 5);
+    assert!(!measure.bass_can_next);
+}
+
+#[test]
+fn five_bass_places_make_room_cuts_and_save_them() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let generation = measure_requests(&commands)[0].generation;
+    wizard.measured(
+        generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: vec![
+                TimingReading {
+                    position: Position::FrontLeft,
+                    level_db: 0.0,
+                    delay_ms: 0.0,
+                    snr_db: 40.0,
+                },
+                TimingReading {
+                    position: Position::FrontRight,
+                    level_db: 0.0,
+                    delay_ms: 0.0,
+                    snr_db: 40.0,
+                },
+            ],
+            snr_db: 40.0,
+            marker_db: -12.0,
+        })),
+    );
+    wizard.act(OcAction::Next, now);
+    let grid = crossfx_dsp::measure::bass_grid();
+    let bump = BassPosition {
+        response_db: grid
+            .iter()
+            .map(|&f| {
+                let x = (f / 60.0).log2() / 0.10;
+                (9.0 * (-0.5 * x * x).exp()) as f32
+            })
+            .collect(),
+        snr_db: 40.0,
+        marker_db: 0.0,
+    };
+    for place in 0..5 {
+        let commands = wizard.act(OcAction::MeasurePlace(place), now);
+        let request = measure_requests(&commands).pop().expect("bass request");
+        assert_eq!(request.kind, MeasureKind::Bass);
+        assert_eq!(request.listening, Listening::Speakers);
+        assert_eq!(request.step, 0);
+        let _ = wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump.clone())));
+    }
+    let view = wizard.view();
+    let measure = view.measure_page.unwrap();
+    assert!(measure.bass_done && measure.bass_can_next);
+    assert!(!measure.bass_cuts.is_empty() && measure.bass_cuts.len() <= 6);
+    assert!(
+        measure
+            .bass_notes
+            .iter()
+            .any(|note| note.contains("Only peaks"))
+    );
+    assert!(
+        !measure.curve_before.is_empty() && measure.curve_before.len() == measure.curve_after.len()
+    );
+    let draft = wizard.draft().clone();
+    assert!(draft.room_on && !draft.room_cuts.is_empty());
+    assert!(
+        draft
+            .room_cuts
+            .iter()
+            .all(|text| RoomCut::parse(text).is_some())
+    );
+    let commands = wizard.act(OcAction::Next, now);
+    assert_eq!(wizard.page(), OcPage::Done);
+    assert!(commands.iter().any(|command| matches!(command, Command::Preview(Some(entry)) if entry.room_on && entry.room_cuts.len() == draft.room_cuts.len())));
+    let saved = wizard
+        .act(OcAction::Save, now)
+        .into_iter()
+        .find_map(|command| match command {
+            Command::Save(entry) => Some(entry),
+            _ => None,
+        })
+        .expect("saved");
+    assert_eq!(saved.room_cuts, draft.room_cuts);
+    assert!(saved.room_on);
+}
+
+#[test]
+fn surround_timing_runs_the_front_pair_then_the_others_and_skips_lfe() {
+    let (mut wizard, now) = open_with(surround(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let first = measure_requests(&commands)[0].clone();
+    assert_eq!(
+        first.kind,
+        MeasureKind::Timing {
+            channels: [
+                Some(Position::FrontLeft),
+                Some(Position::FrontRight),
+                Some(Position::FrontCentre)
+            ]
+        }
+    );
+    let one = |position: Position| TimingReading {
+        position,
+        level_db: 0.0,
+        delay_ms: 0.0,
+        snr_db: 40.0,
+    };
+    let commands = wizard.measured(
+        first.generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: vec![
+                one(Position::FrontLeft),
+                one(Position::FrontRight),
+                one(Position::FrontCentre),
+            ],
+            snr_db: 40.0,
+            marker_db: -12.0,
+        })),
+    );
+    let second = measure_requests(&commands).pop().expect("second group");
+    // The reference channel (Front left) is repeated in every group for a common timeline.
+    assert_eq!(
+        second.kind,
+        MeasureKind::Timing {
+            channels: [
+                Some(Position::FrontLeft),
+                Some(Position::SideLeft),
+                Some(Position::SideRight),
+            ]
+        },
+        "LFE is not measured and the remaining positions follow with the reference"
+    );
+    wizard.measured(
+        second.generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: vec![
+                one(Position::FrontLeft),
+                one(Position::SideLeft),
+                one(Position::SideRight),
+            ],
+            snr_db: 40.0,
+            marker_db: -12.0,
+        })),
+    );
+    let rows = wizard.view().measure_page.unwrap().timing_rows;
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row.label != "Subwoofer"));
+}
+
+#[test]
+fn measurement_refusals_are_honest_and_stop_hide_and_escape_end_the_burst() {
+    // Muted output: refused before sending anything.
+    let (mut wizard, now) = on_measure_page(Context {
+        muted: true,
+        ..mic_context()
+    });
+    let view = wizard.view();
+    assert!(
+        view.message
+            .as_deref()
+            .is_some_and(|text| text.contains("muted"))
+    );
+    assert!(!view.measure_page.unwrap().can_measure);
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    assert!(measure_requests(&commands).is_empty());
+    let _ = (wizard, now);
+
+    // APO mode (and the start page note): the action is gated honestly and never opens the
+    // measurement page.
+    let (mut wizard, now) = open_with(
+        stereo(),
+        Context {
+            measure_mode_unsupported: true,
+            ..mic_context()
+        },
+    );
+    assert!(wizard.view().notes.iter().any(|note| note.contains("APO")));
+    assert!(!wizard.view().measure_open);
+    let commands = wizard.act(OcAction::OpenMeasure, now);
+    assert!(commands.is_empty());
+    assert_eq!(wizard.page(), OcPage::Start);
+    wizard.act(OcAction::OpenDelays, now);
+    assert_eq!(wizard.page(), OcPage::Start);
+    assert_eq!(wizard.act(OcAction::Next, now), Vec::new());
+    assert_eq!(wizard.act(OcAction::Save, now), Vec::new());
+
+    // Bluetooth microphone.
+    let (wizard, _now) = on_measure_page(Context {
+        mics: vec![MicOption {
+            name: "bt".to_owned(),
+            label: "Headset (Bluetooth)".to_owned(),
+            bluetooth: true,
+            ..MicOption::default()
+        }],
+        default_mic: Some("bt".to_owned()),
+        ..Context::default()
+    });
+    let view = wizard.view();
+    assert!(
+        view.message
+            .as_deref()
+            .is_some_and(|text| text.contains("Bluetooth"))
+    );
+    assert!(!view.measure_page.unwrap().can_measure);
+
+    // A measurement in flight: Stop ends it with StopMeasure, no outcome; Escape too.
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let request = measure_requests(&commands)[0].clone();
+    let commands = wizard.act(OcAction::Stop, now);
+    assert!(commands.iter().any(
+        |command| matches!(command, Command::StopMeasure { generation } if *generation == request.generation)
+    ));
+    assert!(!wizard.is_live());
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("interrupted"))
+    );
+    // Interrupt (window hidden, power/mute/mode change) also sends StopMeasure.
+    let commands = wizard.act(OcAction::MeasureAgain, now);
+    let request = measure_requests(&commands)[0].clone();
+    let commands = wizard.interrupt();
+    assert!(commands.iter().any(
+        |command| matches!(command, Command::StopMeasure { generation } if *generation == request.generation)
+    ));
+    // Engine refusal is shown and stops waiting.
+    let commands = wizard.act(OcAction::MeasureAgain, now);
+    let request = measure_requests(&commands)[0].clone();
+    wizard.measure_refused(request.generation, MeasureRefusal::MicNotRaw);
+    assert!(!wizard.is_live());
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("RAW"))
+    );
+    // Escape with nothing live closes the window.
+    let commands = wizard.act(OcAction::Escape, now);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Close))
+    );
+}
+
+#[test]
+fn louder_raises_the_step_and_retries_with_the_new_cap() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let first = measure_requests(&commands)[0].clone();
+    assert_eq!(first.step, 0);
+    wizard.measured(
+        first.generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: vec![
+                TimingReading {
+                    position: Position::FrontLeft,
+                    level_db: 0.0,
+                    delay_ms: 0.0,
+                    snr_db: 25.0,
+                },
+                TimingReading {
+                    position: Position::FrontRight,
+                    level_db: 0.0,
+                    delay_ms: 0.0,
+                    snr_db: 25.0,
+                },
+            ],
+            snr_db: 25.0,
+            marker_db: -10.0,
+        })),
+    );
+    let view = wizard.view();
+    assert!(view.measure_page.as_ref().unwrap().can_louder);
+    let commands = wizard.act(OcAction::Louder, now);
+    let second = measure_requests(&commands).pop().expect("retry request");
+    assert_eq!(second.step, 1);
+    assert_eq!(second.kind, first.kind);
+    assert_eq!(wizard.step(), 1);
+}
+
+// ---- round 2 findings: deadlines, SNR gates, baseline rollback, repeat, gating ---------------
+
+fn surrounding_7_1() -> Layout {
+    Layout::new(&[
+        Some(Position::FrontLeft),
+        Some(Position::FrontRight),
+        Some(Position::FrontCentre),
+        Some(Position::Lfe),
+        Some(Position::SideLeft),
+        Some(Position::SideRight),
+        Some(Position::RearLeft),
+        Some(Position::RearRight),
+    ])
+}
+
+fn reading(position: Position, level_db: f32, delay_ms: f32, snr_db: f32) -> TimingReading {
+    TimingReading {
+        position,
+        level_db,
+        delay_ms,
+        snr_db,
+    }
+}
+
+fn timing_result(readings: Vec<TimingReading>, snr_db: f32) -> MeasureOutcome {
+    MeasureOutcome::Timing(TimingResult {
+        readings,
+        snr_db,
+        marker_db: -12.0,
+    })
+}
+
+#[test]
+fn timing_groups_anchor_every_group_on_one_reference_including_seven_point_one_and_singletons() {
+    let (mut wizard, now) = open_with(surrounding_7_1(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    let one = |position: Position| reading(position, 0.0, 0.0, 40.0);
+    let mut commands = wizard.act(OcAction::MeasureStart, now);
+    let expected = [
+        MeasureKind::Timing {
+            channels: [
+                Some(Position::FrontLeft),
+                Some(Position::FrontRight),
+                Some(Position::FrontCentre),
+            ],
+        },
+        MeasureKind::Timing {
+            channels: [
+                Some(Position::FrontLeft),
+                Some(Position::SideLeft),
+                Some(Position::SideRight),
+            ],
+        },
+        MeasureKind::Timing {
+            channels: [
+                Some(Position::FrontLeft),
+                Some(Position::RearLeft),
+                Some(Position::RearRight),
+            ],
+        },
+    ];
+    let mut seen = Vec::new();
+    for (index, expected_kind) in expected.iter().enumerate() {
+        let request = measure_requests(&commands).pop().expect("group request");
+        assert_eq!(&request.kind, expected_kind, "group {index}");
+        seen.push(request.kind);
+        let positions = request.kind.positions();
+        commands = wizard.measured(
+            request.generation,
+            Ok(timing_result(
+                positions.into_iter().map(one).collect(),
+                40.0,
+            )),
+        );
+    }
+    assert_eq!(seen.len(), 3);
+    assert!(measure_requests(&commands).is_empty(), "all groups sent");
+    let rows = wizard.view().measure_page.unwrap().timing_rows;
+    assert_eq!(rows.len(), 7, "seven measured positions, LFE skipped");
+    assert!(rows.iter().all(|row| row.label != "Subwoofer"));
+
+    // A lone front-left layout is a singleton group with a fixed reference; its level/delay
+    // needs no trim.
+    let single = Layout::new(&[Some(Position::FrontLeft)]);
+    let (mut wizard, now) = open_with(single, mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let request = measure_requests(&commands).pop().expect("singleton group");
+    assert_eq!(
+        request.kind,
+        MeasureKind::Timing {
+            channels: [Some(Position::FrontLeft), None, None]
+        }
+    );
+    let _ = wizard.measured(
+        request.generation,
+        Ok(timing_result(vec![one(Position::FrontLeft)], 40.0)),
+    );
+    let view = wizard.view();
+    assert!(view.measure_page.unwrap().timing_can_next);
+    assert!(wizard.draft().levels_db.is_empty() && wizard.draft().delays_ms.is_empty());
+}
+
+#[test]
+fn timing_retries_louder_again_and_back_replace_trims_and_zero_trim_removes_old() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let first = measure_requests(&wizard.act(OcAction::MeasureStart, now))[0].clone();
+    wizard.measured(
+        first.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 25.0),
+                reading(Position::FrontRight, -3.0, 1.2, 25.0),
+            ],
+            25.0,
+        )),
+    );
+    assert_eq!(wizard.draft().levels_db.get("FL"), Some(&-3.0));
+    assert_eq!(wizard.draft().delays_ms.get("FL"), Some(&1.2));
+    assert!(!wizard.draft().delays_ms.contains_key("FR"));
+    assert!(wizard.view().measure_page.unwrap().can_louder);
+
+    // Louder restores the pre-measurement baseline before retrying; no second copy accumulates.
+    let commands = wizard.act(OcAction::Louder, now);
+    assert!(
+        wizard.draft().levels_db.is_empty(),
+        "baseline restored on Louder"
+    );
+    assert!(wizard.draft().delays_ms.is_empty() && !wizard.draft().timing_on);
+    let louder = measure_requests(&commands).pop().expect("retry");
+    assert_eq!(louder.step, 1);
+    wizard.measured(
+        louder.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    // Both readings are now equal: zero trims remove the old trims, timing_on goes off.
+    assert!(
+        wizard.draft().levels_db.is_empty(),
+        "zero level trim removes old"
+    );
+    assert!(
+        wizard.draft().delays_ms.is_empty(),
+        "zero delay trim removes old"
+    );
+    assert!(!wizard.draft().timing_on);
+    assert!(
+        !wizard.view().measure_page.as_ref().unwrap().can_louder,
+        "SNR 40 dB needs no Louder"
+    );
+
+    // MeasureAgain after successes starts clean again and replaces (not adds) the next trims.
+    let commands = wizard.act(OcAction::MeasureAgain, now);
+    let again = measure_requests(&commands).pop().expect("again");
+    assert_eq!(again.step, 0);
+    wizard.measured(
+        again.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, -2.0, 0.4, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    assert_eq!(wizard.draft().levels_db.get("FL"), Some(&-2.0));
+    assert_eq!(wizard.draft().delays_ms.get("FL"), Some(&0.4));
+
+    // Partial success in a multi-group layout then failure rolls the partial draft back.
+    let (mut wizard, now) = open_with(surround(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let first_group = measure_requests(&commands).pop().expect("first group");
+    let one = |position: Position| reading(position, -1.0, 0.5, 40.0);
+    let commands = wizard.measured(
+        first_group.generation,
+        Ok(timing_result(
+            first_group.kind.positions().into_iter().map(one).collect(),
+            40.0,
+        )),
+    );
+    assert!(
+        wizard.draft().levels_db.is_empty() && wizard.draft().delays_ms.is_empty(),
+        "first group applied only at end"
+    );
+    let second = measure_requests(&commands).pop().expect("second group");
+    let _ = wizard.measured(
+        second.generation,
+        Err(MeasureFault::TooNoisy { snr_db: 12.0 }),
+    );
+    assert!(
+        wizard.draft().levels_db.is_empty() && wizard.draft().delays_ms.is_empty(),
+        "failed attempt restored baseline"
+    );
+    assert!(!wizard.is_live());
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("noisy"))
+    );
+    let _ = now;
+    let _ = first_group;
+}
+
+#[test]
+fn timing_group_marker_level_mismatch_and_bass_conflict_refuse_only_that_step() {
+    // Timing groups compare the repeated reference marker level across captures.
+    let (mut wizard, now) = open_with(surround(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let first = measure_requests(&commands).pop().expect("first group");
+    let one = |position: Position| reading(position, 0.0, 0.0, 40.0);
+    let commands = wizard.measured(
+        first.generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: first.kind.positions().into_iter().map(one).collect(),
+            snr_db: 40.0,
+            marker_db: -10.0,
+        })),
+    );
+    let second = measure_requests(&commands).pop().expect("second group");
+    wizard.measured(
+        second.generation,
+        Ok(MeasureOutcome::Timing(TimingResult {
+            readings: second.kind.positions().into_iter().map(one).collect(),
+            snr_db: 40.0,
+            marker_db: -10.8, // 0.8 dB > 0.5 dB: the gain moved between captures
+        })),
+    );
+    assert_eq!(wizard.view().measure_page.unwrap().timing_note, None);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("microphone volume changed")),
+        "{:?}",
+        wizard.view().message
+    );
+    assert!(wizard.draft().levels_db.is_empty() && wizard.draft().delays_ms.is_empty());
+
+    // Bass positions: a conflicting marker level refuses that one place (for Repeat) while the
+    // other accepted places and their cuts stay usable.
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let grid = crossfx_dsp::measure::bass_grid();
+    let bump = |fc: f64| BassPosition {
+        response_db: grid
+            .iter()
+            .map(|&f| {
+                let x = (f / fc).log2() / 0.10;
+                (9.0 * (-0.5 * x * x).exp()) as f32
+            })
+            .collect(),
+        snr_db: 40.0,
+        marker_db: 0.0,
+    };
+    for place in 0..3 {
+        let commands = wizard.act(OcAction::MeasurePlace(place), now);
+        let request = measure_requests(&commands).pop().expect("bass");
+        wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump(60.0))));
+    }
+    let commands = wizard.act(OcAction::MeasurePlace(3), now);
+    let request = measure_requests(&commands).pop().expect("bass place 4");
+    let mut gross = bump(60.0);
+    gross.marker_db = 9.0; // > 6 dB from the others: gain moved / bad placement
+    let _ = wizard.measured(request.generation, Ok(MeasureOutcome::Bass(gross)));
+    let measure = wizard.view().measure_page.unwrap();
+    assert!(
+        !measure.places[3].done && measure.places[2].done,
+        "only the conflicting place is refused: {:?}",
+        measure.places
+    );
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("microphone volume changed"))
+    );
+    // Repeat place 4 with a consistent marker, then place 5: all five accepted and cuts made.
+    let commands = wizard.act(OcAction::MeasurePlace(3), now);
+    let request = measure_requests(&commands).pop().expect("repeat place 4");
+    wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump(60.0))));
+    let commands = wizard.act(OcAction::MeasurePlace(4), now);
+    let request = measure_requests(&commands).pop().expect("place 5");
+    wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump(60.0))));
+    let measure = wizard.view().measure_page.unwrap();
+    assert!(measure.places.iter().all(|place| place.done));
+    assert!(!measure.bass_cuts.is_empty());
+    assert!(measure.bass_done);
+}
+
+#[test]
+fn louder_is_offered_only_below_thirty_db_and_when_the_volume_does_not_limit_it() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let first = measure_requests(&commands)[0].clone();
+    // SNR 30 dB is not noisy enough for Louder.
+    wizard.measured(
+        first.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 30.0),
+                reading(Position::FrontRight, 0.0, 0.0, 33.0),
+            ],
+            30.0,
+        )),
+    );
+    let view = wizard.view();
+    let measure = view.measure_page.unwrap();
+    assert!(!measure.can_louder);
+    assert_eq!(measure.timing_rows[0].quality, "SNR 30 dB");
+    assert_eq!(measure.timing_rows[1].quality, "SNR 33 dB");
+    assert!(measure_requests(&wizard.act(OcAction::Louder, now)).is_empty());
+
+    // A fresh attempt with SNR 25 dB and the lane's slider limiting this generation: no Louder.
+    let commands = wizard.act(OcAction::MeasureAgain, now);
+    let second = measure_requests(&commands)[0].clone();
+    let _ = wizard.tick(
+        ProbeReport {
+            generation: second.generation,
+            phase: ProbePhase::Playing,
+            slider_limits: true,
+        },
+        now,
+    );
+    wizard.measured(
+        second.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 25.0),
+                reading(Position::FrontRight, 0.0, 0.0, 25.0),
+            ],
+            25.0,
+        )),
+    );
+    assert!(!wizard.view().measure_page.unwrap().can_louder);
+    assert!(measure_requests(&wizard.act(OcAction::Louder, now)).is_empty());
+
+    // A new generation's report clears the old generation's volume limit.
+    let commands = wizard.act(OcAction::MeasureAgain, now);
+    let third = measure_requests(&commands)[0].clone();
+    let _ = wizard.tick(
+        ProbeReport {
+            generation: third.generation,
+            phase: ProbePhase::Playing,
+            slider_limits: false,
+        },
+        now,
+    );
+    wizard.measured(
+        third.generation,
+        Err(MeasureFault::TooNoisy { snr_db: 18.0 }),
+    );
+    assert!(wizard.view().measure_page.unwrap().can_louder);
+    let commands = wizard.act(OcAction::Louder, now);
+    assert_eq!(measure_requests(&commands).pop().unwrap().step, 1);
+
+    // Bass: TooNoisy offers Louder; an accepted place below 30 dB keeps it; a mute refusal
+    // blocks both the view and the action.
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let commands = wizard.act(OcAction::MeasurePlace(0), now);
+    let place = measure_requests(&commands).pop().expect("bass place");
+    wizard.measured(
+        place.generation,
+        Err(MeasureFault::TooNoisy { snr_db: 17.0 }),
+    );
+    assert!(wizard.view().measure_page.unwrap().can_louder);
+    let commands = wizard.act(OcAction::Louder, now);
+    let retry = measure_requests(&commands).pop().expect("bass louder");
+    assert_eq!(retry.kind, MeasureKind::Bass);
+    assert_eq!(retry.step, 1);
+    let mut noisy_but_ok = BassPosition {
+        response_db: vec![0.0; crossfx_dsp::measure::bass_grid().len()],
+        snr_db: 25.0,
+        marker_db: 0.0,
+    };
+    wizard.measured(
+        retry.generation,
+        Ok(MeasureOutcome::Bass(noisy_but_ok.clone())),
+    );
+    assert!(wizard.view().measure_page.unwrap().can_louder);
+    noisy_but_ok.snr_db = 40.0;
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let commands = wizard.act(OcAction::MeasurePlace(0), now);
+    let place = measure_requests(&commands).pop().expect("bass");
+    wizard.measured(place.generation, Ok(MeasureOutcome::Bass(noisy_but_ok)));
+    assert!(!wizard.view().measure_page.unwrap().can_louder);
+    // Muted context while on Bass: Louder is refused before sending.
+    wizard.set_context(Context {
+        muted: true,
+        ..mic_context()
+    });
+    assert!(!wizard.view().measure_page.unwrap().can_louder);
+    assert!(measure_requests(&wizard.act(OcAction::Louder, now)).is_empty());
+}
+
+#[test]
+fn leaving_the_listening_question_or_starting_again_drops_the_pending_measure() {
+    // "Measure with a microphone…" asks the listening question first; Back leaves it without a
+    // choice, and the next Start must ask it again rather than jump into the measurement page.
+    let (mut wizard, now) = open_with(stereo(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    assert_eq!(wizard.page(), OcPage::Listening);
+    wizard.act(OcAction::Back, now);
+    assert_eq!(wizard.page(), OcPage::Start);
+    wizard.act(OcAction::Begin, now);
+    assert_eq!(wizard.page(), OcPage::Listening);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    assert_eq!(wizard.page(), OcPage::Sides, "a normal Start, not Measure");
+
+    // The same through Next from the start page.
+    let (mut wizard, now) = open_with(stereo(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Back, now);
+    wizard.act(OcAction::Next, now);
+    assert_eq!(wizard.page(), OcPage::Listening);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    assert_eq!(wizard.page(), OcPage::Sides);
+
+    // Asked directly, Separate speakers still opens the measurement page.
+    let (mut wizard, now) = open_with(stereo(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    assert_eq!(wizard.page(), OcPage::Measure);
+}
+
+#[test]
+fn a_hung_measurement_is_given_up_at_the_ui_deadline_and_escape_still_stops_it() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let request = measure_requests(&commands)[0].clone();
+    assert!(wizard.is_live());
+    let commands = wizard.tick(
+        ProbeReport {
+            generation: request.generation,
+            phase: ProbePhase::Waiting,
+            slider_limits: false,
+        },
+        now + MEASURE_PENDING_LIMIT + Duration::from_millis(1),
+    );
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        Command::StopMeasure { generation } if *generation == request.generation
+    )));
+    assert!(!wizard.is_live());
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("interrupted"))
+    );
+    assert!(wizard.draft().levels_db.is_empty() && wizard.draft().delays_ms.is_empty());
+}
+
+#[test]
+fn back_from_measure_reverts_the_draft_and_preview_and_speakers_on_is_not_forced() {
+    // Delay-only and room-only entries do not turn speakers_on on in preview or save.
+    let (mut wizard, now) = open_with(stereo(), context());
+    let commands = wizard.act(OcAction::OpenDelays, now);
+    let preview = previewed(&commands).expect("delay preview");
+    assert!(!preview.speakers_on);
+    wizard.act(OcAction::Delay(0, 1.5), now);
+    let commands = wizard.act(OcAction::Next, now);
+    assert_eq!(wizard.page(), OcPage::Done);
+    assert!(previewed(&commands).is_some_and(|entry| !entry.speakers_on));
+    let saved = wizard
+        .act(OcAction::Save, now)
+        .into_iter()
+        .find_map(|command| match command {
+            Command::Save(entry) => Some(entry),
+            _ => None,
+        })
+        .expect("saved");
+    assert!(!saved.speakers_on && saved.timing_on);
+
+    // A saved channel check switched off stays off when delays are previewed/saved.
+    let mut saved = OutputCalibration::new(DEVICE, "");
+    saved.name = "Speakers (Realtek)".to_owned();
+    saved.swap_front = true;
+    saved.speakers_on = false;
+    let (mut wizard, now) = open_with(
+        stereo(),
+        Context {
+            table: vec![saved],
+            ..context()
+        },
+    );
+    let commands = wizard.act(OcAction::OpenDelays, now);
+    assert!(previewed(&commands).is_some_and(|entry| !entry.speakers_on));
+
+    // Measure: successful timing edits are reverted and the preview ends on Back to Start.
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, -3.0, 1.2, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    assert!(!wizard.draft().delays_ms.is_empty());
+    let commands = wizard.act(OcAction::Back, now); // Timing -> Setup restores timing
+    assert_eq!(wizard.page(), OcPage::Measure);
+    assert!(wizard.draft().delays_ms.is_empty() && wizard.draft().levels_db.is_empty());
+    assert!(previewed(&commands).is_some());
+    let commands = wizard.act(OcAction::Back, now); // Setup -> Start
+    assert_eq!(wizard.page(), OcPage::Start);
+    assert_eq!(commands, [Command::Preview(None)]);
+    assert!(wizard.draft().delays_ms.is_empty() && !wizard.draft().timing_on);
+
+    // Bass edits: Back reverts the room part and its preview.
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let grid = crossfx_dsp::measure::bass_grid();
+    let bump = BassPosition {
+        response_db: grid
+            .iter()
+            .map(|&f| {
+                let x = (f / 60.0).log2() / 0.10;
+                (9.0 * (-0.5 * x * x).exp()) as f32
+            })
+            .collect(),
+        snr_db: 40.0,
+        marker_db: 0.0,
+    };
+    for place in 0..5 {
+        let commands = wizard.act(OcAction::MeasurePlace(place), now);
+        let request = measure_requests(&commands).pop().expect("bass");
+        wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump.clone())));
+    }
+    assert!(!wizard.draft().room_cuts.is_empty());
+    let commands = wizard.act(OcAction::Back, now);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Preview(Some(_))))
+    );
+    let _ = wizard.act(OcAction::Back, now);
+    assert!(wizard.draft().room_cuts.is_empty() && !wizard.draft().room_on);
+}
+
+#[test]
+fn a_bass_place_can_be_repeated_after_all_five_and_the_cuts_are_recomputed() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let grid = crossfx_dsp::measure::bass_grid();
+    let bump = |fc: f64| BassPosition {
+        response_db: grid
+            .iter()
+            .map(|&f| {
+                let x = (f / fc).log2() / 0.10;
+                (9.0 * (-0.5 * x * x).exp()) as f32
+            })
+            .collect(),
+        snr_db: 40.0,
+        marker_db: 0.0,
+    };
+    for place in 0..5 {
+        let commands = wizard.act(OcAction::MeasurePlace(place), now);
+        let request = measure_requests(&commands).pop().expect("bass");
+        wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump(60.0))));
+    }
+    let before = wizard.draft().room_cuts.clone();
+    assert!(wizard.view().measure_page.unwrap().bass_done);
+    // Repeat place 2 on the result screen with a different boom: cuts follow the new data.
+    let commands = wizard.act(OcAction::MeasurePlace(2), now);
+    let request = measure_requests(&commands).pop().expect("repeat place 3");
+    assert_eq!(request.kind, MeasureKind::Bass);
+    assert!(
+        !wizard.view().measure_page.unwrap().bass_done,
+        "re-measuring"
+    );
+    wizard.measured(request.generation, Ok(MeasureOutcome::Bass(bump(120.0))));
+    let measure = wizard.view().measure_page.unwrap();
+    assert!(measure.bass_done && measure.bass_can_next);
+    let after = wizard.draft().room_cuts.clone();
+    assert!(!after.is_empty());
+    // The repeated place replaced its old curve, so the recomputed cuts differ.
+    assert_ne!(before, after, "cuts recomputed from the new position");
+    assert!(
+        wizard
+            .act(OcAction::MeasurePlace(2), now)
+            .iter()
+            .any(|c| matches!(c, Command::Measure(_)))
+    );
+    let _ = (before, after);
+}
+
+#[test]
+fn a_bass_retry_hides_the_old_result_while_running_and_restores_it_on_stop_error_or_refusal() {
+    let (mut wizard, now) = on_measure_page(mic_context());
+    let commands = wizard.act(OcAction::MeasureStart, now);
+    let timing = measure_requests(&commands)[0].clone();
+    wizard.measured(
+        timing.generation,
+        Ok(timing_result(
+            vec![
+                reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                reading(Position::FrontRight, 0.0, 0.0, 40.0),
+            ],
+            40.0,
+        )),
+    );
+    wizard.act(OcAction::Next, now);
+    let grid = crossfx_dsp::measure::bass_grid();
+    let bump = |fc: f64, snr_db: f32| BassPosition {
+        response_db: grid
+            .iter()
+            .map(|&f| {
+                let x = (f / fc).log2() / 0.10;
+                (9.0 * (-0.5 * x * x).exp()) as f32
+            })
+            .collect(),
+        snr_db,
+        marker_db: 0.0,
+    };
+    for place in 0..5 {
+        let commands = wizard.act(OcAction::MeasurePlace(place), now);
+        let request = measure_requests(&commands).pop().expect("bass place");
+        wizard.measured(
+            request.generation,
+            Ok(MeasureOutcome::Bass(bump(
+                60.0,
+                if place == 4 { 25.0 } else { 40.0 },
+            ))),
+        );
+    }
+    let before = wizard.draft().room_cuts.clone();
+    let view = wizard.view().measure_page.unwrap();
+    assert!(view.bass_done && view.bass_can_next && view.can_louder);
+    assert!(!before.is_empty());
+
+    // Louder on the result screen retries the last place with the next step, hides the old
+    // result while the retry runs, and Stop restores it with the interrupted note.
+    let commands = wizard.act(OcAction::Louder, now);
+    let retry = measure_requests(&commands).pop().expect("bass louder");
+    assert_eq!(retry.kind, MeasureKind::Bass);
+    assert_eq!(retry.step, 1);
+    assert!(wizard.is_live());
+    assert!(!wizard.view().measure_page.unwrap().bass_done);
+    let commands = wizard.act(OcAction::Stop, now);
+    assert!(commands.iter().any(
+        |command| matches!(command, Command::StopMeasure { generation } if *generation == retry.generation)
+    ));
+    let view = wizard.view().measure_page.unwrap();
+    assert!(view.bass_done && view.bass_can_next);
+    assert!(!view.can_louder, "the interrupted note gates Louder");
+    assert_eq!(wizard.draft().room_cuts, before);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("interrupted"))
+    );
+
+    // A failed Repeat restores the old result and keeps Louder for the noisy retry result.
+    let commands = wizard.act(OcAction::MeasurePlace(1), now);
+    let repeat = measure_requests(&commands).pop().expect("repeat");
+    assert!(!wizard.view().measure_page.unwrap().bass_done);
+    let commands = wizard.measured(
+        repeat.generation,
+        Err(MeasureFault::TooNoisy { snr_db: 15.0 }),
+    );
+    assert!(commands.is_empty() || previewed(&commands).is_none());
+    let view = wizard.view().measure_page.unwrap();
+    assert!(view.bass_done && view.bass_can_next && view.can_louder);
+    assert_eq!(wizard.draft().room_cuts, before);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("noisy"))
+    );
+
+    // An engine refusal of a retry restores the old result too.
+    let commands = wizard.act(OcAction::MeasurePlace(2), now);
+    let repeat = measure_requests(&commands).pop().expect("repeat");
+    let _ = wizard.measure_refused(repeat.generation, MeasureRefusal::OutputMuted);
+    let view = wizard.view().measure_page.unwrap();
+    assert!(view.bass_done && view.bass_can_next);
+    assert_eq!(wizard.draft().room_cuts, before);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("muted"))
+    );
+
+    // An internal interrupt restores the old result with the interrupted message.
+    let commands = wizard.act(OcAction::MeasurePlace(3), now);
+    let repeat = measure_requests(&commands).pop().expect("repeat");
+    let commands = wizard.interrupt();
+    assert!(commands.iter().any(
+        |command| matches!(command, Command::StopMeasure { generation } if *generation == repeat.generation)
+    ));
+    let view = wizard.view().measure_page.unwrap();
+    assert!(view.bass_done && view.bass_can_next);
+    assert_eq!(wizard.draft().room_cuts, before);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("interrupted"))
+    );
+}
+
+#[test]
+fn apo_and_original_sound_gate_delays_measure_switches_next_and_save() {
+    // Run the same checks in both unsupported modes, with a non-empty stereo layout.
+    for context in [
+        Context {
+            measure_mode_unsupported: true,
+            ..mic_context()
+        },
+        Context {
+            original_sound: true,
+            ..mic_context()
+        },
+    ] {
+        let (mut wizard, now) = open_with(stereo(), context.clone());
+        assert!(!wizard.view().timing_editable);
+        let _ = wizard.act(OcAction::OpenDelays, now);
+        assert_eq!(wizard.page(), OcPage::Start);
+        let _ = wizard.act(OcAction::OpenMeasure, now);
+        assert_eq!(wizard.page(), OcPage::Start);
+        assert_eq!(wizard.act(OcAction::Next, now), Vec::new());
+        assert_eq!(wizard.act(OcAction::Save, now), Vec::new());
+        assert!(wizard.draft().delays_ms.is_empty() && wizard.draft().room_cuts.is_empty());
+
+        // Open the delay page in a supported mode, then lose support mid-window: every edit
+        // and transition is refused immediately and the draft stays untouched.
+        let (mut wizard, now) = open_with(stereo(), mic_context());
+        wizard.act(OcAction::OpenDelays, now);
+        assert_eq!(wizard.page(), OcPage::Delays);
+        wizard.set_context(context.clone());
+        assert!(wizard.view().timing_blocked_note.is_some());
+        let _ = wizard.act(OcAction::Delay(0, 2.0), now);
+        assert!(wizard.draft().delays_ms.is_empty());
+        let _ = wizard.act(OcAction::Next, now);
+        assert_eq!(wizard.page(), OcPage::Delays);
+        assert_eq!(wizard.act(OcAction::Save, now), Vec::new());
+
+        // Switches on a saved entry are refused too.
+        let mut entry = OutputCalibration::new(DEVICE, "");
+        entry.name = "Speakers (Realtek)".to_owned();
+        entry.timing_on = true;
+        entry.delays_ms.insert("FL".to_owned(), 1.0);
+        entry.room_on = true;
+        entry.room_cuts.push("PK 63 -4 4".to_owned());
+        let (mut wizard, now) = open_with(
+            stereo(),
+            Context {
+                table: vec![entry],
+                ..context
+            },
+        );
+        assert!(wizard.act(OcAction::TimingOn(false), now).is_empty());
+        assert!(wizard.act(OcAction::RoomOn(false), now).is_empty());
+        assert!(
+            !wizard
+                .act(OcAction::OpenMeasure, now)
+                .iter()
+                .any(|c| matches!(c, Command::Measure(_)))
+        );
+    }
+}
+
+#[test]
+fn start_page_measure_reason_and_mic_facts_are_visible_and_honest() {
+    // Headphones answer: the start page says why measurement is unavailable.
+    let (mut wizard, now) = open_with(stereo(), mic_context());
+    wizard.act(OcAction::OpenMeasure, now);
+    wizard.act(OcAction::Listen(Listener::Headphones), now);
+    wizard.act(OcAction::Back, now);
+    wizard.act(OcAction::Back, now);
+    let view = wizard.view();
+    assert_eq!(wizard.page(), OcPage::Start);
+    assert!(!view.measure_open);
+    assert!(
+        view.notes
+            .iter()
+            .any(|note| note.contains("only for separate speakers")),
+        "{:?}",
+        view.notes
+    );
+
+    // RAW unsupported fact refuses with MicNotRaw (the engine repeats the authoritative check).
+    let raw_unsupported = Context {
+        mics: vec![MicOption {
+            name: "fifine".to_owned(),
+            label: "Microphone (FIFINE)".to_owned(),
+            raw_supported: Some(false),
+            ..MicOption::default()
+        }],
+        default_mic: Some("fifine".to_owned()),
+        ..Context::default()
+    };
+    let (wizard, _) = on_measure_page(raw_unsupported);
+    assert!(
+        wizard
+            .view()
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("RAW"))
+    );
+    assert!(!wizard.view().measure_page.unwrap().can_measure);
+
+    // An active effect with no known product still refuses with the generic sentence and adds no
+    // empty-name note.
+    let (wizard, _) = on_measure_page(Context {
+        processed_by: Some(String::new()),
+        ..mic_context()
+    });
+    let view = wizard.view();
+    assert!(
+        view.message
+            .as_deref()
+            .is_some_and(|text| text.contains("Sound processing is active"))
+    );
+    assert!(
+        !view.notes.iter().any(|note| note.contains("is processing")),
+        "{:?}",
+        view.notes
+    );
+    assert!(!view.measure_page.unwrap().can_measure);
+
+    // Built-in microphone is refused only for the user's "built-in speakers" answer.
+    let built_in = Context {
+        mics: vec![MicOption {
+            name: "array".to_owned(),
+            label: "Microphone Array".to_owned(),
+            built_in: true,
+            ..MicOption::default()
+        }],
+        default_mic: Some("array".to_owned()),
+        ..Context::default()
+    };
+    let (mut wizard, _now) = on_measure_page(built_in.clone());
+    assert!(wizard.view().measure_page.unwrap().can_measure);
+    wizard.set_context(Context {
+        mics: built_in.mics.clone(),
+        default_mic: built_in.default_mic.clone(),
+        ..Context::default()
+    });
+    // Separate speakers do not refuse a built-in mic; a BuiltIn listener would, but the
+    // measurement page is only opened from Separate speakers.
+    let view = wizard.view();
+    assert!(view.measure_page.unwrap().can_measure);
+    assert!(
+        !view
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("built-in"))
+    );
 }

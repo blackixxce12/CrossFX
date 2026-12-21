@@ -566,6 +566,9 @@ pub struct App {
     /// What the engine knows of the microphone the input lane is attached to (Windows,
     /// `AudioToUi::Microphone`).
     microphone_facts: Option<crossfx_core::messages::MicrophoneFacts>,
+    /// Real endpoint facts of the input devices (`AudioToUi::InputDeviceFacts`), used by the
+    /// calibration wizard instead of guessing from localized descriptions.
+    input_device_facts: Vec<crossfx_core::messages::InputDeviceFacts>,
     /// What is known of the devices' effects (Windows, `AudioToUi::DeviceEffects`).
     device_effects: crossfx_core::enhancers::DeviceEffects,
     /// What the user is told of both ([`device_notices`]).
@@ -700,7 +703,7 @@ pub struct App {
     calibration_place: Option<(String, String)>,
     /// The power and «Like the original FxSound LLC»'s sound when the window last looked: a
     /// change stops a test sound.
-    calibration_sound_state: (bool, bool),
+    calibration_sound_state: (bool, bool, bool, Option<crossfx_core::audio_mode::Entry>),
     /// The device ranking each lane's engine was last given ([`UiToAudio::SetDevicePriority`]),
     /// outputs first, so that a ranking goes out when it changes rather than with every device
     /// list (see [`crate::priority`]).
@@ -881,6 +884,7 @@ impl App {
             echo_cancel_stats: None,
             real_output: None,
             microphone_facts: None,
+            input_device_facts: Vec::new(),
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             device_notices: device_notices::DeviceNotices::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
@@ -928,7 +932,7 @@ impl App {
             calibration: None,
             output_calibration: None,
             calibration_place: None,
-            calibration_sound_state: (false, false),
+            calibration_sound_state: (false, false, false, None),
             priority_sent: [None, None],
             sleeping: false,
             // `apps.toml`, beside the settings file. A run that must not write the user's files
@@ -1241,6 +1245,15 @@ impl App {
             AudioToUi::ProbeRefused { generation, reason } => {
                 self.output_calibration_refused(generation, reason);
             }
+            AudioToUi::MeasureRefused { generation, reason } => {
+                self.output_calibration_measure_refused(generation, reason);
+            }
+            AudioToUi::Measurement {
+                generation,
+                outcome,
+            } => {
+                self.output_calibration_measured(generation, outcome);
+            }
             AudioToUi::CalibrationPlace(place) => self.calibration_place_heard(place),
             // In arrival order, so a device that vanished in one list and came back in the next
             // is announced afresh.
@@ -1510,6 +1523,7 @@ impl App {
             } => self.trouble_devices(direction, device, given_back_to, program),
             AudioToUi::RealOutput(output) => self.real_output_heard(output),
             AudioToUi::Microphone(facts) => self.microphone_facts = facts,
+            AudioToUi::InputDeviceFacts(facts) => self.input_device_facts = facts,
             AudioToUi::Levelled { label, outcome } => {
                 self.levelled(label, outcome, Instant::now());
             }
@@ -3962,6 +3976,7 @@ impl App {
             echo_cancel_stats: None,
             real_output: None,
             microphone_facts: None,
+            input_device_facts: Vec::new(),
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             device_notices: device_notices::DeviceNotices::for_tests(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
@@ -4007,7 +4022,7 @@ impl App {
             calibration: None,
             output_calibration: None,
             calibration_place: None,
-            calibration_sound_state: (false, false),
+            calibration_sound_state: (false, false, false, None),
             priority_sent: [None, None],
             sleeping: false,
             apps: per_app::AppPresets::default(),
@@ -4074,6 +4089,10 @@ impl App {
     pub fn system_sleeping(&mut self, sleeping: bool) {
         if sleeping == self.sleeping {
             return;
+        }
+        if sleeping {
+            // A test sound or measurement in flight stops before the engine sleeps.
+            self.interrupt_output_calibration();
         }
         self.sleeping = sleeping;
         log::info!(

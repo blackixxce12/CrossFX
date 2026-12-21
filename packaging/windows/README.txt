@@ -451,14 +451,34 @@ of the presets and makes the sound a few dB quieter, so that loud passages stay 
 compare" plays the sound without it at the same loudness, and a profile that is switched off or
 removed lets the sound rise slowly, at most 3 dB a second.
 
+For separate speakers the calibration window also offers manual speaker delays (0.00 to 20.00 ms
+for each position, typed in and range-checked; the farthest speaker needs no delay, the nearer
+ones are delayed to meet it, and the added latency max minus min is shown) and a microphone
+measurement. The measurement plays two quiet timing bursts per press to find the relative level
+and arrival delay of each non-LFE speaker from up to three positions per burst (all groups share
+one fixed reference channel), or five short bass sweeps from five microphone places around your
+seat to lower up to six room booms between 30 and 300 Hz by at most 12 dB (cuts only, dips are
+never boosted, Q up to 8, the same cuts on every channel including LFE). Any of the five places
+can be repeated on the result screen. It needs separate speakers (not headphones and not the
+built-in-speakers answer), a raw microphone on Windows (an endpoint without RAW support is refused
+honestly), and no active device effect on the output; Bluetooth microphones, virtual cables and
+Windows' own mic array for built-in speakers are refused with the reason shown. "Louder" is offered
+only when the result is too noisy or its SNR is below 30 dB, and not when the Windows volume
+itself limits the test. The measurement signal is -14 dBFS RMS, uses the same quiet-start caps as
+the channel check, and saved calibration never feeds back into it; music fades around it through
+the calibrated stages. Room correction cannot fix dips, cannot measure a subwoofer's arrival
+delay (use manual delay for LFE), and no full-range microphone correction is offered in 1.2.
+The measurement is unavailable in APO mode and in "Like the original FxSound LLC" with sound.
+
 Some sound cards show their speakers and their headphone socket as one device, and CrossFX cannot
 tell which is in use: what you save for it plays on both, and the window asks, when it matters,
 whether you plug headphones into this device. Processing of the sound card or its software behind
 CrossFX (Settings > Audio > Device effects…) can change what a test sound tells you. The calibration
 is off while "Like the original FxSound LLC" is set to include the sound, and stops when CrossFX
-quits, as a preset does. In 1.2 these corrections, the channel check and the soft stop are applied
-in the virtual-device sound modes; in APO mode they are not applied. "Remove calibration" in the
-window's first page deletes a device's.
+quits, as a preset does. In 1.2 these corrections, the channel check, speaker delays, room cuts
+and the soft stop are applied in the virtual-device sound modes; in APO mode they are not applied,
+and microphone measurement is unavailable there. "Remove calibration" in the window's first page
+deletes a device's.
 
 WHAT IS IN THIS FOLDER
 
@@ -1017,14 +1037,33 @@ CrossFX использовать не может. Профиль работае�
 громкостью, а выключенный или удалённый профиль возвращает громкость плавно, не быстрее 3 дБ в
 секунду.
 
+Для отдельных колонок в окне калибровки есть ручные задержки колонок (от 0,00 до 20,00 мс для каждой
+позиции, вводятся с проверкой диапазона; дальней колонке задержка не нужна, ближние задерживаются до
+неё, а добавленная задержка max − min показывается) и измерение микрофоном. Измерение играет две тихие
+серии импульсов на одно нажатие и находит относительный уровень и задержку прихода каждой колонки,
+кроме LFE, до трёх позиций за серию (все группы используют один общий опорный канал), либо пять
+коротких басовых свипов из пяти положений микрофона вокруг места прослушивания, чтобы убавить до шести
+комнатных пиков от 30 до 300 Гц не более чем на 12 дБ (только убавление, провалы не поднимаются, Q до
+8, одинаковые поправки на всех каналах, включая LFE). Любое из пяти положений можно повторить на
+экране результата. Нужны отдельные колонки (не наушники и не ответ «колонки встроенные»), RAW-микрофон
+в Windows (устройство без поддержки RAW честно отклоняется) и отсутствие активного эффекта на выходе;
+Bluetooth-микрофоны, виртуальные кабели и встроенный микрофон-массив для встроенных колонок
+отклоняются с показом причины. Кнопка «Громче» предлагается, только если запись слишком шумная или её
+SNR ниже 30 дБ, и не предлагается, если уровень ограничен самой громкостью Windows. Сигнал измерения —
+−14 дБс RMS, с теми же тихими ступенями, что у проверки каналов; сохранённая калибровка в измерение не
+попадает. Коррекция комнаты не исправляет провалы, не измеряет задержку сабвуфера (для LFE есть ручная
+задержка), а полночастотная коррекция по микрофону в 1.2 не предлагается. В режиме APO и в режиме «Как
+в оригинальном FxSound LLC» со звуком измерение недоступно.
+
 Некоторые звуковые карты показывают колонки и разъём для наушников как одно устройство, и CrossFX не
 знает, что подключено: сохранённое для него звучит и там, и там, а когда это важно, окно спрашивает,
 подключаете ли вы наушники к этому устройству. Обработка в самой звуковой карте или её программе за
 CrossFX («Настройки > Аудио > Эффекты устройств…») может изменить то, что говорит проверочный звук.
 Калибровка не работает, пока в режиме «Как в оригинальном FxSound LLC» включён звук оригинала, и
-перестаёт действовать, когда CrossFX закрыт, как и шаблон. В 1.2 эти поправки, проверка каналов и
-мягкая остановка применяются в режимах с виртуальным устройством; в режиме APO они не применяются.
-«Удалить калибровку» на первой странице окна стирает калибровку устройства.
+перестаёт действовать, когда CrossFX закрыт, как и шаблон. В 1.2 эти поправки, проверка каналов,
+задержки колонок, поправки комнаты и мягкая остановка применяются в режимах с виртуальным устройством;
+в режиме APO они не применяются, и измерение микрофоном там недоступно. «Удалить калибровку» на первой
+странице окна стирает калибровку устройства.
 
 СОДЕРЖИМОЕ ЭТОЙ ПАПКИ
 

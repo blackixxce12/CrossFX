@@ -173,6 +173,24 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    /// The authoritative output-endpoint effects check the engine repeats at measurement start:
+    /// an active shown effect on `output` refuses measurement with its product name (or empty).
+    pub(super) fn measure_refusal(
+        &self,
+        output: &str,
+    ) -> Option<crossfx_core::calibration::MeasureRefusal> {
+        let facts = self.facts.as_ref()?.output(output)?;
+        let kinds = facts.shown_kinds();
+        if kinds.is_empty() {
+            return None;
+        }
+        Some(
+            crossfx_core::calibration::MeasureRefusal::DeviceEffectActive(
+                facts.products.first().cloned().unwrap_or_default(),
+            ),
+        )
+    }
+
     /// A lane's stream started, or the endpoints changed.
     pub(super) fn devices_changed(&mut self, now: Instant) {
         self.due = Some(now + READ_DELAY);

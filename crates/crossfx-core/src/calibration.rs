@@ -49,6 +49,17 @@ pub const FRONT_LEVEL_DB: std::ops::RangeInclusive<f32> = -6.0..=0.0;
 /// How far any other channel may be turned down, in dB.
 pub const OTHER_LEVEL_DB: std::ops::RangeInclusive<f32> = -12.0..=0.0;
 
+/// Manual speaker delay (K3): a position's delay, ms, within `0..=20`.
+pub const DELAY_MS: std::ops::RangeInclusive<f32> = 0.0..=20.0;
+/// The most room cuts (K5): peaks below 300 Hz.
+pub const MOST_ROOM_CUTS: usize = 6;
+/// A room cut's centre frequency, Hz.
+pub const ROOM_FC_HZ: std::ops::RangeInclusive<f32> = 30.0..=300.0;
+/// A room cut's gain, dB. Cuts only.
+pub const ROOM_GAIN_DB: std::ops::RangeInclusive<f32> = -12.0..=0.0;
+/// A room cut's Q.
+pub const ROOM_Q: std::ops::RangeInclusive<f32> = 0.5..=8.0;
+
 /// The kind of a profile's filter: the three the importer reads (design §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterKind {
@@ -286,6 +297,120 @@ impl SpeakerSpec {
     }
 }
 
+/// One room-bass cut (K5): a peaking biquad of the room stage, cuts only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomCut {
+    /// Centre frequency, Hz, within [`ROOM_FC_HZ`].
+    pub fc: f32,
+    /// Gain, dB, within [`ROOM_GAIN_DB`] and never positive.
+    pub gain_db: f32,
+    /// Q, within [`ROOM_Q`].
+    pub q: f32,
+}
+
+impl RoomCut {
+    /// A cut that changes nothing: what fills the unused places of a [`RoomSpec`].
+    pub const NONE: Self = Self {
+        fc: 100.0,
+        gain_db: 0.0,
+        q: 1.0,
+    };
+
+    /// Whether every value is finite and in its range, and the gain is a cut.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        ROOM_FC_HZ.contains(&self.fc)
+            && ROOM_GAIN_DB.contains(&self.gain_db)
+            && self.gain_db <= 0.0
+            && ROOM_Q.contains(&self.q)
+    }
+
+    /// Read the settings' form, `"PK 63 -4.5 5.2"`: a peak filter's Fc, gain and Q, separated by
+    /// blanks. `None` for anything else, a value out of range or a boost included.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("PK") {
+            return None;
+        }
+        let mut number = || words.next()?.parse::<f32>().ok();
+        let cut = Self {
+            fc: number()?,
+            gain_db: number()?,
+            q: number()?,
+        };
+        (words.next().is_none() && cut.is_valid()).then_some(cut)
+    }
+
+    /// The settings' form ([`Self::parse`] reads it back to the same values).
+    #[must_use]
+    pub fn text(&self) -> String {
+        format!("PK {} {} {}", self.fc, self.gain_db, self.q)
+    }
+}
+
+/// A usable room-bass part, as the lane receives it: no heap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomSpec {
+    /// The cuts; only the first [`Self::len`] count.
+    pub cuts: [RoomCut; MOST_ROOM_CUTS],
+    pub len: u8,
+}
+
+impl RoomSpec {
+    /// No cuts at all.
+    pub const NONE: Self = Self {
+        cuts: [RoomCut::NONE; MOST_ROOM_CUTS],
+        len: 0,
+    };
+
+    /// The cuts in use.
+    #[must_use]
+    pub fn cuts(&self) -> &[RoomCut] {
+        &self.cuts[..usize::from(self.len).min(MOST_ROOM_CUTS)]
+    }
+
+    /// A room part of these cuts, or `None` when there are more than [`MOST_ROOM_CUTS`] or one
+    /// is out of range.
+    #[must_use]
+    pub fn new(cuts: &[RoomCut]) -> Option<Self> {
+        if cuts.len() > MOST_ROOM_CUTS || !cuts.iter().all(RoomCut::is_valid) {
+            return None;
+        }
+        let mut spec = Self::NONE;
+        spec.cuts[..cuts.len()].copy_from_slice(cuts);
+        spec.len = u8::try_from(cuts.len()).ok()?;
+        Some(spec)
+    }
+
+    /// Whether it changes nothing: no cut, or every cut at 0 dB.
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        self.cuts().iter().all(|cut| cut.gain_db == 0.0)
+    }
+}
+
+/// The speakers' delays (K3), by [`Position::index`], in milliseconds as typed in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimingSpec {
+    /// Every position's delay, ms, within [`DELAY_MS`]; 0 for none.
+    pub delays_ms: [f32; POSITIONS],
+}
+
+impl TimingSpec {
+    /// Every channel at 0 ms.
+    pub const NEUTRAL: Self = Self {
+        delays_ms: [0.0; POSITIONS],
+    };
+
+    /// Whether every position is at 0 ms. (The engine subtracts the earliest layout position's
+    /// delay, so the same delay on every channel of a layout is normalised to none there.)
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        self.delays_ms.iter().all(|&delay| delay == 0.0)
+    }
+}
+
 /// What the output lane plays for the device it is on (design §3.7): written by the engine's
 /// control side, read once a block by the lane. The default plays nothing and, with nothing to
 /// fade out of, touches no sample.
@@ -295,6 +420,10 @@ pub struct CalibrationSpec {
     pub profile: Option<ProfileSpec>,
     /// The speakers part, when it is switched on, usable and changes something.
     pub speakers: Option<SpeakerSpec>,
+    /// The speakers' delays (K3), when switched on, usable and not the same on every channel.
+    pub timing: Option<TimingSpec>,
+    /// The room bass cuts (K5), when switched on, usable and lowering something.
+    pub room: Option<RoomSpec>,
     /// "Hold to compare": the profile rests, level-matched, without its filters.
     pub compare: bool,
     /// The calibration window previews this: a speaker's level may rise in a 20 ms glide rather
@@ -304,7 +433,7 @@ pub struct CalibrationSpec {
 
 /// What of the calibration the output lane plays, as the engine reports it in its status
 /// (`AudioStatus::calibration`), for `--status` (design §5.6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Playing {
     /// The entry's place in the table the engine was last given; `None` for no entry, and while
     /// the calibration window previews one.
@@ -313,6 +442,12 @@ pub struct Playing {
     pub profile: bool,
     /// The speakers part is switched on, usable and changes something.
     pub speakers: bool,
+    /// The delay lines are delaying at least one channel.
+    pub timing: bool,
+    /// The room stage is lowering at least one cut.
+    pub room: bool,
+    /// What the delays add to what is heard: max − min delay after normalisation, ms.
+    pub added_latency_ms: f32,
     /// The calibration window previews an entry.
     pub preview: bool,
     /// "Hold to compare" rests the profile.
@@ -374,6 +509,18 @@ pub struct OutputCalibration {
     /// The level of a position, dB, cuts only.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub levels_db: BTreeMap<String, f32>,
+    /// Whether the speakers' delays play (K3).
+    #[serde(skip_serializing_if = "is_false")]
+    pub timing_on: bool,
+    /// The delay of a position, ms, within [`DELAY_MS`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub delays_ms: BTreeMap<String, f32>,
+    /// Whether the room bass cuts play (K5).
+    #[serde(skip_serializing_if = "is_false")]
+    pub room_on: bool,
+    /// The room cuts, in the form [`RoomCut::parse`] reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub room_cuts: Vec<String>,
     /// Every key this version does not know or could not read, kept and written back (later
     /// versions' distances, design §5.5, among them).
     #[serde(flatten)]
@@ -394,6 +541,10 @@ fn is_zero(value: &f32) -> bool {
 const PROFILE_KEYS: [&str; 3] = ["profile_on", "preamp_db", "filters"];
 /// The keys of the speakers part, likewise.
 const SPEAKER_KEYS: [&str; 4] = ["speakers_on", "swap_front", "invert", "levels_db"];
+/// The keys of the delays part, likewise.
+const TIMING_KEYS: [&str; 2] = ["timing_on", "delays_ms"];
+/// The keys of the room part, likewise.
+const ROOM_KEYS: [&str; 2] = ["room_on", "room_cuts"];
 
 impl<'de> Deserialize<'de> for OutputCalibration {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -480,6 +631,18 @@ impl OutputCalibration {
         if let Some(value) = take(&mut table, "levels_db", levels) {
             entry.levels_db = value;
         }
+        if let Some(value) = take(&mut table, "timing_on", toml::Value::as_bool) {
+            entry.timing_on = value;
+        }
+        if let Some(value) = take(&mut table, "delays_ms", levels) {
+            entry.delays_ms = value;
+        }
+        if let Some(value) = take(&mut table, "room_on", toml::Value::as_bool) {
+            entry.room_on = value;
+        }
+        if let Some(value) = take(&mut table, "room_cuts", texts) {
+            entry.room_cuts = value;
+        }
         entry.extra = table;
         entry
     }
@@ -499,6 +662,8 @@ impl OutputCalibration {
             && !self.swap_front
             && self.invert.is_empty()
             && self.levels_db.is_empty()
+            && self.delays_ms.is_empty()
+            && self.room_cuts.is_empty()
             && self.extra.is_empty()
     }
 
@@ -570,6 +735,56 @@ impl OutputCalibration {
         Ok((!spec.is_neutral()).then_some(spec))
     }
 
+    /// The delays part as it may play, `Ok(None)` when it is switched off, changes nothing, and
+    /// `Err` with the reason when it is damaged.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn timing_spec(&self) -> Result<Option<TimingSpec>, String> {
+        if let Some(key) = TIMING_KEYS
+            .iter()
+            .find(|key| self.extra.contains_key(**key))
+        {
+            return Err(format!("`{key}` could not be read"));
+        }
+        if !self.timing_on {
+            return Ok(None);
+        }
+        let mut spec = TimingSpec::NEUTRAL;
+        for (name, &delay) in &self.delays_ms {
+            let position =
+                Position::parse(name).ok_or_else(|| format!("unknown position `{name}`"))?;
+            if !DELAY_MS.contains(&delay) {
+                return Err(format!("delay {delay} ms of {name} is out of range"));
+            }
+            spec.delays_ms[position.index()] = delay;
+        }
+        Ok((!spec.is_neutral()).then_some(spec))
+    }
+
+    /// The room part as it may play, `Ok(None)` when it is switched off or lowers nothing, and
+    /// `Err` with the reason when it is damaged.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn room_spec(&self) -> Result<Option<RoomSpec>, String> {
+        if let Some(key) = ROOM_KEYS.iter().find(|key| self.extra.contains_key(**key)) {
+            return Err(format!("`{key}` could not be read"));
+        }
+        if !self.room_on || self.room_cuts.is_empty() {
+            return Ok(None);
+        }
+        if self.room_cuts.len() > MOST_ROOM_CUTS {
+            return Err(format!("more than {MOST_ROOM_CUTS} room cuts"));
+        }
+        let mut cuts = Vec::with_capacity(self.room_cuts.len());
+        for text in &self.room_cuts {
+            cuts.push(RoomCut::parse(text).ok_or_else(|| format!("cut `{text}` is not valid"))?);
+        }
+        let spec = RoomSpec::new(&cuts).ok_or_else(|| "a room cut is out of range".to_owned())?;
+        Ok((!spec.is_neutral()).then_some(spec))
+    }
+
     /// What the lane plays for this entry: each part when it is on and usable, nothing of a
     /// damaged part.
     #[must_use]
@@ -577,29 +792,54 @@ impl OutputCalibration {
         CalibrationSpec {
             profile: self.profile_spec().ok().flatten(),
             speakers: self.speaker_spec().ok().flatten(),
+            timing: self.timing_spec().ok().flatten(),
+            room: self.room_spec().ok().flatten(),
             compare: false,
             preview: false,
         }
     }
 
-    /// One line for `--status`, or `None` when nothing plays: the profile's name and whether the
-    /// channels were checked (design §5.6).
+    /// One line for `--status`, or `None` when nothing plays: the profile's name, whether the
+    /// channels were checked, the delayed channels and the room cuts (design §5.6).
+    ///
+    /// The delay count is over the stored positions, above the smallest stored delay; this type
+    /// has no layout, so a delay stored equally on several positions counts here even though the
+    /// lane normalises a layout's equal delays to none (`TimingSpec::is_neutral`), and the
+    /// window's tooltip is simpler still: it names the delay switch whenever delays are stored
+    /// and switched on. A set where every position has the same delay reports no delay part.
     #[must_use]
     pub fn summary(&self) -> Option<String> {
         let spec = self.spec();
-        let profile = spec.profile.map(|_| {
-            if self.profile.is_empty() {
+        let mut parts = Vec::new();
+        if spec.profile.is_some() {
+            parts.push(if self.profile.is_empty() {
                 "headphone profile".to_owned()
             } else {
                 self.profile.clone()
-            }
-        });
-        let speakers = spec.speakers.map(|_| "channels checked".to_owned());
-        match (profile, speakers) {
-            (None, None) => None,
-            (Some(one), None) | (None, Some(one)) => Some(one),
-            (Some(profile), Some(speakers)) => Some(format!("{profile}, {speakers}")),
+            });
         }
+        if spec.speakers.is_some() {
+            parts.push("channels checked".to_owned());
+        }
+        if let Some(timing) = spec.timing {
+            let min = timing
+                .delays_ms
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let delayed = timing
+                .delays_ms
+                .iter()
+                .filter(|&&delay| delay > min)
+                .count();
+            if delayed > 0 {
+                parts.push(format!("delay {delayed} channels"));
+            }
+        }
+        if let Some(room) = spec.room {
+            parts.push(format!("room {} cuts", room.cuts().len()));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -672,6 +912,18 @@ pub fn sanitise(table: &mut Vec<OutputCalibration>) {
         if let Err(reason) = entry.speaker_spec() {
             log::warn!(
                 "settings: the speakers part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.timing_spec() {
+            log::warn!(
+                "settings: the delay part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.room_spec() {
+            log::warn!(
+                "settings: the room part of `{}` is off: {reason}",
                 entry.device
             );
         }
@@ -775,6 +1027,9 @@ pub enum ProbeSound {
     /// The phase page's two sounds on the front pair, the channel `invert` inverted in one of
     /// them: the first when `inverted_first`.
     Phase { invert: u8, inverted_first: bool },
+    /// A microphone measurement's signal (design §5.2): the timing bursts or the bass sweep.
+    /// Not offered by the channel check's pages.
+    Measure(MeasureKind),
 }
 
 /// The calibration window's request for a test sound ([`crate::messages::UiToAudio::PlayProbe`]).
@@ -803,6 +1058,10 @@ pub struct ProbeArm {
     pub listening: Listening,
     pub step: u8,
     pub asked: std::time::Instant,
+    /// A microphone measurement's probe: while it plays, the output of the probe bypasses the
+    /// speakers and room stages, so a saved calibration never feeds back into a measurement
+    /// (design §3.4). `false` for the channel check's sounds.
+    pub measure: bool,
 }
 
 /// Where a test sound stands, as the output lane reports it in its meters
@@ -850,6 +1109,306 @@ pub enum ProbeRefusal {
     /// Linux: the real device's own volume stands above 100 %, which would raise the test sound
     /// past its cap (design §4.1).
     AboveFull,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microphone measurement (K5, design §5)
+// ---------------------------------------------------------------------------------------------
+
+/// The longest one measurement request may last, from arming to the end of its sound: two timing
+/// bursts back to back (design §5.2). Separate from [`crate::calibration::PROBE_START_LIMIT`]'s
+/// sound, which is the channel check's.
+pub const MEASURE_LONGEST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The longest the wizard waits for any measurement answer (engine opening, pre-roll, probe and
+/// analysis) before it gives up with an interrupted fault and sends `StopMeasure`. It is a
+/// safety net above the engine's own deadlines ([`MEASURE_LONGEST`] plus opening and post-roll).
+pub const MEASURE_PENDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most speaker positions one timing burst covers (design §5.2).
+pub const TIMING_GROUP: usize = 3;
+
+/// What a measurement plays (design §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasureKind {
+    /// The timing burst on up to three positions (design §5.2), twice back to back.
+    Timing {
+        channels: [Option<Position>; TIMING_GROUP],
+    },
+    /// The bass sweep on all bass-capable positions.
+    Bass,
+}
+
+impl MeasureKind {
+    /// The positions a timing burst plays on, in slot order.
+    #[must_use]
+    pub fn positions(&self) -> Vec<Position> {
+        match self {
+            Self::Timing { channels } => channels.iter().flatten().copied().collect(),
+            Self::Bass => Vec::new(),
+        }
+    }
+}
+
+/// Why measurement is unavailable, or a measure request was refused ([`MeasureRefusal`] carries in
+/// [`crate::messages::AudioToUi::MeasureRefused`] and in the wizard's disabled state, design §2.3
+/// and §5.4). A closed enum: each maps to one translated text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeasureRefusal {
+    /// The answer to "What are you listening with?" is not separate speakers.
+    NotSeparateSpeakers,
+    /// No capture stream can be opened for the chosen microphone.
+    NoCapture,
+    /// A Bluetooth microphone changes profile and processing while it runs.
+    BluetoothMic,
+    /// The computer's own microphone for its own built-in speakers.
+    BuiltInMicForBuiltInSpeakers,
+    /// Windows: the microphone stream is not RAW (Voice Clarity or other processing would colour
+    /// the measurement).
+    MicNotRaw,
+    /// A device effect is active on the output endpoint; named.
+    DeviceEffectActive(String),
+    /// The sound mode does not run the output lane's calibration (APO mode).
+    SoundModeUnsupported,
+    /// The output lane is not on the request's device and port, or on none.
+    OutputBusy,
+    /// The output lane is muted.
+    OutputMuted,
+    /// Linux: the real output device's own volume stands above 100 %, which would raise the
+    /// measurement signal past its cap. Windows has no such check.
+    AboveFull,
+}
+
+impl MeasureRefusal {
+    /// The name the settings/status and diagnostics print.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotSeparateSpeakers => "not_separate_speakers",
+            Self::NoCapture => "no_capture",
+            Self::BluetoothMic => "bluetooth_mic",
+            Self::BuiltInMicForBuiltInSpeakers => "built_in_mic_for_built_in_speakers",
+            Self::MicNotRaw => "mic_not_raw",
+            Self::DeviceEffectActive(_) => "device_effect_active",
+            Self::SoundModeUnsupported => "sound_mode_unsupported",
+            Self::OutputBusy => "output_busy",
+            Self::OutputMuted => "output_muted",
+            Self::AboveFull => "above_full",
+        }
+    }
+}
+
+/// The facts the wizard and the status/diagnostics read for microphone measurement availability.
+/// One pure policy ([`measure_availability`]) serves both, so the status never guesses from a
+/// localized device description or the wizard's own listener state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeasureMicFacts {
+    pub bluetooth: bool,
+    pub built_in: bool,
+    pub virtual_node: bool,
+    pub echo_cancel: bool,
+    /// `Some(false)` when the endpoint says RAW capture is unsupported (Windows 10 or a driver
+    /// without the property); `None` when unknown here (the engine refuses `MicNotRaw` if RAW
+    /// cannot actually be opened).
+    pub raw_supported: Option<bool>,
+}
+
+/// Everything that can make measurement unavailable before the engine is asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeasureAvailability {
+    /// The user's answer is "Separate speakers" (the wizard's listener answer; for status the
+    /// device form factor outside headphones/headset).
+    pub separate_speakers: bool,
+    /// The sound mode runs the output lane's probe (false in APO mode and «Like the original
+    /// FxSound LLC» with sound).
+    pub sound_mode_supported: bool,
+    /// The output lane is not on this device/port or has no stream.
+    pub output_busy: bool,
+    /// The output lane is muted.
+    pub muted: bool,
+    /// A known product processing the output endpoint.
+    pub processed_by: Option<String>,
+    /// A volume leveller behind CrossFX on the output device.
+    pub leveller: bool,
+    /// The user answered "Speakers in a laptop or monitor" (only then is a built-in microphone
+    /// refused for its own speakers; the build cannot prove an output is built in otherwise).
+    pub built_in_speakers: bool,
+    /// The selected microphone's facts; `None` when no capture device is listed.
+    pub mic: Option<MeasureMicFacts>,
+}
+
+/// The first reason measurement is unavailable from `facts`, in the wizard/design order, or
+/// `None` when the window may send the request (the engine repeats the facts it knows).
+#[must_use]
+pub fn measure_availability(facts: &MeasureAvailability) -> Option<MeasureRefusal> {
+    if !facts.sound_mode_supported {
+        return Some(MeasureRefusal::SoundModeUnsupported);
+    }
+    if !facts.separate_speakers {
+        return Some(MeasureRefusal::NotSeparateSpeakers);
+    }
+    if facts.output_busy {
+        return Some(MeasureRefusal::OutputBusy);
+    }
+    if facts.muted {
+        return Some(MeasureRefusal::OutputMuted);
+    }
+    if let Some(product) = &facts.processed_by {
+        return Some(MeasureRefusal::DeviceEffectActive(product.clone()));
+    }
+    if facts.leveller {
+        return Some(MeasureRefusal::DeviceEffectActive(String::new()));
+    }
+    let Some(mic) = &facts.mic else {
+        return Some(MeasureRefusal::NoCapture);
+    };
+    if mic.virtual_node || mic.echo_cancel {
+        return Some(MeasureRefusal::NoCapture);
+    }
+    if mic.bluetooth {
+        return Some(MeasureRefusal::BluetoothMic);
+    }
+    if mic.built_in && facts.built_in_speakers {
+        return Some(MeasureRefusal::BuiltInMicForBuiltInSpeakers);
+    }
+    if mic.raw_supported == Some(false) {
+        return Some(MeasureRefusal::MicNotRaw);
+    }
+    None
+}
+
+/// The measurement window's request for a measurement (design §5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureRequest {
+    pub generation: u32,
+    pub device: String,
+    pub port: String,
+    /// The chosen microphone's identifier; empty for the system default.
+    pub mic: String,
+    pub kind: MeasureKind,
+    pub listening: Listening,
+    /// How often "Louder" was pressed: the cap is the first sound's plus 6 dB a step.
+    pub step: u8,
+}
+
+/// Why a measurement attempt gave no usable result (design §5.3). The outcome of a request is
+/// `Result<MeasureOutcome, MeasureFault>`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasureFault {
+    /// The signal stood less than 20 dB above the noise; the loudness in dB, for the message.
+    TooNoisy { snr_db: f32 },
+    /// The capture reached full scale (a sample ≥ 0.999 FS or three in a row at FS).
+    Clipped,
+    /// The clock ratio was out of limits.
+    Drift,
+    /// A restart marker was missing.
+    MarkerMissing,
+    /// A second arrival came within 3 ms of the direct one and within 4 dB of its peak.
+    TwoArrivals,
+    /// The microphone gain changed between runs or positions.
+    GainMoved,
+    /// The two runs disagreed: level by more than 1 dB or delay by more than 0.1 ms.
+    RepeatMismatch,
+    /// The device, port or mute changed mid-burst, or the capture stopped early.
+    Interrupted,
+}
+
+impl MeasureFault {
+    /// The name diagnostics and tests print.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::TooNoisy { .. } => "too_noisy",
+            Self::Clipped => "clipped",
+            Self::Drift => "drift",
+            Self::MarkerMissing => "marker_missing",
+            Self::TwoArrivals => "two_arrivals",
+            Self::GainMoved => "gain_moved",
+            Self::RepeatMismatch => "repeat_mismatch",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// One position's result of a timing measurement.
+///
+/// Both values are relative to the burst's reference channel (its first slot, Front left when the
+/// layout has it), which is included in every timing group so results from different groups share
+/// one common anchor: the reference is `level_db = 0` and `delay_ms = 0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimingReading {
+    pub position: Position,
+    /// Relative level, dB, against the reference channel: the reference is 0.
+    pub level_db: f32,
+    /// Arrival time relative to the reference channel, ms: positive when this position's sound
+    /// arrives later (farther away), negative when earlier. This is a measurement, not the delay
+    /// to apply: [`delay_trim`] turns it into a delay for the earliest (nearest) positions.
+    pub delay_ms: f32,
+    /// The signal-to-noise ratio of this channel's sweep, dB.
+    pub snr_db: f32,
+}
+
+/// The result of one accepted timing measurement (two runs agreed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimingResult {
+    pub readings: Vec<TimingReading>,
+    /// The worst channel's SNR, dB (the "Louder" suggestion reads it).
+    pub snr_db: f32,
+    /// The level of the restart markers as the matched filter measured it, dB on the decoder's
+    /// arbitrary scale. Every timing group repeats the reference channel on the same microphone
+    /// and output path, so a difference between groups means the gain moved and the readings are
+    /// not comparable (`MeasureFault::GainMoved`).
+    pub marker_db: f32,
+}
+
+/// The caps a position's level trim may use, `true` when the measured difference hit the cap and
+/// the trim was clamped (design §2.2, §11 Q3).
+pub fn level_trim(readings: &[TimingReading], position: Position) -> Option<(f32, bool)> {
+    let reading = readings
+        .iter()
+        .find(|reading| reading.position == position)?;
+    let reference = readings
+        .iter()
+        .map(|reading| reading.level_db)
+        .fold(f32::INFINITY, f32::min);
+    let needed = (reading.level_db - reference).max(0.0);
+    let range = position.level_range();
+    let trim = -needed.min(-*range.start());
+    Some((trim, needed > -*range.start()))
+}
+
+/// The delay trim a position gets from its reading: the arrival difference to the latest
+/// (farthest) channel, clamped 0..=20 ms; the second value says it hit 20 ms (design §2.1–2.2).
+/// The latest arrival needs no delay; the nearer/earlier channels are delayed to meet it. A
+/// positive `TimingReading::delay_ms` means a later arrival, so it subtracts from the latest.
+pub fn delay_trim(readings: &[TimingReading], position: Position) -> Option<(f32, bool)> {
+    let reading = readings
+        .iter()
+        .find(|reading| reading.position == position)?;
+    let latest = readings
+        .iter()
+        .map(|reading| reading.delay_ms)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let needed = (latest - reading.delay_ms).max(0.0);
+    let trimmed = needed.min(*DELAY_MS.end());
+    Some((trimmed, needed > *DELAY_MS.end()))
+}
+
+/// One microphone position's bass response (design §5.3): the power response at the analysis
+/// grid of `crossfx_dsp::measure::bass_grid()`, dB, the sweep's SNR and the level of its restart
+/// marker (arbitrary dB, for the gain-moved check between positions).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BassPosition {
+    pub response_db: Vec<f32>,
+    pub snr_db: f32,
+    pub marker_db: f32,
+}
+
+/// What a measurement request produced.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasureOutcome {
+    Timing(TimingResult),
+    Bass(BassPosition),
 }
 
 #[cfg(test)]
@@ -1012,5 +1571,404 @@ levels_db = { FL = -1.5 }
         sanitise(&mut many);
         assert_eq!(many.len(), MOST_ENTRIES);
         assert_eq!(spec_for(&many, "nowhere", ""), CalibrationSpec::default());
+    }
+
+    const K3_K5: &str = r#"
+device = "d"
+timing_on = true
+delays_ms = { FL = 1.25, FR = 3.0 }
+room_on = true
+room_cuts = ["PK 63 -4.5 5.2", "PK 122 -3.0 6.0"]
+"#;
+
+    #[test]
+    fn a_room_cut_reads_back_and_refuses_boost_or_out_of_range_values() {
+        let cut = RoomCut::parse("PK 63 -4.5 5.2").unwrap();
+        assert_eq!(
+            cut,
+            RoomCut {
+                fc: 63.0,
+                gain_db: -4.5,
+                q: 5.2
+            }
+        );
+        assert_eq!(cut.text(), "PK 63 -4.5 5.2");
+        assert_eq!(RoomCut::parse(&cut.text()), Some(cut));
+        assert!(
+            RoomCut::parse("pk 30 -12 8").is_some(),
+            "boundaries and any case"
+        );
+        assert!(RoomCut::parse("PK 300 -0.0 0.5").is_some());
+        for bad in [
+            "PK 20 -4 4",
+            "PK 310 -4 4",
+            "PK 63 1 4",
+            "PK 63 -13 4",
+            "PK 63 -4 0.4",
+            "PK 63 -4 8.1",
+            "LS 63 -4 4",
+            "PK 63 -4",
+            "PK 63 -4 4 1",
+            "PK nan -4 4",
+            "",
+        ] {
+            assert_eq!(RoomCut::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn delays_and_room_read_write_play_and_summarise() {
+        let read = entry(K3_K5);
+        assert!(read.extra.is_empty(), "{:?}", read.extra);
+        let written = toml::to_string(&read).unwrap();
+        assert_eq!(entry(&written), read);
+        let spec = read.spec();
+        let timing = spec.timing.unwrap();
+        assert_eq!(timing.delays_ms[Position::FrontLeft.index()], 1.25);
+        assert_eq!(timing.delays_ms[Position::FrontRight.index()], 3.0);
+        assert_eq!(timing.delays_ms[Position::RearLeft.index()], 0.0);
+        let room = spec.room.unwrap();
+        assert_eq!(room.cuts().len(), 2);
+        assert_eq!(
+            room.cuts()[0],
+            RoomCut {
+                fc: 63.0,
+                gain_db: -4.5,
+                q: 5.2
+            }
+        );
+        assert_eq!(
+            read.summary().as_deref(),
+            Some("delay 2 channels, room 2 cuts")
+        );
+        // Not empty: an entry of only delays or cuts is kept.
+        assert!(!entry("device = \"d\"\ntiming_on = true\ndelays_ms = { FL = 1.0 }").is_empty());
+        assert!(!entry("device = \"d\"\nroom_on = true\nroom_cuts = [\"PK 63 -4 4\"]").is_empty());
+    }
+
+    #[test]
+    fn delay_and_room_fields_round_trip_with_later_keys() {
+        let read = entry(&format!("{K3_K5}distance_m = {{ FL = 1.2, FR = 2.4 }}\n"));
+        assert!(read.extra.contains_key("distance_m"), "{:?}", read.extra);
+        assert!(read.spec().timing.is_some() && read.spec().room.is_some());
+        let written = toml::to_string(&read).unwrap();
+        assert!(written.contains("distance_m"), "{written}");
+        assert_eq!(entry(&written), read);
+        assert_eq!(
+            read.summary().as_deref(),
+            Some("delay 2 channels, room 2 cuts")
+        );
+    }
+
+    #[test]
+    fn equal_delays_are_stored_but_summary_counts_only_stored_positions_above_the_minimum() {
+        // On a stereo layout the lane normalises two equal delays to none; the entry keeps them
+        // and summary() (which has no layout) still counts both stored positions above the zero
+        // positions of other channels.
+        let equal = entry("device = \"d\"\ntiming_on = true\ndelays_ms = { FL = 2.0, FR = 2.0 }");
+        let timing = equal.spec().timing.expect("stored as non-zero");
+        assert_eq!(timing.delays_ms[Position::FrontLeft.index()], 2.0);
+        assert_eq!(equal.summary().as_deref(), Some("delay 2 channels"));
+        // The same delay on every one of the thirteen positions has nothing above the minimum.
+        let names = [
+            "MONO", "FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR", "RC", "FLC", "FRC", "TC",
+        ];
+        let all = names
+            .iter()
+            .map(|name| format!("{name} = 2.0"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let same = entry(&format!(
+            "device = \"d\"\ntiming_on = true\ndelays_ms = {{ {all} }}\n"
+        ));
+        assert_eq!(same.summary(), None);
+    }
+
+    #[test]
+    fn delays_or_cuts_that_change_nothing_or_are_switched_off_play_nothing() {
+        let off = entry(&K3_K5.replace("timing_on = true", "timing_on = false"));
+        assert!(off.spec().timing.is_none());
+        assert!(off.spec().room.is_some());
+        let off = entry(&K3_K5.replace("room_on = true", "room_on = false"));
+        assert!(off.spec().room.is_none());
+        assert!(off.spec().timing.is_some());
+        // Zero delays do nothing; the engine normalises the same delay on every channel of a
+        // layout to none (tested where the layout is known).
+        let zero = entry("device = \"d\"\ntiming_on = true\ndelays_ms = { FL = 0.0, FR = 0.0 }");
+        assert!(zero.spec().timing.is_none());
+        assert_eq!(zero.summary(), None);
+        // Zero-gain cuts and an empty list play nothing.
+        let zero = entry("device = \"d\"\nroom_on = true\nroom_cuts = [\"PK 63 0 4\"]");
+        assert!(zero.spec().room.is_none());
+        let empty = entry("device = \"d\"\nroom_on = true\nroom_cuts = []");
+        assert!(empty.spec().room.is_none());
+    }
+
+    #[test]
+    fn wrong_types_and_out_of_range_values_switch_only_their_part_off() {
+        // A key of the wrong type stays in extra and switches its part off, nothing else.
+        let both = format!("{FULL}{}", K3_K5.replace("device = \"d\"\n", ""));
+        let damaged = entry(&both.replace("delays_ms = { FL = 1.25, FR = 3.0 }", "delays_ms = 5"));
+        assert!(damaged.extra.contains_key("delays_ms"), "wrong type kept");
+        assert!(damaged.timing_spec().is_err());
+        assert!(damaged.spec().timing.is_none());
+        assert!(damaged.spec().room.is_some(), "room still plays");
+        assert!(damaged.spec().speakers.is_some(), "speakers still play");
+        assert!(damaged.spec().profile.is_some(), "profile still plays");
+        let written = toml::to_string(&damaged).unwrap();
+        assert!(written.contains("delays_ms = 5"), "{written}");
+
+        let damaged = entry(&K3_K5.replace(
+            "room_cuts = [\"PK 63 -4.5 5.2\", \"PK 122 -3.0 6.0\"]",
+            "room_cuts = 7",
+        ));
+        assert!(damaged.room_spec().is_err());
+        assert!(damaged.spec().room.is_none());
+        assert!(damaged.spec().timing.is_some());
+
+        // Out of range, unknown position, bad cut, a boost, too many cuts: refused, never clamped.
+        for text in [
+            K3_K5.replace("FR = 3.0", "FR = 20.5"),
+            K3_K5.replace("FR = 3.0", "XX = 3.0"),
+        ] {
+            let bad = entry(&text);
+            assert!(bad.timing_spec().is_err(), "{text}");
+            assert!(bad.spec().timing.is_none(), "{text}");
+            assert!(bad.spec().room.is_some(), "room independent");
+        }
+        for text in [
+            K3_K5.replace("PK 122 -3.0 6.0", "PK 122 2.0 6.0"),
+            K3_K5.replace("PK 122 -3.0 6.0", "PK 20 -3.0 6.0"),
+            K3_K5.replace("PK 122 -3.0 6.0", "LS 122 -3.0 6.0"),
+            K3_K5.replace(
+                "\"PK 122 -3.0 6.0\"",
+                "\"PK 63 -1 4\", \"PK 70 -1 4\", \"PK 80 -1 4\", \"PK 90 -1 4\", \"PK 100 -1 4\", \"PK 110 -1 4\"",
+            ),
+        ] {
+            let bad = entry(&text);
+            assert!(bad.room_spec().is_err(), "{text}");
+            assert!(bad.spec().room.is_none(), "{text}");
+            assert!(bad.spec().timing.is_some(), "timing independent");
+        }
+        // A key left in extra by an older reader does not play.
+        let extra = entry("device = \"d\"\ntiming_on = true\n");
+        assert!(extra.spec().timing.is_none());
+    }
+
+    #[test]
+    fn trims_use_the_quietest_channel_caps_and_twenty_milliseconds() {
+        let readings = [
+            TimingReading {
+                position: Position::FrontLeft,
+                level_db: 0.0,
+                delay_ms: 0.0,
+                snr_db: 40.0,
+            },
+            TimingReading {
+                position: Position::FrontRight,
+                level_db: -9.0,
+                delay_ms: 26.0,
+                snr_db: 40.0,
+            },
+            TimingReading {
+                position: Position::RearLeft,
+                level_db: -15.0,
+                delay_ms: 4.5,
+                snr_db: 40.0,
+            },
+            TimingReading {
+                position: Position::SideLeft,
+                level_db: -5.0,
+                delay_ms: 6.0,
+                snr_db: 40.0,
+            },
+        ];
+        // Quietest is RL at −15: FL needs −15 → capped at the front −6; FR needs −6 within its cap.
+        assert_eq!(
+            level_trim(&readings, Position::FrontLeft),
+            Some((-6.0, true))
+        );
+        assert_eq!(
+            level_trim(&readings, Position::FrontRight),
+            Some((-6.0, false))
+        );
+        assert_eq!(
+            level_trim(&readings, Position::RearLeft),
+            Some((0.0, false))
+        );
+        // FR arrives latest (26 ms) and needs no delay. The nearer channels are delayed to meet
+        // it: SL needs exactly 20 ms (not capped), FL 26 ms and RL 21.5 ms are clamped to 20 ms
+        // and marked. A positive reading is a later arrival, never a delay to apply.
+        assert_eq!(
+            delay_trim(&readings, Position::FrontRight),
+            Some((0.0, false))
+        );
+        assert_eq!(
+            delay_trim(&readings, Position::SideLeft),
+            Some((20.0, false))
+        );
+        assert_eq!(
+            delay_trim(&readings, Position::FrontLeft),
+            Some((20.0, true))
+        );
+        assert_eq!(
+            delay_trim(&readings, Position::RearLeft),
+            Some((20.0, true))
+        );
+        assert_eq!(level_trim(&readings, Position::Lfe), None);
+        // Negative arrivals (earlier than the reference) still meet the latest arrival.
+        let earlier = [
+            TimingReading {
+                position: Position::FrontLeft,
+                level_db: 0.0,
+                delay_ms: 0.0,
+                snr_db: 40.0,
+            },
+            TimingReading {
+                position: Position::FrontRight,
+                level_db: 0.0,
+                delay_ms: -1.25,
+                snr_db: 40.0,
+            },
+        ];
+        assert_eq!(
+            delay_trim(&earlier, Position::FrontLeft),
+            Some((0.0, false))
+        );
+        assert_eq!(
+            delay_trim(&earlier, Position::FrontRight),
+            Some((1.25, false))
+        );
+        // A single reading (a lone measured channel) needs no delay.
+        let single = [TimingReading {
+            position: Position::FrontRight,
+            level_db: 0.0,
+            delay_ms: 0.0,
+            snr_db: 40.0,
+        }];
+        assert_eq!(
+            delay_trim(&single, Position::FrontRight),
+            Some((0.0, false))
+        );
+    }
+
+    #[test]
+    fn measurement_availability_is_the_shared_pure_policy_and_names_the_first_refusal() {
+        let mic = |bluetooth: bool, built_in: bool, virtual_node: bool, echo_cancel: bool, raw| {
+            Some(MeasureMicFacts {
+                bluetooth,
+                built_in,
+                virtual_node,
+                echo_cancel,
+                raw_supported: raw,
+            })
+        };
+        let ready = MeasureAvailability {
+            separate_speakers: true,
+            sound_mode_supported: true,
+            mic: mic(false, false, false, false, Some(true)),
+            ..MeasureAvailability::default()
+        };
+        assert_eq!(measure_availability(&ready), None);
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                sound_mode_supported: false,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::SoundModeUnsupported)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                separate_speakers: false,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::NotSeparateSpeakers)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                output_busy: true,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::OutputBusy)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                muted: true,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::OutputMuted)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                processed_by: Some("Realtek Audio Console".to_owned()),
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::DeviceEffectActive(
+                "Realtek Audio Console".to_owned()
+            ))
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                leveller: true,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::DeviceEffectActive(String::new()))
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: None,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::NoCapture)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: mic(false, false, true, false, Some(true)),
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::NoCapture)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: mic(false, false, false, true, Some(true)),
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::NoCapture)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: mic(true, false, false, false, Some(true)),
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::BluetoothMic)
+        );
+        let built_in = MeasureAvailability {
+            mic: mic(false, true, false, false, Some(true)),
+            ..ready.clone()
+        };
+        assert_eq!(measure_availability(&built_in), None);
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                built_in_speakers: true,
+                ..built_in
+            }),
+            Some(MeasureRefusal::BuiltInMicForBuiltInSpeakers)
+        );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: mic(false, false, false, false, Some(false)),
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::MicNotRaw)
+        );
+        // Unknown RAW support (Linux, or Windows property unread) passes this stage; the engine
+        // refuses when it cannot actually open RAW.
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                mic: mic(false, false, false, false, None),
+                ..ready
+            }),
+            None
+        );
     }
 }

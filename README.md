@@ -408,15 +408,50 @@ applied in the virtual-device sound modes; in APO mode they are not applied.
   plays first, in front of the presets, and makes the sound a few dB quieter so that loud passages
   stay clean. **Hold to compare** plays the sound without it at the same loudness. Switched off or
   removed, the sound gets louder slowly, at most 3 dB a second.
+- **Speaker delay.** For separate speakers you can type each position's delay from 0.00 to
+  20.00 ms; the window shows the distance in centimetres and how much latency the delays add after
+  normalisation (max minus min). The farthest speaker needs no delay; delay the nearer ones.
+  Range-checked text input keeps the last valid value instead of clamping.
+- **Measure with a microphone (separate speakers only).** CrossFX plays short quiet test bursts
+  through your speakers and records the chosen microphone RAW (on Windows the endpoint must
+  advertise RAW capture; on Linux a temporary PipeWire capture stream is opened and a PipeWire
+  echo-canceller source is refused). Timing measures the relative level (300–3,000 Hz) and arrival
+  delay of every non-LFE speaker position, two runs per press; the farthest arrival gets no delay
+  and nearer channels are delayed to meet it, levels are trimmed down to the existing cuts only
+  (front −6 dB, others −12 dB). Groups share one fixed reference channel so results from 5.1/7.1
+  layouts are comparable. The result table shows each position's own SNR; **Louder** is offered
+  only when the result is too noisy or its SNR is below 30 dB, and not when the lane volume itself
+  limits the test level. Bass measures five microphone places around your seat and lowers up to six
+  room booms between 30 and 300 Hz by up to 12 dB (Q up to 8); dips are never boosted and only
+  peaks are cut. Any of the five places can be repeated from the result screen, and a place whose
+  marker level conflicts with the others is refused for a repeat instead of discarding the rest.
+  Measurements are refused with the reason visible if you chose headphones or built-in speakers,
+  the microphone is Bluetooth, a virtual node or a Linux echo-canceller source, the output lane is
+  muted or busy, the device has active effects, the sound mode is APO or "Like the original
+  FxSound LLC" with sound, a RAW microphone is unavailable on Windows, or the microphone is the
+  computer's own built-in microphone while you answered "Speakers in a laptop or monitor" (the
+  build cannot prove an output is built-in otherwise, so that refusal is tied to your answer).
 
 Limits: the calibration plays only while CrossFX processes the sound, and goes when CrossFX quits,
-as a preset does. On Windows some sound cards show their speakers and their headphone socket as one
-device, and CrossFX cannot tell which is in use: a profile saved there plays on the speakers too.
-With "Like the original FxSound LLC" set to include the sound, the calibration is off. A profile for
-another model does not fit, and not every model is listed. A USB device plugged into another socket
-may count as a new device. On Linux, a sound that goes to one application's own route (a preset for
-that application) plays without the calibration. On Wayland a file cannot be dropped on the window;
-choose it instead.
+as a preset does. In 1.2 the speaker and headphone corrections, channel check, speaker delays,
+room cuts and soft stop are applied in the virtual-device sound modes; in APO mode they are not
+applied and the measurement controls say so. The measurement signal itself is raw after the room
+stage (saved calibration never feeds back into a new measurement), and music fades around it
+through the calibrated stages. Room correction applies the same cuts to all channels (including
+the subwoofer); it cannot fix dips, cannot measure a subwoofer's arrival delay (use the manual
+delay for LFE), and offers no full-range microphone correction without a calibrated microphone
+file (no file importer in 1.2). The measurement needs a quiet room and a RAW microphone on
+Windows; Bluetooth microphones, device effects on the output and non-separate-speaker answers
+are refused honestly rather than measured. Headphones have neither speaker delays nor microphone
+measurement. Saved measurement parts are merged into the device's entry so channel check and
+headphone profile are preserved; `--status` reports the delays, room cuts and a `measurement`
+availability object. On Windows some sound cards show their speakers and their headphone socket as
+one device, and CrossFX cannot tell which is in use: a profile saved there plays on the speakers
+too. With "Like the original FxSound LLC" set to include the sound, the calibration is off. A
+profile for another model does not fit, and not every model is listed. A USB device plugged into
+another socket may count as a new device. On Linux, a sound that goes to one application's own
+route (a preset for that application) plays without the calibration. On Wayland a file cannot be
+dropped on the window; choose it instead.
 Processing of the sound card or its software behind CrossFX (Settings > Audio > Device effects…)
 can change what a test sound tells you.
 

@@ -1253,6 +1253,38 @@ fn output_calibrations_check(table: &[crossfx_core::calibration::OutputCalibrati
         if let Err(reason) = entry.speaker_spec() {
             return Check::fail(NAME, format!("{name}: the speakers part is off: {reason}"));
         }
+        match entry.timing_spec() {
+            Err(reason) => {
+                return Check::fail(NAME, format!("{name}: the delay part is off: {reason}"));
+            }
+            Ok(Some(timing)) => {
+                // Every delay within 0..=20 ms and inside the 4096-frame rings at 44.1–192 kHz.
+                for rate in crossfx_dsp::correction::CHECKED_RATES {
+                    for &delay in &timing.delays_ms {
+                        let frames = (f64::from(delay) * rate / 1000.0).round();
+                        if !crossfx_core::calibration::DELAY_MS.contains(&delay) || frames > 4096.0
+                        {
+                            return Check::fail(
+                                NAME,
+                                format!("{name}: the delay part is out of range at {rate} Hz"),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+        match entry.room_spec() {
+            Err(reason) => {
+                return Check::fail(NAME, format!("{name}: the room part is off: {reason}"));
+            }
+            Ok(Some(room)) => {
+                if let Err(reason) = crossfx_dsp::room::verify(&room) {
+                    return Check::fail(NAME, format!("{name}: the room cuts: {reason}"));
+                }
+            }
+            Ok(None) => {}
+        }
         match entry.profile_spec() {
             Err(reason) => {
                 return Check::fail(
@@ -3211,10 +3243,26 @@ pub(crate) mod tests {
         good.filters = vec!["LSC 105 4 0.7".to_owned(), "PK 3000 -3 2".to_owned()];
         good.speakers_on = true;
         good.invert = vec!["FR".to_owned()];
+        good.timing_on = true;
+        good.delays_ms.insert("FL".to_owned(), 20.0);
+        good.delays_ms.insert("FR".to_owned(), 0.5);
+        good.room_on = true;
+        good.room_cuts = vec!["PK 300 -12 8".to_owned(), "PK 30 -0.5 0.5".to_owned()];
         assert_eq!(
             output_calibrations_check(std::slice::from_ref(&good)).status,
             Status::Ok
         );
+        // A delay out of range and a room cut that would boost are both the self-test's failures.
+        let mut late = good.clone();
+        late.delays_ms.insert("FL".to_owned(), 20.5);
+        let check = output_calibrations_check(&[late]);
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.detail.contains("delay"), "{}", check.detail);
+        let mut boosting = good.clone();
+        boosting.room_cuts = vec!["PK 63 2 4".to_owned()];
+        let check = output_calibrations_check(&[boosting]);
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.detail.contains("room"), "{}", check.detail);
         let mut damaged = good.clone();
         damaged.filters.push("PK 3000 -3".to_owned());
         let check = output_calibrations_check(&[good.clone(), damaged]);

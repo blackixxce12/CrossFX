@@ -2119,6 +2119,30 @@ impl CaptureStream {
         }
     }
 
+    /// Open a temporary read-only RAW microphone stream for a K5 measurement: only RAW is
+    /// accepted. An endpoint that does not advertise RAW is [`CaptureError::RawUnsupported`]; a
+    /// RAW property or stream refusal is also [`CaptureError::RawUnsupported`] (the engine refuses
+    /// it as `MicNotRaw` rather than measuring processed audio); an endpoint held exclusively is
+    /// [`CaptureError::Busy`]. No processed fallback is ever opened here.
+    ///
+    /// # Errors
+    /// [`CaptureError`] as described.
+    pub(crate) fn open_measurement(
+        device: &Device,
+    ) -> Result<Self, crate::measure_capture::CaptureError> {
+        use crate::measure_capture::CaptureError;
+        if device.raw_support() != RawSupport::Supported {
+            return Err(CaptureError::RawUnsupported);
+        }
+        match Self::open_raw_microphone(device) {
+            Ok(mut stream) => {
+                stream.raw = Some(true);
+                Ok(stream)
+            }
+            Err(error) => Err(measurement_open_error(error, is_device_in_use)),
+        }
+    }
+
     /// The microphone on `device`, RAW: every client it is opened on is given
     /// [`raw_properties`] before `Initialize`, and the mix format is read from a client that has
     /// them, since the raw format may differ from the processed one; the period is the
@@ -2803,6 +2827,21 @@ pub(crate) fn is_device_in_use(error: &windows_core::Error) -> bool {
     in_use_code(error.code())
 }
 
+/// How a failed temporary RAW measurement open reports: a refused RAW property or stream is
+/// [`CaptureError::RawUnsupported`] (the engine refuses `MicNotRaw`), an exclusive hold is
+/// [`CaptureError::Busy`]; never a processed fallback.
+fn measurement_open_error<E>(
+    error: RawRefusal<E>,
+    in_use: impl Fn(&E) -> bool,
+) -> crate::measure_capture::CaptureError {
+    use crate::measure_capture::CaptureError;
+    match error {
+        RawRefusal::Properties(_) => CaptureError::RawUnsupported,
+        RawRefusal::Open(error) if in_use(&error) => CaptureError::Busy,
+        RawRefusal::Open(_) => CaptureError::RawUnsupported,
+    }
+}
+
 /// Whether `code` is `AUDCLNT_E_DEVICE_IN_USE`.
 fn in_use_code(code: windows_core::HRESULT) -> bool {
     use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE;
@@ -2893,6 +2932,25 @@ mod tests {
         assert!(
             !session_is_foreign_app(false, 100, 7, Some(1), Some(2)),
             "another Windows logon session"
+        );
+    }
+
+    #[test]
+    fn a_raw_measurement_open_refusal_maps_property_refusals_to_raw_unsupported_and_holds_to_busy()
+    {
+        use crate::measure_capture::CaptureError;
+        assert_eq!(
+            measurement_open_error(RawRefusal::Properties("E_NOINTERFACE"), |_: &&str| false),
+            CaptureError::RawUnsupported,
+            "property refusal is non-RAW, never NoCapture"
+        );
+        assert_eq!(
+            measurement_open_error(RawRefusal::Open("unsupported"), |_: &&str| false),
+            CaptureError::RawUnsupported
+        );
+        assert_eq!(
+            measurement_open_error(RawRefusal::Open("held"), |error: &&str| *error == "held"),
+            CaptureError::Busy
         );
     }
 

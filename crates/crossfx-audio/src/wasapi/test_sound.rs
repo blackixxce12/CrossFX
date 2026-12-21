@@ -121,6 +121,8 @@ impl<S: System> Engine<S> {
     /// `UiToAudio::PlayProbe`: refused, or handed to the output lane with a stream of silence to
     /// run it (module docs).
     pub(super) fn play_probe(&mut self, request: &ProbeRequest, now: Instant) {
+        // A test sound of the channel check replaces any measurement under way.
+        self.interrupt_measure(now);
         let virtual_device = self
             .lanes
             .get(DeviceDirection::Output)
@@ -146,6 +148,10 @@ impl<S: System> Engine<S> {
             listening: request.listening,
             step: request.step,
             asked: now,
+            measure: matches!(
+                request.sound,
+                crossfx_core::calibration::ProbeSound::Measure(_)
+            ),
         };
         if self
             .lane_events
@@ -202,12 +208,14 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The output lane stops: its test sound and the silence behind it go with it.
+    /// The output lane stops: its test sound and the silence behind it go with it, and any
+    /// measurement is ended (the capture closed, the probe faded out).
     pub(super) fn forget_probe(&mut self) {
+        self.interrupt_measure(Instant::now());
         self.probe_silence = None;
     }
 
-    fn wake_output_stream(&self) {
+    pub(super) fn wake_output_stream(&self) {
         if let Some(stream) = self.lanes.get(DeviceDirection::Output).stream.as_ref() {
             stream.shared().wake();
         }

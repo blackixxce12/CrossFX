@@ -258,6 +258,7 @@ pub mod guard;
 mod level;
 mod levelling;
 mod likely;
+mod measure;
 mod microphone;
 mod original;
 #[allow(unsafe_code)]
@@ -784,6 +785,12 @@ pub(crate) trait System {
     /// # Errors
     /// When the endpoints cannot be listed at all.
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, AudioError>;
+    /// Whether the input endpoint `id` advertises RAW capture
+    /// (`PKEY_Devices_AudioDevice_RawProcessingSupported`): `Some(true)` supported, `Some(false)`
+    /// unsupported or the property absent (Windows 10), `None` when the endpoint cannot be read.
+    fn endpoint_raw_support(&mut self, _id: &str) -> Option<bool> {
+        None
+    }
     /// Every role's default endpoint of `direction`.
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults;
     /// The FxSound driver's devnodes and the install's facts, read at a device change after
@@ -1179,6 +1186,11 @@ pub(crate) fn running_among<'a>(
 }
 
 impl System for Windows {
+    fn endpoint_raw_support(&mut self, id: &str) -> Option<bool> {
+        let device = self.enumerator.device(id).ok()?;
+        Some(device.raw_support() == raw::RawSupport::Supported)
+    }
+
     /// The endpoints — through a new enumerator when the audio service went away under the old
     /// one, as the Linux engine connects again to a PipeWire that restarted
     /// (`docs/spec/12-audio-io.md` §22): the notifications registered with the old one went with
@@ -2017,6 +2029,15 @@ pub(crate) struct Engine<S: System> {
     /// The stream of silence that runs the output lane for the calibration window's test sound
     /// (`test_sound`), and when it goes at the latest.
     probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
+    /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
+    /// that mix the computer's sound into the microphone or re-route either lane on their own
+    /// must consult, staying quiet while it is `true`. Set only by the measurement request and
+    /// cleared when it ends or is stopped; nothing else in this build reads it yet.
+    measurement_hold: bool,
+    /// The measurement in flight (K5): its RAW capture worker and workflow phase.
+    measure: Option<crate::measure_session::Measurement>,
+    /// The output lane's wait-free probe report, for the measurement workflow.
+    probe_status: lane_dsp::ProbeReportLink,
     lane_events: PerDirection<Sender<DspEvent>>,
     /// The original FxSound, while it runs.
     original: Option<String>,
@@ -2043,6 +2064,8 @@ pub(crate) struct Engine<S: System> {
     woke: Option<Instant>,
     headset_warned: Option<(String, String)>,
     last_devices: Option<Vec<AudioDevice>>,
+    /// The input endpoints' real facts last sent to the GUI (K5 refusals).
+    last_input_facts: Vec<crossfx_core::messages::InputDeviceFacts>,
     /// The virtual cables' endpoints as that list was told.
     last_cables: Vec<String>,
     devices_dirty: bool,
@@ -2237,6 +2260,7 @@ impl<S: System> Engine<S> {
         options: &StartOptions,
     ) -> Self {
         let PerDirection { mut output, input } = dsp;
+        let probe_status = output.probe_status_link();
         let (calibration, reader) =
             lane_dsp::CalibrationFeed::new(options.output_calibrations.clone());
         output.listen_to_calibration(reader);
@@ -2291,6 +2315,9 @@ impl<S: System> Engine<S> {
             input_spec_pending: false,
             calibration,
             probe_silence: None,
+            measurement_hold: false,
+            measure: None,
+            probe_status,
             lane_events,
             original: None,
             next_original_check: Instant::now(),
@@ -2304,6 +2331,7 @@ impl<S: System> Engine<S> {
             woke: None,
             headset_warned: None,
             last_devices: None,
+            last_input_facts: Vec::new(),
             last_cables: Vec::new(),
             devices_dirty: true,
             list_dirty: true,
@@ -2960,6 +2988,11 @@ impl<S: System> Engine<S> {
             _ => {}
         }
         self.original = running;
+        if self.original.is_some() {
+            // With the original's sound the calibration lane is off: end any measurement now
+            // with a generation-matched Interrupted.
+            self.interrupt_measure(now);
+        }
         if self.original.is_some() && (self.apo_session.engaged || self.apo_effective()) {
             self.disengage_apo(now, "the original FxSound runs");
         }
@@ -3098,6 +3131,10 @@ impl<S: System> Engine<S> {
             }
             UiToAudio::PlayProbe(request) => self.play_probe(&request, now),
             UiToAudio::StopProbe => self.stop_probe(now),
+            UiToAudio::Measure(request) => self.start_measure(&request, now),
+            UiToAudio::StopMeasure { generation } => {
+                self.stop_measure(Some(generation), now);
+            }
             UiToAudio::SystemSleeping(true) => self.go_to_sleep(now),
             UiToAudio::SystemSleeping(false) => self.wake_up(now),
             // The input lane's microphone is open only while something records from its cable, as
@@ -3117,7 +3154,13 @@ impl<S: System> Engine<S> {
             // Windows does not move a stream onto a route of its own: the output-lane entries
             // naming a preset are the rules of the chooser (item 3.6, design S), applied at once.
             UiToAudio::SetAppRoutes(routes) => self.set_app_routes(routes, now),
-            UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
+            UiToAudio::SetAudioMode(mode) => {
+                // A sound-mode change can replace the lane's probe/calibration path; end any
+                // measurement in flight at once with a generation-matched Interrupted rather
+                // than waiting for the next supervisor beat.
+                self.interrupt_measure(now);
+                self.set_audio_mode(mode);
+            }
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
             UiToAudio::ProcessAgain => self.process_again(),
             UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
@@ -4423,6 +4466,7 @@ impl<S: System> Engine<S> {
     // ---- sleep -------------------------------------------------------------------------------
 
     fn go_to_sleep(&mut self, now: Instant) {
+        self.interrupt_measure(now);
         if self.asleep_since.is_none() {
             log::info!("the system is going to sleep: both lanes fall silent until it wakes");
             self.asleep_since = Some(now);
@@ -5382,6 +5426,53 @@ impl<S: System> Engine<S> {
             self.last_devices = Some(devices.clone());
             self.notify(AudioToUi::Devices(devices));
         }
+        let facts = self.input_facts();
+        if facts != self.last_input_facts {
+            self.last_input_facts.clone_from(&facts);
+            self.notify(AudioToUi::InputDeviceFacts(facts));
+        }
+    }
+
+    /// The input endpoints' real facts for the measurement refusals: Bluetooth and built-in
+    /// array from the endpoint's bus and jack subtype, RAW support from its property store
+    /// (`Some(false)` when the property is absent, e.g. Windows 10).
+    fn input_facts(&mut self) -> Vec<crossfx_core::messages::InputDeviceFacts> {
+        let mut described = Vec::new();
+        for endpoint in self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.direction == DeviceDirection::Input)
+        {
+            described.push((
+                endpoint.label().to_owned(),
+                endpoint.id.clone(),
+                endpoint.is_bluetooth(),
+                endpoint.is_built_in_array(),
+                endpoint.virtual_kind().is_some(),
+            ));
+        }
+        let mut facts: Vec<(String, crossfx_core::messages::InputDeviceFacts)> = described
+            .into_iter()
+            .map(|(label, id, bluetooth, built_in, virtual_node)| {
+                let raw_supported = self.system.endpoint_raw_support(&id);
+                (
+                    label,
+                    crossfx_core::messages::InputDeviceFacts {
+                        node_name: id,
+                        bluetooth,
+                        built_in,
+                        raw_supported,
+                        echo_cancel: false,
+                        virtual_node,
+                    },
+                )
+            })
+            .collect();
+        facts.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.node_name.cmp(&b.1.node_name))
+        });
+        facts.into_iter().map(|(_, facts)| facts).collect()
     }
 
     /// Every [`SUPERVISOR_PERIOD`]: everything that is looked at whether or not anything said so.
@@ -5480,6 +5571,7 @@ impl<S: System> Engine<S> {
         self.read_lane_gain_again();
         self.tend_levelling(now);
         self.tend_probe(now);
+        self.tend_measure(now);
         self.tend_levelled(now);
         self.read_effects(now);
         self.update_app_presets(now);

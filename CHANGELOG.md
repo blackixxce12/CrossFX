@@ -15,6 +15,37 @@ time follows the application in charge (design S). It reads the settings and fil
 `audio_mode = "apo"` comes back when the APO can run again.
 
 ### Added
+- **Speaker delay (Settings > Audio > Calibrate… > Speaker delay…).** Every speaker position
+  (including LFE) can be delayed by 0.00–20.00 ms, typed in; the distance in centimetres and the
+  added latency after normalisation (max minus min) are shown. The farthest speaker needs no delay;
+  nearer speakers are delayed to meet it. Text input is range-checked and keeps the last valid
+  value instead of clamping; the field has a translated "Delay, ms" label and accessible
+  per-position name in all 29 languages. Settings stay in milliseconds; the lane quantises to
+  frames at its rate and reports `added_latency_ms`. Presets and preset files are unchanged.
+- **Microphone measurement (separate speakers only).** With a microphone, CrossFX measures the
+  relative level (300–3,000 Hz) and arrival delay of every non-LFE speaker position from two quiet
+  timing bursts (up to three positions per burst, one fixed reference channel in every group so
+  5.1/7.1 results share a timeline), and room bass booms from five microphone places around the
+  seat: up to six cuts in 30–300 Hz, 30–300 Hz grid ending above 300 Hz, cuts only (no boosts),
+  -12 to 0 dB, Q up to 8, applied to every channel; dips are ignored. Any of the five places can be
+  repeated from the result screen; a place whose marker level conflicts is refused alone for a
+  repeat. Both measurement signals use the channel-check caps and steps (-32 to 0 dB speakers,
+  -46 to -28 dB headphones by answer; measurement is refused for headphones), -14 dBFS RMS sweeps
+  (peaks under -3 dBFS), equal channel gains independent of Balance and per-channel volume ratios,
+  and the coherent bass sweep is scaled by the number of active bass channels. The table shows each
+  position's SNR; "Louder" is offered only when the measurement is too noisy or SNR is below
+  30 dB, and not when the lane volume limits that generation. Refusals are honest and shown with
+  their reason (mute, busy output, Bluetooth, virtual/echo-cancel node, built-in mic for built-in
+  speakers answer, active device effects, APO/original-sound mode, Windows non-RAW endpoint,
+  clipping/noise/drift/missing marker/two arrivals/gain moved/repeat mismatch); on Windows a
+  microphone without RAW support is refused rather than measured processed. Saved parts merge into
+  the device's calibration beside the channel check and headphone profile.
+- **Calibration status and diagnostics.** `--status --json` reports normalised delays, room cut
+  count, `timing_active`/`room_active`, `added_latency_ms` and a new
+  `output.calibration.measurement: { available, reason }` from the same pure availability policy
+  the wizard uses; the text status adds a `measurement:` line. Preview status no longer reports
+  unsaved profile/timing/room parts as active with empty data. `--self-test` validates delay ranges
+  and room cut stability/no-boost at 44.1, 48, 96 and 192 kHz.
 - **APO mode on Windows 11 (render output effect).** The four entries of Settings > Experimental >
   Audio mode keep their order, and **APO** is now a working entry on Windows 11 x64: CrossFX's own
   render effect (APO) is loaded by Windows into its audio engine for the speakers or headphones you
@@ -114,6 +145,15 @@ time follows the application in charge (design S). It reads the settings and fil
   written for the description.
 
 ### Changed
+- **Calibration limits in 1.2.0.** Speaker delays and microphone measurement are applied in the
+  virtual-device sound modes (driver and cable), not in APO mode, and are off while "Like the
+  original FxSound LLC" includes the sound; headphones get neither speaker delays nor microphone
+  measurement. Measurement requires RAW capture on Windows and separate speakers; room correction
+  applies the same cuts to all channels including LFE, does not boost dips and does not measure a
+  subwoofer's arrival delay (manual LFE delay remains available). No full-range microphone
+  correction without a calibrated microphone file in 1.2.0. During a measurement the music fades
+  through the calibrated stages while the raw measurement signal is added after the room stage, so
+  saved calibration never feeds back into a new measurement.
 - **Settings > Experimental > Audio mode entry 1 is no longer "in development"** and no longer
   says "CrossFX 1.2"; its texts and the new confirmation and status texts are in all 29 languages.
   The sound-mode selector's default precedence (driver, APO, cable) and the saved `audio_mode`

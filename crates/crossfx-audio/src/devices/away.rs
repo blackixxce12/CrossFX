@@ -299,6 +299,7 @@ mod tests {
             direction: DeviceDirection::Output,
             profile_device: None,
             available: true,
+            virtual_source: false,
         }
     }
 
