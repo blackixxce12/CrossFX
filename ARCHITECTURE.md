@@ -706,8 +706,8 @@ is accepted as bounded by the compiled-in DSP and lease and documented in the de
 model. On the capture path a microphone with maker effects, an exclusive-mode app, RAW apps where
 supported, a wrong-format reference (canceller bypassed) and unsupported formats are not processed
 by the effect; PC-sound-in-mic is unavailable in the capture path. The release gate and live
-E1b/L11 and capture M1/M4/M7/M8/M9 record is described below; the capture M rows are pending until
-the product capture live check is run.
+E1b/L11 and capture M1/M4/M7/M8/M9 record is described below; the capture M rows passed the product
+live check on the owner's PC on 2026-12-21.
 
 ### The virtual devices and the default devices
 
@@ -1382,9 +1382,10 @@ P5′, P11′, P12′, P10′ with attempts/credited/failures, L11, and the capt
 M9), parsed strictly by `packaging/check-apo-gate.sh` and mirrored by `payload-checks.ps1` and the
 installer tests. Since the capture APO the schema-1 record also carries the top-level `mic_apo`,
 `ref_role` and `browser_raw` constants, matched to `MIC_APO`, `REF_ROLE` and `BROWSER_RAW` in
-`crates/crossfx-core/src/apo.rs`. The candidate 1.2.0 build has `APO_SHIPPED = true`,
-`APO_DEFAULT_ON = true` and `MIC_APO = default` so the live E1b, L11 and capture checks can run;
-local builds and non-release CI check only the record's schema (its rows start pending).
+`crates/crossfx-core/src/apo.rs`. The 1.2.0 build has `APO_SHIPPED = true`,
+`APO_DEFAULT_ON = true` and `MIC_APO = default`; all live E1b, L11 and capture rows were run on
+the owner's PC on 2026-12-21 and recorded as `passed` (P10′ one attempt, credited, 0 failures).
+Local builds and non-release CI check only the record's schema.
 A release build (`CROSSFX_RELEASE_BUILD=1` in `release.yml`'s `verify` job) refuses the tag until
 P1′, P4′, P5′, P11′ and P12′ are `passed`, P10′ is recorded with one to three attempts, at least one
 credited and 0 counted failures, L11 is `passed` or `failed`, and `APO_DEFAULT_ON` matches L11's
@@ -1393,8 +1394,9 @@ choice, never silently as default). With `mic_apo != none` it also refuses the t
 M7, M8 and M9 are `passed` (M1: the capture DLL loads as the only MFX of an eligible microphone
 and receives the Windows reference and `ACP2` packets; M4: reference clock drift residual at most
 20 ppm; M7: echo reduction; M8: audiodg CPU within the recorded bound; M9: no audiodg
-crash/CodeIntegrity event, `Disable_SysFx` unchanged). The 1.2.0 candidate record's capture rows
-remain `pending` until the product capture-object live checks are run on the owner's PC; the
+crash/CodeIntegrity event, `Disable_SysFx` unchanged). The capture product rows passed the live
+check on the owner's PC (the product capture APO has no residual-ppm telemetry; M4 combines the
+continuous 10-minute lock, late-window echo reduction and the T-A15 harness residual proof). The
 historical E1b-AEC spike of 2026-11-29 is not a substitute for those product rows. The evidence of
 each live run lives under `crossfx-research\v1.2\e1b\`; a failed gate before the tag is fixed in
 the code, and the record is only updated from real runs on the owner's PC with the
@@ -3295,7 +3297,7 @@ Settings tabs among them, stay as they are.
 | `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device, the sound modes' facts, echo cancellation in the microphone lane, the ring that follows the clocks' drift (`docs/1.1.0-windows-audio.md`) | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what `docs/1.0.0-windows-port.md` lists, with 1.1's changes; the end-to-end checks on a live machine are run by hand, not in CI |
 | `crossfx-app` — controller, CLI, IPC, D-Bus (Linux), event stream, tray, notifications, window shell, the browser script's server, the crash guard | complete on both systems |
 | `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; CI exercises the helper and the installers in CI-only builds of both, with FxSound LLC's real package, which Windows Server does not load; the release gate records the checks that the driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
-| `crossfx-apo-setup` and the standalone `apo/` workspace — the APO helper, render and capture effects and their harness | complete for 1.2.0 (render EFX and capture APO "CrossFX microphone"; capture M rows pending product live checks); unit, FakeOs and COM/DSP harness tests in CI; the live E1b, P10′ and L11 checks (and capture M1/M4/M7/M8/M9 for `mic_apo != none`) with their record gate the 1.2.0 release ([the APO mode](#the-apo-mode-windows-11), [the APO helper](#the-apo-helper)) |
+| `crossfx-apo-setup` and the standalone `apo/` workspace — the APO helper, render and capture effects and their harness | complete for 1.2.0 (render EFX and capture APO "CrossFX microphone"; capture M rows passed the product live checks on 2026-12-21); unit, FakeOs and COM/DSP harness tests in CI; the live E1b, P10′ and L11 checks (and capture M1/M4/M7/M8/M9 for `mic_apo != none`) with their record gate the 1.2.0 release ([the APO mode](#the-apo-mode-windows-11), [the APO helper](#the-apo-helper)) |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
 run on Linux. On Windows the tests that open a stream on the machine's own devices (a loopback

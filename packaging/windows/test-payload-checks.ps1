@@ -1410,13 +1410,19 @@ function Write-GateFixture([string]$name, [string]$text) {
     [System.IO.File]::WriteAllText($path, $text)
     return $path
 }
-Test-Case 'APO gate: the repository record has the 1.2.0 schema, pending rows pass a local build and refuse a release' {
+Test-Case 'APO gate: the repository record has the 1.2.0 schema and admits a release, while a pending fixture is refused' {
     $g = Read-ApoReleaseGate $gatePath
     if (-not ($g.DefaultOn -is [bool]) -or $g.Checks.Count -ne 12) { throw "schema: $($g.Checks.Count) rows" }
-    if (Get-ApoReleaseGateProblem $g) { throw 'non-release schema check refused a pending record' }
-    if (-not (Get-ApoReleaseGateProblem $g -Release)) { throw 'a pending record admits a release' }
-    if (Get-ApoGateRefusal $gatePath $root) { throw 'a local build is refused with a pending record' }
-    $refusal = Get-ApoGateRefusal $gatePath $root -ReleaseBuild
+    if (Get-ApoReleaseGateProblem $g) { throw 'non-release schema check refused the committed record' }
+    if ($problem = Get-ApoReleaseGateProblem $g -Release) { throw "committed record refused: $problem" }
+    $releaseRefusal = Get-ApoGateRefusal $gatePath $root -ReleaseBuild
+    if ($releaseRefusal -and (Get-ApoBuildConstants $root).APO_DEFAULT_ON) { throw "release gate refused: $releaseRefusal" }
+    $pendingText = $gateText -replace 'result = "passed"', 'result = "pending"'
+    $pendingPath = Write-GateFixture 'committed-pending' $pendingText
+    $pending = Read-ApoReleaseGate $pendingPath
+    if (-not (Get-ApoReleaseGateProblem $pending -Release)) { throw 'a pending record admits a release' }
+    if (Get-ApoGateRefusal $pendingPath $root) { throw 'a local build is refused with a pending record' }
+    $refusal = Get-ApoGateRefusal $pendingPath $root -ReleaseBuild
     if (-not $refusal -or $refusal -notmatch "P1'" -or $refusal -notmatch 'L11') { throw "release refusal: $refusal" }
 }
 Test-Case 'APO gate: a passed record admits a release, and P10, L11 and default_on are held to the rule' {
@@ -1453,7 +1459,7 @@ Test-Case 'APO gate: a passed record admits a release, and P10, L11 and default_
 }
 Test-Case 'APO gate: the parser is strict about keys, ids, evidence paths and P10 counters' {
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-key' ($gateText.Replace('schema = 1', "schema = 1`nunknown = 1"))) } '' 'unknown top-level key'
-    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-result' ($gateText.Replace('result = "pending"', 'result = "maybe"'))) } '' 'result'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-result' ($gateText.Replace('result = "passed"', 'result = "maybe"'))) } '' 'result'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-evidence' ($gateText.Replace("crossfx-research\v1.2\e1b\P1-load-and-process", 'elsewhere\P1'))) } '' 'evidence'
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-max' ($gateText.Replace('max_attempts = 3', 'max_attempts = 4'))) } '' 'max_attempts'
     # SEC-A11: exact root, no traversal/escape/empty segments, P10' max_attempts required.

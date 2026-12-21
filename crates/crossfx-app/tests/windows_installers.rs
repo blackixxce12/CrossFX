@@ -2689,23 +2689,22 @@ fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
     assert_eq!(gate.ref_role, crossfx_core::apo::REF_ROLE.key());
     assert_eq!(gate.browser_raw, crossfx_core::apo::BROWSER_RAW.key());
     assert!(text.contains("evidence = 'crossfx-research\\v1.2\\e1b\\"));
-    // Candidate build: the APO files travel so E1b/L11 can run; the live rows are pending.
+    // The APO files travel and the live gate rows are recorded as passed; the constants match.
     assert!(
         std::hint::black_box(crossfx_core::apo::APO_SHIPPED),
-        "1.2.0 candidate APO_SHIPPED"
+        "1.2.0 APO_SHIPPED"
     );
     assert_eq!(
         gate.default_on,
         crossfx_core::apo::APO_DEFAULT_ON,
         "the record's default_on matches the build's APO_DEFAULT_ON"
     );
-    // Non-release builds check the schema only (a pending record is green), but the record's
-    // shape is strict.
+    // Non-release builds check the schema only, but the record's shape is strict.
     let mut bad = text.clone();
     bad.push_str("\nunknown = 1\n");
     assert!(parse_apo_gate(&bad).is_err());
     for (from, to) in [
-        ("result = \"pending\"", "result = \"maybe\""),
+        ("result = \"passed\"", "result = \"maybe\""),
         ("max_attempts = 3", "max_attempts = 4"),
         ("default_on = true", "default_on = yes"),
         ("mic_apo = \"default\"", "mic_apo = \"undecided\""),
@@ -2764,7 +2763,11 @@ fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
 
 #[test]
 fn the_apo_release_gate_rule_refuses_pending_failed_and_bad_p10() {
-    let (_, pending) = repo_apo_gate();
+    let (_, committed) = repo_apo_gate();
+    let mut pending = committed.clone();
+    for row in &mut pending.checks {
+        row.result = "pending".into();
+    }
     let refusals = apo_gate_release_refusals(&pending, true, true);
     assert!(
         refusals.iter().any(|r| r.contains("P1' is pending")),
@@ -2774,7 +2777,7 @@ fn the_apo_release_gate_rule_refuses_pending_failed_and_bad_p10() {
         refusals.iter().any(|r| r.contains("L11 is pending")),
         "{refusals:#?}"
     );
-    let mut passed = pending.clone();
+    let mut passed = committed.clone();
     for row in &mut passed.checks {
         row.result = "passed".into();
     }

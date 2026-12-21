@@ -31,8 +31,10 @@ expect() { # name expected-exit(run|refuse) args...
     if [[ -n "${SHOW:-}" ]]; then echo "$out"; fi
 }
 
-expect 'the committed pending record has a valid schema' run --schema-only "$record"
-expect 'the committed pending record is refused for a release' refuse "$record"
+expect 'the committed record has a valid schema' run --schema-only "$record"
+expect 'the committed record admits a release' run "$record"
+sed -e 's/^result = "passed"$/result = "pending"/' "$record" > "$base/committed-pending.toml"
+expect 'a pending record is refused for a release' refuse "$base/committed-pending.toml"
 
 passed="$base/passed.toml"
 sed -e 's/^result = "pending"$/result = "passed"/' \

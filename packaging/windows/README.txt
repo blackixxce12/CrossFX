@@ -136,7 +136,7 @@ selected eligible hardware microphone; see "THE MICROPHONE".
   unprocessed lock is awaited up to two seconds, with "Another program is using the microphone..."
   or "CrossFX could not confirm that the microphone's sound is unprocessed..." on failure; the
   effect comes back once when measuring ends or fails. The capture release-gate rows M1, M4, M7,
-  M8 and M9 are still pending the product live check on the owner's PC.
+  M8 and M9 passed the product live check on the owner's PC on 2026-12-21.
 
   What it does not do in 1.2. Speaker and headphone calibration, the channel check, speaker
   delays, room bass cuts, microphone measurement of speaker level and delay and the soft stop are
@@ -355,8 +355,8 @@ format reports reference_format and runs the voice chain without echo cancellati
 effect is removed within about a minute by the hidden task "CrossFX Engine Repair" when the
 microphone is no longer due, restoring Voice Clarity; Remove APO..., Restore and uninstalling
 CrossFX remove it too, and a registration waiting for the audio service restart is pending with
-Start now.../Restore. Its release-gate rows M1, M4, M7, M8 and M9 are still pending the product
-live check on the owner's PC.
+Start now.../Restore. Its release-gate rows M1, M4, M7, M8 and M9 passed the product live check
+on the owner's PC on 2026-12-21.
 
 Settings > Microphone says "The microphone's signal has changed: calibrate again" in place of the
 numbers of the last calibration when the microphone is captured otherwise than it was then (RAW
@@ -828,8 +828,8 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   отключается и до двух секунд ждётся новая блокировка без обработки (при неудаче — «Микрофон
   использует другая программа…» или «CrossFX не смог убедиться, что звук микрофона не
   обрабатывается…»), и эффект возвращается один раз после конца измерения или ошибки. Строки
-  выпускного гейта M1, M4, M7, M8 и M9 для микрофонного эффекта всё ещё ожидают живую проверку
-  продукта на компьютере владельца.
+  выпускного гейта M1, M4, M7, M8 и M9 для микрофонного эффекта прошли живую проверку продукта
+  на компьютере владельца 21.12.2026.
 
   Чего эффект не делает в 1.2. Калибровка колонок и наушников, проверка каналов, задержки колонок,
   поправки комнаты, измерение уровня и задержки колонок микрофоном и мягкая остановка применяются в
@@ -1061,7 +1061,7 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 микрофон больше не нужен, возвращая Voice Clarity; «Удалить APO…», «Восстановить» и удаление
 CrossFX тоже его убирают, а регистрация, ждущая перезапуска звуковой службы, показывается ожидающей
 с кнопками «Запустить сейчас…»/«Восстановить». Строки выпускного гейта M1, M4, M7, M8 и M9 для
-микрофонного эффекта всё ещё ожидают живую проверку продукта на компьютере владельца.
+микрофонного эффекта прошли живую проверку продукта на компьютере владельца 21.12.2026.
 
 Если микрофон захватывается не так, как при калибровке (сейчас RAW, а тогда звук обрабатывал
 Windows, как в калибровке 1.0), или его уровень в Windows с тех пор изменился больше чем на 3 дБ,

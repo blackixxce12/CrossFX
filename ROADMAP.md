@@ -31,8 +31,8 @@ and speaker calibration are not available in APO render mode.
   A virtual cable installed wins and keeps the microphone on its ordinary lane. Calibration of
   the voice chain works in this path through a temporary capture-only measurement stream; PC
   sound along with the microphone needs the cable/lane path. The capture release-gate rows
-  (M1, M4, M7, M8, M9) are still pending the product capture-object live check on the owner's PC;
-  the live checks are recorded in `packaging/windows/apo/release-gate.toml`.
+  (M1, M4, M7, M8, M9) passed the product capture-object live check on the owner's PC on
+  2026-12-21; the live checks are recorded in `packaging/windows/apo/release-gate.toml`.
 
 ### Your PC's sound along with the microphone
 

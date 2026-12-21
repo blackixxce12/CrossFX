@@ -385,8 +385,8 @@ one selected eligible microphone without maker effects; see [The microphone](#th
   fails. The capture effect is unsigned and, like the render effect, unavailable on Windows 10,
   on ARM64, in the portable `.zip` and under Smart App Control. Its path is reported in
   `--status --json` under `apo.microphone` and `--watch` emits `apo` changes; `--self-test` checks
-  its registration too. Its product live checks (M1, M4, M7, M8, M9) are still pending; see
-  [ROADMAP.md](ROADMAP.md).
+  its registration too. Its product live checks (M1, M4, M7, M8, M9) passed on the owner's PC on
+  2026-12-21; the record is in `packaging/windows/apo/release-gate.toml`.
 - **What it does not do in 1.2.** Speaker and headphone calibration, the channel check, speaker
   delays, room bass cuts, microphone measurement of speaker levels and delays, and the soft stop
   are applied in the virtual-device modes, not in APO mode; their controls say so honestly (the

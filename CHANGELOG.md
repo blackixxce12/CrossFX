@@ -90,9 +90,9 @@ keys and values, and a 1.1 file with `audio_mode = "apo"` comes back when the AP
   service restart, suppresses path U while pending, and offers "Start now..." / Restore; path E
   makes one combined audio-restart decision for render and capture changes. A clean-exit lease and
   guard still disengage the capture blob. The capture release-gate rows M1, M4, M7, M8 and M9
-  in `packaging/windows/apo/release-gate.toml` stay `pending` until the product capture-object
-  live checks are run on the owner's PC; a release build refuses `mic_apo != none` until they
-  pass, and the historical E1b-AEC spike is not a substitute.
+  in `packaging/windows/apo/release-gate.toml` passed the product capture-object live checks on
+  the owner's PC on 2026-12-21; a release build refuses `mic_apo != none` until they pass, and
+  the historical E1b-AEC spike is not a substitute.
 - **Microphone settings and calibration in the capture path.** Settings > Microphone in the
   capture path shows "Processed in Windows by CrossFX's effect" (or "Processed in Windows for
   call apps" in the communications-only build), remaining honest reasons (maker effects,
@@ -306,11 +306,11 @@ keys and values, and a 1.1 file with `audio_mode = "apo"` comes back when the AP
   effect and unavailable under Smart App Control, on Windows 10, on ARM64 and in the portable
   `.zip`; a microphone in exclusive mode, RAW streams where supported and a microphone with its
   maker's own effects are not processed by it, and there are no application presets. Its release
-  gate rows M1, M4, M7, M8 and M9 in `packaging/windows/apo/release-gate.toml` stay `pending`
-  until the product capture-object live checks are run on the owner's PC; a release build refuses
+  gate rows M1, M4, M7, M8 and M9 in `packaging/windows/apo/release-gate.toml` passed the product
+  capture-object live checks on the owner's PC on 2026-12-21; a release build refuses
   `mic_apo != none` until they pass. The render gate's record keeps schema 1 with the capture
   constants (`mic_apo`, `ref_role`, `browser_raw`) and rows added as required fields of the same
-  1.2.0 candidate record.
+  1.2.0 record.
 ### Fixed
 - **Windows same-session process checks no longer open other processes.** The stand-aside and
   coexistence checks use `WTSEnumerateProcessesW` to read every running process's executable name

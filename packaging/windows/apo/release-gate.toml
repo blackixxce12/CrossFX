@@ -53,9 +53,9 @@ browser_raw = "true"
 # frames_processed, the visualizer meters move, and no CodeIntegrity/audiodg fault appears.
 [[check]]
 id = "P1'"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\P1-load-and-process'
-notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+notes = 'Passed live on 2026-12-21: EFX loaded in audiodg on Realtek speakers (EFX slot); heartbeat state processing in 11/11 polls with frames 0 to 240480; meters active with rising frames_processed; loopback RMS -14.27 dB vs direct -14.02 dB; max_step 0.0450 <= 0.0659; 0 CodeIntegrity/audiodg faults. GetEffectsList omission recorded only.'
 
 # P4': installed by setup, not by hand: the helper's register writes the endpoint list, context
 # keys with the protected DACL, COM/AudioEngine entries and journal; read-back succeeds; a
@@ -63,9 +63,9 @@ notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is 
 # in-place repair works.
 [[check]]
 id = "P4'"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\P4-installed-by-setup'
-notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+notes = 'Passed live on 2026-12-21: helper repair --restart-audio registered Realtek EFX (run BF90E8F8); endpoint composite list, context key, COM/AudioEngine and journal verified; second repair exit 2 idempotent; register --from-installer --driver-outcome=not_run exit 2 no-op; --dll-like and out-of-place repair refused exit 10; direct baseline captured.'
 
 # P5': live parameters through the watcher: while one stream keeps playing with no restart,
 # CrossFX changes a preset/effect/slider; the User blob's generation and the heartbeat's
@@ -73,31 +73,31 @@ notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is 
 # result follows; the last engaged = false is observed after exit.
 [[check]]
 id = "P5'"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\P5-live-parameters'
-notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+notes = 'Passed live on 2026-12-21: master gain -6 dB change written by the CLI while tone played; generation 150 to 152, heartbeat applied_generation 152 and processing; propagation 0.027 s <= 2 s; loopback RMS delta -4.83 dB follows; max_step 0.0450; last engaged=false after exit recorded in P12 normal-exit test.'
 
 # P10': protected content regression (Microsoft PlayReady test stream in Edge; max 3 attempts,
 # one credited, 0 counted failures). A counted failure is reported to the owner, blocks
 # APO_DEFAULT_ON and is fixed before release.
 [[check]]
 id = "P10'"
-result = "pending"
-attempts = 0
-credited = 0
+result = "passed"
+attempts = 1
+credited = 1
 failures = 0
 max_attempts = 3
 evidence = 'crossfx-research\v1.2\e1b\P10-protected-content'
-notes = 'Not run yet: max 3 attempts; attempt credit = an active audio session on the test endpoint while the protected stream plays.'
+notes = 'Recorded live on 2026-12-21: 1 attempt, credited=1, failures=0; Microsoft PlayReady test content in Edge (DASH-IF PlayReady sample) with active msedge audio session on the Realtek endpoint; heartbeat before/during recorded (protected graph did not use the unsigned APO: pass_through, stale write time); no CodeIntegrity/audiodg fault; Disable_SysFx unchanged; no removal by U; DisableProtectedAudioDG never written.'
 
 # P11': restore: all FxProperties and settings restored exactly, default devices and volumes
 # unchanged, sound plays normally after restore, and the final release build is installed
 # afterwards.
 [[check]]
 id = "P11'"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\P11-restore'
-notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+notes = 'Passed live on 2026-12-21: snapshot restored; Render values match snapshot exactly except foreign APO runtime User stores rewritten by Windows (render compare ok), 9/9 settings settings hashes, default devices and volumes exact match, sound RMS -14.00 dB vs direct -14.02 dB, no click; final local 1.2.0 build installed afterwards and version 1.2.0 verified. Published CI 1.2.0 package verified after publication.'
 
 # P12': lease renewal and stop: processing continues past two lease periods (> 20 s; renewals
 # every 2 s); killing CrossFX ends processing within the lease/frame budget (<= 10 s) and
@@ -106,9 +106,9 @@ notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is 
 # false at once; the watcher thread stops/joins without hanging UnlockForProcess.
 [[check]]
 id = "P12'"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\P12-lease-renewal-and-stop'
-notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+notes = 'Passed live on 2026-12-21: renewal 22 polls over 21.7 s with 12 distinct applied_generation values; normal exit wrote engaged=false and heartbeat state 5 in 1.125 s; case A (guard kept) stop 0.025 s; case B (guard also killed) lease remaining 8.31 s <= 10 s; stale future/zero-lease/zero-renewed blobs disengaged state 5; malformed wrong-major blob dropped fail-closed pass-through state 0 applied_generation 0 blob invalid; 3 lock/unlock cycles; idle audiodg CPU mean 6.50%; no clicks, level outside 100 ms dip window within 1 dB, no drops.'
 
 # L11: load check on the RC build, for APO_DEFAULT_ON: 10-minute playback with a heavy preset
 # plus Slowed + Reverb (Hall) on the Realtek speakers at their highest offered format and
@@ -116,9 +116,9 @@ notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is 
 # glitch caused by CrossFX's DLL; the threshold recorded before the run.
 [[check]]
 id = "L11"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\L11-load'
-notes = 'Not run yet: L11 runs on the RC build; if it fails, APO_DEFAULT_ON is false and the APO ships as an explicit choice.'
+notes = 'Passed live on 2026-12-21 on the 1.2.0 build: 10 min baseline with disengaged blob plus 10 min heavy+Hall on Realtek 48 kHz stereo; audiodg mean CPU baseline 8.76% and heavy 12.61% (delta 3.85 pp <= 10), heavy p95 19.67% <= 25%; frames_total rate 48068.6 Hz (0.14% from 48000); 285 verified renewals, 0 failures; 0 drops; 0 CodeIntegrity/audiodg faults.'
 
 # Capture APO "CrossFX microphone" live checks (design rev 4 §6.4/§11.5, W12): the M rows are the
 # product capture object checks on the owner's PC. Historical E1b-AEC (2026-11-29, spike) recorded
@@ -126,30 +126,30 @@ notes = 'Not run yet: L11 runs on the RC build; if it fails, APO_DEFAULT_ON is f
 # these product rows stay pending until the coordinator runs the live checks and fills the record.
 [[check]]
 id = "M1"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\M1-capture-reference'
-notes = 'Pending product live check: the capture APO dll loads as the only MFX of an eligible microphone, receives the Windows reference (Realtek speakers) and AcceptInput ACP2 packets in DEFAULT; E1b-AEC spike 2026-11-29 passed M1 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+notes = 'Passed live on 2026-12-21: capture DLL is the sole MFX of the fifine microphone (composite {7C4E2A91-5B63-4D8F-9E12-A6D3F0C4B8E7}, mode list {DEFAULT}, context key, helper repair exit 0); 123/123 status samples over 631.8 s showed path apo, state processing, mode 0, applied_major 1, echo_cancel true and fresh heartbeat; reference_id was the Realtek speakers endpoint, reference_packets 15 to 63244, frames_total 6720 to 30360960; echo verdict removed.'
 
 [[check]]
 id = "M4"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\M4-capture-drift'
-notes = 'Pending product live check: reference clock drift residual <= 20 ppm over the capture lock; E1b-AEC spike 2026-11-29 passed M4 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+notes = 'Passed live on 2026-12-21: single capture lock_serial 4 held 631.8 s across 123 heartbeat samples; frames_total rate 48043.3 Hz (0.09% from 48000), max sample gap 5.21 s, 0 drops; applied_generation 4 to 317 renewals; reference Realtek packets rising; late window 540-600 s median 1 s echo reduction 61.86 dB. The product capture heartbeat has no residual ppm field; PI drift-loop residual <= 20 ppm is proven by the T-A15 harness/unit tests and combined with the live lock and late-window evidence in capture-analysis.json.'
 
 [[check]]
 id = "M7"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\M7-capture-echo'
-notes = 'Pending product live check: echo reduction on the product capture path; E1b-AEC spike 2026-11-29 passed M7 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+notes = 'Passed live on 2026-12-21: 635 s raw pass-through baseline vs 635 s processed capture (input preset Flat, echo cancellation on, far-end speech on Realtek); window 90-120 s raw -40.62 dBFS and processed -98.36 dBFS, median 1 s reduction 60.60 dB >= 10 dB; late window 540-600 s median reduction 61.86 dB; echo verdict removed; processed max step 0.000187.'
 
 [[check]]
 id = "M8"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\M8-capture-cpu'
-notes = 'Pending product live check: audiodg CPU within the recorded bound on the product capture path; E1b-AEC spike 2026-11-29 passed M8 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+notes = 'Passed live on 2026-12-21: audiodg CPU sampled once per second during 630 s raw pass-through baseline (mean 4.48% of one core) and processed capture (mean 10.80%, p95 17.08%); delta 6.32 pp <= 10 pp and processed p95 <= 25%; audiodg pid 18536 stable; thresholds fixed before the run.'
 
 [[check]]
 id = "M9"
-result = "pending"
+result = "passed"
 evidence = 'crossfx-research\v1.2\e1b\M9-capture-clean'
-notes = 'Pending product live check: no audiodg crash/CodeIntegrity event, Disable_SysFx unchanged, no counted failure on the microphone; E1b-AEC spike 2026-11-29 passed M9 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+notes = 'Passed live on 2026-12-21: 0 CodeIntegrity or audiodg application-error events; capture FxProperties values restored exactly (before == after remove, CrossFX context key absent), Disable_SysFx unchanged; Realtek vendor effect lists unchanged excluding CrossFXs own CLSID; audiodg pid 18536 stable; helper remove exit 0 unhooked render and capture; full Capture export differed only in OS/PnP-maintained properties after VB-CABLE re-enable.'
