@@ -1881,6 +1881,29 @@ fn every_language_fits_what_a_grey_microphone_says() {
                 found.push(format!("{code} {view:?}: {text:?} is cut"));
             }
         }
+        // The capture APO's no-cable notice (no VB-CABLE link) must fit whole in the Pro notice
+        // and in the Lite strip's one line in every language.
+        let apo = i18n::tr(settings::MICROPHONE_NEEDS_CABLE_APO);
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let state = UiState {
+                view,
+                notification: Some(apo.clone()),
+                notice_link: None,
+                ..UiState::default()
+            };
+            let painted = main_window(&state, None);
+            let screen = Rect::from_min_size(Pos2::ZERO, views::window_size(view));
+            let whole = painted
+                .iter()
+                .any(|p| p.text == apo && !p.elided && screen.contains_rect(p.rect));
+            // The Pro notice wraps and must fit whole; the Lite strip may elide a long notice,
+            // whose tooltip carries the whole sentence.
+            if view == ViewMode::Pro && !whole {
+                found.push(format!(
+                    "{code} {view:?}: capture APO notice {apo:?} is cut"
+                ));
+            }
+        }
         let painted = settings_window(&SettingsState {
             tab: SettingsTab::Microphone,
             platform: Platform::WINDOWS,
@@ -2019,4 +2042,275 @@ fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
             &high[..high.len().min(5)]
         );
     }
+}
+
+/// The Microphone pane's capture APO states (plan 3.2): the path line, the read-only
+/// "Chosen by Windows" echo row, the wrapped RAW hint (Voice Clarity note in Details), the setup
+/// button and the not-processed lines, in every language.
+#[test]
+fn every_language_fits_the_capture_microphone_pane_in_its_states() {
+    use crossfx_core::apo::{ApoMicrophoneSnapshot, EchoVerdict};
+    let snapshot = |path: &str,
+                    state: &str,
+                    reason: Option<&str>,
+                    raw_supported: Option<bool>,
+                    reference: Option<&str>| ApoMicrophoneSnapshot {
+        path: path.to_owned(),
+        endpoint: Some("{0.0.1.00000000}.{mic}".to_owned()),
+        state: state.to_owned(),
+        reference: reference.map(str::to_owned),
+        echo: Some("removed".to_owned()),
+        cap_held: Some(true),
+        reference_packets: Some(600),
+        raw_supported,
+        heartbeat: None,
+        fresh: false,
+        engaged: path == "apo",
+        processing: false,
+        load_failed: false,
+        reason: reason.map(str::to_owned),
+        pc_sound_in_mic_blocked: false,
+    };
+    let _ = EchoVerdict::Unknown;
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let states: Vec<(&str, ApoMicrophoneSnapshot)> = vec![
+        (
+            "apo raw",
+            snapshot(
+                "apo",
+                "engaged",
+                None,
+                Some(true),
+                Some("Speakers (Realtek(R) Audio)"),
+            ),
+        ),
+        (
+            "apo no raw",
+            snapshot("apo", "engaged", None, Some(false), Some("Automatic")),
+        ),
+        (
+            "apo unknown reference",
+            snapshot("apo", "disengaged", None, None, None),
+        ),
+        (
+            "not set up",
+            snapshot("none", "not_set_up", Some("not_set_up"), Some(true), None),
+        ),
+        (
+            "not registered",
+            snapshot("none", "not_registered", Some("not_set_up"), None, None),
+        ),
+        (
+            "vendor effects",
+            snapshot("none", "vendor_effects", Some("vendor_effects"), None, None),
+        ),
+    ];
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, mic) in &states {
+            let mut state = settings_state(
+                Platform::WINDOWS,
+                SettingsTab::Microphone,
+                WindowsParity::Off,
+            );
+            state.cable_missing = true;
+            state.capture_apo_supported = true;
+            state.has_microphone = true;
+            state.settings.audio_mode = AudioMode::Apo;
+            state.settings.input_enabled = true;
+            state.capture_microphone = Some(mic.clone());
+            state.modes = ModesPane {
+                resolution: Some(resolve(&AudioMode::Apo, &facts)),
+                halt: None,
+                ..ModesPane::default()
+            };
+            let window = format!("{code} settings-microphone capture {what}");
+            found.extend(problems(
+                &window,
+                WINDOW_SIZE,
+                &settings_window(&state),
+                |p| designed_cut(&window, p),
+            ));
+        }
+        found
+    });
+}
+
+#[test]
+fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
+    use crossfx_core::apo::{ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo, REF_ROLE};
+    let supported_facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let state = |path: &str, state: &str, reason: Option<&str>, raw: Option<bool>| {
+        let mut s = SettingsState::new(Settings::default());
+        s.platform = Platform::WINDOWS;
+        s.cable_missing = true;
+        s.capture_apo_supported = true;
+        s.modes = ModesPane {
+            resolution: Some(resolve(&AudioMode::Apo, &supported_facts)),
+            ..ModesPane::default()
+        };
+        s.settings.audio_mode = AudioMode::Apo;
+        s.settings.input_enabled = true;
+        s.capture_microphone = Some(ApoMicrophoneSnapshot {
+            path: path.to_owned(),
+            endpoint: Some("{0.0.1.0}.{mic}".to_owned()),
+            state: state.to_owned(),
+            reference: Some("Speakers".to_owned()),
+            raw_supported: raw,
+            reason: reason.map(str::to_owned),
+            ..ApoMicrophoneSnapshot::default()
+        });
+        s
+    };
+    let apo = state("apo", "engaged", None, Some(true));
+    assert!(apo.capture_pane_active());
+    assert_eq!(
+        apo.capture_path_line().as_deref(),
+        Some(if MIC_APO == MicApo::CommunicationsOnly {
+            settings::MIC_CAPTURE_PATH_COMMS
+        } else {
+            settings::MIC_CAPTURE_PATH
+        })
+    );
+    assert_eq!(
+        apo.capture_echo_value().as_deref(),
+        Some(i18n::tr_args(settings::MIC_CAPTURE_ECHO_READONLY, &["Speakers"]).as_str())
+    );
+    assert_eq!(
+        apo.capture_echo_hover(),
+        if REF_ROLE.names_communications() {
+            settings::MIC_CAPTURE_ECHO_HOVER_COMMS.to_owned()
+        } else {
+            settings::MIC_CAPTURE_ECHO_HOVER_CONSOLE.to_owned()
+        }
+    );
+    assert_eq!(
+        apo.capture_raw_hint().as_deref(),
+        Some(if BROWSER_RAW.names_browsers() {
+            settings::MIC_CAPTURE_RAW_HINT
+        } else {
+            settings::MIC_CAPTURE_RAW_HINT_NO_BROWSER
+        })
+    );
+    let no_raw = state("apo", "engaged", None, Some(false));
+    assert!(
+        no_raw.capture_raw_hint().is_none(),
+        "RAW hint only when supported"
+    );
+    assert_eq!(
+        no_raw.capture_echo_value().as_deref(),
+        Some(i18n::tr_args(settings::MIC_CAPTURE_ECHO_READONLY, &["Speakers"]).as_str())
+    );
+    let not_set_up = state("none", "not_set_up", Some("not_set_up"), Some(true));
+    assert_eq!(
+        not_set_up.capture_setup_action(),
+        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoSetUp)
+    );
+    assert_eq!(
+        not_set_up.capture_path_line().as_deref(),
+        Some(i18n::tr("Not set up yet").as_str())
+    );
+    assert_eq!(
+        not_set_up.capture_setup_label().as_deref(),
+        Some(i18n::tr(crossfx_ui::modes::APO_SET_UP).as_str())
+    );
+    assert!(not_set_up.capture_can_pick_microphone());
+    let not_registered = state("none", "not_registered", Some("not_set_up"), Some(true));
+    assert_eq!(
+        not_registered.capture_setup_action(),
+        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+    );
+    assert_eq!(
+        not_registered.capture_path_line().as_deref(),
+        Some(i18n::tr(settings::MIC_CAPTURE_NOT_REGISTERED).as_str())
+    );
+    assert_eq!(
+        not_registered.capture_setup_label().as_deref(),
+        Some(i18n::tr(crossfx_ui::modes::APO_RESTORE).as_str())
+    );
+    let not_loaded = state("none", "not_loaded", Some("not_loaded"), None);
+    assert_eq!(
+        not_loaded.capture_setup_action(),
+        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+    );
+    assert_eq!(
+        not_loaded.capture_path_line().as_deref(),
+        Some(i18n::tr("Windows did not load CrossFX's effect").as_str())
+    );
+    assert_eq!(
+        not_loaded.capture_setup_label().as_deref(),
+        Some(i18n::tr(crossfx_ui::modes::APO_RESTORE).as_str())
+    );
+    let restart_pending = state("none", "restart_pending", Some("restart_pending"), None);
+    assert_eq!(
+        restart_pending.capture_setup_action(),
+        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+    );
+    assert_eq!(
+        restart_pending.capture_path_line().as_deref(),
+        Some(i18n::tr("Starts after Windows restarts").as_str())
+    );
+    assert_eq!(
+        restart_pending.capture_setup_label().as_deref(),
+        Some(i18n::tr(crossfx_ui::modes::APO_START_NOW).as_str())
+    );
+    let vendor = state("none", "vendor_effects", Some("vendor_effects"), None);
+    assert_eq!(vendor.capture_setup_action(), None);
+    assert_eq!(
+        vendor.capture_path_line().as_deref(),
+        Some(i18n::tr(settings::MIC_CAPTURE_VENDOR_EFFECTS).as_str())
+    );
+    let enhancements = state("none", "enhancements_off", Some("enhancements_off"), None);
+    assert_eq!(
+        enhancements.capture_path_line().as_deref(),
+        Some(i18n::tr(settings::MIC_CAPTURE_ENHANCEMENTS_OFF).as_str())
+    );
+    let format = state("none", "device_format", Some("device_format"), None);
+    assert_eq!(
+        format.capture_path_line().as_deref(),
+        Some(i18n::tr(settings::MIC_CAPTURE_FORMAT).as_str())
+    );
+    let oom = state("none", "out_of_memory", Some("out_of_memory"), None);
+    assert_eq!(
+        oom.capture_path_line().as_deref(),
+        Some(i18n::tr(settings::MIC_CAPTURE_OUT_OF_MEMORY).as_str())
+    );
+    let cable = state("cable", "disengaged", None, Some(true));
+    assert!(!cable.capture_pane_active());
+    assert_eq!(
+        cable.microphone_needs_cable_hint(),
+        settings::microphone_needs_cable_notice(true)
+    );
+    let mut outside_apo = SettingsState::new(Settings::default());
+    outside_apo.platform = Platform::WINDOWS;
+    outside_apo.cable_missing = true;
+    assert!(!outside_apo.capture_can_pick_microphone());
+    assert_eq!(
+        outside_apo.microphone_needs_cable_hint(),
+        i18n::tr(crossfx_ui::state::MICROPHONE_NEEDS_CABLE)
+    );
 }

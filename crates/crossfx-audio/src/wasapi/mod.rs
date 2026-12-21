@@ -194,7 +194,10 @@
 //! The input lane's microphone is open only while something records from the lane's cable — an
 //! application holding a running capture session on its recording side — or while the app holds
 //! it awake ([`UiToAudio::KeepInputAwake`]: the calibration, the meters), and for
-//! [`RECORDER_LINGER`] after: the Linux lane's capture is passive in the same way
+//! [`RECORDER_LINGER`] after: the Linux lane's capture is passive in the same way. In the
+//! capture APO path there is no lane stream: the meters' `KeepInputAwake` opens nothing there,
+//! and the calibration wizard opens its capture-only measurement stream through
+//! [`UiToAudio::CaptureMeasurement`] only while measuring
 //! (`docs/spec/12-audio-io.md` §19.8), and the original stops its stream "to allow PC to sleep if
 //! no audio is playing" (§10). Meanwhile the lane is attached and holds the recording default on
 //! the cable, where a recorder that starts finds it, but opens nothing: no microphone light, no
@@ -240,6 +243,8 @@
 #[allow(unsafe_code)]
 mod apo;
 mod browsers;
+mod capture_apo;
+mod capture_mode;
 mod coexist;
 #[allow(unsafe_code)]
 mod com;
@@ -297,7 +302,7 @@ use crate::{
     START_TIMEOUT, StartOptions,
 };
 
-pub use apo::disengage_apo_all_registered;
+pub use apo::{disengage_apo_all_registered, disengage_capture_all_registered};
 pub use probe::{ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe};
 
 use deadline::Waited;
@@ -894,6 +899,29 @@ pub(crate) trait System {
     fn read_apo_heartbeat(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoHeartbeat>;
     /// Read the post-DSP meters from the endpoint's CAPX `Volatile` store (PID 4).
     fn read_apo_meters(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoMeters>;
+    /// Read the capture APO facts, read only (plan 3.1; [`apo::probe_capture_facts`]).
+    fn probe_capture_apo(
+        &mut self,
+        endpoints: &[Endpoint],
+        selected: Option<&str>,
+        console: bool,
+        install: &driver::InstallFacts,
+    ) -> capture_apo::CaptureProbe;
+    /// Non-elevated shared-mode Initialize-only capture probe for the load watchdog (§4.4):
+    /// never starts a stream, never reads microphone sound.
+    fn probe_capture_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe;
+    /// Write the encoded capture control blob into the endpoint's CAPX `User` store (capture
+    /// FMTID, PID 2).
+    fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
+    /// Read the capture heartbeat from the endpoint's CAPX `Volatile` store (capture FMTID,
+    /// PID 3).
+    fn read_capture_heartbeat(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat>;
+    /// Path U for capture: remove the capture CLSID from the endpoint's composite MFX list
+    /// without elevation.
+    fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool;
     /// Path U (SEC-1): remove our CLSID from the endpoint's composite EFX list without elevation.
     fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool;
     /// Current UTC FILETIME (100 ns ticks since 1601).
@@ -1548,6 +1576,38 @@ impl System for Windows {
         apo::read_apo_meters_with(&self.enumerator, endpoint_id)
     }
 
+    fn probe_capture_apo(
+        &mut self,
+        endpoints: &[Endpoint],
+        selected: Option<&str>,
+        console: bool,
+        install: &driver::InstallFacts,
+    ) -> capture_apo::CaptureProbe {
+        apo::probe_capture_facts(&self.enumerator, endpoints, selected, console, install)
+    }
+
+    fn probe_capture_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe {
+        self.enumerator
+            .device(endpoint_id)
+            .map(|device| device.probe_shared_capture())
+            .unwrap_or(capture_apo::SharedCaptureProbe::Unavailable)
+    }
+
+    fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
+        apo::write_capture_blob_with(&self.enumerator, endpoint_id, bytes)
+    }
+
+    fn read_capture_heartbeat(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat> {
+        apo::read_capture_heartbeat_with(&self.enumerator, endpoint_id)
+    }
+
+    fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
+        apo::remove_capture_clsid_from_endpoint(endpoint_id)
+    }
+
     fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
         apo::remove_our_clsid_from_endpoint(endpoint_id)
     }
@@ -2083,6 +2143,50 @@ pub(crate) struct Engine<S: System> {
     /// Set by [`UiToAudio::DisengageApo`] while the app runs the remove helper: disengage and do
     /// not re-engage until `RefreshApo` clears it, even though the resolution still says APO.
     apo_suspended: bool,
+    /// The capture APO ("CrossFX microphone") facts as last probed.
+    capture_probe: capture_apo::CaptureProbe,
+    /// The resolved microphone path (D31) and its honest reason.
+    capture_path: Option<capture_apo::CapturePathDecision>,
+    /// The capture control blob writer's session state.
+    capture_session: capture_apo::CaptureApoSession,
+    /// The last capture heartbeat read, its derived view and when it was read.
+    capture_last_heartbeat: Option<crossfx_core::apo::ApoCaptureHeartbeat>,
+    capture_hb_view: capture_apo::CaptureHeartbeatView,
+    capture_last_hb_read: Option<Instant>,
+    /// The capture load watchdog, its retry delay, the negative verdict and the once-per-episode
+    /// path U flag.
+    capture_watchdog: capture_apo::CaptureWatchdog,
+    capture_retry_at: Option<Instant>,
+    capture_load_failed: bool,
+    capture_broken_removal_attempted: bool,
+    /// A fresh heartbeat of any state has been seen since this capture registration/target was
+    /// armed: proves the capture effect loaded (§4.4), so the watchdog gives no negative verdict.
+    capture_load_evidence: bool,
+    /// A fresh heartbeat proved the capture registration listed as pending is already loaded
+    /// (pickup or a completed restart before the helper state was rewritten): ignore the pending
+    /// flag until the helper state drops it or the selected microphone/APO facts change.
+    capture_restart_verified: bool,
+    /// The calibration wizard asked for the capture-only measurement stream
+    /// ([`UiToAudio::CaptureMeasurement`]): deliberately separate from
+    /// [`UiToAudio::KeepInputAwake`] so the meters' keep-awake never opens a stream in the
+    /// capture APO path.
+    capture_measurement: bool,
+    /// The capture-only calibration measurement stream failed to start (honest failure; reset
+    /// when the measurement session ends or the wizard retries).
+    capture_measurement_failed: bool,
+    /// Endpoints whose disengaged capture blob write failed and is retried until it succeeds.
+    capture_disengage_retry: Vec<String>,
+    /// When the disengage retry was last attempted.
+    capture_disengage_retry_at: Option<Instant>,
+    /// Set by `DisengageApo` while the helper removes the APO, cleared by `RefreshApo`.
+    capture_suspended: bool,
+    /// The calibration wizard's hold on the capture blob (disengaged until released).
+    capture_hold: Option<capture_mode::CaptureHold>,
+    /// The capture status last told to the GUI, and when it was last sent.
+    capture_status_told: Option<Option<crossfx_core::apo::ApoMicrophoneSnapshot>>,
+    capture_status_at: Option<Instant>,
+    /// Warnings logged for capture blob write errors (throttled by the session's last error).
+    capture_write_warn_count: u32,
     /// The current clock, for helpers called without `now`.
     last_now: Instant,
 }
@@ -2232,6 +2336,27 @@ impl<S: System> Engine<S> {
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
             apo_suspended: false,
+            capture_probe: capture_apo::CaptureProbe::default(),
+            capture_path: None,
+            capture_session: capture_apo::CaptureApoSession::default(),
+            capture_last_heartbeat: None,
+            capture_hb_view: capture_apo::CaptureHeartbeatView::default(),
+            capture_last_hb_read: None,
+            capture_watchdog: capture_apo::CaptureWatchdog::default(),
+            capture_retry_at: None,
+            capture_load_failed: false,
+            capture_broken_removal_attempted: false,
+            capture_load_evidence: false,
+            capture_restart_verified: false,
+            capture_measurement: false,
+            capture_measurement_failed: false,
+            capture_disengage_retry: Vec::new(),
+            capture_disengage_retry_at: None,
+            capture_suspended: false,
+            capture_hold: None,
+            capture_status_told: None,
+            capture_status_at: None,
+            capture_write_warn_count: 0,
             last_now: Instant::now(),
         };
         for (direction, priority) in [
@@ -2778,6 +2903,7 @@ impl<S: System> Engine<S> {
                     "the original FxSound runs ({original}) and holds the virtual device: the \
                      output lane stands aside until it quits"
                 );
+                self.abort_capture_measurement_and_hold(now, "the original FxSound runs");
                 // Whatever this run saw left on an FxSound endpoint before is the original's
                 // now: a default it takes there is its own (K8, review N2).
                 self.seen_left = None;
@@ -2816,8 +2942,11 @@ impl<S: System> Engine<S> {
             _ => {}
         }
         self.original = running;
-        if self.original.is_some() && (self.apo_session.engaged || self.apo_effective()) {
+        if self.original.is_some()
+            && (self.apo_session.engaged || self.apo_effective() || self.capture_session.engaged)
+        {
             self.disengage_apo(now, "the original FxSound runs");
+            self.disengage_capture(now, "the original FxSound runs");
         }
         self.lanes.output.needs_rules = self.lanes.output.enabled;
     }
@@ -2867,6 +2996,12 @@ impl<S: System> Engine<S> {
                     if direction == DeviceDirection::Output {
                         // Power off disengages the APO at once (R4-D40; TECH-4).
                         self.disengage_apo(now, "the power is off");
+                    }
+                    if direction == DeviceDirection::Input {
+                        // Power off disengages the capture APO at once too, and stops any
+                        // calibration measurement stream and hold.
+                        self.abort_capture_measurement_and_hold(now, "the power is off");
+                        self.disengage_capture(now, "the power is off");
                     }
                     // Now, and on a lane that is off too: whatever it holds goes back.
                     self.stop_lane(direction, Stop::HandBack);
@@ -2976,6 +3111,14 @@ impl<S: System> Engine<S> {
             UiToAudio::StopLevelling(device) => self.stop_levelling(&device, now),
             UiToAudio::RefreshApo => self.refresh_apo(now),
             UiToAudio::DisengageApo => self.suspend_apo(now),
+            UiToAudio::HoldCaptureApo { token, hold } => {
+                if hold {
+                    self.start_capture_hold(token, now);
+                } else {
+                    self.release_capture_hold(token, now);
+                }
+            }
+            UiToAudio::CaptureMeasurement(on) => self.set_capture_measurement(on, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -3168,6 +3311,7 @@ impl<S: System> Engine<S> {
         if self.mode.is_some() {
             self.resolve_mode();
         }
+        self.refresh_capture_apo(now);
         self.publish_apo_status(now, true);
     }
 
@@ -3225,9 +3369,15 @@ impl<S: System> Engine<S> {
             let output = &mut self.lanes.output;
             output.needs_rules |= output.enabled;
             if before == Some(audio_mode::Entry::Apo) && after != Some(audio_mode::Entry::Apo) {
-                // Leaving APO for a lane waits until the effect acknowledges the disengaged blob
-                // (TECH-11), so the virtual lane does not start beside a still-processing effect.
+                // Leaving APO for a lane waits until the output effect acknowledges the disengaged
+                // blob (TECH-11), so the virtual output lane does not start beside a still-
+                // processing effect. The capture side is disengaged once with a new generation
+                // (kept in `disengage_generation`): the input lane through the cable is a
+                // separate virtual endpoint and does not need the render-style wait; a calibration
+                // hold is aborted and its `Released` acknowledgement lets the wizard stop.
                 self.leave_apo(after.is_some(), self.last_now);
+                self.abort_capture_measurement_and_hold(self.last_now, "leaving APO");
+                self.disengage_capture(self.last_now, "leaving APO");
             }
             if after == Some(audio_mode::Entry::Apo) {
                 // The original FxSound's check is always armed in APO mode (R4-D40).
@@ -3253,12 +3403,13 @@ impl<S: System> Engine<S> {
     /// engaged, the output lane is on and wants the default, awake, in the console session and
     /// not standing aside for the original FxSound.
     pub(crate) fn apo_wants_fast_sync(&self) -> bool {
-        (self.apo_effective() || self.apo_session.engaged)
+        ((self.apo_effective() || self.apo_session.engaged)
             && self.lanes.output.enabled
             && self.lanes.output.want_default
             && self.asleep_since.is_none()
             && self.original.is_none()
-            && self.console
+            && self.console)
+            || self.capture_wants_fast_sync()
     }
 
     /// [`UiToAudio::DisengageApo`]: leave the APO for the remove helper and stay disengaged until
@@ -3267,6 +3418,7 @@ impl<S: System> Engine<S> {
         self.last_now = now;
         self.apo_suspended = true;
         self.disengage_apo(now, "the APO is being removed");
+        self.suspend_capture_apo(now);
         self.publish_apo_status(now, true);
     }
 
@@ -4087,6 +4239,31 @@ impl<S: System> Engine<S> {
             }
             return;
         }
+        if direction == DeviceDirection::Input && self.apo_effective() {
+            // APO mode: the pick is recorded and enables microphone processing; with no cable
+            // the capture APO path keeps the input lane off (no stream, no error).
+            self.memory
+                .get_mut(DeviceDirection::Input)
+                .user_selected
+                .clone_from(&node_name);
+            self.lanes.input.enabled = true;
+            self.reprobe_capture_facts(now);
+            if !self.capture_path_is_cable() {
+                let preference = self.preference.get_mut(DeviceDirection::Input);
+                preference.picked(&node_name);
+                preference.fresh_pick = true;
+                self.end_wait(DeviceDirection::Input);
+                let lane = self.lanes.get_mut(DeviceDirection::Input);
+                lane.blind = false;
+                lane.attempts = 0;
+                lane.next_attempt = now;
+                lane.last_error = None;
+                self.clear_latch(DeviceDirection::Input, "the user picked a microphone");
+                self.apply_rules(DeviceDirection::Input, now);
+                self.publish_attachment(DeviceDirection::Input);
+                return;
+            }
+        }
         let repeated = {
             let lane = self.lanes.get(direction);
             let memory = self.memory.get(direction);
@@ -4194,6 +4371,14 @@ impl<S: System> Engine<S> {
             // than stand aside for whatever runs under that name by then (§4.7, `coexist`).
             self.drop_step_aside("the output lane is off");
         }
+        if direction == DeviceDirection::Input && self.apo_effective() {
+            self.abort_capture_measurement_and_hold(
+                self.last_now,
+                "the microphone lane is detached",
+            );
+            self.resolve_capture_path(self.last_now);
+            self.disengage_capture(self.last_now, "the microphone lane is detached");
+        }
         // What the lists show changed with what the lane stands on.
         self.list_dirty = true;
         self.notify(AudioToUi::Attached {
@@ -4276,6 +4461,8 @@ impl<S: System> Engine<S> {
             self.settle_spent_waits(now);
         }
         self.disengage_apo(now, "the system is going to sleep");
+        self.abort_capture_measurement_and_hold(now, "the system is going to sleep");
+        self.disengage_capture(now, "the system is going to sleep");
         for (_, lane) in self.lanes.iter_mut() {
             lane.system_mute = true;
             if let Some(stream) = lane.stream.as_ref() {
@@ -4921,6 +5108,29 @@ impl<S: System> Engine<S> {
 
     /// A lane's stream ended without being asked: take its DSP back and decide what comes next.
     fn stream_ended(&mut self, direction: DeviceDirection, now: Instant) {
+        let capture_only = self
+            .lanes
+            .get(direction)
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.plan().capture_only);
+        if capture_only {
+            let Some(stream) = self.lanes.get_mut(direction).stream.take() else {
+                return;
+            };
+            let plan = stream.plan().clone();
+            let ended = stream.collect();
+            let outcome = ended.outcome.clone();
+            self.take_back(direction, ended);
+            self.lanes.get_mut(direction).volume = None;
+            log::warn!(
+                "capture APO: the calibration measurement microphone on {} ended ({outcome:?})",
+                plan.capture
+            );
+            self.on_capture_measurement_ended();
+            self.publish_capture_status(now, true);
+            return;
+        }
         if self.lanes.get(direction).stream.is_none() {
             return;
         }
@@ -5041,6 +5251,7 @@ impl<S: System> Engine<S> {
                 // CrossFX's, follows from it. The APO facts are read on every device change too.
                 self.reprobe_apo_facts();
                 self.resolve_mode();
+                self.reprobe_capture_facts(now);
                 self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
                 self.watch_sessions();
                 self.watch_recorders(true);
@@ -5072,6 +5283,7 @@ impl<S: System> Engine<S> {
             if self.reprobe_apo_facts() && self.mode.is_some() {
                 self.resolve_mode();
             }
+            self.reprobe_capture_facts(now);
         }
         self.check_apo_disengage_ack(now);
         self.publish_devices();
@@ -5101,6 +5313,7 @@ impl<S: System> Engine<S> {
         // The APO writer, heartbeat/meters poll and watchdog: after the rules, so a lane leaving
         // APO has stopped and handed its default back, and a lane entering APO is off first.
         self.sync_apo(now);
+        self.sync_capture(now);
     }
 
     /// Watch the sessions of the playback endpoints of FxSound's driver: the original FxSound
@@ -5430,6 +5643,16 @@ impl<S: System> Engine<S> {
             self.apply_apo_output_rules(now);
             return;
         }
+        if direction == DeviceDirection::Input
+            && self.apo_effective()
+            && !self.capture_path_is_cable()
+        {
+            // APO mode with the capture microphone path (or no path): no virtual input lane, no
+            // stream and no error; the capture writer engages in `sync_capture`. The cable path
+            // falls through to the lane rules below.
+            self.apply_apo_input_rules(now);
+            return;
+        }
         if direction == DeviceDirection::Output && self.apo_disengage_pending.is_some() {
             // Leaving APO for a lane: do not start the virtual stream until the effect has
             // acknowledged the disengaged blob or the bounded wait is up (TECH-11).
@@ -5671,6 +5894,8 @@ impl<S: System> Engine<S> {
                 render: selection.target.clone(),
                 generation: 0,
                 echo: None,
+                capture_only: false,
+                raw_override: None,
             },
             DeviceDirection::Input => {
                 let echo = self.held_echo_plan(&selection.target, &virtual_device.render, now);
@@ -5680,6 +5905,8 @@ impl<S: System> Engine<S> {
                     render: virtual_device.render.clone(),
                     generation: 0,
                     echo,
+                    capture_only: false,
+                    raw_override: None,
                 }
             }
         };
@@ -6896,7 +7123,9 @@ impl<S: System> Engine<S> {
 
     /// Shut down: the APO disengaged, every lane's default back, every stream stopped.
     pub(crate) fn shutdown(&mut self) {
+        self.abort_capture_measurement_and_hold(self.last_now, "CrossFX is exiting");
         self.disengage_apo(self.last_now, "CrossFX is exiting");
+        self.disengage_capture(self.last_now, "CrossFX is exiting");
         for direction in DeviceDirection::ALL {
             self.stop_lane(direction, Stop::HandBack);
         }
@@ -6919,6 +7148,12 @@ impl<S: System> Engine<S> {
             } else {
                 None
             }
+        } else if direction == DeviceDirection::Input
+            && self.apo_effective()
+            && self.lanes.input.enabled
+            && !self.capture_path_is_cable()
+        {
+            self.capture_probe.selected_id.clone()
         } else {
             self.lanes.get(direction).attachment().map(str::to_owned)
         };

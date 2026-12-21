@@ -173,10 +173,15 @@ impl<S: System> Engine<S> {
                 "this session is not the console session: the lanes stand aside for the console \
                  user's CrossFX"
             );
+            self.abort_capture_measurement_and_hold(now, "the console session changed");
         }
         self.mark_enabled_lanes();
         if self.mode.is_some() {
             self.resolve_mode();
+            // The capture path's status follows the console rule too (outside the console
+            // session the render resolver stops being effective, so the microphone path cannot
+            // stay "apo").
+            self.reprobe_capture_facts(now);
         }
         self.list_dirty = true;
         // The start-time one-shot without a `DefaultsUser` runs only in the console session.

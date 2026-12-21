@@ -475,7 +475,11 @@ pub fn run(pid: u32) -> i32 {
     guard::conclude(
         &facts,
         &mark,
-        crossfx_audio::disengage_apo_all_registered,
+        || {
+            let render = crossfx_audio::disengage_apo_all_registered();
+            let capture = crossfx_audio::disengage_capture_all_registered();
+            render && capture
+        },
         repair,
         // A session end that came while the repair ran (with no message pumped) is answered, and
         // holds the restart back.

@@ -112,6 +112,8 @@ pub(crate) struct Parent {
     pub(crate) hardware_ids: Vec<String>,
     /// `DEVPKEY_Device_CompatibleIds`.
     pub(crate) compatible_ids: Vec<String>,
+    /// The devnode is started without a problem (`CM_Get_DevNode_Status`: problem 0).
+    pub(crate) working: bool,
 }
 
 /// What kind of virtual device an endpoint belongs to, best first: the order a lane prefers them in.

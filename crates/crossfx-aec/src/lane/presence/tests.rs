@@ -8,7 +8,7 @@
 //! loudest second over the last 30 s, and `echo_left` cleared (V3).
 
 #[allow(dead_code, clippy::all, clippy::pedantic, clippy::nursery)]
-#[path = "../../../../crossfx-aec/tests/common/mod.rs"]
+#[path = "../../../tests/common/mod.rs"]
 mod common;
 
 use crossfx_aec::{AecConfig, EchoCanceller};

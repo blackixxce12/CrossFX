@@ -70,9 +70,14 @@
         <p>
           The APO mode on Windows 11: CrossFX's own render effect runs inside Windows' audio engine
           on your speakers or headphones, without the FxSound Speakers virtual device or a cable
-          for the sound output. Settings &gt; Experimental &gt; Audio mode offers Set up, Restore,
-          Start now and Remove APO with confirmations and administrator prompts, and the installers
-          carry the APO helper and effect.
+          for the sound output. In the same mode, without a virtual cable, CrossFX's own microphone
+          effect processes an eligible selected microphone in Windows' audio engine with echo
+          cancellation on the reference Windows chooses, a read-only echo reference line, Voice
+          Clarity and RAW notes and automatic removal by a hidden system task once the microphone
+          is no longer due. Settings &gt; Experimental &gt; Audio mode offers Set up,
+          Restore, Start now and Remove APO with confirmations and administrator prompts, and the
+          installers carry the APO helper and effect; the capture live checks are recorded in the
+          release gate before a release.
         </p>
       </description>
       <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>

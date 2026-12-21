@@ -791,5 +791,366 @@ pub fn a9(resolution: &Resolution, facts: &ModeFacts) -> A9 {
     }
 }
 
+/// What is known about the selected microphone for the APO-mode capture path (design rev 4
+/// §6.3 D31, plan W12-D): pure facts, resolved beside the mode selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectedMicrophone {
+    /// No microphone selected for CrossFX's microphone processing.
+    None,
+    /// The selected microphone is not eligible for the capture APO (reason code such as
+    /// `vendor_effects`, `effect_pack`, `enhancements_off`, `device_format`, `ineligible`).
+    Ineligible {
+        /// Short endpoint reason code.
+        reason: &'static str,
+    },
+    /// The selected microphone is eligible; `registered` whether its list currently holds the
+    /// capture CLSID.
+    Eligible {
+        /// Whether the capture APO is already registered on it.
+        registered: bool,
+    },
+}
+
+/// Facts the microphone-path resolver decides on (no Windows types).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MicApoFacts {
+    /// A virtual cable with a recording side is installed.
+    pub cable_installed: bool,
+    /// Windows 11 (build >= 22000) host.
+    pub windows_11: bool,
+    /// Native ARM64 machine (the capture APO is x64 only).
+    pub arm64: bool,
+    /// Installed `setup.exe` / `.msi` copy (the portable `.zip` never registers).
+    pub installed: bool,
+    /// Smart App Control is enforcing (state 1): unsigned APO cannot load.
+    pub smart_app_control: bool,
+    /// APO mode is effective right now (the render resolver chose it); outside APO mode the
+    /// microphone uses the ordinary lane/cable and the capture APO is never a public path.
+    pub apo_effective: bool,
+    /// The user's chosen sound mode is APO (`audio_mode = apo`) even while the render effect is
+    /// still being set up or waits for a restart: the microphone setup path must still work so
+    /// path E can register render and capture together (`not_set_up` reason, never engaged).
+    pub apo_chosen: bool,
+    /// The build's `mic_apo` constant.
+    pub mic_apo: crate::apo::MicApo,
+    /// CrossFX's microphone processing is switched on.
+    pub input_enabled: bool,
+    /// The selected microphone and its eligibility.
+    pub selected: SelectedMicrophone,
+    /// PC-sound-in-mic mixing is on (no lane mix point exists in the capture APO path).
+    pub pc_sound_in_mic: bool,
+}
+
+/// Whether this build and host support the capture APO at all (system eligibility only):
+/// the build ships it (`MIC_APO != None`), Windows 11, native x64 (not ARM64), an installed copy,
+/// and Smart App Control is not enforcing. Cable installation and the selected microphone are
+/// separate facts ([`resolve_mic_path`]).
+#[must_use]
+pub const fn capture_apo_system_supported(facts: &MicApoFacts) -> bool {
+    facts.mic_apo.shipped()
+        && facts.windows_11
+        && !facts.arm64
+        && facts.installed
+        && !facts.smart_app_control
+}
+
+/// Whether `selected` is an eligible microphone for the capture APO, and whether it is already
+/// registered. Reasons that are not an allowed `not_set_up`/`not_registered` eligibility (vendor
+/// effects, ineligible, device format, enhancements off, effect pack, malformed values) return
+/// `None`: the UI must not promise the APO or hide the virtual-cable remedy for them.
+#[must_use]
+pub const fn capture_microphone_eligible(selected: SelectedMicrophone) -> Option<bool> {
+    match selected {
+        SelectedMicrophone::Eligible { registered } => Some(registered),
+        SelectedMicrophone::None | SelectedMicrophone::Ineligible { .. } => None,
+    }
+}
+
+/// Which microphone path APO mode takes (D31).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MicApoPath {
+    /// A virtual cable is installed: the WASAPI microphone lane through it (the cable wins).
+    Cable,
+    /// No cable, Windows 11, `mic_apo != none`, microphone processing on, selected eligible
+    /// microphone (registered or `not_set_up`): the capture APO "CrossFX microphone".
+    Apo,
+    /// Not processed in APO mode, with the honest reason code (`needs_cable`, `input_off`,
+    /// `mic_apo_none`, `windows_10`, `not_set_up`, or the microphone's endpoint reason).
+    None {
+        /// Short reason code.
+        reason: &'static str,
+    },
+}
+
+/// Resolve the microphone path in APO mode (D31): the cable wins whenever it is installed;
+/// otherwise the capture APO when every condition holds; otherwise `None` with the reason.
+#[must_use]
+pub const fn resolve_mic_path(facts: &MicApoFacts) -> MicApoPath {
+    if facts.cable_installed {
+        return MicApoPath::Cable;
+    }
+    if !facts.windows_11 {
+        return MicApoPath::None {
+            reason: "windows_10",
+        };
+    }
+    if matches!(facts.mic_apo, crate::apo::MicApo::None) {
+        return MicApoPath::None {
+            reason: "mic_apo_none",
+        };
+    }
+    if facts.arm64 {
+        return MicApoPath::None { reason: "arm64" };
+    }
+    if !facts.installed {
+        return MicApoPath::None {
+            reason: "not_installed",
+        };
+    }
+    if facts.smart_app_control {
+        return MicApoPath::None {
+            reason: "smart_app_control",
+        };
+    }
+    if !facts.apo_effective {
+        if !facts.apo_chosen {
+            return MicApoPath::None {
+                reason: "lane_mode",
+            };
+        }
+        // APO is chosen but its render effect is not effective yet (set up pending or a restart
+        // pending): never engage the capture APO now, but report the selected microphone's
+        // set-up state honestly so the microphone pane offers the set-up action.
+        if !facts.input_enabled {
+            return MicApoPath::None {
+                reason: "input_off",
+            };
+        }
+        if facts.pc_sound_in_mic {
+            return MicApoPath::None {
+                reason: "pc_sound_in_mic",
+            };
+        }
+        return MicApoPath::None {
+            reason: match facts.selected {
+                SelectedMicrophone::None => "needs_cable",
+                SelectedMicrophone::Ineligible { reason } => reason,
+                SelectedMicrophone::Eligible { .. } => "not_set_up",
+            },
+        };
+    }
+    if !facts.input_enabled {
+        return MicApoPath::None {
+            reason: "input_off",
+        };
+    }
+    // PC-sound-in-mic has no mix point in the capture APO path (the APO sees only the microphone
+    // and Windows' input-only reference): while it is on, the capture APO is not used; the
+    // feature requires the cable/lane path, with this honest reason.
+    if facts.pc_sound_in_mic {
+        return MicApoPath::None {
+            reason: "pc_sound_in_mic",
+        };
+    }
+    match facts.selected {
+        SelectedMicrophone::None => MicApoPath::None {
+            reason: "needs_cable",
+        },
+        SelectedMicrophone::Ineligible { reason } => MicApoPath::None { reason },
+        SelectedMicrophone::Eligible { registered: false } => MicApoPath::None {
+            reason: "not_set_up",
+        },
+        SelectedMicrophone::Eligible { registered: true } => MicApoPath::Apo,
+    }
+}
+
+/// PC-sound-in-mic policy in the capture APO path (plan §3.2 / theme ж): the capture APO has no
+/// lane/output mix point, so when the feature is on the path requires the cable/lane; the
+/// capture APO is not used for mixing. This predicate is true when the cable must win instead of
+/// the capture APO, with the honest reason `pc_sound_in_mic`.
+#[must_use]
+pub const fn mic_path_pc_sound_requires_cable(facts: &MicApoFacts) -> bool {
+    facts.pc_sound_in_mic
+}
+
+#[cfg(test)]
+mod mic_path_tests {
+    use super::*;
+    use crate::apo::MicApo;
+
+    fn facts() -> MicApoFacts {
+        MicApoFacts {
+            cable_installed: false,
+            windows_11: true,
+            arm64: false,
+            installed: true,
+            smart_app_control: false,
+            apo_effective: true,
+            apo_chosen: true,
+            mic_apo: MicApo::Default,
+            input_enabled: true,
+            selected: SelectedMicrophone::Eligible { registered: true },
+            pc_sound_in_mic: false,
+        }
+    }
+
+    #[test]
+    fn cable_wins_and_other_paths_report_honest_reasons() {
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                cable_installed: true,
+                ..facts()
+            }),
+            MicApoPath::Cable
+        );
+        assert_eq!(resolve_mic_path(&facts()), MicApoPath::Apo);
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                selected: SelectedMicrophone::Ineligible {
+                    reason: "vendor_effects"
+                },
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "vendor_effects"
+            }
+        );
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                selected: SelectedMicrophone::Eligible { registered: false },
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "not_set_up"
+            }
+        );
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                mic_apo: MicApo::None,
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "mic_apo_none"
+            }
+        );
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                input_enabled: false,
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "input_off"
+            }
+        );
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                windows_11: false,
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "windows_10"
+            }
+        );
+        for (edit, reason) in [
+            (
+                MicApoFacts {
+                    arm64: true,
+                    ..facts()
+                },
+                "arm64",
+            ),
+            (
+                MicApoFacts {
+                    installed: false,
+                    ..facts()
+                },
+                "not_installed",
+            ),
+            (
+                MicApoFacts {
+                    smart_app_control: true,
+                    ..facts()
+                },
+                "smart_app_control",
+            ),
+        ] {
+            assert_eq!(resolve_mic_path(&edit), MicApoPath::None { reason });
+            assert!(!capture_apo_system_supported(&edit));
+        }
+        assert!(!capture_apo_system_supported(&MicApoFacts {
+            mic_apo: MicApo::None,
+            ..facts()
+        }));
+        // APO chosen but not effective yet (set-up pending): the eligible microphone reports its
+        // set-up state, never engaged; outside APO mode (neither chosen nor effective) it is the
+        // ordinary lane.
+        let chosen_only = MicApoFacts {
+            apo_effective: false,
+            apo_chosen: true,
+            ..facts()
+        };
+        assert_eq!(
+            resolve_mic_path(&chosen_only),
+            MicApoPath::None {
+                reason: "not_set_up"
+            }
+        );
+        assert!(capture_apo_system_supported(&chosen_only));
+        let lane_mode = MicApoFacts {
+            apo_effective: false,
+            apo_chosen: false,
+            ..facts()
+        };
+        assert_eq!(
+            resolve_mic_path(&lane_mode),
+            MicApoPath::None {
+                reason: "lane_mode"
+            }
+        );
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                apo_effective: false,
+                apo_chosen: true,
+                selected: SelectedMicrophone::Eligible { registered: true },
+                ..facts()
+            }),
+            MicApoPath::None {
+                reason: "not_set_up"
+            }
+        );
+        assert!(capture_apo_system_supported(&facts()));
+        assert_eq!(
+            capture_microphone_eligible(SelectedMicrophone::Eligible { registered: false }),
+            Some(false)
+        );
+        assert_eq!(
+            capture_microphone_eligible(SelectedMicrophone::Ineligible {
+                reason: "vendor_effects"
+            }),
+            None
+        );
+        // PC-sound-in-mic: blocked in the capture APO path with the honest reason; the cable
+        // still wins.
+        let pc_sound = MicApoFacts {
+            pc_sound_in_mic: true,
+            ..facts()
+        };
+        assert_eq!(
+            resolve_mic_path(&pc_sound),
+            MicApoPath::None {
+                reason: "pc_sound_in_mic"
+            }
+        );
+        assert!(mic_path_pc_sound_requires_cable(&pc_sound));
+        assert_eq!(
+            resolve_mic_path(&MicApoFacts {
+                cable_installed: true,
+                ..pc_sound
+            }),
+            MicApoPath::Cable
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests;

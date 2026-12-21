@@ -121,6 +121,9 @@ windows = { workspace = true, features = [
     "Win32_System_Com",
     # `--self-test`: the Windows audio service and its playback endpoints, read and left alone.
     "Win32_System_Services",
+    # Waking CrossFX's own fixed SYSTEM capture-removal task through Task Scheduler COM.
+    "Win32_System_TaskScheduler",
+    "Win32_System_Ole",
     "Win32_Media_Audio",
     "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell_PropertiesSystem",

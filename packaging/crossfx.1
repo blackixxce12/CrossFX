@@ -384,9 +384,14 @@ The same for the microphone lane: select the capture device the voice chain
 reads from, or detach the lane with
 .BR off .
 A playback device named here is an error rather than a guess. On Windows, while
-no virtual cable is installed (1.1.3), no microphone can be picked: the whole
+no virtual cable is installed (1.1.3), no microphone can be picked unless APO
+mode's capture effect is supported on the host and available for the selected
+microphone (1.2: then APO mode lets you pick it without a cable): the whole
 command line is refused with exit status 1 and the sentence \(lqCrossFX needs a
-virtual cable to process the microphone, such as VB\-CABLE.\(rq, so that a
+virtual cable to process the microphone, such as VB\-CABLE.\(rq, or where the
+capture APO is supported \(lqCrossFX can process the microphone without a
+virtual cable in APO mode. Choose APO in Settings > Experimental > Audio
+mode.\(rq, so that a
 .B \-\-preset
 after it does not go to the speakers.
 .B \-\-input=off
@@ -532,10 +537,14 @@ the FxSound driver installed by CrossFX and
 one installed separately (by the original FxSound).
 .B apo
 is CrossFX's own render effect in Windows' audio engine (Windows 11 x64; the
-setup program or .msi on x64 carries it): the choice is accepted and saved, and
+setup program or .msi on x64 carries it), and on the microphone its capture
+effect \(lqCrossFX microphone\(rq when no virtual cable is installed and the
+selected microphone is eligible: the choice is accepted and saved, and
 no elevation is raised from the command line. Set-up and removal are done from
 Settings \(-> Experimental \(-> Audio mode by confirmation (Set up..., Restore,
-Start now..., Remove APO...), which asks for administrator rights. A chosen mode
+Start now..., Remove APO...), which asks for administrator rights; set-up and
+restore also register or repair the capture effect on the selected due
+microphone. A chosen mode
 that cannot run stays chosen and comes back when it can; meanwhile CrossFX runs
 .B auto
 without it, the window says why, and for an unavailable
@@ -897,8 +906,10 @@ whenever one of them changes;
 (Windows, 1.2) carries the
 .B apo
 object of the status whenever its fields change, ignoring the heartbeat's moving
-frame counters, renewal-only generation and timestamp, and the lease budget's
-exact value (its live or expired state is compared);
+frame counters, the capture frames and packets, renewal-only generation and
+timestamp, and the lease budget's exact value (its live or expired state is
+compared), while emitting on capture path, state, echo verdict, cap, reference
+and freshness changes;
 .B speed_mode
 carries
 .BR mode ", " effective ", " rate ", " strength ", " hidden " and " remember
@@ -959,8 +970,8 @@ answers on their sockets. It writes nothing, not even a broken settings file
 aside. On Windows it also checks
 .B apo_registration
 (registry-only: whether the APO's COM class, DLL, AudioEngine entry, context key
-and eligible endpoint lists agree, ok with "not set up" while the APO is not set
-up). One
+and eligible endpoint lists agree for the render effect and the capture effect,
+ok with "not set up" while the APO is not set up). One
 .I name: ok|skip|fail detail
 line per check. It runs before the single-instance lock is taken,
 so it works beside a running CrossFX and forwards nothing to it; it only asks
@@ -1431,7 +1442,48 @@ or
 with
 .B fresh
 (whether that heartbeat is present, not from the future and at most five seconds
-old).
+old) and
+.B microphone
+(additive, 1.2 capture APO):
+.B null
+only in a build without the capture effect
+.RB ( mic_apo = none );
+otherwise an object with
+.B path
+.RB ( cable ", " apo " or " none ),
+.BR endpoint ", " state ", " reference ", " echo ", " cap_held ,
+.BR reference_packets ", " raw_supported ", " heartbeat
+(null or the 620-byte capture heartbeat's fields 1:1:
+.BR pid ", " lock_serial ", " mode ", " applied_generation ", " applied_major ,
+.BR applied_minor ", " state ", " sample_rate ", " channels ", " echo_cancel ,
+.BR reference_id ", " echo_verdict ", " cap_held ", " reference_packets ,
+.BR frames_total ", " processed_frames ", " written_at ", " budget_left_frames ;
+.B state
+being
+.BR processing ", " pass_through ", " disengaged ", " unsupported_format ,
+.B out_of_memory ", " fxsound_endpoint
+or
+.BR reference_format )
+and
+.B fresh .
+Outside
+.B path = "apo"
+the public object keeps
+.BR endpoint ", " state ", " reference ", " echo ", " cap_held ,
+.B reference_packets ", " raw_supported
+and
+.B heartbeat
+as
+.B null
+and
+.B fresh
+as
+.B false
+(the internal snapshot keeps the endpoint reason code for the settings page
+and the due record; on the capture path the UI shows
+.BR engaged ", " disengaged ", " not_set_up ", " not_registered ", " not_loaded ,
+.B restart_pending
+and the other capture reasons).
 .B null
 on Linux.
 .TP
@@ -2358,7 +2410,11 @@ VB-Audio's page
 Until a virtual cable is installed (1.1.3) the microphones are greyed in the
 window, in the Lite view's menu, in Settings \(-> Microphone and in the tray, the
 lists say Off, and picking one in any way is refused with the sentence that says
-the microphone needs a virtual cable, and the button \(lqGet VB-CABLE\(el\(rq. The
+the microphone needs a virtual cable, and the button \(lqGet VB-CABLE\(el\(rq
+(1.2: outside APO mode, or in APO mode where the capture effect is not supported
+on the host or the selected microphone is ineligible; in APO mode where the
+capture effect is supported the microphones are selectable and the notice says
+APO mode can process it without a cable instead). The
 tray has that button as a row of its own under the microphones. The greying
 ends by itself when a cable is installed. A microphone saved earlier stays
 saved, and
@@ -2375,9 +2431,9 @@ cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq and \(lqFxSound driver
 the sound output: the effect processes the speakers or headphones you use, your
 default device stays yours, and the effect's limits (exclusive-mode sound,
 calls where Windows uses a separate communications mode, RAW and unknown modes,
-unsupported formats, the microphone still on its cable, no application presets,
-and speaker calibration, channel check and soft stop not applied in APO mode in
-this version) are in its Details dialog. The effect is unsigned, so Smart App
+unsupported formats, no application presets, and speaker calibration, channel
+check and soft stop not applied in APO mode in this version; the capture path's
+own limits below) are in its Details dialog. The effect is unsigned, so Smart App
 Control blocks it and CrossFX uses the driver or a cable. By default CrossFX
 chooses automatically: the FxSound driver before the APO, the APO before a
 virtual cable; once an entry has been picked, the link \(lqChoose
@@ -2390,6 +2446,43 @@ Uninstalling CrossFX removes the effect as well. An entry that cannot run says
 why. A 1.0 user whose cable CrossFX 1.1 no longer uses after the upgrade is told
 so once, the first time the window is shown. Details and the APO helper's
 commands are in the README and ARCHITECTURE.md.
+.PP
+In APO mode without a virtual cable, the capture effect \(\lqCrossFX
+microphone\(rq runs in Windows' audio engine on the one selected microphone that
+is eligible: a hardware microphone without vendor effect lists, without an
+active Windows effect pack other than the default Voice Clarity pack, with
+enhancements on and a 1-2 channel format in 16-192 kHz. Settings \(-> Microphone
+then shows \(lqProcessed in Windows by CrossFX's effect\(rq (or \(lqProcessed in
+Windows for call apps\(rq in a communications-only build), the honest reason on
+an ineligible microphone, the read-only \(lqChosen by Windows: <device>\(rq echo
+reference with its hover text (Windows chooses the reference; if the echo is
+heard, make the device the call app plays to the default, or the default
+communications device), and the RAW hint. The selector's Details say that
+Voice Clarity is likely off on that microphone while the effect is set up there
+and returns when it is removed. Apps that open the microphone in RAW mode (browsers) get it
+unprocessed where the microphone supports RAW; exclusive-mode streams bypass the
+effect; a wrong-format reference reports
+.B reference_format
+and runs the voice chain without the canceller; the effect takes its latency per
+lock (held while engaged, 0 when disengaged) and writes no live microphone
+meter. The capture effect is registered only by set-up/restore on the selected
+due microphone (never by an installer and never by a background task), and a
+hidden SYSTEM task \(lqCrossFX Engine Repair\(rq removes it within about a minute
+when the microphone is no longer due (another microphone selected, a cable
+installed, microphone processing off, leaving APO mode), restoring Voice
+Clarity; Remove APO..., Restore and uninstalling CrossFX remove it as well. A
+capture registration waiting for the audio service restart is marked pending
+.B restart_pending
+with Start now.../Restore and is never removed as
+broken. The calibration wizard in this path records through a temporary
+capture-only stream: RAW where supported, otherwise after disengaging the effect
+and waiting up to two seconds for a new unprocessed lock acknowledge
+(\(lqAnother program is using the microphone. Close it and try again.\(rq or
+\(lqCrossFX could not confirm that the microphone's sound is unprocessed. Try
+again.\(rq), re-engaging once when measuring ends or fails. PC sound along with
+the microphone needs the cable/lane path and is unavailable in the capture path
+(reason
+.BR pc_sound_in_mic ).
 .PP
 The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
 in front of the voice chain, and is no longer experimental (1.1): Settings \(->

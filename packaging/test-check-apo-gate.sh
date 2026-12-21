@@ -92,5 +92,23 @@ expect 'evidence with a colon is refused by the schema' refuse --schema-only "$b
 sed -e '/^max_attempts = 3$/d' "$passed" > "$base/missing-max.toml"
 expect 'P10 without max_attempts is refused by the schema' refuse --schema-only "$base/missing-max.toml"
 
+awk '
+    /^\[\[check\]\]/ { id = "" }
+    /^id = / { id = $0 }
+    /^result = "passed"$/ && id ~ /"M4"/ { print "result = \"pending\""; next }
+    { print }
+' "$passed" > "$base/m4-pending.toml"
+expect 'capture APO row M4 pending is refused with mic_apo default' refuse "$base/m4-pending.toml"
+sed -e 's/^mic_apo = "default"$/mic_apo = "none"/' "$base/m4-pending.toml" > "$base/m4-pending-none.toml"
+expect 'mic_apo none no longer requires M rows (constants check still refuses)' refuse "$base/m4-pending-none.toml"
+sed -e 's/^mic_apo = "default"$/mic_apo = "undecided"/' "$record" > "$base/bad-mic-apo.toml"
+expect 'an invalid mic_apo value is refused by the schema' refuse --schema-only "$base/bad-mic-apo.toml"
+sed -e 's/^ref_role = "unknown"$/ref_role = "other"/' "$record" > "$base/bad-ref-role.toml"
+expect 'an invalid ref_role value is refused by the schema' refuse --schema-only "$base/bad-ref-role.toml"
+sed -e 's/^browser_raw = "true"$/browser_raw = "maybe"/' "$record" > "$base/bad-browser-raw.toml"
+expect 'an invalid browser_raw value is refused by the schema' refuse --schema-only "$base/bad-browser-raw.toml"
+sed -e 's|M1-capture-reference|..\\M1-capture-reference|' "$record" > "$base/m-row-traversal.toml"
+expect 'an M row evidence with traversal is refused by the schema' refuse --schema-only "$base/m-row-traversal.toml"
+
 echo "passed $pass, failed $failn"
 [[ $failn -eq 0 ]]

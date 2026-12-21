@@ -25,6 +25,7 @@ pub(crate) fn fxsound_on(id: &str, name: &str, instance: &str) -> Endpoint {
             service: Some("FXVAD".to_owned()),
             hardware_ids: vec![r"ROOT\FXVAD".to_owned()],
             compatible_ids: Vec::new(),
+            working: true,
         }),
         ..virtual_endpoint(id, OUT, name, "FxSound Speakers", "FxSound Audio Enhancer")
     }
@@ -376,6 +377,7 @@ fn the_bound_service_decides_before_the_names() {
             service: None,
             hardware_ids: vec![r"root\fxvad".to_owned()],
             compatible_ids: Vec::new(),
+            working: true,
         }),
         ..endpoint(
             "{0.0.0.00000000}.{c0ffee03}",

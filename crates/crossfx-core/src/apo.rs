@@ -18,10 +18,10 @@
 //! left from `lease_ms` and `now - renewed_at` at the locked rate and hands them to `APOProcess`,
 //! which only subtracts the frames it processes. The writer renews every 2 s with a 10 s lease.
 
-use crate::messages::{DspParams, ModeReverb};
+use crate::messages::{DspParams, InputDspParams, ModeReverb};
 use crate::{Effect, eq};
 
-/// Minimum Windows build that ships the CAPX APO interfaces ([`IAudioSystemEffects3`],
+/// Minimum Windows build that ships the CAPX APO interfaces (`IAudioSystemEffects3`,
 /// `IAudioProcessingObjectNotifications`, `IAudioSystemEffectsPropertyStore`): Windows 11 21H2.
 pub const WIN11_MIN_BUILD: u32 = 22_000;
 
@@ -35,6 +35,205 @@ pub const APO_SHIPPED: bool = true;
 /// when the facts are usable.
 pub const APO_DEFAULT_ON: bool = true;
 
+/// The microphone (capture) APO build constant (`mic_apo` in the release-gate record,
+/// design rev 4 §6.4/§11.5): whether the capture object ships and which processing mode it
+/// handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MicApo {
+    /// The capture object processes the DEFAULT instance; its mode list is `{DEFAULT}`.
+    Default,
+    /// The mode list is `{DEFAULT, COMMUNICATIONS}` and the COMMUNICATIONS instance processes
+    /// (the E1b-AEC `communications_only` outcome).
+    CommunicationsOnly,
+    /// No capture object is registered or created.
+    None,
+}
+
+impl MicApo {
+    /// The mode-list outcome name of the release-gate record.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::CommunicationsOnly => "communications_only",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether the capture APO exists at all for this build.
+    #[must_use]
+    pub const fn shipped(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// The build's microphone-APO constant, matched to the release-gate record by tests: W12's
+/// candidate build is `Default` (E1b-AEC M1 passed in DEFAULT, M4/M7/M8/M9 passed).
+pub const MIC_APO: MicApo = MicApo::Default;
+
+/// Which default device Windows follows for the capture APO's echo reference (E1b-AEC M2's
+/// recorded `ref_role`; unknown reads as console, the documented default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefRole {
+    /// The default output (console) device; also the wording for `Unknown`.
+    Console,
+    /// The default communications device.
+    Communications,
+    /// M2 was inconclusive: the wording names the console device.
+    Unknown,
+}
+
+impl RefRole {
+    /// The release-gate record name.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Communications => "communications",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the hover text names the communications device.
+    #[must_use]
+    pub const fn names_communications(self) -> bool {
+        matches!(self, Self::Communications)
+    }
+}
+
+/// The build's `ref_role` constant (E1b-AEC: `unknown` — M2 inconclusive, console wording).
+pub const REF_ROLE: RefRole = RefRole::Unknown;
+
+/// Whether browsers were observed opening the microphone RAW (E1b-AEC M6's `browser_raw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserRaw {
+    /// Browsers bypassed the effect RAW (or M6 was not performed): the hint names browsers.
+    True,
+    /// M6 showed browsers' capture processed: the variant without the browser example.
+    False,
+    /// M6 not performed: the variant with the browser example.
+    Unknown,
+}
+
+impl BrowserRaw {
+    /// The release-gate record name (the record spells it `"true"`, `"false"`, `"unknown"`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::True => "true",
+            Self::False => "false",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the RAW hint and the Details dialog name browsers as the example.
+    #[must_use]
+    pub const fn names_browsers(self) -> bool {
+        !matches!(self, Self::False)
+    }
+}
+
+/// The build's `browser_raw` constant (E1b-AEC: `true`).
+pub const BROWSER_RAW: BrowserRaw = BrowserRaw::True;
+
+/// Whether a locked capture instance in `mode` (a `u128` GUID; `0` is a zero mode treated as
+/// [`MODE_DEFAULT`]) processes under `mic_apo`.
+#[must_use]
+pub const fn mic_apo_processes(mode_guid: u128, mic_apo: MicApo) -> bool {
+    match mic_apo {
+        MicApo::None => false,
+        MicApo::Default => mode_guid == 0 || mode_guid == MODE_DEFAULT_U128,
+        MicApo::CommunicationsOnly => mode_guid == MODE_COMMUNICATIONS_U128,
+    }
+}
+
+/// `PKEY_FX_Association`-style effect-pack association value actually written on Windows 11
+/// microphones (Voice Clarity link observed on the owner's PC: `SWD\DRIVERENUM\{96bedf2c-…}
+/// #VocaEffectPack&…`). Read in addition to the `,27`/`,28` name/state pair.
+pub const PKEY_CAPTURE_EFFECT_PACK_ASSOCIATION: &str = "{9e6136e0-57ab-4949-b57a-3627be142855},100";
+/// Exact known Voice Clarity pack identifier prefix (case-insensitive; the suffix after
+/// `#VocaEffectPack` is an instance tag such as `&1&879E6FE&0`).
+pub const VOICE_CLARITY_PACK_PREFIX: &str =
+    r"swd\driverenum\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#vocaeffectpack";
+/// Whether `name` is Windows' own default microphone effect pack (Voice Clarity), the only
+/// active capture effect pack that leaves a microphone eligible (helper and engine share this
+/// predicate): fail closed for any unknown, vendor or empty name. Narrow exact allowlist only:
+/// no substring match on a human-readable name (a vendor pack called "Voice Clarity" is not
+/// Microsoft's), and the real owner-PC association value is recognised by its exact device id.
+#[must_use]
+pub fn is_windows_default_mic_pack(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Synthetic fixture spelling used by the tests/fakes (exact, not substring).
+    if matches!(lower.as_str(), "windows_default" | "windows_default_mic") {
+        return true;
+    }
+    // Real Windows 11 Voice Clarity association value: exact device-id prefix, optional
+    // instance suffix made of `&`-separated ASCII tokens only.
+    if let Some(rest) = lower.strip_prefix(VOICE_CLARITY_PACK_PREFIX) {
+        return rest.is_empty()
+            || rest.strip_prefix('&').is_some_and(|tail| {
+                !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'&')
+            });
+    }
+    // Exact known IDs/names only (case-insensitive), never a substring.
+    matches!(
+        lower.as_str(),
+        "96bedf2c-18cb-4a15-b821-5e95ed0fea61"
+            | "{96bedf2c-18cb-4a15-b821-5e95ed0fea61}"
+            | "voiceclarity"
+            | "voice_clarity"
+    )
+}
+
+/// Normalise a microphone endpoint identifier to the bare braced endpoint GUID used as the
+/// registry key (`MMDevices\Audio\Capture\{guid}`). Accepts either a bare braced GUID or the full
+/// WASAPI endpoint id `{0.0.1.00000000}.{guid}` (the part after the last dot). Anything else is
+/// rejected (fail closed).
+#[must_use]
+pub fn canonical_endpoint_guid(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if is_braced_guid(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let (_, tail) = trimmed.rsplit_once('.')?;
+    is_braced_guid(tail).then(|| tail.to_owned())
+}
+
+fn is_braced_guid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate().take(37).skip(1) {
+        let is_hyphen = matches!(index, 9 | 14 | 19 | 24);
+        if is_hyphen {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The capture APO's mode list (`{d3993a3f-…},6`) values for `mic_apo` (design rev 4 §6.4):
+/// `{DEFAULT}` for `Default`, `{DEFAULT, COMMUNICATIONS}` for `CommunicationsOnly`.
+#[must_use]
+pub fn capture_mode_list(mic_apo: MicApo) -> Vec<String> {
+    match mic_apo {
+        MicApo::None => Vec::new(),
+        MicApo::Default => vec![MODE_DEFAULT.to_owned()],
+        MicApo::CommunicationsOnly => {
+            vec![MODE_DEFAULT.to_owned(), MODE_COMMUNICATIONS.to_owned()]
+        }
+    }
+}
+
 /// File name of the render APO DLL in `%ProgramFiles%\CrossFX\`.
 pub const APO_DLL_NAME: &str = "crossfx_apo.dll";
 /// File name of the elevated APO helper in `%ProgramFiles%\CrossFX\`.
@@ -44,6 +243,9 @@ pub const APO_SETUP_EXE: &str = "crossfx-apo-setup.exe";
 pub const APO_JOURNAL_KEY: &str = r"SOFTWARE\CrossFX\Engine";
 /// Readable state the helper keeps for the app and `--status` (rev 4 R4-D41).
 pub const APO_STATE_KEY: &str = r"SOFTWARE\CrossFX\EngineState";
+/// Fixed name of the hidden SYSTEM scheduled task running `crossfx-apo-setup task-c` (capture
+/// APO removal; plan 2.3): never dynamic and never carries user-controlled arguments.
+pub const ENGINE_REPAIR_TASK_NAME: &str = "CrossFX Engine Repair";
 
 /// Fixed render APO CLSID, `{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}`. Fixed across releases
 /// (D12); the other AI's removed `{4A7F2C81-…}` class is never used.
@@ -66,6 +268,40 @@ pub const APO_PARAMS_PID: u32 = 2;
 pub const APO_HEARTBEAT_PID: u32 = 3;
 /// Property PID of the meters in the `Volatile` store (`VT_BLOB`).
 pub const APO_METERS_PID: u32 = 4;
+
+/// Fixed capture APO CLSID, "CrossFX microphone", `{7C4E2A91-5B63-4D8F-9E12-A6D3F0C4B8E7}`
+/// (design rev 4 §6.4/plan O1; never the E1b spike's `{D45300D6-…}`).
+pub const CLSID_CAPTURE_APO_U128: u128 = 0x7C4E_2A91_5B63_4D8F_9E12_A6D3_F0C4_B8E7;
+/// [`CLSID_CAPTURE_APO_U128`] in braced registry form.
+pub const CLSID_CAPTURE_APO: &str = "{7C4E2A91-5B63-4D8F-9E12-A6D3F0C4B8E7}";
+/// Non-controllable discovery GUID reported by the capture object's `GetEffectsList` (and never
+/// an AEC GUID), `{6F2B8C14-3E7A-4D95-A1C6-2B9E5D7F0A38}`.
+pub const APO_CAPTURE_DISCOVERY_GUID_U128: u128 = 0x6F2B_8C14_3E7A_4D95_A1C6_2B9E_5D7F_0A38;
+/// [`APO_CAPTURE_DISCOVERY_GUID_U128`] in braced registry form.
+pub const APO_CAPTURE_DISCOVERY_GUID: &str = "{6F2B8C14-3E7A-4D95-A1C6-2B9E5D7F0A38}";
+/// Property FMTID of the capture APO's CAPX values, `{B6E2C4D1-9A57-4F38-8C20-5D1E7A9B3F64}`.
+pub const APO_CAPTURE_FMTID_U128: u128 = 0xB6E2_C4D1_9A57_4F38_8C20_5D1E_7A9B_3F64;
+/// Property PID of the capture control blob in the `User` store (`VT_BLOB`).
+pub const APO_CAPTURE_PARAMS_PID: u32 = 2;
+/// Property PID of the capture heartbeat in the `Volatile` store (`VT_BLOB`).
+pub const APO_CAPTURE_HEARTBEAT_PID: u32 = 3;
+/// `PKEY_CompositeFX_ModeEffectClsid`: `{d04e05a6-…},14` — the microphone's MFX composite
+/// (the capture CLSID is its sole entry).
+pub const PKEY_COMPOSITE_MFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
+/// `PKEY_MFX_ProcessingModes_Supported_For_Streaming`: `{d3993a3f-…},6` — the capture mode list.
+pub const PKEY_CAPTURE_MFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
+/// The FMTID of the capture "all CLSID lists" (`{d04e05a6-…}`).
+pub const PKEY_CAPTURE_CLSID_LISTS_FMTID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}";
+/// PIDs of every `{d04e05a6-…}` capture CLSID list that must be empty for eligibility: legacy
+/// pre/post-mix (1, 2) and the stream/mode/endpoint/keyword/offload single and composite lists
+/// (5..=20). `,14` (the composite MFX) is the one we write.
+pub const CAPTURE_CLSID_LIST_PIDS: [u32; 18] = [
+    1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+];
+/// The PIDs among [`CAPTURE_CLSID_LIST_PIDS`] that must be completely empty (`,14` may hold only
+/// the capture CLSID on an idempotent re-registration).
+pub const CAPTURE_EMPTY_CLSID_LIST_PIDS: [u32; 17] =
+    [1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20];
 
 /// Window's audio signal processing modes (`ksmedia.h`) the effect checks against.
 pub const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
@@ -543,6 +779,9 @@ pub enum ApoAckState {
     FxSoundEndpoint = 4,
     /// A blob is present but stale/future/unknown; pass-through until a valid one arrives.
     Disengaged = 5,
+    /// The capture object's reference stream arrived at another rate or channel count: the
+    /// canceller stays off and the delayed pass-through carries the lock.
+    ReferenceFormat = 6,
 }
 
 impl ApoAckState {
@@ -555,6 +794,7 @@ impl ApoAckState {
             3 => Self::OutOfMemory,
             4 => Self::FxSoundEndpoint,
             5 => Self::Disengaged,
+            6 => Self::ReferenceFormat,
             _ => Self::PassThrough,
         }
     }
@@ -620,6 +860,63 @@ pub struct ApoStatusSnapshot {
     pub applied_change_generation: u32,
 }
 
+/// The engine's live microphone (capture APO) status as the app reports it in `--status --json`
+/// (`apo.microphone`), `--watch` and the selector (plan §3.2, design rev 4 §7.8).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApoMicrophoneSnapshot {
+    /// `cable`, `apo` or `none`.
+    pub path: String,
+    /// The selected microphone's endpoint id when the path is `apo`.
+    pub endpoint: Option<String>,
+    /// State code (`engaged`, `disengaged`, `not_set_up`, `not_registered`, `restart_pending`,
+    /// `not_loaded`, or an endpoint reason such as `vendor_effects`, `ineligible`,
+    /// `enhancements_off`, `effect_pack`, `device_format`, `unsupported_format`,
+    /// `out_of_memory`, `reference_format`).
+    pub state: String,
+    /// The echo reference endpoint's friendly name when the heartbeat names it.
+    pub reference: Option<String>,
+    /// Presence verdict: `unknown`, `absent`, `removed` or `heard`.
+    pub echo: Option<String>,
+    /// Whether the presence test holds the makeup cap.
+    pub cap_held: Option<bool>,
+    /// Reference packets accepted.
+    pub reference_packets: Option<u64>,
+    /// Whether the selected microphone supports RAW processing.
+    pub raw_supported: Option<bool>,
+    /// The latest capture heartbeat read from the `Volatile` store.
+    pub heartbeat: Option<ApoCaptureHeartbeat>,
+    /// Whether the heartbeat is fresh (not in the future, at most 5 s old, non-zero pid).
+    pub fresh: bool,
+    /// CrossFX wrote an engaged capture blob to the target.
+    pub engaged: bool,
+    /// Load evidence: fresh, processing mode, state `Processing`.
+    pub processing: bool,
+    /// The engine's negative load verdict (watchdog or broken registration, path U).
+    pub load_failed: bool,
+    /// Why the microphone is not processed (`needs_cable`, `input_off`, `mic_apo_none`,
+    /// `windows_10`, `pc_sound_in_mic`, or an endpoint reason).
+    pub reason: Option<String>,
+    /// PC-sound-in-mic is on while the capture APO path has no lane mixing point.
+    pub pc_sound_in_mic_blocked: bool,
+}
+
+/// The calibration wizard's capture-hold acknowledgement states (plan 3.2, P6 bound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureApoHoldOutcome {
+    /// The disengaged blob was written; waiting for the acknowledgement.
+    Pending,
+    /// A fresh non-processing acknowledgement with a new lock counter arrived.
+    Confirmed,
+    /// Timeout while the effect still answered `Processing` with the old lock counter (another
+    /// program holds the microphone graph): the wizard reports "another program is using the
+    /// microphone".
+    MicrophoneInUse,
+    /// No fresh acknowledgement with a new lock counter arrived within the bound.
+    CouldNotConfirm,
+    /// The hold was released and the capture blob is free to engage again.
+    Released,
+}
+
 /// Encode a heartbeat into its fixed 80-byte v1.0 layout:
 /// magic (4), schema (4), pid (4), lock_serial (4), mode (4), applied_generation (4),
 /// applied_major (2), applied_minor (2), state (4), sample_rate (4), channels (4),
@@ -672,6 +969,682 @@ pub fn decode_apo_heartbeat(bytes: &[u8]) -> Option<ApoHeartbeat> {
         processed_frames: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
         written_at: u64::from_le_bytes(bytes[60..68].try_into().ok()?),
         budget_left_frames: u64::from_le_bytes(bytes[68..76].try_into().ok()?),
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// The capture control blob (User store, capture FMTID / PID 2)
+// -------------------------------------------------------------------------------------------------
+
+/// Container magic of the capture control blob (plan O1: `CFXC`, because render meters already use
+/// `CFXM`).
+pub const APO_CAPTURE_BLOB_MAGIC: [u8; 4] = *b"CFXC";
+/// Major version understood by this build (different major: disengaged).
+pub const APO_CAPTURE_BLOB_MAJOR: u16 = 1;
+/// Minor version this build writes.
+pub const APO_CAPTURE_BLOB_MINOR: u16 = 0;
+/// Highest capture-blob minor whose fields this build decodes and applies.
+pub const APO_CAPTURE_BLOB_KNOWN_MINOR: u16 = 0;
+/// Body bytes of capture blob v1.0: lease/engagement/echo_cancel (18) + the `InputDspParams`
+/// wire table (356).
+pub const APO_CAPTURE_BLOB_BODY_LEN_V1_0: usize = 374;
+
+/// The capture control blob as the engine writes it and as the capture object decodes it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ApoCaptureBlob {
+    /// Whether CrossFX asks for processing. `false` = bit-exact delayed pass-through.
+    pub engaged: bool,
+    /// Bumped by the writer on every write, renewals included.
+    pub generation: u32,
+    /// UTC `FILETIME` of the last renewal; 0 = invalid/stale.
+    pub renewed_at: u64,
+    /// Lease length in ms (only 2 000–30 000 is valid; 0 or anything else is stale).
+    pub lease_ms: u32,
+    /// Whether the canceller runs in front of the voice chain (`false` = voice chain only).
+    pub echo_cancel: bool,
+    /// The voice-chain snapshot.
+    pub params: InputDspParams,
+    /// Header minor version this blob was encoded with / decoded from.
+    pub minor: u16,
+    /// Non-RT computed frames left under the lease; never encoded.
+    pub budget_frames: u64,
+}
+
+impl ApoCaptureBlob {
+    /// Whether the lease is valid at `now_filetime` (same rules as the render blob).
+    #[must_use]
+    pub fn lease_active(&self, now_filetime: u64) -> bool {
+        if self.renewed_at == 0 || !valid_lease_ms(self.lease_ms) {
+            return false;
+        }
+        let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
+            return false;
+        };
+        let lease_ticks = u64::from(self.lease_ms).saturating_mul(10_000);
+        elapsed <= lease_ticks
+    }
+
+    /// Whether the capture effect may engage: `engaged`, `params.power` (an `engaged` blob with
+    /// `power == false` is treated as disengaged) and a valid lease.
+    #[must_use]
+    pub fn effective_engaged(&self, now_filetime: u64) -> bool {
+        self.engaged && self.params.power && self.lease_active(now_filetime)
+    }
+
+    /// Frames the RT side may still process under the lease at `now_filetime` and `rate` Hz.
+    #[must_use]
+    pub fn remaining_frames(&self, now_filetime: u64, rate: u32) -> u64 {
+        if !self.lease_active(now_filetime) || rate == 0 {
+            return 0;
+        }
+        let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
+            return 0;
+        };
+        let lease_ticks = u64::from(self.lease_ms).saturating_mul(10_000);
+        let remaining_ticks = lease_ticks.saturating_sub(elapsed);
+        remaining_ticks
+            .saturating_mul(u64::from(rate))
+            .checked_div(10_000_000)
+            .unwrap_or(0)
+    }
+
+    /// A copy made effective at `now_filetime`: stale, future or `power == false` becomes
+    /// disengaged and loses its budget.
+    #[must_use]
+    pub fn published_at(&self, now_filetime: u64, rate: u32) -> Self {
+        let lease = self.lease_active(now_filetime);
+        let mut out = *self;
+        out.engaged = self.engaged && self.params.power && lease;
+        out.budget_frames = if lease && self.params.power {
+            self.remaining_frames(now_filetime, rate)
+        } else {
+            0
+        };
+        out
+    }
+
+    /// Charge `frames` against the frame budget.
+    #[must_use]
+    pub fn charge_budget(&self, frames: u64) -> Option<u64> {
+        self.budget_frames.checked_sub(frames)
+    }
+}
+
+#[inline]
+fn read_flag(byte: u8) -> bool {
+    byte != 0
+}
+
+fn denoise_level_to_u8(v: crate::DenoiseLevel) -> u8 {
+    match v {
+        crate::DenoiseLevel::Off => 0,
+        crate::DenoiseLevel::Light => 1,
+        crate::DenoiseLevel::Medium => 2,
+        crate::DenoiseLevel::Strong => 3,
+    }
+}
+fn denoise_level_from_u8(v: u8) -> crate::DenoiseLevel {
+    match v {
+        0 => crate::DenoiseLevel::Off,
+        1 => crate::DenoiseLevel::Light,
+        2 => crate::DenoiseLevel::Medium,
+        3 => crate::DenoiseLevel::Strong,
+        _ => crate::DenoiseLevel::default(),
+    }
+}
+fn denoise_channels_to_u8(v: crate::DenoiseChannelMode) -> u8 {
+    match v {
+        crate::DenoiseChannelMode::Mono => 0,
+        crate::DenoiseChannelMode::Linked => 1,
+        crate::DenoiseChannelMode::Independent => 2,
+    }
+}
+fn denoise_channels_from_u8(v: u8) -> crate::DenoiseChannelMode {
+    match v {
+        0 => crate::DenoiseChannelMode::Mono,
+        1 => crate::DenoiseChannelMode::Linked,
+        2 => crate::DenoiseChannelMode::Independent,
+        _ => crate::DenoiseChannelMode::default(),
+    }
+}
+fn dereverb_to_u8(v: crate::DereverbLevel) -> u8 {
+    match v {
+        crate::DereverbLevel::Off => 0,
+        crate::DereverbLevel::Light => 1,
+        crate::DereverbLevel::Medium => 2,
+        crate::DereverbLevel::Strong => 3,
+    }
+}
+fn dereverb_from_u8(v: u8) -> crate::DereverbLevel {
+    match v {
+        0 => crate::DereverbLevel::Off,
+        1 => crate::DereverbLevel::Light,
+        2 => crate::DereverbLevel::Medium,
+        3 => crate::DereverbLevel::Strong,
+        _ => crate::DereverbLevel::default(),
+    }
+}
+fn detection_to_u8(v: crate::Detection) -> u8 {
+    match v {
+        crate::Detection::Peak => 0,
+        crate::Detection::Rms => 1,
+    }
+}
+fn detection_from_u8(v: u8) -> crate::Detection {
+    match v {
+        0 => crate::Detection::Peak,
+        1 => crate::Detection::Rms,
+        _ => crate::Detection::default(),
+    }
+}
+fn deesser_mode_to_u8(v: crate::DeEsserMode) -> u8 {
+    match v {
+        crate::DeEsserMode::Classic => 0,
+        crate::DeEsserMode::Adaptive => 1,
+    }
+}
+fn deesser_mode_from_u8(v: u8) -> crate::DeEsserMode {
+    match v {
+        0 => crate::DeEsserMode::Classic,
+        1 => crate::DeEsserMode::Adaptive,
+        _ => crate::DeEsserMode::default(),
+    }
+}
+
+/// Encode a capture control blob as v1.0 (header + [`APO_CAPTURE_BLOB_BODY_LEN_V1_0`]).
+#[must_use]
+pub fn encode_capture_blob(blob: &ApoCaptureBlob) -> Vec<u8> {
+    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + APO_CAPTURE_BLOB_BODY_LEN_V1_0);
+    out.extend_from_slice(&APO_CAPTURE_BLOB_MAGIC);
+    out.extend_from_slice(&APO_CAPTURE_BLOB_MAJOR.to_le_bytes());
+    out.extend_from_slice(&blob.minor.to_le_bytes());
+    out.extend_from_slice(&(APO_CAPTURE_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN);
+    out.push(u8::from(blob.engaged));
+    out.extend_from_slice(&blob.generation.to_le_bytes());
+    out.extend_from_slice(&blob.renewed_at.to_le_bytes());
+    out.extend_from_slice(&blob.lease_ms.to_le_bytes());
+    out.push(u8::from(blob.echo_cancel));
+    let p = &blob.params;
+    out.push(u8::from(p.power));
+    out.push(u8::from(p.mute));
+    out.extend_from_slice(&p.highpass_hz.to_le_bytes());
+    out.push(p.highpass_order);
+    out.push(u8::from(p.rnnoise));
+    out.push(denoise_level_to_u8(p.denoise_level));
+    out.push(denoise_channels_to_u8(p.denoise_channels));
+    for v in [
+        p.denoise_control.max_suppression_db,
+        p.denoise_control.vad_threshold,
+        p.denoise_control.voice_preservation,
+        p.denoise_control.wet_dry,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(dereverb_to_u8(p.dereverb));
+    out.push(u8::from(p.gate_on));
+    for v in [
+        p.gate_threshold_db,
+        p.gate_ratio,
+        p.gate_range_db,
+        p.gate_attack_ms,
+        p.gate_release_ms,
+        p.gate_hold_ms,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(detection_to_u8(p.gate_detection));
+    out.push(u8::from(p.vad_gate));
+    out.push(u8::from(p.eq_on));
+    out.push(p.num_bands);
+    for &v in &p.band_center_hz {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &p.band_boost_db {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&p.filter_q.to_le_bytes());
+    out.push(u8::from(p.deesser_on));
+    out.extend_from_slice(&p.deesser_hz.to_le_bytes());
+    out.extend_from_slice(&p.deesser_threshold_db.to_le_bytes());
+    out.push(deesser_mode_to_u8(p.deesser_mode));
+    out.push(u8::from(p.compressor_on));
+    for v in [
+        p.compressor_threshold_db,
+        p.compressor_ratio,
+        p.compressor_knee_db,
+        p.compressor_attack_ms,
+        p.compressor_release_ms,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(detection_to_u8(p.compressor_detection));
+    out.extend_from_slice(&p.makeup_db.to_le_bytes());
+    out.extend_from_slice(&p.ceiling_db.to_le_bytes());
+    debug_assert_eq!(
+        out.len(),
+        APO_BLOB_HEADER_LEN + APO_CAPTURE_BLOB_BODY_LEN_V1_0
+    );
+    out
+}
+
+/// Decode and sanitise a capture control blob from untrusted bytes. Allocation-free, panic-free,
+/// no `unsafe`. `None` means disengaged (wrong type/size, other major, bad length, malformed
+/// body); a stale/future lease is cleared by [`ApoCaptureBlob::published_at`].
+#[must_use]
+pub fn decode_capture_blob(bytes: &[u8]) -> Option<ApoCaptureBlob> {
+    if bytes.len() < APO_BLOB_HEADER_LEN || bytes.len() > APO_BLOB_MAX_LEN {
+        return None;
+    }
+    if bytes[0..4] != APO_CAPTURE_BLOB_MAGIC {
+        return None;
+    }
+    let major = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if major != APO_CAPTURE_BLOB_MAJOR {
+        return None;
+    }
+    let minor = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if length < APO_CAPTURE_BLOB_BODY_LEN_V1_0 {
+        return None;
+    }
+    if bytes.len().checked_sub(APO_BLOB_HEADER_LEN)? < length {
+        return None;
+    }
+    let body = bytes.get(APO_BLOB_HEADER_LEN..APO_BLOB_HEADER_LEN + length)?;
+    let mut cursor = 0_usize;
+    let take = |cursor: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = cursor.checked_add(n)?;
+        let slice = body.get(*cursor..end)?;
+        *cursor = end;
+        Some(slice)
+    };
+    let engaged = read_flag(*take(&mut cursor, 1)?.first()?);
+    let generation = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+    let renewed_at = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
+    let raw_lease = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+    let lease_ms = if raw_lease == 0 || !valid_lease_ms(raw_lease) {
+        0
+    } else {
+        raw_lease
+    };
+    let echo_cancel = read_flag(*take(&mut cursor, 1)?.first()?);
+    let flag = |cursor: &mut usize| -> Option<bool> { Some(read_flag(*take(cursor, 1)?.first()?)) };
+    let read_f32 = |cursor: &mut usize| -> Option<f32> {
+        Some(f32::from_le_bytes(take(cursor, 4)?.try_into().ok()?))
+    };
+    let power = flag(&mut cursor)?;
+    let mute = flag(&mut cursor)?;
+    let highpass_hz = read_f32(&mut cursor)?;
+    let highpass_order = *take(&mut cursor, 1)?.first()?;
+    let rnnoise = flag(&mut cursor)?;
+    let denoise_level = denoise_level_from_u8(*take(&mut cursor, 1)?.first()?);
+    let denoise_channels = denoise_channels_from_u8(*take(&mut cursor, 1)?.first()?);
+    let denoise_control = crate::DenoiseControl {
+        max_suppression_db: read_f32(&mut cursor)?,
+        vad_threshold: read_f32(&mut cursor)?,
+        voice_preservation: read_f32(&mut cursor)?,
+        wet_dry: read_f32(&mut cursor)?,
+    };
+    let dereverb = dereverb_from_u8(*take(&mut cursor, 1)?.first()?);
+    let gate_on = flag(&mut cursor)?;
+    let gate_threshold_db = read_f32(&mut cursor)?;
+    let gate_ratio = read_f32(&mut cursor)?;
+    let gate_range_db = read_f32(&mut cursor)?;
+    let gate_attack_ms = read_f32(&mut cursor)?;
+    let gate_release_ms = read_f32(&mut cursor)?;
+    let gate_hold_ms = read_f32(&mut cursor)?;
+    let gate_detection = detection_from_u8(*take(&mut cursor, 1)?.first()?);
+    let vad_gate = flag(&mut cursor)?;
+    let eq_on = flag(&mut cursor)?;
+    let num_bands = *take(&mut cursor, 1)?.first()?;
+    let mut band_center_hz = [0.0_f32; eq::MAX_BANDS];
+    for slot in &mut band_center_hz {
+        *slot = read_f32(&mut cursor)?;
+    }
+    let mut band_boost_db = [0.0_f32; eq::MAX_BANDS];
+    for slot in &mut band_boost_db {
+        *slot = read_f32(&mut cursor)?;
+    }
+    let filter_q = read_f32(&mut cursor)?;
+    let deesser_on = flag(&mut cursor)?;
+    let deesser_hz = read_f32(&mut cursor)?;
+    let deesser_threshold_db = read_f32(&mut cursor)?;
+    let deesser_mode = deesser_mode_from_u8(*take(&mut cursor, 1)?.first()?);
+    let compressor_on = flag(&mut cursor)?;
+    let compressor_threshold_db = read_f32(&mut cursor)?;
+    let compressor_ratio = read_f32(&mut cursor)?;
+    let compressor_knee_db = read_f32(&mut cursor)?;
+    let compressor_attack_ms = read_f32(&mut cursor)?;
+    let compressor_release_ms = read_f32(&mut cursor)?;
+    let compressor_detection = detection_from_u8(*take(&mut cursor, 1)?.first()?);
+    let makeup_db = read_f32(&mut cursor)?;
+    let ceiling_db = read_f32(&mut cursor)?;
+    if cursor != APO_CAPTURE_BLOB_BODY_LEN_V1_0 {
+        return None;
+    }
+    let mut params = InputDspParams {
+        power,
+        mute,
+        highpass_hz,
+        highpass_order,
+        rnnoise,
+        denoise_level,
+        denoise_channels,
+        denoise_control,
+        dereverb,
+        gate_on,
+        gate_threshold_db,
+        gate_ratio,
+        gate_range_db,
+        gate_attack_ms,
+        gate_release_ms,
+        gate_hold_ms,
+        gate_detection,
+        vad_gate,
+        eq_on,
+        num_bands,
+        band_center_hz,
+        band_boost_db,
+        filter_q,
+        deesser_on,
+        deesser_hz,
+        deesser_threshold_db,
+        deesser_mode,
+        compressor_on,
+        compressor_threshold_db,
+        compressor_ratio,
+        compressor_knee_db,
+        compressor_attack_ms,
+        compressor_release_ms,
+        compressor_detection,
+        makeup_db,
+        ceiling_db,
+    };
+    params.sanitise();
+    Some(ApoCaptureBlob {
+        engaged,
+        generation,
+        renewed_at,
+        lease_ms,
+        echo_cancel,
+        params,
+        minor,
+        budget_frames: 0,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Capture heartbeat (Volatile store, capture FMTID / PID 3) — magic "CFXJ"
+// -------------------------------------------------------------------------------------------------
+
+/// Magic of the capture heartbeat in the endpoint's `Volatile` store.
+pub const APO_CAPTURE_HEARTBEAT_MAGIC: [u8; 4] = *b"CFXJ";
+/// Schema version of the capture heartbeat.
+pub const APO_CAPTURE_HEARTBEAT_SCHEMA: u32 = 1;
+/// Maximum UTF-16 code units in the reference endpoint id field.
+pub const APO_CAPTURE_REFERENCE_ID_MAX: usize = 260;
+/// Fixed encoded capture heartbeat length (620 bytes).
+pub const APO_CAPTURE_HEARTBEAT_LEN: usize = 620;
+/// Maximum age of a fresh heartbeat, in 100 ns FILETIME ticks (5 s).
+pub const APO_HEARTBEAT_MAX_AGE_TICKS: u64 = 50_000_000;
+
+/// The presence test's echo verdict carried by the capture heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[repr(u32)]
+pub enum EchoVerdict {
+    /// No verdict yet.
+    #[default]
+    Unknown = 0,
+    /// Judged seconds heard no echo.
+    Absent = 1,
+    /// The echo the canceller heard is removed.
+    Removed = 2,
+    /// An echo is heard and left in.
+    Heard = 3,
+}
+
+impl EchoVerdict {
+    /// Decode a raw `u32`, total (unknown → [`Self::Unknown`]).
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::Absent,
+            2 => Self::Removed,
+            3 => Self::Heard,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Stable status spelling.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Absent => "absent",
+            Self::Removed => "removed",
+            Self::Heard => "heard",
+        }
+    }
+}
+
+/// Heartbeat written non-RT by the capture object to the endpoint's `Volatile` store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApoCaptureHeartbeat {
+    /// Host process id (`audiodg.exe` or the test harness).
+    pub pid: u32,
+    /// Counter bumped at each `LockForProcess`.
+    pub lock_serial: u32,
+    /// Processing mode code of the instance (`0` = DEFAULT, `1` = COMMUNICATIONS, other = other).
+    pub mode: u32,
+    /// Last blob generation the effect published.
+    pub applied_generation: u32,
+    /// Major version of the last blob decoded.
+    pub applied_major: u16,
+    /// Minor version of the last blob decoded (highest known).
+    pub applied_minor: u16,
+    /// What the effect is doing now.
+    pub state: ApoAckState,
+    /// Locked sample rate in Hz.
+    pub sample_rate: u32,
+    /// Locked channel count.
+    pub channels: u32,
+    /// Whether the canceller is on (`echo_cancel` of the applied blob).
+    pub echo_cancel: bool,
+    /// Whether the presence test holds the makeup cap.
+    pub cap_held: bool,
+    /// The presence verdict.
+    pub echo_verdict: EchoVerdict,
+    /// UTF-16 length of [`Self::reference_id`] (at most 260).
+    pub reference_len: u16,
+    /// Reference endpoint id (UTF-16, no terminator) from the AEC init data.
+    pub reference_id: [u16; APO_CAPTURE_REFERENCE_ID_MAX],
+    /// Reference stream's rate in Hz (0 when none arrived).
+    pub ref_rate: u32,
+    /// Reference stream's channel count.
+    pub ref_channels: u32,
+    /// Reference packets accepted.
+    pub ref_packets: u64,
+    /// Cumulative microphone frames seen by `APOProcess` (pass-through included).
+    pub frames_total: u64,
+    /// Microphone frames processed by the DSP path.
+    pub processed_frames: u64,
+    /// UTC `FILETIME` when this heartbeat was written.
+    pub written_at: u64,
+    /// Frames left in the RT lease budget at the last publication.
+    pub budget_left_frames: u64,
+}
+
+impl Default for ApoCaptureHeartbeat {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            lock_serial: 0,
+            mode: 0,
+            applied_generation: 0,
+            applied_major: 0,
+            applied_minor: 0,
+            state: ApoAckState::PassThrough,
+            sample_rate: 0,
+            channels: 0,
+            echo_cancel: false,
+            cap_held: false,
+            echo_verdict: EchoVerdict::Unknown,
+            reference_len: 0,
+            reference_id: [0; APO_CAPTURE_REFERENCE_ID_MAX],
+            ref_rate: 0,
+            ref_channels: 0,
+            ref_packets: 0,
+            frames_total: 0,
+            processed_frames: 0,
+            written_at: 0,
+            budget_left_frames: 0,
+        }
+    }
+}
+
+impl ApoCaptureHeartbeat {
+    /// The reference id's UTF-16 code units (clamped to the field length).
+    #[must_use]
+    pub fn reference_id_units(&self) -> &[u16] {
+        let len = usize::from(self.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX);
+        &self.reference_id[..len]
+    }
+
+    /// The reference id as lossy UTF-16 text (non-RT callers only; allocates).
+    #[must_use]
+    pub fn reference_id_text(&self) -> String {
+        String::from_utf16_lossy(self.reference_id_units())
+    }
+
+    /// Copy `text` into the fixed reference-id field (truncating to 260 code units).
+    pub fn set_reference_id(&mut self, text: &str) {
+        let mut len = 0_usize;
+        for unit in text.encode_utf16().take(APO_CAPTURE_REFERENCE_ID_MAX) {
+            self.reference_id[len] = unit;
+            len += 1;
+        }
+        self.reference_len = len as u16;
+    }
+
+    /// Freshness rule (same as the render heartbeat): `written_at != 0`, `now >= written_at`,
+    /// age ≤ 5 s and a non-zero pid.
+    #[must_use]
+    pub fn fresh_at(&self, now_filetime: u64) -> bool {
+        if self.written_at == 0 || self.pid == 0 {
+            return false;
+        }
+        match now_filetime.checked_sub(self.written_at) {
+            Some(age) => age <= APO_HEARTBEAT_MAX_AGE_TICKS,
+            None => false,
+        }
+    }
+
+    /// Load evidence for the build's processing mode code (`0` DEFAULT, `1` COMMUNICATIONS for
+    /// the communications-only gate outcome): fresh, that mode, `state == Processing`.
+    #[must_use]
+    pub fn processing_at_mode(&self, now_filetime: u64, mode: u32) -> bool {
+        self.fresh_at(now_filetime) && self.mode == mode && self.state == ApoAckState::Processing
+    }
+}
+
+/// Encode a capture heartbeat into its fixed 620-byte v1.0 layout.
+#[must_use]
+pub fn encode_capture_heartbeat(hb: &ApoCaptureHeartbeat) -> [u8; APO_CAPTURE_HEARTBEAT_LEN] {
+    let mut out = [0_u8; APO_CAPTURE_HEARTBEAT_LEN];
+    out[0..4].copy_from_slice(&APO_CAPTURE_HEARTBEAT_MAGIC);
+    out[4..8].copy_from_slice(&APO_CAPTURE_HEARTBEAT_SCHEMA.to_le_bytes());
+    out[8..12].copy_from_slice(&hb.pid.to_le_bytes());
+    out[12..16].copy_from_slice(&hb.lock_serial.to_le_bytes());
+    out[16..20].copy_from_slice(&hb.mode.to_le_bytes());
+    out[20..24].copy_from_slice(&hb.applied_generation.to_le_bytes());
+    out[24..26].copy_from_slice(&hb.applied_major.to_le_bytes());
+    out[26..28].copy_from_slice(&hb.applied_minor.to_le_bytes());
+    out[28..32].copy_from_slice(&(hb.state as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&hb.sample_rate.to_le_bytes());
+    out[36..40].copy_from_slice(&hb.channels.to_le_bytes());
+    out[40] = u8::from(hb.echo_cancel);
+    out[41] = u8::from(hb.cap_held);
+    // 42..44 reserved
+    out[44..48].copy_from_slice(&(hb.echo_verdict as u32).to_le_bytes());
+    let len = usize::from(hb.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX);
+    out[48..50].copy_from_slice(&(len as u16).to_le_bytes());
+    // 50..52 reserved
+    for (idx, unit) in hb.reference_id.iter().take(len).enumerate() {
+        let off = 52 + idx * 2;
+        out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let mut off = 52 + APO_CAPTURE_REFERENCE_ID_MAX * 2;
+    out[off..off + 4].copy_from_slice(&hb.ref_rate.to_le_bytes());
+    off += 4;
+    out[off..off + 4].copy_from_slice(&hb.ref_channels.to_le_bytes());
+    off += 4;
+    out[off..off + 8].copy_from_slice(&hb.ref_packets.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&hb.frames_total.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&hb.processed_frames.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&hb.written_at.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&hb.budget_left_frames.to_le_bytes());
+    out
+}
+
+/// Decode a capture heartbeat from untrusted bytes; wrong length, magic or schema gives `None`.
+#[must_use]
+pub fn decode_capture_heartbeat(bytes: &[u8]) -> Option<ApoCaptureHeartbeat> {
+    if bytes.len() != APO_CAPTURE_HEARTBEAT_LEN || bytes[0..4] != APO_CAPTURE_HEARTBEAT_MAGIC {
+        return None;
+    }
+    let schema = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if schema != APO_CAPTURE_HEARTBEAT_SCHEMA {
+        return None;
+    }
+    let reference_len =
+        u16::from_le_bytes(bytes[48..50].try_into().ok()?).min(APO_CAPTURE_REFERENCE_ID_MAX as u16);
+    let mut reference_id = [0_u16; APO_CAPTURE_REFERENCE_ID_MAX];
+    for (idx, slot) in reference_id.iter_mut().enumerate() {
+        let off = 52 + idx * 2;
+        *slot = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
+    }
+    let mut off = 52 + APO_CAPTURE_REFERENCE_ID_MAX * 2;
+    let ref_rate = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+    off += 4;
+    let ref_channels = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+    off += 4;
+    let ref_packets = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+    off += 8;
+    let frames_total = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+    off += 8;
+    let processed_frames = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+    off += 8;
+    let written_at = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+    off += 8;
+    let budget_left_frames = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+    Some(ApoCaptureHeartbeat {
+        pid: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+        lock_serial: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+        mode: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+        applied_generation: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
+        applied_major: u16::from_le_bytes(bytes[24..26].try_into().ok()?),
+        applied_minor: u16::from_le_bytes(bytes[26..28].try_into().ok()?),
+        state: ApoAckState::from_u32(u32::from_le_bytes(bytes[28..32].try_into().ok()?)),
+        sample_rate: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+        channels: u32::from_le_bytes(bytes[36..40].try_into().ok()?),
+        echo_cancel: bytes[40] != 0,
+        cap_held: bytes[41] != 0,
+        echo_verdict: EchoVerdict::from_u32(u32::from_le_bytes(bytes[44..48].try_into().ok()?)),
+        reference_len,
+        reference_id,
+        ref_rate,
+        ref_channels,
+        ref_packets,
+        frames_total,
+        processed_frames,
+        written_at,
+        budget_left_frames,
     })
 }
 

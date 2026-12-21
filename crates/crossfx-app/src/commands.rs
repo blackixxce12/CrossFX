@@ -18,13 +18,9 @@ use crate::app::{App, AppRuleRefusal, detach, list_apps, select_on};
 use crate::cli::{
     AppPresetChoice, Command, DeviceCommand, PowerCommand, PresetCommand, WindowCommand,
 };
-use crossfx_core::i18n::tr;
 use crossfx_core::messages::AppStream;
 use crossfx_core::{AppRules, AudioDevice, DeviceDirection, Effect, ParityClass, ViewMode, eq};
-use crossfx_ui::{
-    UiAction,
-    state::{MICROPHONE_NEEDS_CABLE, UiState},
-};
+use crossfx_ui::{UiAction, state::UiState};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -111,8 +107,15 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
         return Outcome::refused(MICROPHONE_HIDDEN);
     }
     // Whole, for the same reason: a preset after `--input=NAME` would go to the speakers.
-    if commands.iter().any(picks_a_microphone) && app.microphone_needs_cable_now() {
-        return Outcome::refused(tr(MICROPHONE_NEEDS_CABLE));
+    if commands.iter().any(picks_a_microphone)
+        && app.microphone_needs_cable_now()
+        && !app.capture_microphone_pickable()
+    {
+        return Outcome::refused(
+            crossfx_ui::dialogs::settings::microphone_needs_cable_notice(
+                app.capture_apo_supported(),
+            ),
+        );
     }
     let mut outcome = Outcome::default();
     for (at, command) in commands.iter().enumerate() {
@@ -1571,6 +1574,149 @@ pub struct ApoStatusDetails {
     pub heartbeat: Option<ApoHeartbeatStatus>,
     /// Whether the snapshot's heartbeat is fresh (false without a snapshot).
     pub fresh: bool,
+    /// The capture APO ("CrossFX microphone") status (`apo.microphone`): `null` only when this
+    /// build has no capture APO (`MIC_APO == None`); additive under schema 1.
+    pub microphone: Option<ApoMicrophoneStatus>,
+}
+
+/// The `apo.microphone` object of `--status --json` (plan 3.2, schema 1 additive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApoMicrophoneStatus {
+    /// `cable`, `apo` or `none`.
+    pub path: String,
+    /// The selected microphone's endpoint id, or `null`.
+    pub endpoint: Option<String>,
+    /// Endpoint reason code or `engaged`/`disengaged`/`not_set_up`/`not_registered`/`not_loaded`/
+    /// `unsupported_format`/`out_of_memory`/`reference_format`; `null` outside `path = "apo"`
+    /// (selector design 7.8: only the `apo` path shows the endpoint's state).
+    pub state: Option<String>,
+    /// The echo reference endpoint's friendly name when the heartbeat names it.
+    pub reference: Option<String>,
+    /// Presence verdict (`unknown`, `absent`, `removed`, `heard`) or `null`.
+    pub echo: Option<String>,
+    /// Whether the presence test holds the makeup cap, or `null`.
+    pub cap_held: Option<bool>,
+    /// Reference packets accepted, or `null`.
+    pub reference_packets: Option<u64>,
+    /// Whether the microphone supports RAW processing, or `null` when unknown.
+    pub raw_supported: Option<bool>,
+    /// The latest capture heartbeat, or `null`.
+    pub heartbeat: Option<ApoCaptureHeartbeatStatus>,
+    /// Whether the heartbeat is fresh.
+    pub fresh: bool,
+}
+
+/// The capture heartbeat fields of the status (plan 3.2), named as the 620-byte `CFXJ` carries
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApoCaptureHeartbeatStatus {
+    pub pid: u32,
+    pub lock_serial: u32,
+    pub mode: u32,
+    pub applied_generation: u32,
+    pub applied_major: u16,
+    pub applied_minor: u16,
+    /// `processing`, `pass_through`, `disengaged`, `unsupported_format`, `out_of_memory`,
+    /// `fxsound_endpoint` or `reference_format`.
+    pub state: &'static str,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub echo_cancel: bool,
+    /// Reference endpoint id (UTF-16 decoded).
+    pub reference_id: String,
+    /// `unknown`, `absent`, `removed` or `heard`.
+    pub echo_verdict: &'static str,
+    pub cap_held: bool,
+    pub reference_packets: u64,
+    pub frames_total: u64,
+    pub processed_frames: u64,
+    pub written_at: u64,
+    pub budget_left_frames: u64,
+}
+
+impl ApoCaptureHeartbeatStatus {
+    /// Map a decoded capture heartbeat to its status object.
+    #[must_use]
+    pub fn of(heartbeat: &crossfx_core::apo::ApoCaptureHeartbeat) -> Self {
+        use crossfx_core::apo::ApoAckState;
+        let state = match heartbeat.state {
+            ApoAckState::Processing => "processing",
+            ApoAckState::PassThrough => "pass_through",
+            ApoAckState::Disengaged => "disengaged",
+            ApoAckState::UnsupportedFormat => "unsupported_format",
+            ApoAckState::OutOfMemory => "out_of_memory",
+            ApoAckState::FxSoundEndpoint => "fxsound_endpoint",
+            ApoAckState::ReferenceFormat => "reference_format",
+        };
+        Self {
+            pid: heartbeat.pid,
+            lock_serial: heartbeat.lock_serial,
+            mode: heartbeat.mode,
+            applied_generation: heartbeat.applied_generation,
+            applied_major: heartbeat.applied_major,
+            applied_minor: heartbeat.applied_minor,
+            state,
+            sample_rate: heartbeat.sample_rate,
+            channels: heartbeat.channels,
+            echo_cancel: heartbeat.echo_cancel,
+            reference_id: heartbeat.reference_id_text(),
+            echo_verdict: heartbeat.echo_verdict.label(),
+            cap_held: heartbeat.cap_held,
+            reference_packets: heartbeat.ref_packets,
+            frames_total: heartbeat.frames_total,
+            processed_frames: heartbeat.processed_frames,
+            written_at: heartbeat.written_at,
+            budget_left_frames: heartbeat.budget_left_frames,
+        }
+    }
+}
+
+impl ApoMicrophoneStatus {
+    /// Map the app's latest engine snapshot (or the pre-snapshot default) to the public status
+    /// object. Only `path = "apo"` exposes the endpoint and its state/reference/echo/heartbeat;
+    /// cable and none keep the full snapshot internal for the UI and due policy, and the public
+    /// object carries `null`/false for every other field (selector design 7.8).
+    #[must_use]
+    pub fn of(snapshot: Option<&crossfx_core::apo::ApoMicrophoneSnapshot>) -> Self {
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        let default = ApoMicrophoneSnapshot {
+            path: "none".to_owned(),
+            state: "needs_cable".to_owned(),
+            reason: Some("needs_cable".to_owned()),
+            ..ApoMicrophoneSnapshot::default()
+        };
+        let snapshot = snapshot.unwrap_or(&default);
+        let apo = snapshot.path == "apo";
+        Self {
+            path: snapshot.path.clone(),
+            endpoint: apo.then(|| snapshot.endpoint.clone()).flatten(),
+            state: apo.then(|| snapshot.state.clone()),
+            reference: apo.then(|| snapshot.reference.clone()).flatten(),
+            echo: apo.then(|| snapshot.echo.clone()).flatten(),
+            cap_held: apo.then_some(snapshot.cap_held).flatten(),
+            reference_packets: apo.then_some(snapshot.reference_packets).flatten(),
+            raw_supported: apo.then_some(snapshot.raw_supported).flatten(),
+            heartbeat: apo
+                .then(|| {
+                    snapshot
+                        .heartbeat
+                        .as_ref()
+                        .map(ApoCaptureHeartbeatStatus::of)
+                })
+                .flatten(),
+            fresh: apo && snapshot.fresh,
+        }
+    }
+}
+
+/// The public `apo.microphone` object for the build's `shipped` flag: `None` (JSON `null`)
+/// when the build has no capture APO (`mic_apo = none`).
+#[must_use]
+pub(crate) fn apo_microphone_status(
+    snapshot: Option<&crossfx_core::apo::ApoMicrophoneSnapshot>,
+    shipped: bool,
+) -> Option<ApoMicrophoneStatus> {
+    shipped.then(|| ApoMicrophoneStatus::of(snapshot))
 }
 
 /// The heartbeat fields of the status, named 1:1 as the 80-byte heartbeat of rev 4 carries them.
@@ -1605,6 +1751,7 @@ impl ApoHeartbeatStatus {
             ApoAckState::UnsupportedFormat => "unsupported_format",
             ApoAckState::OutOfMemory => "out_of_memory",
             ApoAckState::FxSoundEndpoint => "fxsound_endpoint",
+            ApoAckState::ReferenceFormat => "reference_format",
         };
         Self {
             pid: heartbeat.pid,
@@ -1659,6 +1806,10 @@ impl ApoStatus {
             .and_then(|snapshot| snapshot.heartbeat.as_ref())
             .map(ApoHeartbeatStatus::of);
         let fresh = snapshot.is_some_and(|snapshot| snapshot.fresh) && heartbeat.is_some();
+        let microphone = apo_microphone_status(
+            app.apo_microphone_snapshot(),
+            crossfx_core::apo::MIC_APO.shipped(),
+        );
         Self {
             shipped: true,
             details: Some(ApoStatusDetails {
@@ -1671,6 +1822,7 @@ impl ApoStatus {
                 pending_removal: record.pending_removal,
                 heartbeat,
                 fresh,
+                microphone,
             }),
         }
     }
@@ -1729,6 +1881,36 @@ impl ApoStatus {
                 }),
             applied_change_generation: snapshot
                 .map_or(0, |snapshot| snapshot.applied_change_generation),
+            microphone: details
+                .microphone
+                .as_ref()
+                .map(|microphone| ApoWatchMicrophone {
+                    path: microphone.path.clone(),
+                    endpoint: microphone.endpoint.clone(),
+                    state: microphone.state.clone(),
+                    reference: microphone.reference.clone(),
+                    echo: microphone.echo.clone(),
+                    cap_held: microphone.cap_held,
+                    raw_supported: microphone.raw_supported,
+                    fresh: microphone.fresh,
+                    heartbeat: microphone.heartbeat.as_ref().map(|heartbeat| {
+                        ApoWatchCaptureHeartbeat {
+                            pid: heartbeat.pid,
+                            lock_serial: heartbeat.lock_serial,
+                            mode: heartbeat.mode,
+                            applied_major: heartbeat.applied_major,
+                            applied_minor: heartbeat.applied_minor,
+                            state: heartbeat.state,
+                            sample_rate: heartbeat.sample_rate,
+                            channels: heartbeat.channels,
+                            echo_cancel: heartbeat.echo_cancel,
+                            reference_id: heartbeat.reference_id.clone(),
+                            echo_verdict: heartbeat.echo_verdict,
+                            cap_held: heartbeat.cap_held,
+                            budget_live: heartbeat.budget_left_frames != 0,
+                        }
+                    }),
+                }),
         }))
     }
 
@@ -1761,6 +1943,15 @@ impl ApoStatus {
                 }),
             ),
             ("fresh", Value::from(details.fresh)),
+            (
+                "microphone",
+                details
+                    .microphone
+                    .as_ref()
+                    .map_or(Value::Null, |microphone| {
+                        serde_json::to_value(microphone).unwrap_or(Value::Null)
+                    }),
+            ),
         ]
     }
 }
@@ -1784,6 +1975,7 @@ impl Serialize for ApoStatus {
         map.serialize_entry("pending_removal", &details.pending_removal)?;
         map.serialize_entry("heartbeat", &details.heartbeat)?;
         map.serialize_entry("fresh", &details.fresh)?;
+        map.serialize_entry("microphone", &details.microphone)?;
         map.end()
     }
 }
@@ -1810,6 +2002,42 @@ pub(crate) struct ApoWatchDetails {
     fresh: bool,
     heartbeat: Option<ApoWatchHeartbeat>,
     applied_change_generation: u32,
+    microphone: Option<ApoWatchMicrophone>,
+}
+
+/// The compared fields of `apo.microphone`: path, endpoint, state, reference, echo, cap, RAW
+/// support and freshness (exactly the changes `--watch` must emit on); the heartbeat's identity
+/// and state, not the moving frames, renewal generation, timestamp or packet count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApoWatchMicrophone {
+    path: String,
+    endpoint: Option<String>,
+    state: Option<String>,
+    reference: Option<String>,
+    echo: Option<String>,
+    cap_held: Option<bool>,
+    raw_supported: Option<bool>,
+    fresh: bool,
+    heartbeat: Option<ApoWatchCaptureHeartbeat>,
+}
+
+/// The compared fields of the capture heartbeat: identity, state, format, reference, echo,
+/// presence cap and budget liveness; not frames, packets, renewal generation or timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApoWatchCaptureHeartbeat {
+    pid: u32,
+    lock_serial: u32,
+    mode: u32,
+    applied_major: u16,
+    applied_minor: u16,
+    state: &'static str,
+    sample_rate: u32,
+    channels: u32,
+    echo_cancel: bool,
+    reference_id: String,
+    echo_verdict: &'static str,
+    cap_held: bool,
+    budget_live: bool,
 }
 
 /// The compared fields of the heartbeat: presence, identity, state, format and whether the lease
@@ -2750,6 +2978,24 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
         );
         let _ = writeln!(out, "audio_mode: {mode}");
         let _ = writeln!(out, "apo: {}", apo.state());
+        if let Some(microphone) = apo
+            .details
+            .as_ref()
+            .and_then(|details| details.microphone.as_ref())
+        {
+            let mut line = format!("path={}", microphone.path);
+            if let Some(state) = &microphone.state {
+                line.push_str(&format!(" state={state}"));
+            }
+            if let Some(echo) = &microphone.echo {
+                line.push_str(&format!(" echo={echo}"));
+            }
+            if let Some(cap_held) = microphone.cap_held {
+                line.push_str(&format!(" cap_held={cap_held}"));
+            }
+            line.push_str(&format!(" fresh={}", microphone.fresh));
+            let _ = writeln!(out, "microphone: {line}");
+        }
         // The FxSound driver and what stands in the lanes' way (the driver design §4.10).
         let driver = doc
             .fxsound_driver

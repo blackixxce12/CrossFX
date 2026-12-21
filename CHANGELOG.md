@@ -22,11 +22,50 @@ back when the APO can run again.
   then the APO, then a virtual cable; on Windows 10, ARM64 and the portable `.zip` the APO entry
   shows why it cannot run. The effect is unsigned; where Smart App Control is on, the APO mode is
   unavailable and CrossFX uses the driver or a cable. The entry's Details dialog explains the
-  effect, its limits, and the microphone stays on its ordinary path with a virtual cable. The
-  effect processes 16-192 kHz and 2-8 channels; exclusive-mode streams, calls on devices with a
-  separate communications mode where Windows bypasses the effect, RAW streams, unknown modes and
-  unsupported formats play unprocessed. It has no application presets; speaker calibration, the
-  channel check and the soft stop are not applied in APO mode in this version.
+  effect, its limits, and the two microphone paths (in Windows on an eligible microphone without a
+  cable, or through a virtual cable). The effect processes 16-192 kHz and 2-8 channels;
+  exclusive-mode streams, calls on devices with a separate communications mode where Windows
+  bypasses the effect, RAW streams, unknown modes and unsupported formats play unprocessed. It has
+  no application presets; speaker calibration, the channel check and the soft stop are not applied
+  in APO mode in this version.
+- **The microphone effect in Windows (capture APO, "CrossFX microphone").** In APO mode on Windows
+  11 x64 without a virtual cable, CrossFX's own capture effect processes the one selected eligible
+  microphone through the voice chain and WebRTC echo cancellation on the reference Windows chooses
+  (read-only "Chosen by Windows: %s" in Settings > Microphone, with hover text chosen by the
+  reference role). Eligible means a hardware microphone without vendor effect lists in any of its
+  capture CLSID lists, with no active Windows effect pack other than the default Voice Clarity
+  pack, audio enhancements on, and a 1-2 channel format in 16-192 kHz. The effect is registered
+  only by the set-up/repair helper (path E, one confirmation and UAC, with the render effect),
+  never by an installer and never by background tasks; only one microphone is registered at a
+  time. Windows' Voice Clarity is likely off on that microphone while the effect is set up there
+  and comes back when it is removed; apps that open the microphone in RAW mode (such as browsers)
+  get it unprocessed where the microphone supports RAW. Exclusive-mode streams bypass it; a
+  wrong-format reference reports `reference_format` and runs the voice chain without the canceller;
+  the effect's latency is taken per lock (held while engaged, 0 when disengaged). There is no live
+  microphone meter in this path. When the microphone is no longer due (another microphone selected,
+  a cable installed, microphone processing off, leaving APO mode), the hidden SYSTEM task
+  "CrossFX Engine Repair" removes the capture registration within about a minute, restoring Voice
+  Clarity; **Remove APO...**, **Restore** and uninstalling CrossFX remove it as well. A
+  write-ahead pending flag keyed to the Audio service instance and boot marks a registration that
+  waits for the audio service restart, suppresses path U while pending, and offers "Start now..."
+  / Restore; path E makes one combined audio-restart decision for render and capture changes. A
+  clean-exit lease and guard still disengage the capture blob.
+- **Microphone settings and status for the capture path.** Settings > Microphone in the capture
+  path shows "Processed in Windows by CrossFX's effect" (or "Processed in Windows for call apps"
+  in the communications-only build), remaining honest reasons (maker effects, enhancements off,
+  effect pack, format, not set up/registered/loaded, restart pending), the read-only echo
+  reference and its hover, the RAW hint where RAW is supported (the Voice Clarity note is in the
+  selector's Details), and **Set up...** / **Restore** / **Start now...** for the microphone's due
+  state. The no-cable
+  notice prefers APO mode where the capture effect is supported for the host and microphone, and
+  keeps the VB-CABLE wording and link otherwise. The calibration wizard runs a temporary
+  capture-only measurement stream for the calibration in this path (RAW where supported; otherwise
+  it disengages the effect and waits for a fresh unprocessed lock acknowledge, up to two seconds,
+  reporting "Another program is using the microphone..." or that CrossFX could not confirm the
+  microphone's sound is unprocessed), re-engaging once when measuring ends or fails. PC-sound-in-
+  mic mixing is unavailable in the capture path with reason `pc_sound_in_mic` (it needs the
+  cable/lane path). The capture path's microphone and echo-reference names are not exposed outside
+  `path = "apo"`.
 - **APO controls in Settings > Experimental > Audio mode.** Entry 1 shows its state (not set up,
   waiting for a restart, Windows did not load the effect, why the device cannot run it). **Set
   up...** registers the effect after confirmation, asking for administrator rights; Windows may
@@ -41,8 +80,13 @@ back when the APO can run again.
   arguments that name a path, DLL or class, and never changes another program's registration.
 - **Status, watch and self-test for the APO:** `--status --json` carries the full `apo` object
   (registration state and reason, default-on, pending removal, the effect's heartbeat and whether
-  it is fresh), the text status has `apo: <state>`, `--watch` has an `apo` event that ignores
-  moving frame counters and lease renewals, `--self-test` adds `apo_registration`, and
+  it is fresh) and, additively under schema 1, `apo.microphone` (`path`, `endpoint`, `state`,
+  `reference`, `echo`, `cap_held`, `reference_packets`, `raw_supported`, the capture `CFXJ`
+  heartbeat and `fresh`; `null` in a build without the capture effect, and `endpoint`/`state`/
+  reference/echo/heartbeat `null` outside `path = "apo"`), the text status has `apo: <state>`,
+  `--watch` has an `apo` event that ignores moving frame counters, capture frames/packets and
+  lease renewals while emitting on capture path/state/echo/cap/reference/freshness changes,
+  `--self-test` adds `apo_registration` covering the capture COM class, list and context too, and
   `--audio-mode=apo` saves the choice and says that set-up is done from Settings by confirmation
   (no elevation is raised from the command line).
 - **The Windows x64 installers carry the APO helper and DLL** (`crossfx-apo-setup.exe`,
@@ -61,8 +105,18 @@ back when the APO can run again.
   `pending_removal`, `heartbeat`, `fresh`) instead of `{ "shipped": false }` in a build that ships
   the APO; a build without it keeps `{ "shipped": false }`.
 - **The APO remembers the console user's chosen mode** in `HKCU\Software\CrossFX\Mode` as a paper
-  record for the installer's check; the original FxSound is never asked to change and its files,
-  settings and autostart are left alone.
+  record for the installer's check, together with `mic_apo_due` (the bare braced GUID of the
+  selected microphone the capture effect is due on, or the empty string when not due; absent or
+  unreadable keeps registrations unchanged); the original FxSound is never asked to change and its
+  files, settings and autostart are left alone.
+- **Capture-path limitations and release gate.** The capture effect is unsigned like the render
+  effect and unavailable under Smart App Control, on Windows 10, on ARM64 and in the portable
+  `.zip`; a microphone in exclusive mode, RAW streams where supported and a microphone with its
+  maker's own effects are not processed by it, and there are no application presets. Its release
+  gate rows M1, M4, M7, M8 and M9 in `packaging/windows/apo/release-gate.toml` stay `pending`
+  until the product capture-object live checks are run on the owner's PC; a release build refuses
+  `mic_apo != none` until they pass. The render gate's record keeps schema 1 with the capture
+  constants and rows added as required fields of the same 1.2.0 candidate record.
 
 ## [1.1.5] — 2026-12-20
 

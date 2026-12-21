@@ -4,6 +4,7 @@
 //! plan/status no-write rule and the CLI's refusals. Nothing here touches the real registry,
 //! services, devices or the file system.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crossfx_core::apo::MODE_DEFAULT;
@@ -27,6 +28,7 @@ use crate::os::{
 
 const GUID_A: &str = "{11111111-1111-4111-8111-111111111111}";
 const GUID_B: &str = "{22222222-2222-4222-8222-222222222222}";
+const MIC_GUID: &str = "{33333333-3333-4333-8333-333333333333}";
 const VENDOR: &str = "{AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA}";
 const OTHER: &str = "{BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB}";
 const SID1: &str = "S-1-5-21-1001";
@@ -106,6 +108,29 @@ fn one_endpoint_fake() -> FakeOs {
     fake
 }
 
+fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {
+    crate::os::CaptureEndpointSnapshot {
+        guid: guid.to_owned(),
+        friendly_name: "Microphone (fifine)".to_owned(),
+        adapter_name: "fifine".to_owned(),
+        enumerator: "USB".to_owned(),
+        service: Some("usbaudio".to_owned()),
+        hardware_ids: vec!["USB\\VID_1234".to_owned()],
+        compatible_ids: Vec::new(),
+        devnode_working: true,
+        has_fx_properties: true,
+        disable_sysfx: FxValue::Absent,
+        effect_pack_name: FxValue::Absent,
+        effect_pack_active: FxValue::Absent,
+        combined_bluetooth: false,
+        clsid_lists: BTreeMap::new(),
+        composite_mfx: FxValue::Absent,
+        capture_modes: FxValue::Absent,
+        format_channels: FxValue::Present(2),
+        context_key_present: false,
+    }
+}
+
 fn log_count(fake: &FakeOs, call: &str) -> usize {
     fake.log
         .iter()
@@ -142,6 +167,9 @@ fn plan_is_read_only_same_model_and_carries_the_contract_keys() {
         run_id: RUN_A.into(),
         stage: Stage::Done,
         dll_path: r"C:\Program Files\CrossFX\crossfx_apo.dll".into(),
+        capture_com_written: false,
+        capture_com_prior: None,
+        capture_com_changed_by_run: None,
         com_written: false,
         com_prior: None,
         com_changed_by_run: None,
@@ -269,6 +297,9 @@ fn plan_reports_endpoint_states_and_engine_state_fields() {
         boot_id: 99,
         last_outcome: OUTCOME_PENDING_REMOVAL.into(),
         last_error: String::new(),
+        capture_restart_pending: false,
+        capture_audiosrv_pid: 0,
+        capture_boot_id: 0,
         pending_removal: true,
         pending_remove_files: false,
     });
@@ -1206,6 +1237,9 @@ fn from_installer_removed_by_user_is_a_noop_preserving_the_flag() {
         boot_id: 134_000_000_000_000_000,
         last_outcome: OUTCOME_REMOVED.into(),
         last_error: String::new(),
+        capture_restart_pending: false,
+        capture_audiosrv_pid: 0,
+        capture_boot_id: 0,
         pending_removal: false,
         pending_remove_files: false,
     });
@@ -1484,6 +1518,100 @@ fn repair_with_restart_audio_obeys_d18_and_updates_pid_and_pending() {
         fake.endpoints[0].composite_efx,
         FxValue::Present(vec![CLSID.to_owned()])
     );
+}
+
+#[test]
+fn path_e_with_capture_combined_restart_after_render_and_capture_writes() {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    fake.clear_log();
+    let report = register(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1001);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.audiosrv_pid, 1001);
+    assert_eq!(
+        fake.endpoints[0].composite_efx,
+        FxValue::Present(vec![CLSID.to_owned()])
+    );
+    let mic = fake
+        .capture_endpoints
+        .iter()
+        .find(|ep| ep.guid == MIC_GUID)
+        .expect("capture mic");
+    assert_eq!(
+        mic.composite_mfx,
+        FxValue::Present(vec![crate::capture::CAPTURE_CLSID.to_owned()])
+    );
+    assert_eq!(
+        mic.capture_modes,
+        FxValue::Present(vec![crossfx_core::apo::MODE_DEFAULT.to_owned()])
+    );
+}
+
+#[test]
+fn path_e_with_capture_render_already_configured_and_capture_changed_restarts() {
+    let mut fake = one_endpoint_fake();
+    // First run settles render alone (nothing capture-relevant is due yet).
+    assert_eq!(
+        register(&mut fake, &opts_repair(true, false)).exit,
+        Exit::Changed
+    );
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    // Now the microphone becomes due: render needs nothing, capture changes.
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1002);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.audiosrv_pid, 1002);
+    let mic = fake
+        .capture_endpoints
+        .iter()
+        .find(|ep| ep.guid == MIC_GUID)
+        .expect("capture mic");
+    assert_eq!(
+        mic.composite_mfx,
+        FxValue::Present(vec![crate::capture::CAPTURE_CLSID.to_owned()])
+    );
+}
+
+#[test]
+fn path_e_with_capture_only_pending_restarts_audiosrv_on_repair() {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    {
+        let pid = fake.audiosrv.pid;
+        let state = fake.state.as_mut().expect("state");
+        assert!(state.capture_restart_pending);
+        // Simulate render already settled: only the capture pending add remains.
+        state.restart_pending = false;
+        state.audiosrv_pid = pid;
+    }
+    fake.clear_log();
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1001);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.capture_audiosrv_pid, 0);
+    assert_eq!(state.capture_boot_id, 0);
+    assert_eq!(state.audiosrv_pid, 1001);
 }
 
 #[test]
@@ -2179,6 +2307,9 @@ fn seeded_interrupted_journal(applied: bool) -> (FakeOs, Journal) {
         run_id: RUN_A.into(),
         stage: Stage::Registering,
         dll_path: r"C:\Program Files\CrossFX\crossfx_apo.dll".into(),
+        capture_com_written: false,
+        capture_com_prior: None,
+        capture_com_changed_by_run: None,
         com_written: true,
         com_prior: Some(ComState::default()),
         com_changed_by_run: Some(RUN_A.into()),

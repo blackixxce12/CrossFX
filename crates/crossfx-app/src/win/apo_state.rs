@@ -7,7 +7,8 @@
 use std::path::Path;
 
 use crossfx_core::apo::{
-    APO_CONTEXT_GUID, APO_DLL_NAME, CLSID_RENDER_APO, PKEY_COMPOSITE_FX_ENDPOINT,
+    APO_CONTEXT_GUID, APO_DLL_NAME, CLSID_CAPTURE_APO, CLSID_RENDER_APO,
+    PKEY_COMPOSITE_FX_ENDPOINT, PKEY_COMPOSITE_MFX,
 };
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -28,6 +29,11 @@ use crate::app::mode_record::ModeRecordSnapshot;
 
 /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render`.
 const RENDER_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+/// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture`.
+const CAPTURE_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+/// `PKEY_Device_FriendlyName` / `PKEY_Device_DeviceDesc` of a capture endpoint's `Properties`.
+const PKEY_DEVICE_FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
+const PKEY_DEVICE_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 /// `HKLM\SOFTWARE\Classes`.
 const CLASSES_KEY: &str = r"SOFTWARE\Classes";
 
@@ -52,10 +58,22 @@ pub struct ApoRegistration {
     pub removed_by_user: bool,
     /// `EngineState\PendingRemoval = 1`.
     pub pending_removal: bool,
+    /// The capture CLSID's COM class (`Classes\CLSID\{CLSID_CAPTURE}`) exists.
+    pub capture_com_class: bool,
+    /// The capture CLSID's `AudioEngine\AudioProcessingObjects` key exists.
+    pub capture_audio_engine: bool,
+    /// The capture `InprocServer32` names the compiled x64 DLL (and the DLL check passes).
+    pub capture_dll_present: bool,
+    /// Capture endpoints whose composite MFX `,14` list names the capture CLSID.
+    pub capture_listed_endpoints: usize,
+    /// Capture endpoints that also have the CAPX context key.
+    pub capture_listed_with_context: usize,
+    /// Friendly names of the capture endpoints listing the capture CLSID (or their GUIDs).
+    pub capture_names: Vec<String>,
 }
 
 impl ApoRegistration {
-    /// Whether the registration is complete and listed on at least one endpoint.
+    /// Whether the render effect's registration is complete and listed on at least one endpoint.
     #[must_use]
     pub fn registered(&self) -> bool {
         self.com_class
@@ -63,6 +81,36 @@ impl ApoRegistration {
             && self.dll_present
             && self.listed_endpoints > 0
             && self.listed_with_context > 0
+    }
+
+    /// Whether the capture effect's registration is complete and listed on at least one
+    /// microphone.
+    #[must_use]
+    pub fn capture_registered(&self) -> bool {
+        self.capture_com_class
+            && self.capture_audio_engine
+            && self.capture_dll_present
+            && self.capture_listed_endpoints > 0
+            && self.capture_listed_with_context > 0
+    }
+
+    /// A capture endpoint lists the capture CLSID but its COM class, AudioEngine entry, DLL or
+    /// context key is missing (or only some listed microphones have the context key).
+    #[must_use]
+    pub fn capture_listed_broken(&self) -> bool {
+        self.capture_listed_endpoints > 0
+            && (!self.capture_com_class
+                || !self.capture_audio_engine
+                || !self.capture_dll_present
+                || self.capture_listed_with_context != self.capture_listed_endpoints)
+    }
+
+    /// A capture COM class, AudioEngine entry or DLL registration exists while no capture endpoint
+    /// lists the capture CLSID.
+    #[must_use]
+    pub fn capture_com_without_endpoint(&self) -> bool {
+        (self.capture_com_class || self.capture_audio_engine || self.capture_dll_present)
+            && self.capture_listed_endpoints == 0
     }
 
     /// Whether nothing of a registration is there at all (fresh, or removed cleanly).
@@ -73,6 +121,10 @@ impl ApoRegistration {
             && !self.dll_present
             && self.listed_endpoints == 0
             && !self.state_registered
+            && !self.capture_com_class
+            && !self.capture_audio_engine
+            && !self.capture_dll_present
+            && self.capture_listed_endpoints == 0
     }
 }
 
@@ -220,7 +272,11 @@ fn decode_dword(bytes: &[u8]) -> Option<u32> {
 }
 
 fn value_names_clsid(kind: u32, bytes: &[u8]) -> bool {
-    let matches = |name: &str| name.trim().eq_ignore_ascii_case(CLSID_RENDER_APO);
+    value_names_clsid_for(kind, bytes, CLSID_RENDER_APO)
+}
+
+fn value_names_clsid_for(kind: u32, bytes: &[u8], clsid: &str) -> bool {
+    let matches = |name: &str| name.trim().eq_ignore_ascii_case(clsid);
     if kind == REG_SZ.0 {
         return decode_sz(bytes).is_some_and(|name| matches(&name));
     }
@@ -346,6 +402,44 @@ pub fn read_registration() -> Result<ApoRegistration, u32> {
             }
         }
     }
+    let capture_clsid_key = format!(r"{CLASSES_KEY}\CLSID\{CLSID_CAPTURE_APO}");
+    let capture_inproc_key = format!(r"{capture_clsid_key}\InprocServer32");
+    let capture_com_class = reg_key_exists(HKEY_LOCAL_MACHINE, &capture_clsid_key);
+    let capture_recorded = match reg_get_raw(HKEY_LOCAL_MACHINE, &capture_inproc_key, "") {
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes),
+        _ => None,
+    };
+    let capture_dll_present = registered_dll_ok(
+        capture_recorded.as_deref(),
+        compiled.as_deref(),
+        crossfx_core::apo::dll_is_native_x64,
+    );
+    let capture_audio_engine = reg_key_exists(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"{CLASSES_KEY}\AudioEngine\AudioProcessingObjects\{CLSID_CAPTURE_APO}"),
+    );
+    let mut capture_listed_endpoints = 0_usize;
+    let mut capture_listed_with_context = 0_usize;
+    let mut capture_names = Vec::new();
+    for guid in reg_enum_subkeys(HKEY_LOCAL_MACHINE, CAPTURE_KEY)? {
+        let fx_key = format!(r"{CAPTURE_KEY}\{guid}\FxProperties");
+        let lists = reg_get_raw(HKEY_LOCAL_MACHINE, &fx_key, PKEY_COMPOSITE_MFX)
+            .is_some_and(|(kind, bytes)| value_names_clsid_for(kind, &bytes, CLSID_CAPTURE_APO));
+        if lists {
+            capture_listed_endpoints += 1;
+            if reg_key_exists(HKEY_LOCAL_MACHINE, &format!(r"{fx_key}\{APO_CONTEXT_GUID}")) {
+                capture_listed_with_context += 1;
+            }
+            let props_key = format!(r"{CAPTURE_KEY}\{guid}\Properties");
+            let name = reg_get_raw(HKEY_LOCAL_MACHINE, &props_key, PKEY_DEVICE_FRIENDLY_NAME)
+                .or_else(|| reg_get_raw(HKEY_LOCAL_MACHINE, &props_key, PKEY_DEVICE_DESC))
+                .and_then(|(kind, bytes)| (kind == REG_SZ.0).then(|| decode_sz(&bytes)).flatten())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| guid.clone());
+            capture_names.push(name);
+        }
+    }
     Ok(ApoRegistration {
         com_class,
         audio_engine,
@@ -355,6 +449,12 @@ pub fn read_registration() -> Result<ApoRegistration, u32> {
         state_registered: flag("Registered"),
         removed_by_user: flag("RemovedByUser"),
         pending_removal: flag("PendingRemoval"),
+        capture_com_class,
+        capture_audio_engine,
+        capture_dll_present,
+        capture_listed_endpoints,
+        capture_listed_with_context,
+        capture_names,
     })
 }
 
@@ -407,6 +507,7 @@ fn decode_mode_record(
     audio_mode: Option<(u32, Vec<u8>)>,
     effective: Option<(u32, Vec<u8>)>,
     effective_at: Option<(u32, Vec<u8>)>,
+    mic_apo_due: Option<(u32, Vec<u8>)>,
 ) -> Option<ModeRecordSnapshot> {
     let audio_mode = match audio_mode {
         Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)?,
@@ -422,10 +523,18 @@ fn decode_mode_record(
         }
         _ => return None,
     };
+    // `mic_apo_due` is absent in 1.1 records: read as the empty string (not due). When present
+    // it must be a REG_SZ.
+    let mic_apo_due = match mic_apo_due {
+        None => String::new(),
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)?,
+        _ => return None,
+    };
     Some(ModeRecordSnapshot {
         audio_mode,
         effective,
         effective_at,
+        mic_apo_due,
     })
 }
 
@@ -438,11 +547,13 @@ pub fn read_mode_record() -> Option<ModeRecordSnapshot> {
         reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "audio_mode"),
         reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "effective"),
         reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "effective_at"),
+        reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "mic_apo_due"),
     )
 }
 
-/// Write the paper record `HKCU\Software\CrossFX\Mode`: `audio_mode` and `effective` (REG_SZ),
-/// `effective_at` (REG_QWORD, a UTC FILETIME), and flush the key.
+/// Write the paper record `HKCU\Software\CrossFX\Mode`: `audio_mode`, `effective` and
+/// `mic_apo_due` (REG_SZ), `effective_at` (REG_QWORD, a UTC FILETIME), and flush the key.
+/// `mic_apo_due` is written even when empty and never deleted (plan 2.2).
 ///
 /// # Errors
 ///
@@ -458,6 +569,12 @@ pub fn write_mode_record(record: &ModeRecordSnapshot) -> Result<(), u32> {
             REG_QWORD,
             &record.effective_at.to_le_bytes(),
         )?;
+        set_value(
+            handle,
+            "mic_apo_due",
+            REG_SZ,
+            &encode_sz(&record.mic_apo_due),
+        )?;
         // SAFETY: `handle` is open.
         let flushed = unsafe { RegFlushKey(handle) };
         if flushed == ERROR_SUCCESS {
@@ -469,6 +586,68 @@ pub fn write_mode_record(record: &ModeRecordSnapshot) -> Result<(), u32> {
     // SAFETY: the key created above, closed once.
     let _ = unsafe { RegCloseKey(handle) };
     result
+}
+
+/// Minimum interval between two capture-removal task wakes from this process: a rapid series of
+/// `mic_apo_due` changes (dragging the microphone list, a cable toggling) wakes the task at most
+/// once per window; the task's own minute repetition is the fallback, so nothing is lost.
+const CAPTURE_WAKE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a wake is due given the previous wake time: the first one always, later ones only
+/// once the cooldown elapsed. Pure so the rate-limit rule is testable.
+fn capture_wake_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= CAPTURE_WAKE_COOLDOWN)
+}
+
+/// Wake the hidden SYSTEM task `CrossFX Engine Repair` (`task-c`) best-effort so the console user's
+/// `mic_apo_due` change is acted on before the minute repetition. Uses Task Scheduler COM
+/// (`IRegisteredTask::Run` on the task the console user's SID was granted Run on), so the wake
+/// needs neither an elevated token nor a child process; every failure is logged and ignored (the
+/// task's minute repetition is the fallback). One-shot: the task's `IgnoreNew` and its 2-minute
+/// execution limit keep one run from overlapping another; this call itself is rate-limited by
+/// `CAPTURE_WAKE_COOLDOWN`.
+pub fn wake_capture_removal() {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::BSTR;
+
+    static LAST_WAKE: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let slot = LAST_WAKE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut last) = slot.lock() {
+        if !capture_wake_due(*last, now) {
+            log::debug!("capture task wake: within the cooldown, skipped");
+            return;
+        }
+        *last = Some(now);
+    }
+
+    let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let result = (|| -> windows::core::Result<()> {
+        let service: ITaskService =
+            unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }?;
+        let empty = VARIANT::default();
+        unsafe { service.Connect(&empty, &empty, &empty, &empty) }?;
+        let folder = unsafe { service.GetFolder(&BSTR::from("\\")) }?;
+        let task =
+            unsafe { folder.GetTask(&BSTR::from(crossfx_core::apo::ENGINE_REPAIR_TASK_NAME)) }?;
+        let _running = unsafe { task.Run(&empty) }?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        log::warn!(
+            "capture task wake: the Task Scheduler could not run {} ({error}); the periodic run stays the fallback",
+            crossfx_core::apo::ENGINE_REPAIR_TASK_NAME
+        );
+    }
+    if init.is_ok() {
+        unsafe { CoUninitialize() };
+    }
 }
 
 /// The helper's compiled-in location: `<Program Files>\CrossFX\crossfx-apo-setup.exe`, from the
@@ -494,7 +673,7 @@ pub fn installed_helper_path() -> Option<std::path::PathBuf> {
 }
 
 /// Run the elevated helper as the user's administrator token and wait for it, bounded by
-/// [`crate::app::apo::APO_HELPER_TIMEOUT`]. No test calls this: the app's test constructors
+/// `crate::app::apo::APO_HELPER_TIMEOUT`. No test calls this: the app's test constructors
 /// replace it with a seam.
 pub fn run_helper(request: crate::app::apo::ApoHelperRequest) -> crate::app::apo::ApoHelperResult {
     use crate::app::apo::{APO_HELPER_TIMEOUT, ApoHelperResult, result_from_exit_code};
@@ -662,22 +841,48 @@ mod tests {
     }
 
     #[test]
+    fn capture_wake_is_one_shot_rate_limited_by_its_cooldown() {
+        let t0 = std::time::Instant::now();
+        assert!(capture_wake_due(None, t0), "the first wake is always due");
+        assert!(
+            !capture_wake_due(Some(t0), t0 + CAPTURE_WAKE_COOLDOWN / 2),
+            "a wake inside the cooldown is skipped"
+        );
+        assert!(
+            capture_wake_due(Some(t0), t0 + CAPTURE_WAKE_COOLDOWN),
+            "the next wake after the cooldown is due"
+        );
+    }
+
+    #[test]
     fn mode_record_decoding_hydrates_only_complete_records() {
         let at = 134_000_000_000_000_000_u64;
         let record = decode_mode_record(
             Some((REG_SZ.0, sz_bytes("auto"))),
             Some((REG_SZ.0, sz_bytes("cable"))),
             Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+            Some((REG_SZ.0, sz_bytes("{0.0.1.0}.{mic}"))),
         )
         .expect("record");
         assert_eq!(record.audio_mode, "auto");
         assert_eq!(record.effective, "cable");
         assert_eq!(record.effective_at, at);
+        assert_eq!(record.mic_apo_due, "{0.0.1.0}.{mic}");
+        // A 1.1 record has no mic_apo_due: read as the empty string (not due).
+        let old = decode_mode_record(
+            Some((REG_SZ.0, sz_bytes("auto"))),
+            Some((REG_SZ.0, sz_bytes("cable"))),
+            Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+            None,
+        )
+        .expect("old record");
+        assert_eq!(old.mic_apo_due, "");
         // Missing or malformed values fail closed (None), never a half record.
         assert_eq!(
             decode_mode_record(
                 Some((REG_SZ.0, sz_bytes("auto"))),
                 Some((REG_SZ.0, sz_bytes("cable"))),
+                None,
                 None
             ),
             None
@@ -686,7 +891,8 @@ mod tests {
             decode_mode_record(
                 Some((REG_DWORD.0, vec![1, 0, 0, 0])),
                 Some((REG_SZ.0, sz_bytes("cable"))),
-                Some((REG_QWORD.0, at.to_le_bytes().to_vec()))
+                Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+                None
             ),
             None
         );
@@ -694,7 +900,17 @@ mod tests {
             decode_mode_record(
                 Some((REG_SZ.0, sz_bytes("auto"))),
                 Some((REG_SZ.0, sz_bytes(""))),
-                Some((REG_QWORD.0, at.to_le_bytes().to_vec()))
+                Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+                Some((REG_DWORD.0, vec![1, 0, 0, 0])),
+            ),
+            None
+        );
+        assert_eq!(
+            decode_mode_record(
+                Some((REG_SZ.0, sz_bytes("auto"))),
+                Some((REG_SZ.0, sz_bytes(""))),
+                Some((REG_QWORD.0, at.to_le_bytes().to_vec())),
+                Some((REG_SZ.0, sz_bytes(""))),
             )
             .map(|record| record.effective),
             Some(String::new())

@@ -182,7 +182,18 @@ fn parent_facts(devinst: u32) -> Option<Parent> {
         service,
         hardware_ids: list(&DEVPKEY_Device_HardwareIds),
         compatible_ids: list(&DEVPKEY_Device_CompatibleIds),
+        working: devnode_working(devinst),
     })
+}
+
+/// Whether devnode `devinst` is started without a problem (`CM_Get_DevNode_Status`: problem 0).
+#[allow(unsafe_code)]
+fn devnode_working(devinst: u32) -> bool {
+    let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+    let mut problem = CM_PROB(0);
+    // SAFETY: both locals; `devinst` a located devnode.
+    let result = unsafe { CM_Get_DevNode_Status(&raw mut status, &raw mut problem, devinst, 0) };
+    result == CR_SUCCESS && problem.0 == 0
 }
 
 /// The parent devnode of endpoint `endpoint_id`, read: `None` when the configuration manager will

@@ -5,7 +5,7 @@
 
 use crossfx_core::audio_mode::Entry;
 
-/// The three values of the record.
+/// The four values of the record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModeRecordSnapshot {
     /// `audio_mode` (REG_SZ): the saved choice's key.
@@ -14,6 +14,9 @@ pub struct ModeRecordSnapshot {
     pub effective: String,
     /// `effective_at` (REG_QWORD): UTC FILETIME of the last change of `effective`.
     pub effective_at: u64,
+    /// `mic_apo_due` (REG_SZ): the selected microphone the capture APO is due on, or the empty
+    /// string when it is not due (written even when empty, never deleted; plan 2.2).
+    pub mic_apo_due: String,
 }
 
 /// The writer of the record: the Windows registry in a real run, memory in the tests.
@@ -63,16 +66,21 @@ impl ModeRecordWriter {
     }
 
     /// Mirror a saved choice before the engine has resolved an effective entry: an existing
-    /// record keeps its `effective`/`effective_at` and only updates `audio_mode`; without one
-    /// nothing is written yet (never `effective=""` before the first resolution).
-    pub fn mirror_choice(&mut self, audio_mode: &str) {
+    /// record keeps its `effective`/`effective_at` and only updates `audio_mode` and
+    /// `mic_apo_due`; without one nothing is written yet (never `effective=""` before the first
+    /// resolution). Returns whether `mic_apo_due` changed.
+    pub fn mirror_choice(&mut self, audio_mode: &str, mic_apo_due: Option<&str>) -> bool {
         let Some(last) = self.last.as_mut() else {
-            return;
+            return false;
         };
-        if last.audio_mode == audio_mode {
-            return;
+        let current = last.mic_apo_due.clone();
+        let target = mic_apo_due.unwrap_or(&current);
+        let due_changed = mic_apo_due.is_some() && target != current;
+        if last.audio_mode == audio_mode && !due_changed {
+            return false;
         }
         last.audio_mode = audio_mode.to_owned();
+        last.mic_apo_due = target.to_owned();
         let snapshot = last.clone();
         if self.enabled
             && let Err(code) = write(&snapshot)
@@ -82,24 +90,45 @@ impl ModeRecordWriter {
                  record is stale"
             );
         }
+        due_changed
     }
 
-    /// Update the record to `audio_mode`, the effective `entry` and the clock `now_filetime`: a
-    /// change of `effective` gets the new time; a mirrored `audio_mode` keeps the old time. Writes
-    /// only when something changed; a registry failure is logged and never fails the app.
-    pub fn update(&mut self, audio_mode: &str, entry: Option<Entry>, now_filetime: u64) {
+    /// Update the record to `audio_mode`, the effective `entry`, the clock `now_filetime` and the
+    /// due capture microphone `mic_apo_due`: a change of `effective` gets the new time; a
+    /// mirrored `audio_mode` keeps the old time. Writes only when something changed; a registry
+    /// failure is logged and never fails the app. Returns whether `mic_apo_due` changed (the
+    /// caller wakes the capture-removal task on it).
+    pub fn update(
+        &mut self,
+        audio_mode: &str,
+        entry: Option<Entry>,
+        now_filetime: u64,
+        mic_apo_due: Option<&str>,
+    ) -> bool {
         let effective = entry.map_or("", Entry::key);
         let effective_at = match &self.last {
             Some(last) if last.effective == effective => last.effective_at,
             _ => now_filetime,
         };
+        let previous_due = self
+            .last
+            .as_ref()
+            .map_or("", |last| last.mic_apo_due.as_str());
+        let due_changed = match mic_apo_due {
+            Some(due) => self
+                .last
+                .as_ref()
+                .map_or(!due.is_empty(), |last| last.mic_apo_due != due),
+            None => false,
+        };
         let snapshot = ModeRecordSnapshot {
             audio_mode: audio_mode.to_owned(),
             effective: effective.to_owned(),
             effective_at,
+            mic_apo_due: mic_apo_due.unwrap_or(previous_due).to_owned(),
         };
         if self.last.as_ref() == Some(&snapshot) {
-            return;
+            return false;
         }
         if self.enabled
             && let Err(code) = write(&snapshot)
@@ -110,6 +139,7 @@ impl ModeRecordWriter {
             );
         }
         self.last = Some(snapshot);
+        due_changed
     }
 
     /// Write the last record once more if there is one (the clean exit), best-effort.
@@ -168,35 +198,57 @@ mod tests {
     #[test]
     fn the_record_keeps_the_time_of_the_effective_change_and_mirrors_the_choice() {
         let mut writer = ModeRecordWriter::new(false);
-        writer.update("auto", Some(Entry::Cable), 100);
+        assert!(!writer.update("auto", Some(Entry::Cable), 100, Some("")));
         assert_eq!(
             writer.last(),
             Some(&ModeRecordSnapshot {
                 audio_mode: "auto".to_owned(),
                 effective: "cable".to_owned(),
                 effective_at: 100,
+                mic_apo_due: String::new(),
             })
         );
         // The same effective entry keeps its time when only the choice changes.
-        writer.update("cable", Some(Entry::Cable), 200);
+        assert!(!writer.update("cable", Some(Entry::Cable), 200, Some("")));
         assert_eq!(writer.last().map(|record| record.effective_at), Some(100));
         assert_eq!(
             writer.last().map(|record| record.audio_mode.as_str()),
             Some("cable")
         );
         // Another effective entry takes the new time.
-        writer.update("cable", None, 300);
+        writer.update("cable", None, 300, Some(""));
         assert_eq!(
             writer.last(),
             Some(&ModeRecordSnapshot {
                 audio_mode: "cable".to_owned(),
                 effective: String::new(),
                 effective_at: 300,
+                mic_apo_due: String::new(),
             })
         );
         // No effective entry again at another time: still the same record, no new time.
-        writer.update("cable", None, 400);
+        writer.update("cable", None, 400, Some(""));
         assert_eq!(writer.last().map(|record| record.effective_at), Some(300));
+        // A due microphone is written and reported; a non-empty due from no prior record wakes.
+        assert!(writer.update("auto", Some(Entry::Apo), 500, Some("{0.0.1.0}.{mic}")));
+        assert_eq!(
+            writer.last().map(|record| record.mic_apo_due.as_str()),
+            Some("{0.0.1.0}.{mic}")
+        );
+        assert!(!writer.update("auto", Some(Entry::Apo), 600, Some("{0.0.1.0}.{mic}")));
+        // Unknown due (`None`) preserves the recorded due and never reports a change.
+        assert!(!writer.update("auto", Some(Entry::Apo), 650, None));
+        assert_eq!(
+            writer.last().map(|record| record.mic_apo_due.as_str()),
+            Some("{0.0.1.0}.{mic}")
+        );
+        // Emptying the due microphone reports the change, even with no other field moving.
+        assert!(writer.update("auto", Some(Entry::Apo), 700, Some("")));
+        assert_eq!(
+            writer.last().map(|record| record.mic_apo_due.as_str()),
+            Some("")
+        );
+        assert!(!writer.update("auto", Some(Entry::Apo), 800, Some("")));
     }
 
     #[test]
@@ -205,35 +257,43 @@ mod tests {
             audio_mode: "auto".to_owned(),
             effective: "cable".to_owned(),
             effective_at: 100,
+            mic_apo_due: String::new(),
         };
         let mut writer = ModeRecordWriter::hydrated(false, Some(stored));
         // A settings save before the first resolution mirrors only the choice.
-        writer.mirror_choice("cable");
+        writer.mirror_choice("cable", Some(""));
         assert_eq!(
             writer.last(),
             Some(&ModeRecordSnapshot {
                 audio_mode: "cable".to_owned(),
                 effective: "cable".to_owned(),
                 effective_at: 100,
+                mic_apo_due: String::new(),
             })
         );
+        assert!(writer.mirror_choice("cable", Some("{0.0.1.0}.{mic}")));
+        assert_eq!(
+            writer.last().map(|record| record.mic_apo_due.as_str()),
+            Some("{0.0.1.0}.{mic}")
+        );
         // The first resolution with the same effective entry keeps effective_at.
-        writer.update("cable", Some(Entry::Cable), 500);
+        writer.update("cable", Some(Entry::Cable), 500, Some("{0.0.1.0}.{mic}"));
         assert_eq!(writer.last().map(|record| record.effective_at), Some(100));
         // A different effective entry takes the new time.
-        writer.update("auto", Some(Entry::Apo), 600);
+        writer.update("auto", Some(Entry::Apo), 600, Some("{0.0.1.0}.{mic}"));
         assert_eq!(writer.last().map(|record| record.effective_at), Some(600));
         // Without a stored record nothing is written before the first resolution.
         let mut fresh = ModeRecordWriter::new(false);
-        fresh.mirror_choice("apo");
+        fresh.mirror_choice("apo", Some(""));
         assert_eq!(fresh.last(), None);
-        fresh.update("apo", Some(Entry::Apo), 700);
+        fresh.update("apo", Some(Entry::Apo), 700, Some(""));
         assert_eq!(
             fresh.last(),
             Some(&ModeRecordSnapshot {
                 audio_mode: "apo".to_owned(),
                 effective: "apo".to_owned(),
                 effective_at: 700,
+                mic_apo_due: String::new(),
             })
         );
     }

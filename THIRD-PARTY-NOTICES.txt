@@ -45,7 +45,7 @@ CROSSFX_WRITE_NOTICES=1 cargo test -p crossfx-app --test third_party_notices
 
 writes it.
 
-Crates (332)
+Crates (336)
 -----------
 
   accesskit 0.25.2: MIT OR Apache-2.0
@@ -86,6 +86,7 @@ Crates (332)
   colorchoice 1.0.6: MIT OR Apache-2.0
   cookie-factory 0.3.3: MIT
   cpufeatures 0.3.1: MIT OR Apache-2.0
+  cpufeatures 0.3.2: MIT OR Apache-2.0
   crc32fast 1.5.6: MIT OR Apache-2.0
   crossbeam-channel 0.5.17: MIT OR Apache-2.0
   crossbeam-queue 0.3.14: MIT OR Apache-2.0
@@ -289,8 +290,11 @@ Crates (332)
   toml_parser 1.1.7+spec-1.1.0: MIT OR Apache-2.0
   toml_writer 1.2.0+spec-1.1.0: MIT OR Apache-2.0
   tracing 0.1.44: MIT
+  tracing 0.1.45: MIT
   tracing-attributes 0.1.31: MIT
+  tracing-attributes 0.1.32: MIT
   tracing-core 0.1.36: MIT
+  tracing-core 0.1.37: MIT
   transpose 0.2.3: MIT OR Apache-2.0
   trash 5.4.0: MIT
   tray-icon 0.28.0: MIT OR Apache-2.0
@@ -3347,6 +3351,7 @@ Text 37 of 215
 
 Crates:
   cpufeatures 0.3.1 (LICENSE-APACHE)
+  cpufeatures 0.3.2 (LICENSE-APACHE)
 
 --------------------------------------------------------------------------------
 
@@ -3559,6 +3564,7 @@ Text 38 of 215
 
 Crates:
   cpufeatures 0.3.1 (LICENSE-MIT)
+  cpufeatures 0.3.2 (LICENSE-MIT)
 
 --------------------------------------------------------------------------------
 
@@ -11498,8 +11504,11 @@ Text 169 of 215
 
 Crates:
   tracing 0.1.44 (LICENSE)
+  tracing 0.1.45 (LICENSE)
   tracing-attributes 0.1.31 (LICENSE)
+  tracing-attributes 0.1.32 (LICENSE)
   tracing-core 0.1.36 (LICENSE)
+  tracing-core 0.1.37 (LICENSE)
 
 --------------------------------------------------------------------------------
 

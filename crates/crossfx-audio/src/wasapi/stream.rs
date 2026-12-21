@@ -166,6 +166,13 @@ pub(crate) struct StreamPlan {
     /// The input lane's echo canceller and where its far end comes from: `None` while echo
     /// cancellation is off, or no device the user hears is known, and always on the output lane.
     pub(crate) echo: Option<EchoPlan>,
+    /// Capture-only calibration measurement stream: opens only the microphone (no render/cable
+    /// stream and no device write), runs the input DSP and its meters, discards the output, and
+    /// closes when the lane stops it. Always `false` for the lanes.
+    pub(crate) capture_only: bool,
+    /// For a capture-only measurement stream: force RAW (`Some(true)`) or force Windows-processed
+    /// non-RAW (`Some(false)`), never auto-fallback; `None` keeps the lane's normal RAW policy.
+    pub(crate) raw_override: Option<bool>,
 }
 
 /// The echo canceller a microphone stream runs (`super::far_end`). Switching it on or off, or
@@ -182,6 +189,10 @@ impl StreamPlan {
     const fn source(&self) -> Source {
         match self.direction {
             DeviceDirection::Output => Source::Loopback,
+            DeviceDirection::Input if self.capture_only => match self.raw_override {
+                Some(true) => Source::MicrophoneRaw,
+                _ => Source::MicrophoneProcessed,
+            },
             DeviceDirection::Input => Source::Microphone,
         }
     }
@@ -896,6 +907,9 @@ fn stream(
             return Outcome::Failed(error);
         }
     };
+    if plan.capture_only {
+        return stream_capture_only(plan, dsp, shared, ready, events);
+    }
     let (capture, render) = match open(plan) {
         Ok(streams) => streams,
         Err(error) => {
@@ -1044,6 +1058,124 @@ fn stream(
         shared.underruns.load(Ordering::Relaxed),
         shared.starved.load(Ordering::Relaxed)
     );
+    outcome
+}
+
+/// The calibration wizard's temporary capture-only stream: opens only the microphone (forced RAW
+/// or forced non-RAW per `raw_override`), runs packets through the input DSP chain and its meters
+/// and discards the output — no render/cable stream is opened and no device is written. The
+/// control thread starts and stops it with the wizard's hold; `GetLatency`/echo/ring of the lanes
+/// do not apply.
+fn stream_capture_only(
+    plan: &StreamPlan,
+    dsp: &mut LaneDsp,
+    shared: &StreamShared,
+    ready: &Sender<Result<Opened, AudioError>>,
+    events: &Sender<Event>,
+) -> Outcome {
+    let enumerator = match com::Enumerator::new() {
+        Ok(enumerator) => enumerator,
+        Err(error) => {
+            let error = AudioError::WindowsAudioUnavailable(error.message());
+            let _ = ready.send(Err(error.clone()));
+            return Outcome::Failed(error);
+        }
+    };
+    let device = match enumerator.device(&plan.capture) {
+        Ok(device) => device,
+        Err(error) => {
+            let error = open_error(&error);
+            let _ = ready.send(Err(error.clone()));
+            return Outcome::Failed(error);
+        }
+    };
+    let capture = match CaptureStream::open(&device, plan.source()) {
+        Ok(capture) => capture,
+        Err(error) => {
+            let error = if com::is_device_in_use(&error) {
+                AudioError::DeviceInExclusiveUse
+            } else {
+                open_error(&error)
+            };
+            let _ = ready.send(Err(error.clone()));
+            return Outcome::Failed(error);
+        }
+    };
+    let _session = capture.watch_session(events, plan.direction, plan.generation, &plan.capture);
+    let format = capture.format();
+    let channels = usize::from(format.channels);
+    let period = capture.period();
+    let targets = Targets::new(quantum_frames(format.rate), period, period);
+    dsp.set_format(format.rate as f32, channels);
+    dsp.set_layout(&format.layout());
+    dsp.set_source_rate(
+        capture
+            .native_rate()
+            .filter(|&rate| rate != format.rate)
+            .map(|rate| rate as f32),
+    );
+    dsp.set_volume(&[1.0; LANE_CHANNELS]);
+    dsp.begin_pair();
+    let opened = Opened {
+        format,
+        packet: period,
+        period,
+        targets,
+        raw: capture.raw(),
+    };
+    if let Err(error) = capture.start() {
+        let error = open_error(&error);
+        let _ = ready.send(Err(error.clone()));
+        return Outcome::Failed(error);
+    }
+    let _ = ready.send(Ok(opened));
+    let started = Instant::now();
+    let chain = Chain {
+        silence: vec![0; dsp.block_bytes()],
+        channels,
+        block_align: format.block_align(),
+        gains: [1.0; LANE_CHANNELS],
+    };
+    let outcome = (|| loop {
+        match shared.request.load(Ordering::Acquire) {
+            NOW | FADE => return Outcome::Stopped,
+            _ => {}
+        }
+        let wake = shared.wake.as_ref();
+        let capture_event = capture.event();
+        let woken = match (capture_event, wake) {
+            (Some(event), Some(wake)) => com::wait_any(&[event, wake], POLL),
+            (Some(event), None) => com::wait_any(&[event], POLL),
+            (None, Some(wake)) => com::wait_any(&[wake], POLL),
+            (None, None) => {
+                std::thread::sleep(POLL.min(Duration::from_millis(1).max(POLL / 2)));
+                Woken::TimedOut
+            }
+        };
+        if woken == Woken::Failed {
+            return Outcome::Failed(AudioError::DeviceUnavailable);
+        }
+        let _at = started.elapsed().as_secs_f64();
+        let taken = capture.drain(|packet, _age| {
+            let frames = match &packet {
+                Packet::Samples(bytes) => bytes.len() / chain.block_align.max(1),
+                Packet::Silence(frames) => *frames,
+            };
+            chain.run(dsp, packet, false, |samples| {
+                shared.heard(samples);
+            });
+            shared.cycles.fetch_add(1, Ordering::Relaxed);
+            shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
+        });
+        if let Err(error) = taken {
+            return failure(&error);
+        }
+        if capture_event.is_none() && wake.is_none() && started.elapsed() > Duration::from_secs(1) {
+            // Polled endpoint without an event: drain again after a short rest.
+            std::thread::yield_now();
+        }
+    })();
+    capture.stop();
     outcome
 }
 

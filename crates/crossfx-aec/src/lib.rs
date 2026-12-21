@@ -121,6 +121,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+extern crate self as crossfx_aec;
+
+pub mod lane;
+
 use std::fmt;
 
 use sonora::config::{
@@ -207,6 +211,28 @@ pub enum AecError {
     /// No channels, or more than [`MAX_CHANNELS`].
     #[error("the echo canceller does not take {0} channels")]
     Channels(usize),
+}
+
+/// Twice the measured allocation footprint of a freshly constructed [`EchoCanceller`] (the
+/// headroom probe of [`probe_headroom`]).
+pub const ECHO_HEADROOM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reserve twice the measured footprint of a new [`EchoCanceller`] with `try_reserve_exact` and
+/// free it: the capture APO calls this before [`EchoCanceller::new`] at its first lock, and
+/// accepts the lock as pass-through with `out_of_memory` when the probe fails (design rev 4
+/// §6.4). Residual (named in the design): the constructor itself still allocates infallibly
+/// through `sonora`; a failure between the probe and its completion would abort `audiodg.exe`.
+///
+/// # Errors
+/// The probe allocation failed.
+#[allow(clippy::result_unit_err)]
+pub fn probe_headroom() -> Result<(), ()> {
+    let mut probe: Vec<u8> = Vec::new();
+    probe
+        .try_reserve_exact(ECHO_HEADROOM_BYTES)
+        .map_err(|_| ())?;
+    drop(probe);
+    Ok(())
 }
 
 /// What the canceller reports, for the status and the user interface.

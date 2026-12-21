@@ -51,6 +51,11 @@ const PEAK_DECAY: f32 = 0.85;
 /// microphone stays muted.
 const PEAK_FLOOR: f32 = 1.0e-9;
 
+/// Twice the measured footprint of a fresh voice [`InputEngine`] (the headroom probe of
+/// [`InputEngine::try_new`]); kept generous because RNNoise's network states and the de-reverb's
+/// FFT buffers dominate it.
+pub const INPUT_ENGINE_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
+
 /// The complete microphone chain, with its meters.
 #[derive(Debug)]
 pub struct InputEngine {
@@ -100,6 +105,42 @@ impl InputEngine {
     #[must_use]
     pub fn new(sample_rate: f32, max_block_frames: usize, channels: usize) -> Self {
         Self::new_with_spec(sample_rate, max_block_frames, channels, ChainSpec::voice())
+    }
+
+    /// Fallible construction for the capture APO's lock path (plan W12-A): a headroom probe
+    /// reserves twice the measured footprint of a freshly built voice engine with
+    /// `try_reserve_exact` and frees it before [`Self::new_with_spec`] runs. A failed probe returns
+    /// `Err(())`, letting the caller accept the lock as pass-through with `out_of_memory`.
+    ///
+    /// Residual (documented, as for `crossfx_aec::probe_headroom`): the stages themselves are
+    /// still built through infallible `Box::new`/`vec!` inside `new_with_spec`; an allocation
+    /// failure between the probe and completion would abort `audiodg.exe`. In practice the probe
+    /// doubles the memory the construction needs and audiodg's pool is the same heap.
+    #[allow(clippy::result_unit_err)]
+    pub fn try_new(sample_rate: f32, max_block_frames: usize, channels: usize) -> Result<Self, ()> {
+        Self::try_new_with_spec(sample_rate, max_block_frames, channels, ChainSpec::voice())
+    }
+
+    /// Fallible construction with an explicit chain spec; see [`Self::try_new`].
+    #[allow(clippy::result_unit_err)]
+    pub fn try_new_with_spec(
+        sample_rate: f32,
+        max_block_frames: usize,
+        channels: usize,
+        spec: ChainSpec,
+    ) -> Result<Self, ()> {
+        let _ = spec;
+        let mut probe: Vec<u8> = Vec::new();
+        probe
+            .try_reserve_exact(INPUT_ENGINE_HEADROOM_BYTES)
+            .map_err(|_| ())?;
+        drop(probe);
+        Ok(Self::new_with_spec(
+            sample_rate,
+            max_block_frames,
+            channels,
+            spec,
+        ))
     }
 
     /// Build the chain a spec describes. Allocates; this is the main loop's call.

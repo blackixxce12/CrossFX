@@ -33,16 +33,20 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
-    APO_BLOB_MAX_LEN, APO_BLOB_MINOR, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON,
-    APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME,
-    APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED,
-    APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN,
-    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED,
-    APO_STATE_KEY, ApoAckState, ApoControlBlob, ApoHeartbeat, ApoMeters, CLSID_RENDER_APO,
-    HARDWARE_ENUMERATORS, PKEY_COMPOSITE_FX_ENDPOINT, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES,
-    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
+    APO_BLOB_MAX_LEN, APO_BLOB_MINOR, APO_CAPTURE_BLOB_MAGIC, APO_CAPTURE_FMTID_U128,
+    APO_CAPTURE_HEARTBEAT_LEN, APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CONTEXT_GUID,
+    APO_CONTEXT_GUID_U128, APO_DEFAULT_ON, APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE,
+    APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED,
+    APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID,
+    APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID,
+    APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoCaptureHeartbeat, ApoControlBlob,
+    ApoHeartbeat, ApoMeters, CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO,
+    HARDWARE_ENUMERATORS, PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES,
+    PKEY_COMPOSITE_FX_ENDPOINT, PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES,
+    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat, decode_apo_meters,
+    decode_capture_heartbeat, encode_apo_blob, encode_capture_blob,
 };
-use crossfx_core::audio_mode::{ApoFacts, Edition};
+use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
 use crossfx_core::messages::{DspEvent, DspParams, TailEnd};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, PROPERTYKEY};
@@ -90,6 +94,10 @@ const PKEY_FX_EFFECT_PACK_ENABLED: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d
 /// `PKEY_Device_Combined`: a combined Bluetooth endpoint (`Properties` `{b3f8fa53-…},41`),
 /// ineligible in 1.2.0 as in the helper (addendum "Eligibility/list rules").
 const PKEY_COMBINED_BLUETOOTH: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},41";
+/// `PKEY_Device_Format` of a capture endpoint's `Properties` (the device format channels).
+const PKEY_DEVICE_FORMAT: &str = "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0";
+/// The capture endpoint root under `MMDevices\Audio`.
+const CAPTURE_ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 
 /// A registry FX value as the helper reads it (`FxValue` in `crossfx-apo-setup`): absent,
 /// wrong type/unreadable (malformed, fail closed), or present with its parsed value.
@@ -755,6 +763,94 @@ fn engine_state_facts() -> (bool, bool, bool) {
     (removed_by_user, restart_pending, registered)
 }
 
+/// Whether the helper's separate capture pending flag is active for the current Audiosrv
+/// instance and boot: the stored zero pid/boot counts as unknown (conservative pending); when
+/// stored they must equal the current service process / boot marker.
+#[must_use]
+pub(crate) const fn capture_pending_matches(
+    pending: bool,
+    stored_pid: u32,
+    stored_boot: u64,
+    current_pid: Option<u32>,
+    current_boot: Option<u64>,
+) -> bool {
+    if !pending {
+        return false;
+    }
+    let pid_matches = match (stored_pid, current_pid) {
+        (0, _) => true,
+        (stored, Some(current)) => stored == current,
+        (_, None) => true,
+    };
+    let boot_matches = match (stored_boot, current_boot) {
+        (0, _) => true,
+        (stored, Some(current)) => stored.abs_diff(current) <= BOOT_ID_TOLERANCE_TICKS,
+        (_, None) => true,
+    };
+    pid_matches && boot_matches
+}
+
+/// Current `Audiosrv` process id, read-only through the service manager.
+#[allow(unsafe_code)]
+fn current_audiosrv_pid() -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+    let _ = (GetCurrentProcess, GetCurrentProcessId, CloseHandle);
+    let manager = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
+    let service =
+        unsafe { OpenServiceW(manager, windows_core::w!("Audiosrv"), SERVICE_QUERY_STATUS) };
+    unsafe {
+        let _ = CloseServiceHandle(manager);
+    }
+    let service = service.ok()?;
+    let mut buffer = [0_u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
+    let mut needed = 0_u32;
+    let result = unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            Some(&mut buffer),
+            &raw mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseServiceHandle(service);
+    }
+    result.ok()?;
+    // SAFETY: `buffer` is sized for SERVICE_STATUS_PROCESS and filled by the query.
+    let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+    (info.dwCurrentState == SERVICE_RUNNING && info.dwProcessId != 0).then_some(info.dwProcessId)
+}
+
+/// The helper's separate capture pending flag (`CaptureRestartPending`, keyed to
+/// `CaptureAudiosrvPid`/`CaptureBootId`), read-only.
+fn capture_engine_restart_pending() -> bool {
+    let key = APO_STATE_KEY;
+    let pending = matches!(
+        com::registry_value(key, "CaptureRestartPending"),
+        Some(RegValue::Dword(value)) if value == 1
+    );
+    let stored_pid = match com::registry_value(key, "CaptureAudiosrvPid") {
+        Some(RegValue::Dword(value)) => value,
+        _ => 0,
+    };
+    let stored_boot = match com::registry_value(key, "CaptureBootId") {
+        Some(RegValue::Qword(value)) => value,
+        _ => 0,
+    };
+    capture_pending_matches(
+        pending,
+        stored_pid,
+        stored_boot,
+        current_audiosrv_pid(),
+        current_boot_filetime(),
+    )
+}
+
 /// Probe the APO's facts, read only (module docs).
 pub(crate) fn probe_apo_facts(
     endpoints: &[Endpoint],
@@ -797,12 +893,430 @@ pub(crate) fn probe_apo_facts(
 }
 
 // -------------------------------------------------------------------------------------------------
+// Capture APO ("CrossFX microphone"): read-only facts probe and eligibility
+// -------------------------------------------------------------------------------------------------
+
+fn normalized_fx_list(value: FxValue<Vec<String>>) -> FxValue<Vec<String>> {
+    match value {
+        FxValue::Malformed => FxValue::Malformed,
+        other => match normalized_list(&other) {
+            Ok(None) => FxValue::Absent,
+            Ok(Some(list)) => FxValue::Present(list),
+            Err(()) => FxValue::Malformed,
+        },
+    }
+}
+
+/// Read a capture endpoint's `Properties`/`FxProperties` facts once (read only; errors fail
+/// closed like the helper).
+fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
+    let guid = endpoint_guid(endpoint_id)?;
+    let base = format!(r"{CAPTURE_ROOT}\{guid}");
+    let props_path = format!(r"{base}\Properties");
+    let fx_path = format!(r"{base}\FxProperties");
+    let props_open = reg_open_read(&props_path);
+    let combined_bluetooth = match &props_open {
+        Ok(None) => false,
+        Ok(Some(key)) => match query_raw(key.0, PKEY_COMBINED_BLUETOOTH) {
+            Ok(None) => false,
+            Ok(Some(_)) | Err(_) => true,
+        },
+        Err(_) => true,
+    };
+    let fx_open = reg_open_read(&fx_path);
+    let has_fx_properties = matches!(&fx_open, Ok(Some(_)));
+    let props_query = |name: &str| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+        match &props_open {
+            Ok(Some(key)) => query_raw(key.0, name),
+            Ok(None) => Ok(None),
+            Err(code) => Err(*code),
+        }
+    };
+    let fx_query = |name: &str| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+        match &fx_open {
+            Ok(Some(key)) => query_raw(key.0, name),
+            Ok(None) => Ok(None),
+            Err(code) => Err(*code),
+        }
+    };
+    if !has_fx_properties {
+        return Some(CaptureRegData {
+            combined_bluetooth,
+            has_fx_properties: false,
+            ..CaptureRegData::default()
+        });
+    }
+    let disable_sysfx = read_disable_sysfx(
+        fx_query(PKEY_DISABLE_SYSFX),
+        props_query(PKEY_DISABLE_SYSFX),
+    );
+    let read_pack_sz = |name: &str| -> FxValue<String> {
+        match fx_query(name) {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Absent,
+            Ok(Some((kind, bytes))) if kind == REG_SZ => match parse_reg_strings(REG_SZ, &bytes) {
+                Some(list) => FxValue::Present(list.first().cloned().unwrap_or_default()),
+                None => FxValue::Malformed,
+            },
+            Ok(Some(_)) => FxValue::Malformed,
+        }
+    };
+    let pack_name = read_pack_sz(PKEY_FX_EFFECT_PACK_NAME);
+    let association = read_pack_sz(crossfx_core::apo::PKEY_CAPTURE_EFFECT_PACK_ASSOCIATION);
+    let enabled = match fx_query(PKEY_FX_EFFECT_PACK_ENABLED) {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some((kind, bytes))) if kind == REG_DWORD && bytes.len() >= 4 => {
+            let value = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+            FxValue::Present(value == 1)
+        }
+        Ok(Some(_)) => FxValue::Malformed,
+    };
+    let (effect_pack_name, effect_pack_active) = match (pack_name, association, enabled) {
+        (FxValue::Malformed, _, _) | (_, FxValue::Malformed, _) => {
+            (FxValue::Malformed, FxValue::Malformed)
+        }
+        (FxValue::Absent, FxValue::Absent, active) => (FxValue::Absent, active),
+        (FxValue::Absent, FxValue::Present(link), FxValue::Absent) => {
+            (FxValue::Present(link), FxValue::Present(true))
+        }
+        (FxValue::Absent, FxValue::Present(link), active) => (FxValue::Present(link), active),
+        (FxValue::Present(name), _, FxValue::Absent) => {
+            // An active-effect name without an explicit Enabled=0 is fail-closed: the pack is
+            // treated as enabled (only the exact Voice Clarity allowlist passes).
+            (FxValue::Present(name), FxValue::Present(true))
+        }
+        (FxValue::Present(name), _, active) => (FxValue::Present(name), active),
+    };
+    let mut clsid_lists = Vec::with_capacity(CAPTURE_CLSID_LIST_PIDS.len());
+    for pid in CAPTURE_CLSID_LIST_PIDS {
+        let name = format!("{PKEY_CAPTURE_CLSID_LISTS_FMTID},{pid}");
+        let value = normalized_fx_list(read_list_value(fx_query(&name)));
+        clsid_lists.push((pid, value));
+    }
+    let capture_modes = normalized_fx_list(read_list_value(fx_query(PKEY_CAPTURE_MFX_MODES)));
+    let capture_modes_well_formed = match &capture_modes {
+        FxValue::Absent => true,
+        FxValue::Malformed => false,
+        FxValue::Present(list) => {
+            list.is_empty()
+                || (list.iter().all(|mode| is_braced_guid(mode))
+                    && list
+                        .iter()
+                        .any(|mode| mode.eq_ignore_ascii_case(crossfx_core::apo::MODE_DEFAULT)))
+        }
+    };
+    let format_channels = match props_query(PKEY_DEVICE_FORMAT) {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some((kind, bytes)))
+            if kind == windows::Win32::System::Registry::REG_BINARY && bytes.len() >= 18 =>
+        {
+            let channels = u32::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+            if (1..=64).contains(&channels) {
+                FxValue::Present(channels)
+            } else {
+                FxValue::Malformed
+            }
+        }
+        Ok(Some(_)) => FxValue::Malformed,
+    };
+    let context_key = matches!(
+        reg_open_read(&format!(r"{fx_path}\{APO_CONTEXT_GUID}")),
+        Ok(Some(_))
+    );
+    Some(CaptureRegData {
+        combined_bluetooth,
+        has_fx_properties,
+        disable_sysfx,
+        effect_pack_name,
+        effect_pack_active,
+        clsid_lists,
+        capture_modes_well_formed,
+        format_channels,
+        context_key,
+    })
+}
+
+fn capture_lists_state(data: &CaptureRegData) -> (bool, bool, bool) {
+    let mut malformed = false;
+    let mut foreign = false;
+    let mut ours = false;
+    for (pid, value) in &data.clsid_lists {
+        match value {
+            FxValue::Absent => {}
+            FxValue::Malformed => malformed = true,
+            FxValue::Present(list) => {
+                if list.is_empty() {
+                    continue;
+                }
+                let has_ours = list
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(CLSID_CAPTURE_APO));
+                let exact_ours = list.len() == 1 && list[0].eq_ignore_ascii_case(CLSID_CAPTURE_APO);
+                if *pid == 14 {
+                    if has_ours {
+                        if exact_ours {
+                            ours = true;
+                        } else {
+                            // Duplicates of our CLSID or foreign entries in `,14`.
+                            foreign = true;
+                            if list.len() > 1
+                                && list
+                                    .iter()
+                                    .all(|e| e.eq_ignore_ascii_case(CLSID_CAPTURE_APO))
+                            {
+                                malformed = true;
+                            }
+                        }
+                    } else {
+                        foreign = true;
+                    }
+                } else {
+                    // Every other capture CLSID list (1, 2, 5..20) must be empty; any non-empty
+                    // list is vendor effects even when it names our own CLSID alone (parity with
+                    // the helper's `CAPTURE_EMPTY_CLSID_LIST_PIDS` rule).
+                    foreign = true;
+                }
+            }
+        }
+    }
+    (malformed, foreign, ours)
+}
+
+/// Evaluate one capture endpoint's eligibility and list state (fail closed, mirroring the
+/// helper's `evaluate_capture`).
+fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> CaptureEndpointEval {
+    let structural = endpoint.direction == DeviceDirection::Input
+        && on_hardware_bus(&endpoint.enumerator)
+        && !endpoint_is_fxsound_classified(endpoint)
+        && !endpoint
+            .parent
+            .as_ref()
+            .is_some_and(|parent| !parent.working);
+    if !structural {
+        return CaptureEndpointEval {
+            reason: Some("ineligible"),
+            ..CaptureEndpointEval::default()
+        };
+    }
+    let (malformed, foreign, ours) = capture_lists_state(data);
+    let listed = data.has_fx_properties && !data.combined_bluetooth && ours;
+    let context = data.context_key;
+    let mut eval = CaptureEndpointEval {
+        reason: None,
+        listed,
+        context,
+        missing_context: listed && !context,
+        registered: false,
+    };
+    if data.combined_bluetooth || !data.has_fx_properties {
+        eval.reason = Some("ineligible");
+        eval.listed = false;
+        eval.missing_context = false;
+        return eval;
+    }
+    if malformed || foreign {
+        eval.reason = Some("vendor_effects");
+        return eval;
+    }
+    match data.disable_sysfx {
+        FxValue::Malformed => {
+            eval.reason = Some("ineligible");
+            return eval;
+        }
+        FxValue::Present(1) => {
+            eval.reason = Some("enhancements_off");
+            return eval;
+        }
+        _ => {}
+    }
+    match (&data.effect_pack_active, &data.effect_pack_name) {
+        (FxValue::Malformed, _) | (_, FxValue::Malformed) => {
+            eval.reason = Some("effect_pack");
+            return eval;
+        }
+        (FxValue::Present(true), FxValue::Present(name)) => {
+            if !crossfx_core::apo::is_windows_default_mic_pack(name) {
+                eval.reason = Some("effect_pack");
+                return eval;
+            }
+        }
+        (FxValue::Present(true), FxValue::Absent) => {
+            eval.reason = Some("effect_pack");
+            return eval;
+        }
+        (FxValue::Absent | FxValue::Present(false), _) => {}
+    }
+    match data.format_channels {
+        FxValue::Malformed | FxValue::Absent => {
+            eval.reason = Some("device_format");
+            return eval;
+        }
+        FxValue::Present(channels) if !(1..=2).contains(&channels) => {
+            eval.reason = Some("device_format");
+            return eval;
+        }
+        FxValue::Present(_) => {}
+    }
+    if !data.capture_modes_well_formed {
+        eval.reason = Some("ineligible");
+        return eval;
+    }
+    eval.registered = eval.listed && eval.context;
+    eval
+}
+
+fn capture_com_registration_ok() -> bool {
+    let inproc_key = format!(r"SOFTWARE\Classes\CLSID\{CLSID_CAPTURE_APO}\InprocServer32");
+    let recorded = match com::registry_value(&inproc_key, "") {
+        Some(RegValue::Sz(path)) => Some(path),
+        _ => None,
+    };
+    let audio_engine =
+        format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_CAPTURE_APO}");
+    let audio_engine_present = registry_key_exists(&audio_engine);
+    let Some(compiled) = installed_dll_path() else {
+        return false;
+    };
+    com_registration_ok_with(
+        recorded.as_deref(),
+        &compiled,
+        audio_engine_present,
+        crossfx_core::apo::dll_is_native_x64,
+    )
+}
+
+/// Probe the capture APO facts, read only (plan 3.1; mirror of [`probe_apo_facts`] for capture
+/// endpoints): every structurally eligible capture endpoint's list/context state, the selected
+/// microphone's eligibility and RAW support, and the capture COM/DLL registration.
+pub(crate) fn probe_capture_facts(
+    enumerator: &com::Enumerator,
+    endpoints: &[Endpoint],
+    selected_id: Option<&str>,
+    console: bool,
+    install: &driver::InstallFacts,
+) -> super::capture_apo::CaptureProbe {
+    use super::raw::RawSupport;
+
+    let windows_11 = windows_build().is_some_and(|build| build >= WIN11_MIN_BUILD);
+    let smart_app_control = smart_app_control_enforcing();
+    let arm64 = install.arm64;
+    let installed = matches!(install.edition, Edition::Setup | Edition::Msi);
+    let com_ok = capture_com_registration_ok();
+    let restart_pending = capture_engine_restart_pending();
+    let mut listed = Vec::new();
+    let mut registered = Vec::new();
+    let mut missing_context = Vec::new();
+    for endpoint in endpoints.iter().filter(|endpoint| {
+        endpoint.direction == DeviceDirection::Input
+            && on_hardware_bus(&endpoint.enumerator)
+            && !endpoint_is_fxsound_classified(endpoint)
+    }) {
+        let Some(data) = read_capture_registry(&endpoint.id) else {
+            continue;
+        };
+        let eval = evaluate_capture_endpoint(endpoint, &data);
+        if eval.listed {
+            listed.push(endpoint.id.clone());
+            if eval.missing_context {
+                missing_context.push(endpoint.id.clone());
+            } else if eval.registered && com_ok {
+                registered.push(endpoint.id.clone());
+            }
+        }
+    }
+    listed.sort();
+    registered.sort();
+    missing_context.sort();
+    let mut selected = None;
+    let mut selected_name = None;
+    let mut raw_supported = None;
+    if let Some(id) = selected_id {
+        let endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id && endpoint.direction == DeviceDirection::Input);
+        selected_name = endpoint.map(|endpoint| endpoint.friendly_name.clone());
+        let verdict = match endpoint {
+            None => SelectedMicrophone::None,
+            Some(endpoint) => match read_capture_registry(&endpoint.id) {
+                None => SelectedMicrophone::Ineligible {
+                    reason: "ineligible",
+                },
+                Some(data) => {
+                    let eval = evaluate_capture_endpoint(endpoint, &data);
+                    match eval.reason {
+                        Some(reason) => SelectedMicrophone::Ineligible { reason },
+                        None => SelectedMicrophone::Eligible {
+                            registered: eval.registered && com_ok,
+                        },
+                    }
+                }
+            },
+        };
+        selected = Some(verdict);
+        if endpoint.is_some() {
+            raw_supported = match enumerator.device(id).map(|device| device.raw_support()) {
+                Ok(RawSupport::Supported) => Some(true),
+                Ok(RawSupport::Unsupported | RawSupport::Absent) => Some(false),
+                Ok(RawSupport::Unreadable) | Err(_) => None,
+            };
+        }
+    }
+    super::capture_apo::CaptureProbe {
+        selected,
+        selected_id: selected_id.map(str::to_owned),
+        selected_name,
+        raw_supported,
+        listed,
+        registered,
+        missing_context,
+        com_ok,
+        windows_11,
+        arm64,
+        installed,
+        smart_app_control,
+        restart_pending,
+        console,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CaptureRegData {
+    combined_bluetooth: bool,
+    has_fx_properties: bool,
+    disable_sysfx: FxValue<u32>,
+    effect_pack_name: FxValue<String>,
+    effect_pack_active: FxValue<bool>,
+    clsid_lists: Vec<(u32, FxValue<Vec<String>>)>,
+    capture_modes_well_formed: bool,
+    format_channels: FxValue<u32>,
+    context_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CaptureEndpointEval {
+    reason: Option<&'static str>,
+    listed: bool,
+    context: bool,
+    missing_context: bool,
+    registered: bool,
+}
+
+// -------------------------------------------------------------------------------------------------
 // CAPX User / Volatile property stores
 // -------------------------------------------------------------------------------------------------
 
 fn property_key(pid: u32) -> PROPERTYKEY {
     PROPERTYKEY {
         fmtid: GUID::from_u128(APO_PARAMS_FMTID_U128),
+        pid,
+    }
+}
+
+fn capture_property_key(pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY {
+        fmtid: GUID::from_u128(APO_CAPTURE_FMTID_U128),
         pid,
     }
 }
@@ -887,9 +1401,41 @@ pub(crate) fn write_apo_blob_with(
     Ok(())
 }
 
+/// Write `bytes` as the capture APO control blob into the endpoint's CAPX `User` store
+/// (capture FMTID, PID 2). Every HRESULT is checked; the bytes must be a valid capture blob
+/// container (`CFXC`).
+pub(crate) fn write_capture_blob_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.is_empty()
+        || bytes.len() > APO_BLOB_MAX_LEN
+        || !bytes.starts_with(&APO_CAPTURE_BLOB_MAGIC)
+    {
+        return Err(format!(
+            "CAPX capture blob length {} out of range or wrong magic",
+            bytes.len()
+        ));
+    }
+    let store = activate_store(enumerator, endpoint_id)?;
+    // SAFETY: `store` is a live CAPX store; the returned `IPropertyStore` is owned by `user`.
+    let user = unsafe { store.OpenUserPropertyStore(STGM_READWRITE.0) }
+        .map_err(|error| format!("CAPX User store: {error}"))?;
+    let pv = blob_propvariant(bytes)?;
+    let key = capture_property_key(APO_CAPTURE_PARAMS_PID);
+    // SAFETY: `user` and `pv` are live; `key` is a local property key.
+    unsafe { user.SetValue(&raw const key, &raw const pv) }
+        .map_err(|error| format!("CAPX User SetValue: {error}"))?;
+    // SAFETY: `user` is live; Commit persists the value into the shared User store.
+    unsafe { user.Commit() }.map_err(|error| format!("CAPX User Commit: {error}"))?;
+    Ok(())
+}
+
 fn read_volatile<T>(
     enumerator: &com::Enumerator,
     endpoint_id: &str,
+    fmtid: u128,
     pid: u32,
     max_len: usize,
     decode: impl FnOnce(&[u8]) -> Option<T>,
@@ -897,7 +1443,10 @@ fn read_volatile<T>(
     let store = activate_store(enumerator, endpoint_id).ok()?;
     // SAFETY: `store` is live; the returned property store is owned by `volatile`.
     let volatile = unsafe { store.OpenVolatilePropertyStore(STGM_READ.0) }.ok()?;
-    let key = property_key(pid);
+    let key = PROPERTYKEY {
+        fmtid: GUID::from_u128(fmtid),
+        pid,
+    };
     // SAFETY: `volatile` is live; `key` is a local property key; the variant is owned here.
     let pv = unsafe { volatile.GetValue(&raw const key) }.ok()?;
     let bytes = propvariant_blob(&pv, max_len)?;
@@ -912,6 +1461,7 @@ pub(crate) fn read_apo_heartbeat_with(
     read_volatile(
         enumerator,
         endpoint_id,
+        APO_PARAMS_FMTID_U128,
         APO_HEARTBEAT_PID,
         APO_HEARTBEAT_LEN,
         decode_apo_heartbeat,
@@ -926,9 +1476,26 @@ pub(crate) fn read_apo_meters_with(
     read_volatile(
         enumerator,
         endpoint_id,
+        APO_PARAMS_FMTID_U128,
         APO_METERS_PID,
         APO_METERS_LEN,
         decode_apo_meters,
+    )
+}
+
+/// Read and decode the capture heartbeat from the endpoint's CAPX `Volatile` store (capture
+/// FMTID, PID 3).
+pub(crate) fn read_capture_heartbeat_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+) -> Option<ApoCaptureHeartbeat> {
+    read_volatile(
+        enumerator,
+        endpoint_id,
+        APO_CAPTURE_FMTID_U128,
+        APO_CAPTURE_HEARTBEAT_PID,
+        APO_CAPTURE_HEARTBEAT_LEN,
+        decode_capture_heartbeat,
     )
 }
 
@@ -1067,14 +1634,19 @@ fn encode_reg_strings(kind: REG_VALUE_TYPE, list: &[String]) -> Option<Vec<u8>> 
     )
 }
 
-fn clsid_in_list(list: &[String]) -> bool {
-    list.iter()
-        .any(|item| item.trim().eq_ignore_ascii_case(CLSID_RENDER_APO))
+#[cfg(test)]
+fn strip_clsid(list: Vec<String>) -> Vec<String> {
+    strip_clsid_of(list, CLSID_RENDER_APO)
 }
 
-fn strip_clsid(list: Vec<String>) -> Vec<String> {
+fn clsid_in_list_of(list: &[String], clsid: &str) -> bool {
+    list.iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(clsid))
+}
+
+fn strip_clsid_of(list: Vec<String>, clsid: &str) -> Vec<String> {
     list.into_iter()
-        .filter(|item| !item.trim().eq_ignore_ascii_case(CLSID_RENDER_APO))
+        .filter(|item| !item.trim().eq_ignore_ascii_case(clsid))
         .collect()
 }
 
@@ -1083,10 +1655,31 @@ fn strip_clsid(list: Vec<String>) -> Vec<String> {
 /// after writing; re-reads before writing and skips if someone changed it meanwhile. `true` when
 /// our CLSID is gone (or was already absent); `false` when the value could not be changed.
 pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
+    remove_clsid_from_endpoint(
+        endpoint_id,
+        "Render",
+        PKEY_COMPOSITE_FX_ENDPOINT,
+        CLSID_RENDER_APO,
+    )
+}
+
+/// Path U for the capture object: remove [`CLSID_CAPTURE_APO`] from the capture endpoint's
+/// composite MFX `,14` value without elevation (only that value; foreign entries, the mode list
+/// and every other value stay). Reads back after writing.
+pub(crate) fn remove_capture_clsid_from_endpoint(endpoint_id: &str) -> bool {
+    remove_clsid_from_endpoint(
+        endpoint_id,
+        "Capture",
+        PKEY_COMPOSITE_MFX,
+        CLSID_CAPTURE_APO,
+    )
+}
+
+fn remove_clsid_from_endpoint(endpoint_id: &str, flow: &str, value_key: &str, clsid: &str) -> bool {
     let Some(guid) = endpoint_guid(endpoint_id) else {
         return false;
     };
-    let path = format!(r"{}\Render\{guid}\FxProperties", com::endpoints_key());
+    let path = format!(r"{}\{flow}\{guid}\FxProperties", com::endpoints_key());
     let path_w = wide(&path);
     let mut open = HKEY::default();
     // SAFETY: `path_w` is a NUL-terminated wide string that outlives the call; `open` a local.
@@ -1110,26 +1703,24 @@ pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
         return false;
     }
     let key = OwnedKey(open);
-    let value_name = wide(PKEY_COMPOSITE_FX_ENDPOINT);
-    let query = |key: HKEY| query_raw(key, PKEY_COMPOSITE_FX_ENDPOINT);
+    let value_name = wide(value_key);
+    let query = |key: HKEY| query_raw(key, value_key);
     for _ in 0..2 {
         let (kind, bytes) = match query(key.0) {
             Ok(Some(found)) => found,
             Ok(None) => return true,
             Err(code) => {
                 log::warn!(
-                    "APO path U: cannot read {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id} (Win32 error {code})"
+                    "APO path U: cannot read {value_key} of {endpoint_id} (Win32 error {code})"
                 );
                 return false;
             }
         };
         let Some(list) = parse_reg_strings(kind, &bytes) else {
-            log::warn!(
-                "APO path U: {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id} is not a string list"
-            );
+            log::warn!("APO path U: {value_key} of {endpoint_id} is not a string list");
             return false;
         };
-        if !clsid_in_list(&list) {
+        if !clsid_in_list_of(&list, clsid) {
             return true;
         }
         // Re-read just before writing: if another program changed the list, start over.
@@ -1137,7 +1728,7 @@ pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
             Ok(Some((kind2, bytes2))) if kind2 == kind && bytes2 == bytes => {}
             _ => continue,
         }
-        let remaining = strip_clsid(list);
+        let remaining = strip_clsid_of(list, clsid);
         let write = if remaining.is_empty() {
             // SAFETY: `key.0` is open; `value_name` is NUL-terminated and outlives the call.
             let rc = unsafe { RegDeleteValueW(key.0, PCWSTR(value_name.as_ptr())) };
@@ -1159,21 +1750,19 @@ pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
             rc == ERROR_SUCCESS
         };
         if !write {
-            log::warn!(
-                "APO path U: could not rewrite {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id}"
-            );
+            log::warn!("APO path U: could not rewrite {value_key} of {endpoint_id}");
             return false;
         }
         // Read back: our CLSID must be absent.
         let gone = match query(key.0) {
             Ok(None) => true,
             Ok(Some((kind, bytes))) => {
-                parse_reg_strings(kind, &bytes).is_some_and(|list| !clsid_in_list(&list))
+                parse_reg_strings(kind, &bytes).is_some_and(|list| !clsid_in_list_of(&list, clsid))
             }
             Err(_) => false,
         };
         if !gone {
-            log::warn!("APO path U: read-back of {endpoint_id} still lists {CLSID_RENDER_APO}");
+            log::warn!("APO path U: read-back of {endpoint_id} still lists {clsid}");
         }
         return gone;
     }
@@ -1225,6 +1814,75 @@ pub fn disengage_apo_all_registered() -> bool {
     };
     std::thread::Builder::new()
         .name("crossfx-apo-disengage".to_owned())
+        .spawn(run)
+        .ok()
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or(false)
+}
+
+/// Whether a capture endpoint's composite MFX `,14` value names [`CLSID_CAPTURE_APO`] (the
+/// guard's scan and path U).
+fn capture_endpoint_lists_clsid(endpoint_id: &str) -> bool {
+    let Some(guid) = endpoint_guid(endpoint_id) else {
+        return false;
+    };
+    let fx_path = format!(r"{CAPTURE_ROOT}\{guid}\FxProperties");
+    let Ok(Some(key)) = reg_open_read(&fx_path) else {
+        return false;
+    };
+    match read_list_value(query_raw(key.0, PKEY_COMPOSITE_MFX)) {
+        FxValue::Present(list) => list
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(CLSID_CAPTURE_APO)),
+        _ => false,
+    }
+}
+
+/// Whether a capture endpoint has the CAPX context key.
+fn capture_endpoint_has_context(endpoint_id: &str) -> bool {
+    let Some(guid) = endpoint_guid(endpoint_id) else {
+        return false;
+    };
+    let path = format!(r"{CAPTURE_ROOT}\{guid}\FxProperties\{APO_CONTEXT_GUID}");
+    matches!(reg_open_read(&path), Ok(Some(_)))
+}
+
+/// The crash guard's capture APO duty (plan 3.1): write a disengaged capture blob to every
+/// active capture endpoint that lists CrossFX's capture CLSID or has its context key, through
+/// the CAPX `User` store (capture FMTID, PID 2). Returns `true` when every write succeeded (and
+/// when there was nothing to write).
+pub fn disengage_capture_all_registered() -> bool {
+    let run = || -> bool {
+        let Ok(_apartment) = com::Apartment::join() else {
+            return false;
+        };
+        let Ok(enumerator) = com::Enumerator::new() else {
+            return false;
+        };
+        let Ok(endpoints) = enumerator.endpoints(DeviceDirection::Input) else {
+            return false;
+        };
+        let blob = super::capture_apo::disengage_capture_blob(now_filetime());
+        let bytes = encode_capture_blob(&blob);
+        let mut ok = true;
+        for endpoint in endpoints {
+            if !(capture_endpoint_lists_clsid(&endpoint.id)
+                || capture_endpoint_has_context(&endpoint.id))
+            {
+                continue;
+            }
+            if let Err(error) = write_capture_blob_with(&enumerator, &endpoint.id, &bytes) {
+                log::warn!(
+                    "APO guard: could not disengage the capture effect on {}: {error}",
+                    endpoint.id
+                );
+                ok = false;
+            }
+        }
+        ok
+    };
+    std::thread::Builder::new()
+        .name("crossfx-capture-apo-disengage".to_owned())
         .spawn(run)
         .ok()
         .and_then(|thread| thread.join().ok())
@@ -1693,8 +2351,144 @@ mod tests {
             service: Some("FXVAD".to_owned()),
             hardware_ids: Vec::new(),
             compatible_ids: Vec::new(),
+            working: true,
         });
         assert!(!is_eligible_endpoint(&fxsound_parent));
+    }
+
+    fn capture_reg_data() -> CaptureRegData {
+        CaptureRegData {
+            combined_bluetooth: false,
+            has_fx_properties: true,
+            disable_sysfx: FxValue::Absent,
+            effect_pack_name: FxValue::Absent,
+            effect_pack_active: FxValue::Absent,
+            clsid_lists: vec![(14, FxValue::Present(vec![CLSID_CAPTURE_APO.to_owned()]))],
+            capture_modes_well_formed: true,
+            format_channels: FxValue::Present(1),
+            context_key: true,
+        }
+    }
+
+    #[test]
+    fn capture_engine_eligibility_pack_and_lists_fail_closed_like_the_helper() {
+        let ep = endpoint(
+            "{0.0.1.00000000}.{c1c1c1c1-1111-4222-8333-444444444444}",
+            DeviceDirection::Input,
+            "Микрофон (USB Audio)",
+            "Микрофон",
+            "USB Audio",
+        );
+        let eval = evaluate_capture_endpoint(&ep, &capture_reg_data());
+        assert_eq!(eval.reason, None);
+        assert!(eval.listed && eval.context && eval.registered && !eval.missing_context);
+        let mut data = capture_reg_data();
+        data.context_key = false;
+        let eval = evaluate_capture_endpoint(&ep, &data);
+        assert_eq!(eval.reason, None);
+        assert!(eval.missing_context && !eval.registered);
+        // Real Windows 11 Voice Clarity association value passes; a vendor pack called "Voice
+        // Clarity", Enabled=1 without a name, or a malformed pack fails closed.
+        for (name, active, ok) in [
+            (
+                FxValue::Present(
+                    r"SWD\DRIVERENUM\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#VocaEffectPack&1&879E6FE&0"
+                        .to_owned(),
+                ),
+                FxValue::Present(true),
+                true,
+            ),
+            (
+                FxValue::Present("Windows Voice Clarity pack".to_owned()),
+                FxValue::Present(true),
+                false,
+            ),
+            (FxValue::Absent, FxValue::Present(true), false),
+            (
+                FxValue::Present("Voice Clarity".to_owned()),
+                FxValue::Present(true),
+                false,
+            ),
+            (FxValue::Malformed, FxValue::Absent, false),
+        ] {
+            let mut data = capture_reg_data();
+            data.effect_pack_name = name;
+            data.effect_pack_active = active;
+            let eval = evaluate_capture_endpoint(&ep, &data);
+            assert_eq!(
+                eval.reason.is_none(),
+                ok,
+                "{:?} {:?}",
+                data.effect_pack_name,
+                data.effect_pack_active
+            );
+            if !ok {
+                assert_eq!(eval.reason, Some("effect_pack"));
+            }
+        }
+        // Vendor list in a non-composite list or duplicate own CLSID in ,14 fails closed.
+        for (pid, list) in [
+            (5, vec![CLSID_CAPTURE_APO.to_owned()]),
+            (
+                14,
+                vec![CLSID_CAPTURE_APO.to_owned(), CLSID_CAPTURE_APO.to_owned()],
+            ),
+            (
+                14,
+                vec!["{55555555-5555-4555-8555-555555555555}".to_owned()],
+            ),
+        ] {
+            let mut data = capture_reg_data();
+            data.clsid_lists = vec![(pid, FxValue::Present(list))];
+            let eval = evaluate_capture_endpoint(&ep, &data);
+            assert_eq!(eval.reason, Some("vendor_effects"), "pid {pid}");
+            assert!(!eval.registered);
+        }
+        // Format, enhancements, combined Bluetooth, missing FxProperties, broken devnode.
+        let mut data = capture_reg_data();
+        data.format_channels = FxValue::Present(4);
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("device_format")
+        );
+        data.format_channels = FxValue::Malformed;
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("device_format")
+        );
+        let mut data = capture_reg_data();
+        data.disable_sysfx = FxValue::Present(1);
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("enhancements_off")
+        );
+        let mut data = capture_reg_data();
+        data.combined_bluetooth = true;
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("ineligible")
+        );
+        let mut data = capture_reg_data();
+        data.has_fx_properties = false;
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("ineligible")
+        );
+        let mut broken_ep = ep.clone();
+        broken_ep.parent = Some(crate::wasapi::endpoints::Parent {
+            working: false,
+            ..crate::wasapi::endpoints::Parent::default()
+        });
+        assert_eq!(
+            evaluate_capture_endpoint(&broken_ep, &capture_reg_data()).reason,
+            Some("ineligible")
+        );
+        let mut data = capture_reg_data();
+        data.capture_modes_well_formed = false;
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("ineligible")
+        );
     }
 
     fn good_reg_data() -> EndpointRegData {

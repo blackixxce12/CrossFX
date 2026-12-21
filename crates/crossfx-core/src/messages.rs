@@ -1165,9 +1165,31 @@ pub enum UiToAudio {
     /// (or a fresh choice resolution), so the engine writes no engaged blob while the helper
     /// removes the registration and restarts Windows Audio. Linux takes it and ignores it.
     DisengageApo,
+    /// The calibration wizard's hold on the capture APO blob (Windows only; plan §3.2):
+    /// `hold = true` disengages the capture blob once and waits for a fresh non-processing
+    /// acknowledgement with a new lock counter, answering [`AudioToUi::CaptureApoHold`];
+    /// `hold = false` releases the hold so the engine engages the blob again exactly once.
+    /// `token` is echoed in the outcomes. Linux takes it and ignores it.
+    HoldCaptureApo {
+        /// The wizard's run token.
+        token: u64,
+        /// `true` to disengage and hold; `false` to release and re-engage.
+        hold: bool,
+    },
+    /// The calibration wizard's request for the capture-only measurement stream (Windows
+    /// capture APO path only): `true` while the wizard is measuring (the capture-only stream
+    /// opens on the selected microphone, RAW where supported, otherwise after the hold
+    /// disengaged the capture blob); `false` when the wizard stops measuring. Separate from
+    /// [`UiToAudio::KeepInputAwake`] so viewing the microphone meters never opens the capture
+    /// stream in that path. Linux takes it and ignores it.
+    CaptureMeasurement(bool),
 }
 
 /// Control-thread notifications for the GUI.
+///
+/// The microphone status carries the whole snapshot inline (it is sent on changes only); boxing it
+/// would allocate on every status message.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioToUi {
     /// The set of selectable devices changed. Carries both directions; each entry says which.
@@ -1316,6 +1338,16 @@ pub enum AudioToUi {
     /// engaged, the endpoint it targets and the engine's load verdict. Sent when it changes —
     /// at most about once a second while the heartbeat renews — and once when the APO is left.
     ApoStatus(crate::apo::ApoStatusSnapshot),
+    /// The Windows 11 APO mode's microphone (capture APO) status (plan §3.2; Windows only). `None`
+    /// when the build has no capture APO (`MIC_APO == None`) or the APO mode is left. Sent on
+    /// changes; renewals and frames-only moves are coalesced by the engine.
+    ApoMicrophone(Option<crate::apo::ApoMicrophoneSnapshot>),
+    /// The calibration wizard's capture-hold acknowledgement (`token` echoes
+    /// [`UiToAudio::HoldCaptureApo`]).
+    CaptureApoHold {
+        token: u64,
+        outcome: crate::apo::CaptureApoHoldOutcome,
+    },
 }
 
 /// How a stand-aside for a program the user let process the FxSound device's sound ended by

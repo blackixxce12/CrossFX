@@ -6,6 +6,7 @@
 use crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
 #[cfg(windows)]
 use crossfx_core::DeviceDirection;
+use crossfx_core::apo::ApoMicrophoneSnapshot;
 use crossfx_core::audio_mode::{
     ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice,
     resolve,
@@ -163,11 +164,12 @@ fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
         assert!(json["apo"]["heartbeat"].is_null());
         assert_eq!(json["apo"]["fresh"], false);
         let object = json["apo"].as_object().expect("object");
-        assert_eq!(object.len(), 10);
+        assert_eq!(object.len(), 11);
         for key in [
             "default_on",
             "fresh",
             "heartbeat",
+            "microphone",
             "pending_removal",
             "registered",
             "registered_by",
@@ -903,6 +905,7 @@ fn registered_apo_facts() -> ModeFacts {
     facts
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     let mut a = app(Some(UpgradeNotice::Checked));
@@ -979,6 +982,7 @@ fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
     let mut a = app(Some(UpgradeNotice::Checked));
@@ -1146,12 +1150,16 @@ fn apo_watch_ignores_snapshot_only_fields_and_renewals_but_emits_applied_changes
     );
 }
 
+#[cfg(windows)]
 static HELPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(windows)]
 static APO_RUNS: std::sync::Mutex<Vec<crate::app::apo::ApoHelperRequest>> =
     std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
 static APO_NEXT_RESULT: std::sync::Mutex<Option<crate::app::apo::ApoHelperResult>> =
     std::sync::Mutex::new(None);
 
+#[cfg(windows)]
 fn recording_runner(
     request: crate::app::apo::ApoHelperRequest,
 ) -> crate::app::apo::ApoHelperResult {
@@ -1163,6 +1171,7 @@ fn recording_runner(
         .unwrap_or(crate::app::apo::ApoHelperResult::Changed)
 }
 
+#[cfg(windows)]
 fn wait_for_helper(a: &mut App) {
     for _ in 0..400 {
         a.poll_audio();
@@ -1174,6 +1183,7 @@ fn wait_for_helper(a: &mut App) {
     panic!("the helper thread did not finish");
 }
 
+#[cfg(windows)]
 #[test]
 fn set_up_clears_the_record_refreshes_and_saves_the_apo_choice_on_success() {
     let _guard = HELPER_TEST_LOCK.lock().expect("lock");
@@ -1213,6 +1223,7 @@ fn set_up_clears_the_record_refreshes_and_saves_the_apo_choice_on_success() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn remove_disengages_engine_only_keeps_the_choice_and_reports_pending_removal() {
     let _guard = HELPER_TEST_LOCK.lock().expect("lock");
@@ -1256,6 +1267,7 @@ fn remove_disengages_engine_only_keeps_the_choice_and_reports_pending_removal() 
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
     let _guard = HELPER_TEST_LOCK.lock().expect("lock");
@@ -1357,6 +1369,7 @@ fn a_restarted_app_hydrated_from_the_stored_record_keeps_effective_at() {
             audio_mode: "auto".to_owned(),
             effective: "cable".to_owned(),
             effective_at: 111,
+            mic_apo_due: String::new(),
         }),
     );
     a.set_audio_mode(AudioMode::Cable);
@@ -1366,6 +1379,7 @@ fn a_restarted_app_hydrated_from_the_stored_record_keeps_effective_at() {
             audio_mode: "cable".to_owned(),
             effective: "cable".to_owned(),
             effective_at: 111,
+            mic_apo_due: String::new(),
         }),
         "a settings save before resolution mirrors only the choice"
     );
@@ -1559,4 +1573,780 @@ fn remove_while_busy_sends_nothing_and_a_lost_or_unspawned_helper_restores_the_e
             .iter()
             .any(|text| text.contains("could not be changed (code 1)"))
     );
+}
+
+fn capture_heartbeat(
+    state: crossfx_core::apo::ApoAckState,
+) -> crossfx_core::apo::ApoCaptureHeartbeat {
+    let mut hb = crossfx_core::apo::ApoCaptureHeartbeat {
+        pid: 4321,
+        lock_serial: 1,
+        mode: 0,
+        applied_generation: 1,
+        applied_major: 1,
+        applied_minor: 0,
+        state,
+        sample_rate: 48_000,
+        channels: 1,
+        echo_cancel: true,
+        cap_held: true,
+        echo_verdict: crossfx_core::apo::EchoVerdict::Removed,
+        ref_rate: 48_000,
+        ref_channels: 1,
+        ref_packets: 600,
+        frames_total: 48_000,
+        processed_frames: 24_000,
+        written_at: 134_000_000_000_000_000,
+        budget_left_frames: 4800,
+        ..crossfx_core::apo::ApoCaptureHeartbeat::default()
+    };
+    hb.set_reference_id("{0.0.0.00000000}.{speakers}");
+    hb
+}
+
+fn capture_snapshot(
+    path: &str,
+    state: &str,
+    heartbeat: Option<crossfx_core::apo::ApoCaptureHeartbeat>,
+) -> crossfx_core::apo::ApoMicrophoneSnapshot {
+    crossfx_core::apo::ApoMicrophoneSnapshot {
+        path: path.to_owned(),
+        endpoint: Some("{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}".to_owned()),
+        state: state.to_owned(),
+        reference: Some("Speakers (Realtek(R) Audio)".to_owned()),
+        echo: Some("removed".to_owned()),
+        cap_held: Some(true),
+        reference_packets: Some(600),
+        raw_supported: Some(true),
+        heartbeat,
+        fresh: heartbeat.is_some(),
+        engaged: path == "apo" && state == "engaged",
+        processing: state == "engaged",
+        load_failed: false,
+        reason: None,
+        pc_sound_in_mic_blocked: false,
+    }
+}
+
+#[test]
+fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_notice() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let hb = capture_heartbeat(crossfx_core::apo::ApoAckState::Processing);
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "apo",
+        "engaged",
+        Some(hb),
+    ))));
+    let json = status(&mut a);
+    let mic = &json["apo"]["microphone"];
+    assert_eq!(mic["path"], "apo");
+    assert_eq!(
+        mic["endpoint"],
+        "{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}"
+    );
+    assert_eq!(mic["state"], "engaged");
+    assert_eq!(mic["reference"], "Speakers (Realtek(R) Audio)");
+    assert_eq!(mic["echo"], "removed");
+    assert_eq!(mic["cap_held"], true);
+    assert_eq!(mic["reference_packets"], 600);
+    assert_eq!(mic["raw_supported"], true);
+    assert_eq!(mic["fresh"], true);
+    assert_eq!(mic["heartbeat"]["state"], "processing");
+    assert_eq!(
+        mic["heartbeat"]["reference_id"],
+        "{0.0.0.00000000}.{speakers}"
+    );
+    assert_eq!(mic["heartbeat"]["echo_verdict"], "removed");
+    assert_eq!(mic["heartbeat"]["cap_held"], true);
+    assert_eq!(mic["heartbeat"]["reference_packets"], 600);
+    assert_eq!(mic["heartbeat"]["frames_total"], 48_000);
+    assert_eq!(mic["heartbeat"]["processed_frames"], 24_000);
+    let text = status_text(&mut a);
+    assert!(
+        text.contains(
+            "\nmicrophone: path=apo state=engaged echo=removed cap_held=true fresh=true\n"
+        ),
+        "{text}"
+    );
+    // With no snapshot yet the object is present (never null while the capture APO ships), but
+    // no field beyond the path is exposed outside path "apo".
+    let fresh_app = app(Some(UpgradeNotice::Checked));
+    let mut fresh_app = fresh_app;
+    let json = status(&mut fresh_app);
+    assert_eq!(json["apo"]["microphone"]["path"], "none");
+    assert!(json["apo"]["microphone"]["state"].is_null());
+    assert!(json["apo"]["microphone"]["endpoint"].is_null());
+    assert!(json["apo"]["microphone"]["raw_supported"].is_null());
+    assert!(json["apo"]["microphone"]["fresh"] == false);
+
+    // Cable and none hide every leaked internal field in the public object while the internal
+    // snapshot keeps them for the UI and due policy.
+    for (path, state) in [("cable", "disengaged"), ("none", "vendor_effects")] {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        let hb = capture_heartbeat(crossfx_core::apo::ApoAckState::Processing);
+        let mut snap = capture_snapshot(path, state, Some(hb));
+        snap.endpoint = Some("{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}".to_owned());
+        snap.raw_supported = Some(true);
+        snap.reference = Some("Speakers".to_owned());
+        snap.echo = Some("removed".to_owned());
+        snap.fresh = true;
+        a.receive(AudioToUi::ApoMicrophone(Some(snap.clone())));
+        assert_eq!(a.apo_microphone_snapshot(), Some(&snap), "internal kept");
+        let json = status(&mut a);
+        let mic = &json["apo"]["microphone"];
+        assert_eq!(mic["path"], path);
+        assert!(mic["endpoint"].is_null(), "{mic}");
+        assert!(mic["state"].is_null(), "{mic}");
+        assert!(mic["reference"].is_null(), "{mic}");
+        assert!(mic["echo"].is_null(), "{mic}");
+        assert!(mic["cap_held"].is_null(), "{mic}");
+        assert!(mic["reference_packets"].is_null(), "{mic}");
+        assert!(mic["raw_supported"].is_null(), "{mic}");
+        assert!(mic["heartbeat"].is_null(), "{mic}");
+        assert_eq!(mic["fresh"], false, "{mic}");
+    }
+    // Build without the capture APO (`mic_apo = none`) has `apo.microphone: null`.
+    assert!(
+        crate::commands::apo_microphone_status(
+            Some(&capture_snapshot("apo", "engaged", None)),
+            false
+        )
+        .is_none()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn capture_watch_ignores_renewals_and_frames_but_emits_state_echo_cap_reference_and_freshness() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    let mut hb = capture_heartbeat(crossfx_core::apo::ApoAckState::Processing);
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "apo",
+        "engaged",
+        Some(hb),
+    ))));
+    let events = a.drain_events();
+    let apo: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, AppEvent::Apo(_)))
+        .collect();
+    assert_eq!(apo.len(), 1, "{events:?}");
+    let json: Value = serde_json::from_str(&apo[0].to_json(1)).expect("JSON");
+    assert_eq!(json["microphone"]["path"], "apo");
+    assert_eq!(json["microphone"]["state"], "engaged");
+    // Renewal: frames, generation, timestamp, packet count and exact budget move.
+    hb.frames_total += 960;
+    hb.processed_frames += 960;
+    hb.applied_generation += 1;
+    hb.written_at += 1;
+    hb.budget_left_frames -= 960;
+    hb.ref_packets += 17;
+    let mut renewed = capture_snapshot("apo", "engaged", Some(hb));
+    renewed.reference_packets = Some(617);
+    a.receive(AudioToUi::ApoMicrophone(Some(renewed)));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_))),
+        "a renewal is no event"
+    );
+    // Echo verdict changes: an event.
+    hb.echo_verdict = crossfx_core::apo::EchoVerdict::Heard;
+    let mut changed = capture_snapshot("apo", "engaged", Some(hb));
+    changed.echo = Some("heard".to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(changed)));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+    // Cap released: an event.
+    hb.cap_held = false;
+    let mut changed = capture_snapshot("apo", "engaged", Some(hb));
+    changed.cap_held = Some(false);
+    a.receive(AudioToUi::ApoMicrophone(Some(changed)));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+    // Reference changes: an event.
+    hb.set_reference_id("{0.0.0.00000000}.{other}");
+    let mut changed = capture_snapshot("apo", "engaged", Some(hb));
+    changed.reference = Some("Headphones".to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(changed)));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+    // Freshness change: an event.
+    let mut stale = capture_snapshot("apo", "disengaged", None);
+    stale.fresh = false;
+    a.receive(AudioToUi::ApoMicrophone(Some(stale)));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+}
+
+#[test]
+fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "not_set_up",
+        None,
+    ))));
+    assert_eq!(
+        a.mic_apo_due(),
+        Some("{11111111-1111-4111-8111-111111111111}".to_owned()),
+        "APO effective and a selected mic: due as bare braced GUID"
+    );
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("{11111111-1111-4111-8111-111111111111}")
+    );
+    // Ineligible microphone (vendor effects): due cleared and task woken.
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "vendor_effects",
+        None,
+    ))));
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("")
+    );
+    // PC-sound-in-mic blocked path: not due (the capture APO has no mix point; cable/lane
+    // required), so task C cleans any stale capture registration.
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "pc_sound_in_mic",
+        None,
+    ))));
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("")
+    );
+    // The cable arrives: the path becomes cable and the due microphone is cleared.
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "not_set_up",
+        None,
+    ))));
+    assert_eq!(
+        a.mic_apo_due(),
+        Some("{11111111-1111-4111-8111-111111111111}".to_owned())
+    );
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "cable",
+        "disengaged",
+        None,
+    ))));
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("")
+    );
+    // Microphone processing off: not due.
+    a.settings.input_enabled = false;
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "apo", "engaged", None,
+    ))));
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    a.settings.input_enabled = true;
+    // Without a capture snapshot yet the due is unknown: the stored record is preserved and the
+    // removal task is not woken (startup AudioMode-before-ApoMicrophone race).
+    let mut fresh = app(Some(UpgradeNotice::Checked));
+    fresh.settings.audio_mode = AudioMode::Apo;
+    fresh.settings.input_enabled = true;
+    fresh.mode_record = crate::app::mode_record::ModeRecordWriter::hydrated(
+        false,
+        Some(crate::app::mode_record::ModeRecordSnapshot {
+            audio_mode: "apo".to_owned(),
+            effective: "apo".to_owned(),
+            effective_at: 100,
+            mic_apo_due: "{stored}".to_owned(),
+        }),
+    );
+    tell(&mut fresh, resolved(&AudioMode::Apo, facts));
+    assert_eq!(fresh.mic_apo_due(), None);
+    assert_eq!(
+        fresh
+            .mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("{stored}"),
+        "unknown due preserves the stored registration"
+    );
+    // The no-cable notice prefers the capture APO on supported facts and an eligible mic.
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "not_set_up",
+        None,
+    ))));
+    assert!(a.capture_apo_supported());
+    assert_eq!(
+        crossfx_ui::dialogs::settings::microphone_needs_cable_notice(a.capture_apo_supported()),
+        crossfx_ui::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO
+    );
+}
+
+#[test]
+fn supported_capture_apo_cable_notice_has_no_vb_cable_link_and_ineligible_keeps_it() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.input_enabled = true;
+    a.read_cable_missing = || true;
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    a.receive(AudioToUi::ApoMicrophone(Some(
+        crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        },
+    )));
+    assert!(a.capture_apo_supported());
+    a.receive(AudioToUi::Error {
+        direction: None,
+        message: crossfx_audio::AudioError::NoVirtualInputDevice.to_string(),
+    });
+    assert_eq!(
+        a.state.notification.as_deref(),
+        Some(crossfx_ui::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO)
+    );
+    assert_eq!(
+        a.state.notice_link, None,
+        "the APO wording points at Audio mode, not VB-CABLE"
+    );
+
+    a.receive(AudioToUi::ApoMicrophone(Some(
+        crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "none".to_owned(),
+            state: "vendor_effects".to_owned(),
+            reason: Some("vendor_effects".to_owned()),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        },
+    )));
+    assert!(!a.capture_apo_supported());
+    a.receive(AudioToUi::Error {
+        direction: None,
+        message: crossfx_audio::AudioError::NoVirtualInputDevice.to_string(),
+    });
+    assert_eq!(
+        a.state.notification.as_deref(),
+        Some(crossfx_ui::state::MICROPHONE_NEEDS_CABLE)
+    );
+    assert_eq!(
+        a.state.notice_link,
+        Some(crossfx_ui::state::NoticeLink::VbCable),
+        "an ineligible microphone keeps the VB-CABLE remedy and its link"
+    );
+}
+
+#[test]
+fn capture_support_and_pickability_are_gated_on_system_facts_and_selected_eligibility() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let supported_facts =
+        |windows_11: bool, arm64: bool, smart_app_control: bool, installed: bool| ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11,
+                arm64,
+                installed,
+                smart_app_control,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+    let with_snapshot = |facts: ModeFacts, snapshot: Option<ApoMicrophoneSnapshot>| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.settings.audio_mode = AudioMode::Apo;
+        a.settings.input_enabled = true;
+        tell(&mut a, resolved(&AudioMode::Apo, facts));
+        if let Some(snapshot) = snapshot {
+            a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+        }
+        a
+    };
+    // Eligible mic, APO effective: supported and pickable without a cable.
+    let mut a = with_snapshot(
+        supported_facts(true, false, false, true),
+        Some(capture_snapshot("apo", "engaged", None)),
+    );
+    assert!(a.capture_apo_supported());
+    assert!(a.capture_microphone_pickable());
+    // Setup state not_set_up is an allowed eligible state.
+    a = with_snapshot(
+        supported_facts(true, false, false, true),
+        Some(capture_snapshot("none", "not_set_up", None)),
+    );
+    assert!(a.capture_apo_supported());
+    // Realtek vendor effects: no APO promise, but APO mode still lets the mic be picked.
+    a = with_snapshot(
+        supported_facts(true, false, false, true),
+        Some(capture_snapshot("none", "vendor_effects", None)),
+    );
+    assert!(!a.capture_apo_supported());
+    assert!(a.capture_microphone_pickable());
+    // Win10, ARM64, SAC and portable copies: unsupported and not pickable without a cable.
+    for facts in [
+        supported_facts(false, false, false, true),
+        supported_facts(true, true, false, true),
+        supported_facts(true, false, true, true),
+        supported_facts(true, false, false, false),
+    ] {
+        let a = with_snapshot(facts, Some(capture_snapshot("none", "not_set_up", None)));
+        assert!(!a.capture_apo_supported());
+        assert!(!a.capture_microphone_pickable());
+    }
+    // No resolution facts yet (startup race) or no snapshot: nothing promised.
+    let mut no_res = app(Some(UpgradeNotice::Checked));
+    no_res.settings.audio_mode = AudioMode::Apo;
+    no_res.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "not_set_up",
+        None,
+    ))));
+    assert!(!no_res.capture_apo_supported());
+    let no_snapshot = with_snapshot(supported_facts(true, false, false, true), None);
+    assert!(!no_snapshot.capture_apo_supported());
+    assert!(!no_snapshot.capture_microphone_pickable());
+    // APO mode chosen while the render effect is not set up yet: the capture resolver reports
+    // not_set_up for the eligible microphone (setup path works), never "apo".
+    let mic_facts = crossfx_core::audio_mode::MicApoFacts {
+        cable_installed: false,
+        windows_11: true,
+        arm64: false,
+        installed: true,
+        smart_app_control: false,
+        apo_effective: false,
+        apo_chosen: true,
+        mic_apo: crossfx_core::apo::MIC_APO,
+        input_enabled: true,
+        selected: crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false },
+        pc_sound_in_mic: false,
+    };
+    assert_eq!(
+        crossfx_core::audio_mode::resolve_mic_path(&mic_facts),
+        crossfx_core::audio_mode::MicApoPath::None {
+            reason: "not_set_up"
+        }
+    );
+    let outside = crossfx_core::audio_mode::MicApoFacts {
+        apo_chosen: false,
+        apo_effective: false,
+        ..mic_facts
+    };
+    assert_eq!(
+        crossfx_core::audio_mode::resolve_mic_path(&outside),
+        crossfx_core::audio_mode::MicApoPath::None {
+            reason: "lane_mode"
+        }
+    );
+}
+
+static DUE_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_due_wake() {
+    DUE_WAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn capture_due_is_kept_during_setup_from_non_apo_completion_and_cleared_on_failure() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mic_id = "{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}";
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Auto;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    // The engine has resolved Auto to a non-APO entry: only the helper setup makes the capture
+    // APO due.
+    tell(&mut a, resolved(&AudioMode::Auto, ModeFacts::default()));
+    // Non-APO mode: the capture snapshot reports lane_mode with the selected microphone.
+    let mut snap = capture_snapshot("none", "lane_mode", None);
+    snap.endpoint = Some(mic_id.to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(snap)));
+    assert_eq!(
+        a.mic_apo_due(),
+        Some(String::new()),
+        "not due outside APO/setup"
+    );
+    // Setup starts from Auto: the helper must find the selected microphone in mic_apo_due.
+    a.apo_busy = true;
+    a.note_mode_record();
+    assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    // Successful helper completion keeps the due through the race until the engine resolves.
+    a.apo_busy = false;
+    a.apo_completion_pending = true;
+    a.settings.audio_mode = AudioMode::Apo;
+    a.note_mode_record();
+    assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    // A cancelled/failed helper (or the next resolution without effective APO) clears it and
+    // wakes the removal task.
+    let wakes_before = DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    a.apo_completion_pending = false;
+    a.settings.audio_mode = AudioMode::Auto;
+    a.note_mode_record();
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("")
+    );
+    assert_eq!(
+        DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+        wakes_before + 1,
+        "clearing the due wakes task C"
+    );
+    // An ineligible microphone clears the due and wakes even while APO is effective.
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    a.settings.audio_mode = AudioMode::Apo;
+    a.apo_busy = false;
+    a.apo_completion_pending = false;
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    let mut snap = capture_snapshot("none", "not_set_up", None);
+    snap.endpoint = Some(mic_id.to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(snap)));
+    assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+    let wakes = DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut snap = capture_snapshot("none", "vendor_effects", None);
+    snap.endpoint = Some(mic_id.to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(snap)));
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+        wakes + 1
+    );
+}
+
+#[test]
+fn apo_completion_pending_survives_audio_mode_before_new_capture_snapshot() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mic_id = "{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}";
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Auto;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    tell(&mut a, resolved(&AudioMode::Auto, ModeFacts::default()));
+    let mut old = capture_snapshot("none", "lane_mode", None);
+    old.endpoint = Some(mic_id.to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(old.clone())));
+    // Helper registered the capture APO while the saved choice was Auto and the old snapshot
+    // still reported lane_mode.
+    a.apo_busy = false;
+    a.apo_completion_pending = true;
+    a.settings.audio_mode = AudioMode::Apo;
+    a.note_mode_record();
+    let wakes = DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    // AudioMode arrives first with effective APO while the capture snapshot is still the old
+    // lane_mode: the due microphone must stay kept and wake task C not be called.
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    assert!(a.apo_completion_pending);
+    assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    assert_eq!(
+        DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+        wakes,
+        "the narrow race never wakes task C with an empty due"
+    );
+    // The new capture snapshot confirms the APO path: pending clears, due stays the same.
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "apo", "engaged", None,
+    ))));
+    assert!(!a.apo_completion_pending);
+    assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), wakes);
+    // A non-APO effective resolution after completion still clears pending and the due.
+    let mut b = app(Some(UpgradeNotice::Checked));
+    b.wake_capture_task = count_due_wake;
+    b.settings.audio_mode = AudioMode::Apo;
+    b.settings.input_enabled = true;
+    b.settings.power = true;
+    b.receive(AudioToUi::ApoMicrophone(Some(old)));
+    b.apo_completion_pending = true;
+    tell(&mut b, resolved(&AudioMode::Auto, ModeFacts::default()));
+    assert!(!b.apo_completion_pending);
+    assert_eq!(b.mic_apo_due(), Some(String::new()));
+}
+
+#[test]
+fn startup_resolution_then_capture_snapshot_never_clears_a_stored_due_with_an_empty_write() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let facts = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let stored = "{22222222-2222-4222-8222-222222222222}";
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    a.mode_record = crate::app::mode_record::ModeRecordWriter::hydrated(
+        false,
+        Some(crate::app::mode_record::ModeRecordSnapshot {
+            audio_mode: "auto".to_owned(),
+            effective: "cable".to_owned(),
+            effective_at: 100,
+            mic_apo_due: stored.to_owned(),
+        }),
+    );
+    // Startup order: AudioMode arrives before ApoMicrophone. The due is unknown, so the stored
+    // record survives and the removal task is not woken.
+    tell(&mut a, resolved(&AudioMode::Apo, facts));
+    assert_eq!(a.mic_apo_due(), None);
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(stored)
+    );
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // Then the first capture snapshot arrives: same due -> still no wake; a different eligible
+    // microphone -> updated and wakes.
+    let mut snap = capture_snapshot("apo", "engaged", None);
+    snap.endpoint = Some(format!("{{0.0.1.00000000}}.{stored}"));
+    a.receive(AudioToUi::ApoMicrophone(Some(snap.clone())));
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
+    snap.endpoint = Some("{0.0.1.00000000}.{33333333-3333-4333-8333-333333333333}".to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(snap)));
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some("{33333333-3333-4333-8333-333333333333}")
+    );
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

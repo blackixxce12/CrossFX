@@ -250,6 +250,18 @@ function Get-ApoBuildConstants([string]$repoRoot) {
         }
         $result[$name] = ($m.Groups[1].Value -eq 'true')
     }
+    $mic = [regex]::Match($source, 'pub const MIC_APO\s*:\s*MicApo\s*=\s*MicApo::(Default|CommunicationsOnly|None)\s*;')
+    if (-not $mic.Success) { throw 'crates\crossfx-core\src\apo.rs has no pub const MIC_APO: MicApo' }
+    $map = @{ Default = 'default'; CommunicationsOnly = 'communications_only'; None = 'none' }
+    $result['MIC_APO'] = $map[$mic.Groups[1].Value]
+    $ref = [regex]::Match($source, 'pub const REF_ROLE\s*:\s*RefRole\s*=\s*RefRole::(Console|Communications|Unknown)\s*;')
+    if (-not $ref.Success) { throw 'crates\crossfx-core\src\apo.rs has no pub const REF_ROLE: RefRole' }
+    $rmap = @{ Console = 'console'; Communications = 'communications'; Unknown = 'unknown' }
+    $result['REF_ROLE'] = $rmap[$ref.Groups[1].Value]
+    $browser = [regex]::Match($source, 'pub const BROWSER_RAW\s*:\s*BrowserRaw\s*=\s*BrowserRaw::(True|False|Unknown)\s*;')
+    if (-not $browser.Success) { throw 'crates\crossfx-core\src\apo.rs has no pub const BROWSER_RAW: BrowserRaw' }
+    $bmap = @{ True = 'true'; False = 'false'; Unknown = 'unknown' }
+    $result['BROWSER_RAW'] = $bmap[$browser.Groups[1].Value]
     return $result
 }
 
@@ -952,7 +964,7 @@ function Read-ApoReleaseGate([string]$path) {
             if ($top.ContainsKey($key)) {
                 throw "release-gate.toml line ${lineNo}: duplicate key $key"
             }
-            if (@('schema', 'default_on', 'evidence_root') -notcontains $key) {
+            if (@('schema', 'default_on', 'evidence_root', 'mic_apo', 'ref_role', 'browser_raw') -notcontains $key) {
                 throw "release-gate.toml line ${lineNo}: unknown top-level key $key"
             }
         } else {
@@ -982,7 +994,7 @@ function Read-ApoReleaseGate([string]$path) {
             $current[$key] = $parsed
         }
     }
-    foreach ($key in @('schema', 'default_on', 'evidence_root')) {
+    foreach ($key in @('schema', 'default_on', 'evidence_root', 'mic_apo', 'ref_role', 'browser_raw')) {
         if (-not $top.ContainsKey($key)) {
             throw "release-gate.toml has no top-level $key"
         }
@@ -993,14 +1005,23 @@ function Read-ApoReleaseGate([string]$path) {
     if (-not ($top['default_on'] -is [bool])) {
         throw "release-gate.toml default_on is not true or false"
     }
+    if (-not ($top['mic_apo'] -is [string]) -or @('default', 'communications_only', 'none') -notcontains $top['mic_apo']) {
+        throw "release-gate.toml mic_apo is not default, communications_only or none"
+    }
+    if (-not ($top['ref_role'] -is [string]) -or @('console', 'communications', 'unknown') -notcontains $top['ref_role']) {
+        throw "release-gate.toml ref_role is not console, communications or unknown"
+    }
+    if (-not ($top['browser_raw'] -is [string]) -or @('true', 'false', 'unknown') -notcontains $top['browser_raw']) {
+        throw "release-gate.toml browser_raw is not true, false or unknown"
+    }
     $root = [string]$top['evidence_root']
     if ($root -cne 'crossfx-research\v1.2\e1b') {
         throw "release-gate.toml evidence_root '$root' is not the exact crossfx-research\v1.2\e1b"
     }
-    if ($checks.Count -ne 7) {
-        throw "release-gate.toml has $($checks.Count) [[check]] rows, not the 7 of 1.2.0 (P1', P4', P5', P10', P11', P12', L11)"
+    if ($checks.Count -ne 12) {
+        throw "release-gate.toml has $($checks.Count) [[check]] rows, not the 12 of 1.2.0 (P1', P4', P5', P10', P11', P12', L11, M1, M4, M7, M8, M9)"
     }
-    $wantIds = @("P1'", "P4'", "P5'", "P10'", "P11'", "P12'", 'L11')
+    $wantIds = @("P1'", "P4'", "P5'", "P10'", "P11'", "P12'", 'L11', 'M1', 'M4', 'M7', 'M8', 'M9')
     $seen = @{}
     $results = @('pending', 'passed', 'failed', 'not_performed')
     foreach ($check in $checks) {
@@ -1065,6 +1086,9 @@ function Read-ApoReleaseGate([string]$path) {
         Schema = [int64]1
         DefaultOn = [bool]$top['default_on']
         EvidenceRoot = $root
+        MicApo = [string]$top['mic_apo']
+        RefRole = [string]$top['ref_role']
+        BrowserRaw = [string]$top['browser_raw']
         Checks = $checks.ToArray()
     }
 }
@@ -1100,6 +1124,13 @@ function Get-ApoReleaseGateProblem([hashtable]$gate, [switch]$Release) {
     }
     if ($credited -gt $attempts) {
         $problems.Add("P10' credits $credited attempts of $attempts")
+    }
+    if ($gate.MicApo -ne 'none') {
+        foreach ($id in @('M1', 'M4', 'M7', 'M8', 'M9')) {
+            if ([string]$byId[$id]['result'] -ne 'passed') {
+                $problems.Add("$id is $($byId[$id]['result']), not passed (capture APO mic_apo = $($gate.MicApo) requires M1, M4, M7, M8, M9)")
+            }
+        }
     }
     $l11 = [string]$byId['L11']['result']
     if ($l11 -eq 'passed') {
@@ -1140,6 +1171,15 @@ function Get-ApoGateRefusal([string]$gatePath, [string]$root, [switch]$ReleaseBu
     }
     if ($constants['APO_DEFAULT_ON'] -ne $gate.DefaultOn) {
         return "APO_DEFAULT_ON is $($constants['APO_DEFAULT_ON'].ToString().ToLowerInvariant()) but release-gate.toml default_on is $($gate.DefaultOn.ToString().ToLowerInvariant())"
+    }
+    if ($constants['MIC_APO'] -cne $gate.MicApo) {
+        return "MIC_APO is $($constants['MIC_APO']) but release-gate.toml mic_apo is $($gate.MicApo)"
+    }
+    if ($constants['REF_ROLE'] -cne $gate.RefRole) {
+        return "REF_ROLE is $($constants['REF_ROLE']) but release-gate.toml ref_role is $($gate.RefRole)"
+    }
+    if ($constants['BROWSER_RAW'] -cne $gate.BrowserRaw) {
+        return "BROWSER_RAW is $($constants['BROWSER_RAW']) but release-gate.toml browser_raw is $($gate.BrowserRaw)"
     }
     return $null
 }

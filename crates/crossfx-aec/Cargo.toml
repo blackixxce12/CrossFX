@@ -8,6 +8,7 @@ repository.workspace = true
 description = "CrossFX's acoustic echo canceller for the Windows microphone lane (WebRTC AEC3, through the pure-Rust sonora port)"
 
 [dependencies]
+crossfx-core = { path = "../crossfx-core" }
 sonora = { workspace = true }
 thiserror = { workspace = true }
 

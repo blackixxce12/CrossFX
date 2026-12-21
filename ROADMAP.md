@@ -23,14 +23,27 @@ takes the device for itself (exclusive mode) plays past it. The effect is not si
 App Control blocks it, CrossFX goes on with the driver or a cable.
 
 The driver stays the first choice where it is installed. The effect steps in where there is none,
-and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the mode
-itself is still to be built.
+and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the
+render effect and the microphone effect below are built for 1.2.0, with the live checks before the
+release still to pass.
+
+- **A microphone without a cable in APO mode.** On Windows 11, without a virtual cable, CrossFX's
+  own microphone effect ("CrossFX microphone") runs in Windows' audio engine on one selected
+  hardware microphone without its maker's own effects: voice chain and echo cancellation on the
+  reference Windows chooses (read-only "Chosen by Windows"), RAW apps bypass it where supported,
+  Voice Clarity is likely off while it is set up and returns when the effect is removed, and the
+  effect is removed automatically within about a minute once the microphone is no longer due.
+  Calibration works in this path through a temporary capture-only measurement stream. PC sound
+  along with the microphone still needs the virtual-cable path. The capture release-gate rows
+  (M1, M4, M7, M8, M9) await the product live check on the owner's PC.
 
 ### Your PC's sound along with the microphone
 
 Some programs share your screen without its sound: Telegram Desktop does in one-to-one calls on
 Windows. CrossFX will be able to add what your programs play to the processed microphone, so that
-the other side hears the game or the video as well as your voice, and never themselves.
+the other side hears the game or the video as well as your voice, and never themselves. In the
+capture APO path this needs the cable/lane path (the capture effect has no output mix point), so
+the microphone path reports `pc_sound_in_mic` and a cable is required while the feature is on.
 
 ### Presets for applications on Windows
 
