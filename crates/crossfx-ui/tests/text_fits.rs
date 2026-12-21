@@ -193,7 +193,9 @@ fn problems(
 /// `every_language_fits_the_browser_pane_in_each_of_its_states` reads it scrolled to its end too.
 /// Sideways it is held to the rule like any text.
 fn scrolled_under(window: &str, painted: &Painted) -> bool {
-    (window.contains("settings-browser") || window.contains("settings-appearance"))
+    (window.contains("settings-browser")
+        || window.contains("settings-appearance")
+        || window.contains("settings-assistant"))
         && !painted.elided
         && painted.rect.left() >= painted.clip.left() - SLACK
         && painted.rect.right() <= painted.clip.right() + SLACK
@@ -337,6 +339,9 @@ fn settings_state(platform: Platform, tab: SettingsTab, parity: WindowsParity) -
         ..SettingsState::new(Settings::default())
     };
     state.settings.windows_parity = parity;
+    state.mcp_snippet =
+        r#"{"mcpServers":{"crossfx":{"command":"C:\\Program Files\\CrossFX\\crossfx.exe","args":["--mcp"]}}}"#
+            .to_owned();
     state
 }
 
@@ -381,6 +386,7 @@ fn tab_name(tab: SettingsTab) -> &'static str {
         SettingsTab::Applications => "applications",
         SettingsTab::Browser => "browser",
         SettingsTab::Appearance => "appearance",
+        SettingsTab::Assistant => "assistant",
         SettingsTab::Experimental => "experimental",
     }
 }

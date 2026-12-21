@@ -49,6 +49,28 @@ back when the APO can run again.
   `crossfx_apo.dll.new`); the portable `.zip`, ARM64 builds and Linux packages carry no APO files.
   The helper runs only from Program Files and both installers keep the APO files loadable if
   removal fails.
+- **Assistant (MCP) for AI clients.** CrossFX can be controlled by an MCP-speaking AI assistant
+  such as Claude Desktop, Cursor or VS Code through `crossfx --mcp`, a local stdio JSON-RPC 2.0
+  server with no network port, listening socket or token; it talks to the running CrossFX over the
+  existing protected local control channel (protocol v2) and opens no window, lock, settings or
+  audio engine. It is off by default in Settings > Assistant (MCP), where the consent switch, the
+  direct data warning about device and program names sent to the assistant service, the
+  configuration snippet, a copy button and the limits note are in all 29 languages. The eleven
+  tools (`get_status`, `list_presets`, `list_devices`, `list_apps`, `set_power`, `select_preset`,
+  `select_output_device`, `set_master_gain`, `set_bass`, `set_effects`, `set_eq_band`) act on the
+  speakers' (output) lane, preserve the window's edit direction and microphone hold, skip
+  no-op writes and precheck presets and devices on the output lane's own equalizer ladder. The
+  assistant may lower master gain, bass, effects and bands freely; raises are capped per call and
+  at the level you set in CrossFX, and the ceiling is kept only in memory, so after a restart the
+  saved level including assistant changes is the limit. Presets cannot be saved, deleted or
+  renamed. The microphone's devices, settings and data are not exposed, while the power switch is
+  global and `set_power` also turns microphone processing on or off. Duplicate playback-device
+  labels are numbered, application names never fall back to binary or Flatpak identifiers, and
+  control or invisible characters are cleaned from names and echoed fields. On Linux an
+  application with its own routed preset keeps it and `list_apps` reports `routed_preset`. The
+  control channel checks the user's private directory and owned socket on Linux and the user SID
+  at medium integrity on Windows; the bridge is covered by network-free, isolation and
+  end-to-end tests.
 
 ### Changed
 - **Settings > Experimental > Audio mode entry 1 is no longer "in development"** and no longer

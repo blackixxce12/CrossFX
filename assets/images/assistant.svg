@@ -1,0 +1,6 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g id="24 / basic / assistant">
+    <path d="M5.25 4.75H18.75C19.99 4.75 21 5.76 21 7V15C21 16.24 19.99 17.25 18.75 17.25H11.5L7.25 20.25V17.25H5.25C4.01 17.25 3 16.24 3 15V7C3 5.76 4.01 4.75 5.25 4.75Z" stroke="#7E7E7E" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+    <path d="M12 7.25L12.85 9.65L15.25 10.5L12.85 11.35L12 13.75L11.15 11.35L8.75 10.5L11.15 9.65L12 7.25Z" fill="#7E7E7E"/>
+  </g>
+</svg>

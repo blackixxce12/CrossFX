@@ -444,6 +444,12 @@ impl App {
         &self.apps.rules
     }
 
+    /// Replace the remembered application rules for a test that builds them directly.
+    #[cfg(test)]
+    pub(super) fn replace_app_rules_for_tests(&mut self, rules: AppRules) {
+        self.apps.rules = rules;
+    }
+
     /// Every application stream the engine last reported, both lanes, each with the route it is
     /// on.
     #[must_use]

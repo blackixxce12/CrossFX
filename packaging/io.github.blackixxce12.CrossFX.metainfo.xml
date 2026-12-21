@@ -38,7 +38,9 @@
       Rust with egui. The DSP is ported line by line from the original with some deliberate
       changes, so a preset voiced in the original sounds slightly different here; for its factory
       and bonus presets it keeps the original's preset files unchanged. A running instance can
-      be driven from the command line, over D-Bus and from compositor keybindings.
+      be driven from the command line, over D-Bus and from compositor keybindings, and its
+      opt-in Assistant (MCP) bridge lets a local AI assistant read and adjust the speakers' lane
+      under a user-set ceiling without opening a network port.
     </p>
   </description>
   <launchable type="desktop-id">io.github.blackixxce12.CrossFX.desktop</launchable>
@@ -72,7 +74,9 @@
           on your speakers or headphones, without the FxSound Speakers virtual device or a cable
           for the sound output. Settings &gt; Experimental &gt; Audio mode offers Set up, Restore,
           Start now and Remove APO with confirmations and administrator prompts, and the installers
-          carry the APO helper and effect.
+          carry the APO helper and effect. Settings &gt; Assistant (MCP) adds an opt-in local
+          assistant bridge, off by default, with no network port or token and a user-set ceiling
+          over the speakers' lane.
         </p>
       </description>
       <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>

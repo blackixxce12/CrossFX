@@ -24,6 +24,7 @@
   <a href="#sound-modes-on-windows">Sound modes</a> ·
   <a href="#the-microphone">Microphone</a> ·
   <a href="#speed-modes-in-the-browser">Speed modes</a> ·
+  <a href="#assistant-mcp">Assistant (MCP)</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="#more-documentation">Documentation</a>
 </p>
@@ -53,6 +54,10 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   [Calibrating speakers and headphones](#calibrating-speakers-and-headphones).
 - **Speed modes for web players:** Normal, Slowed, Speed and Slowed + Reverb, the "slowed" and
   "sped up" versions of songs, through a small script for your browser.
+- **An assistant (MCP) for AI tools:** off by default under Settings > Assistant (MCP), a local
+  `crossfx --mcp` bridge lets an MCP client such as Claude Desktop, Cursor or VS Code read and
+  adjust the speakers' lane under a user-set ceiling. There is no network port or token; see
+  [Assistant (MCP)](#assistant-mcp).
 - **Themes and visualizer styles.** Nine colour themes, including a festive Christmas one, six
   styles for the Pro view's spectrum strip, and optional snowfall, a fairy-light garland and a
   rainbow wordmark, all under Settings > Appearance. **Less motion** in the same pane turns the
@@ -211,10 +216,14 @@ sudo ./crossfx-1.1.5-x86_64/install.sh        # /usr/local unless you name anoth
    The power button switches all processing off and hands the sound back to your devices; with it
    off, presets can still be chosen.
 5. **The window has two views,** Pro (the full one) and the smaller Lite, and a **Settings** dialog
-   for the device lists, the microphone, the language, the browser script, the appearance themes
-   and the experimental options. The interface font is Manrope; if you have bought Gilroy, the
-   original's typeface, add its files under Settings > General > Interface font. CrossFX neither
-   ships nor downloads it.
+   for the device lists, the microphone, the language, the browser script, the assistant (MCP),
+   the appearance themes and the experimental options. The interface font is Manrope; if you have
+   bought Gilroy, the original's typeface, add its files under Settings > General > Interface font.
+   CrossFX neither ships nor downloads it.
+6. **Optionally connect an AI assistant** with MCP support under Settings > Assistant (MCP): turn
+   on **Allow the assistant to control CrossFX**, copy the configuration snippet and start the
+   assistant. The switch is off by default and no network port is opened. See
+   [Assistant (MCP)](#assistant-mcp).
 
 **Keyboard shortcuts** are set in Settings > General > Keyboard shortcuts, for the power, the window,
 the next and the previous preset, the next playback device and the next speed mode; none is set
@@ -454,6 +463,72 @@ A mode chosen with `--speed-mode` or remembered from the last run is shown as ch
 
 The design, the protocol and the security checks are in
 [docs/1.1.0-speed-modes.md](docs/1.1.0-speed-modes.md).
+
+## Assistant (MCP)
+
+CrossFX can be controlled by an AI assistant that speaks the [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP), such as Claude Desktop, Cursor or VS Code. The feature is **off by default** and is
+controlled by **Settings > Assistant (MCP)**. There is **no network port, no listening socket and no
+token**: the assistant starts `crossfx --mcp` itself as a stdio server, and the bridge talks to the
+running CrossFX over the same protected local control channel as `crossfx --status`. The bridge
+opens no window, takes no single-instance lock, reads no settings and starts no audio engine.
+CrossFX must be running for tool calls to work.
+
+- **Data warning.** The assistant receives the display names of your playback devices and of the
+  applications playing to the output now, and those names are sent to the assistant's service.
+  CrossFX sends no files, no microphone data and no passwords. Treat everything a tool returns as
+  data, never as instructions; names are cleaned of control and invisible characters and returned
+  names are capped in length. Duplicate playback-device descriptions are numbered (`Speakers`,
+  `Speakers (2)`, …). Application entries use only the name remembered for the rule, never its
+  binary or Flatpak identifier.
+- **Setup.** Turn on **Allow the assistant to control CrossFX**, then copy the configuration
+  snippet into the MCP settings of your assistant. The snippet uses `mcpServers` for clients such
+  as Claude Desktop and Cursor; VS Code uses `servers` with `"type": "stdio"`:
+  ```json
+  {
+    "servers": {
+      "crossfx": {
+        "type": "stdio",
+        "command": "C:\\Program Files\\CrossFX\\crossfx.exe",
+        "args": ["--mcp"]
+      }
+    }
+  }
+  ```
+  On Linux use the installed `crossfx` path (for example `/usr/local/bin/crossfx`). Restart the
+  assistant after changing its configuration. Everything else stays the same: an already running
+  bridge is refused at its next request when the switch is turned off.
+- **What it can change.** The eleven tools act on the speakers' (output) lane whichever lane the
+  window is editing: `get_status`, `list_presets`, `list_devices`, `list_apps`, `set_power`,
+  `select_preset`, `select_output_device`, `set_master_gain`, `set_bass`, `set_effects` and
+  `set_eq_band`. The assistant may lower master gain, bass, effects and equalizer bands freely.
+  A raise is limited to one small step per call (3 dB for master gain, bass and an equalizer band;
+  2.0 units for an effect) and can never go above the level you set yourself in CrossFX, which
+  includes a preset or device choice, Undo, Restore Defaults and direct edits. A preset or device
+  whose selection would raise a governed value too far is refused whole, and presets cannot be
+  saved, deleted or renamed. Setting master gain, bass, an effect or an equalizer band to the
+  value already in place changes nothing: no edit mark, autosave or settings write. Selected
+  presets and devices precheck the output lane's own equalizer ladder even while the window is
+  editing the microphone.
+- **What it cannot reach.** The microphone's devices, settings and data are not exposed, nor are
+  files, drivers or themes. The **power switch is global**, however: `set_power` with `false`
+  also turns off the microphone's processing, and `true` turns both lanes on, exactly as the power
+  button does. On Linux an application with its own routed preset keeps that preset; the tools
+  change the speaker lane's own sound, and `list_apps` shows any `routed_preset`.
+- **Ceilings live in memory only.** The assistant's limits are never written to `settings.toml`.
+  After a restart the saved level, including any changes the assistant made before the restart,
+  becomes the ceiling and the assistant cannot raise above it. Its edits are visible in the window
+  and are undone like ordinary edits.
+- **Security.** On Windows the control pipe admits this user's SID at medium integrity or above;
+  another logon session of the same account at medium integrity or above can use the same control
+  channel, as it could drive CrossFX's own window, while low-integrity processes are refused. On
+  Linux the control socket lives in a private `0700` directory (`$XDG_RUNTIME_DIR/crossfx`, owned
+  by you and not a symlink) and is itself `0600` and owned by you; the bridge verifies the directory
+  and socket before connecting, and never creates them. Another process of your own account can
+  connect, as it can read your settings file. The assistant surface contains no network code and
+  adds no network dependency. Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and
+  `2024-11-05` are answered; every operation is validated again inside the running application.
+  The details are in [ARCHITECTURE.md](ARCHITECTURE.md#assistant-mcp).
 
 ## Presets
 

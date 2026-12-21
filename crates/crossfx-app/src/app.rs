@@ -55,6 +55,9 @@ pub(crate) mod apo;
 mod device_notices;
 mod driver;
 mod hotkeys;
+mod mcp;
+#[cfg(test)]
+mod mcp_tests;
 pub(crate) mod mode_record;
 mod modes;
 mod output_calibration;
@@ -718,6 +721,12 @@ pub struct App {
     /// What the engine was last told about holding the microphone awake
     /// ([`UiToAudio::KeepInputAwake`], [`App::hold_microphone_as_needed`]).
     microphone_held: bool,
+    /// Depth of an [`App::in_lane`] detour: while the window temporarily shows another lane the
+    /// microphone hold is not recomputed until the edit lane is back in place.
+    in_lane_depth: u32,
+    /// True while [`App::mcp_call`] runs: its own edits are assistant changes and must not reset
+    /// the governor's user ceilings.
+    mcp_internal: bool,
     /// Settings ▸ Experimental's "Smooth moves in WirePlumber": CrossFX's hook in the user's
     /// WirePlumber, and the WirePlumber it goes into (roadmap 0.5.0 §7, D5).
     wireplumber: wireplumber::WirePlumberHost,
@@ -730,6 +739,11 @@ pub struct App {
     /// The speed modes' side: the browser server, the reverb gate, what the stream said of them
     /// (item 3.10, [`speed`]).
     browser: speed::BrowserLink,
+    /// The assistant's output-lane envelope (`mcp_enabled` switch; [`crate::mcp::governor`]):
+    /// held in memory only and never saved; non-assistant actions reset the affected ceilings to
+    /// the current values (even when unchanged), while assistant calls never raise them. After a
+    /// restart the saved level, including assistant changes, becomes the ceiling.
+    governor: crate::mcp::governor::McpGovernor,
     /// The global keyboard shortcuts ([`hotkeys`]).
     hotkeys: hotkeys::HotkeyLink,
     /// The update check and "Save diagnostics…" ([`updates`]).
@@ -921,6 +935,8 @@ impl App {
             window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
+            in_lane_depth: 0,
+            mcp_internal: false,
             // The user's WirePlumber only for a run that may write the user's files, and never on
             // Windows, which has none to look for: the option shows unavailable there.
             wireplumber: if persist && cfg!(target_os = "linux") {
@@ -931,6 +947,7 @@ impl App {
             cable_missing,
             read_cable_missing,
             browser: speed::BrowserLink::default(),
+            governor: crate::mcp::governor::McpGovernor::default(),
             hotkeys: hotkeys::HotkeyLink::default(),
             help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
@@ -1760,11 +1777,53 @@ impl App {
     pub fn handle(&mut self, actions: &[UiAction]) {
         for action in actions {
             self.handle_one(action.clone());
+            self.note_user_action_ceilings(action);
         }
         // The view, the lane the window edits, the power and the microphone's lane all decide
         // whether the microphone meters are in sight.
         self.hold_microphone_as_needed();
         self.save_settings_if_dirty();
+    }
+
+    /// A non-assistant action that changed — or deliberately re-chose — governed output values
+    /// makes what is there now the user's ceiling, even if the value stayed numerically the same.
+    /// Assistant edits carry `mcp_internal` and never move a ceiling.
+    fn note_user_action_ceilings(&mut self, action: &UiAction) {
+        use crate::mcp::governor::Param;
+        if self.mcp_internal {
+            return;
+        }
+        match action {
+            UiAction::SelectPreset(_)
+            | UiAction::UndoPresetChanges
+            | UiAction::RestoreDefaults
+            | UiAction::DeletePreset
+                if self.state.direction == DeviceDirection::Output =>
+            {
+                self.note_user_ceilings_all();
+            }
+            UiAction::DetachOutput => self.note_user_ceilings_all(),
+            UiAction::SetMasterGain(_) if self.state.direction == DeviceDirection::Output => {
+                self.note_user_ceilings_params(&[Param::Master]);
+            }
+            UiAction::SetEffect(effect, _) => {
+                let param = match effect {
+                    Effect::Bass => Param::Bass,
+                    Effect::Fidelity => Param::Effect(0),
+                    Effect::Ambience => Param::Effect(1),
+                    Effect::Surround => Param::Effect(2),
+                    Effect::DynamicBoost => Param::Effect(3),
+                };
+                self.note_user_ceilings_params(&[param]);
+            }
+            UiAction::SetBandGain(band, _) if self.state.direction == DeviceDirection::Output => {
+                self.note_user_ceilings_params(&[Param::Eq(*band)]);
+            }
+            UiAction::SetBandCount(_) if self.state.direction == DeviceDirection::Output => {
+                self.note_user_ceilings_bands();
+            }
+            _ => {}
+        }
     }
 
     /// Write the settings file if anything in it changed — once per batch of actions rather than
@@ -1773,6 +1832,14 @@ impl App {
         if self.settings_dirty {
             // The saved choice is mirrored in the paper record at every settings save.
             self.note_mode_record();
+            #[cfg(test)]
+            if let Some(path) = self.settings_file.clone() {
+                if let Err(err) = self.settings.save_to(&path) {
+                    self.save_failed(&path, &err);
+                }
+                self.settings_dirty = false;
+                return;
+            }
             if self.persist
                 && let Err(err) = self.settings.save()
             {
@@ -2174,6 +2241,9 @@ impl App {
                     && let Some(engine) = &self.engine
                 {
                     engine.send_event(lane, DspEvent::ResetFilterState);
+                }
+                if lane == DeviceDirection::Output {
+                    self.note_user_ceilings_all();
                 }
             }
             Err(err) => {
@@ -2690,6 +2760,9 @@ impl App {
             DeviceDirection::Input => {}
         }
         self.sync_params_from_state();
+        if self.state.direction == DeviceDirection::Output {
+            self.note_user_ceilings_all();
+        }
     }
 
     /// Start, step or end the equalizer's solo (Ctrl+Alt+drag in the window, 0.4.0 audit R10).
@@ -2926,8 +2999,11 @@ impl App {
         self.settings_dirty = true;
         // The interface follows the device immediately rather than waiting for the next device
         // list: picking a microphone is exactly the moment the five effect sliders stop meaning
-        // anything, and a frame of them still looking live is a frame of lying.
-        self.set_edit_direction(direction);
+        // anything, and a frame of them still looking live is a frame of lying. An assistant's
+        // device pick runs inside `in_lane(Output)` and leaves the user's edit direction alone.
+        if !self.mcp_internal {
+            self.set_edit_direction(direction);
+        }
         if let Some(engine) = &self.engine {
             engine.send(UiToAudio::SelectDevice {
                 node_name: name.clone(),
@@ -2976,6 +3052,9 @@ impl App {
             self.show_lane_selections();
         }
 
+        if lane == DeviceDirection::Output {
+            self.note_user_ceilings_all();
+        }
         // `"Output: "` + name, and the preset in use with it (`FxController.cpp:1150`).
         let preset = self.state.preset().map(|p| p.name.clone());
         self.notify(Message::output_selected(&description, preset.as_deref()));
@@ -3102,11 +3181,14 @@ impl App {
         }
         let armed = std::mem::replace(&mut self.notifications_armed, false);
         let generation = self.state.eq_curve_generation;
+        self.in_lane_depth += 1;
         self.show_lane(lane);
         act(self);
         self.show_lane(edit);
+        self.in_lane_depth -= 1;
         self.state.eq_curve_generation = generation;
         self.notifications_armed = armed;
+        self.hold_microphone_as_needed();
     }
 
     /// Move one of the controls only the music chain has — the five effects, the balance, the
@@ -3557,10 +3639,13 @@ impl App {
             window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
+            in_lane_depth: 0,
+            mcp_internal: false,
             wireplumber: wireplumber::WirePlumberHost::none(),
             cable_missing: false,
             read_cable_missing: || false,
             browser: speed::BrowserLink::default(),
+            governor: crate::mcp::governor::McpGovernor::default(),
             hotkeys: hotkeys::HotkeyLink::default(),
             help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
@@ -5466,7 +5551,7 @@ impl App {
             self.in_lane(lane, |app| {
                 // Rebuilt without the unsaved-changes marker the selection carried: every stash
                 // is gone, so nothing is unsaved any more, and a selection still marked would make
-                // the pick below stash the dropped edits all over again — under the preset they
+                // the pick below stash the dropped edits all over again - under the preset they
                 // were dropped from, or under the one the device brings back.
                 let selected = app.state.preset().map(|p| p.name.clone());
                 app.refresh_preset_list();
@@ -5477,6 +5562,7 @@ impl App {
                 }
             });
         }
+        self.note_user_ceilings_all();
     }
 
     /// `--language <code>` from the command line: an explicit pick, or `system`/`default` to
@@ -5539,6 +5625,7 @@ impl App {
         if to != from {
             self.read_music_controls_in(from, to);
             self.sync_params_from_state();
+            self.note_user_ceilings_all();
         }
         self.note_windows_parity();
         // The tray's device rows are cut as the original cuts them from Interface on (0.4.0 audit
@@ -6147,6 +6234,20 @@ impl App {
                 state.browser.clone_from(&self.state.browser);
             }
 
+            // Settings ▸ Assistant (MCP): the consent switch takes effect at once; the copy
+            // button hands the snippet to the window layer and shows "Configuration copied".
+            A::SetMcpEnabled(on) => {
+                self.settings.mcp_enabled = *on;
+                state.settings.mcp_enabled = *on;
+                self.persist_settings();
+            }
+            A::CopyMcpConfig => {
+                let snippet = self.mcp_config_snippet();
+                state.mcp_snippet.clone_from(&snippet);
+                state.mcp_clipboard = Some(snippet);
+                state.set_mcp_copied(Instant::now());
+            }
+
             // Settings ▸ Experimental ▸ «Режим звука» (item 3.5): the choice is saved and sent to
             // the engine, which resolves it and answers; the pane's copy follows at once. The
             // Details dialog is a state of the pane alone.
@@ -6358,6 +6459,13 @@ impl App {
         // The line under the Browser tab's buttons goes after a while, or with the connection it
         // spoke of (review ua6); the window wakes for it through `browser_message_at`.
         state.refresh_browser(&self.state.browser, Instant::now());
+        // Settings ▸ Assistant (MCP): the snippet for this executable and the consent switch's
+        // current value; "Configuration copied" goes after its two seconds.
+        if state.mcp_snippet.is_empty() {
+            state.mcp_snippet = self.mcp_config_snippet();
+        }
+        state.settings.mcp_enabled = self.settings.mcp_enabled;
+        state.refresh_mcp_copied(Instant::now());
         // Settings ▸ Experimental ▸ «Режим звука»: the choice and what the engine made of it.
         self.copy_audio_mode(state);
         if state.device_effects_open {
@@ -6703,6 +6811,12 @@ impl App {
     /// Bluetooth headset to its call profile; the two needs share it, so it is said once when the
     /// first of them starts and once when the last of them ends.
     fn hold_microphone_as_needed(&mut self) {
+        // An `in_lane` detour and any `handle` inside it temporarily show another lane; the hold
+        // is recomputed once the edit lane is back, so the microphone is never dropped and taken
+        // again just because an action on the other lane passed through.
+        if self.in_lane_depth > 0 {
+            return;
+        }
         let hold = self.wizard_holds_microphone || self.meters_watch_the_microphone();
         if hold != self.microphone_held {
             self.microphone_held = hold;

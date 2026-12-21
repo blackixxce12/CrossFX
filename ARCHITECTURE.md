@@ -2303,6 +2303,96 @@ port.
 [`docs/1.1.0-speed-modes.md`](docs/1.1.0-speed-modes.md) describes the design: the script, the
 local server and its protocol, the reverb and the security checks.
 
+## Assistant (MCP)
+
+CrossFX 1.2 adds an opt-in assistant bridge for AI clients that speak the Model Context Protocol
+(`crates/crossfx-app/src/mcp/` and `src/app/mcp.rs`). It is off by default: `Settings::mcp_enabled`
+is a lenient boolean that reads missing or malformed values as false, and while it is false every
+tool call is refused with code `disabled` and a message naming Settings > Assistant (MCP). The
+Settings window has an Assistant (MCP) tab with the consent switch, the direct data warning, the
+configuration snippet and a copy button; the snippet uses `mcpServers` with `--mcp`, and VS Code
+uses the same command under `servers` with `"type": "stdio"`.
+
+- **Bridge.** `crossfx --mcp` is intercepted in `main` after the Windows crash guard and
+  uninstaller repair checks, and before the single instance lock, settings load and audio engine.
+  `--help` and `--version` still print and exit; combining `--mcp` with any other option is a
+  command-line error (exit code 2). It is a stdio JSON-RPC 2.0 server (newline
+  delimited, at most 1 MiB per line) built from `mod.rs` (shared limits, `McpOp`, cleaning),
+  `schema.rs` (the eleven tools and strict argument parsing), `bridge.rs` (framing, version
+  negotiation and error mapping) and `governor.rs` (the output-lane envelope). It opens no window
+  or console of its own, takes no lock, reads no settings and starts no engine. Stdout carries
+  protocol lines only; diagnostics go to stderr. There is no network transport, no listening
+  socket, no token and no new crate: the assistant surface uses only the existing local control
+  channel, and `tests/mcp_no_network.rs` checks the MCP modules, manifests and workspace lockfile
+  for network APIs and crates. Release builds use `panic = "abort"`, so the bridge does not catch
+  panics.
+- **Protocol.** `initialize` negotiates protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`
+  and `2024-11-05` (echoing a known one, otherwise answering the newest); `ping` and notifications
+  are handled, `server/discover` answers `-32601` for clients that try modern discovery first, and
+  `tools/list` returns the eleven tools in fixed order. Versions from `2025-06-18` on receive
+  `structuredContent` beside the text content. The tools are `get_status`, `list_presets`,
+  `list_devices`, `list_apps`, `set_power`, `select_preset`, `select_output_device`,
+  `set_master_gain`, `set_bass`, `set_effects` and `set_eq_band`; unknown arguments and
+  out-of-range values are refused, and the echoed names of unknown fields are cleaned of control
+  and invisible characters (Unicode Cc, Cf, Zl, Zp) and capped.
+- **Control channel v2.** Every valid `tools/call` crosses the existing IPC channel as protocol v2:
+  `Request.mcp` carries an `McpOp`, `Response.mcp` carries an `McpResult`, with `argv`, `watch` and
+  `meters` empty/off. Protocol v1 frames carrying `mcp` are refused by `read_request` and by
+  `dispatch`, so they never reach the GUI thread; a v2 frame without an `mcp` operation is refused
+  too. The bridge uses `ipc::mcp_call` (5 s timeout) and the primary hands the operation to the GUI
+  thread under the existing `HANDLER_TIMEOUT`; a closing instance answers an internal refusal and
+  a timed-out call is marked abandoned and never retried. The application re-validates every
+  `McpOp` inside `App::mcp_call`. Errors have the categories `disabled`, `not_running`, `invalid`,
+  `not_found`, `refused`, `internal` and `timeout`; raw OS errors are logged to stderr, never
+  returned in a tool result.
+- **What the tools touch.** Every read and write acts on the speakers' (output) lane through the
+  ordinary `UiAction` path, whichever lane the window edits: `in_lane(Output)` parks the window's
+  lane, restores it afterwards and preserves `settings.device_direction`; the microphone hold is
+  suppressed during the detour and recomputed once the edit lane is back, so an output-lane
+  assistant write cannot drop the microphone's `KeepInputAwake`, while a global `set_power(false)`
+  releases it exactly once. Master-gain, bass, effect and equalizer-band writes whose target is
+  already the exact state value skip the `UiAction`, leaving the preset's modified mark, autosave
+  timer and settings dirty flag untouched; selecting a preset or a playback device is not such a
+  no-op (a device choice is saved, and a preset selection may load the preset that device
+  remembers). Preset and device prechecks use the output lane's own live equalizer ladder and DSP
+  compatibility even while the window edits the microphone; the whole selection is refused if any
+  governed value would rise too far. Device display names use only the cleaned description, with
+  duplicates numbered deterministically (`Speakers`, `Speakers (2)`, ...); raw endpoint/node names
+  and uncleaned descriptions are never returned or accepted for matching: only an exact display
+  label from `list_devices` matches, and anything else is not found.
+  `list_apps` returns only names remembered in rules (never binary or Flatpak identifiers), the
+  chosen output preset and `routed_preset`; on Linux an application with its own routed preset
+  keeps it while these tools change the speaker lane's own sound.
+- **Governor.** `McpGovernor` keeps per-parameter ceilings in memory only; it is never written to
+  `settings.toml`. Master gain, bass, an equalizer band and each of the four governing effects
+  (clarity, ambience, surround, dynamic boost) may be lowered freely; a raise is capped at one
+  step per call (3 dB for master/bass/band, 2.0 units for an effect) and at the user's ceiling.
+  Non-assistant actions call semantic hooks in `App` (UI, CLI, D-Bus, tray, presets, undo,
+  Restore Defaults, device selection, Reset Presets, parity changes) that make the current values
+  the ceiling even when the value stayed the same; during an assistant call an internal flag
+  keeps those hooks from raising a ceiling. After a restart the saved level, including assistant
+  changes, becomes the ceiling. A preset or device that would raise a governed value above the
+  step/ceiling is refused whole without partial changes.
+- **Names and power.** Display names are cleaned of control and invisible formatting characters
+  (Unicode Cc, Cf, Zl, Zp), trimmed and capped at 256 characters, and request names are held to the
+  same rule. `select_preset` matches an exact stored name first, else a unique stored preset whose
+  cleaned display name matches, refusing an ambiguous match. The microphone's devices, settings
+  and data are outside the tools' reach; the power switch is global and `set_power` turns both
+  lanes' processing on or off, which the tool descriptions, instructions and Assistant pane state
+  explicitly.
+- **Channel security.** On Windows the control pipe's descriptor grants this user's SID alone at
+  medium integrity and above, and the client checks the pipe owner and integrity label; the pipe
+  name is per user rather than per desktop session, so another logon session of the same account
+  at medium integrity or above can use the same control channel, as it could drive CrossFX's own
+  window, while low-integrity processes are refused. On Linux the runtime directory is created
+  `0700` (mode set through an opened handle, owner checked, existing symlinks refused), the socket
+  is made `0600`, and `ipc::mcp_call` validates before connecting that the directory is a real
+  private directory of this user and the socket is a socket owned by this user, never creating
+  anything. `SO_PEERCRED` is still unstable in `std` and no unsafe/libc binding is added, so
+  another process of the same account can connect by construction; the `/tmp` fallback's
+  world-writable parent leaves a small name-lookup race between validation and bind/connect that
+  `std`'s path operations cannot close.
+
 ## Deliberate differences from the original FxSound
 
 Each of these is a considered decision, not an oversight. They describe CrossFX on Linux unless a
@@ -2746,8 +2836,8 @@ them beside `LICENSE` as `UFL.ubuntu`, `MIT.hack` and `MIT.emoji-icons` (the `.d
 `copyright` file).
 
 The interface artwork in `assets/images` is FxSound LLC's, from the original's repository and under
-its licence, apart from `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg`
-and `customization.svg`, which CrossFX drew to match. CrossFX's icon - the application icon in `assets/icons/apps`, the
+its licence, apart from `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg`,
+`customization.svg` and `assistant.svg`, which CrossFX drew to match. CrossFX's icon - the application icon in `assets/icons/apps`, the
 tray's status icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own,
 under CrossFX's licence: none of it is FxSound LLC's.
 

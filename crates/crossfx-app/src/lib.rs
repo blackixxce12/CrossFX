@@ -37,6 +37,7 @@ pub mod guard;
 pub mod hotkeys;
 pub mod icon;
 pub mod ipc;
+pub mod mcp;
 pub mod notify;
 pub(crate) mod output_calibration;
 pub mod panic_file;

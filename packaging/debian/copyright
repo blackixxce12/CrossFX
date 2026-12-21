@@ -65,7 +65,7 @@ Comment:
      assets/presets/BonusPresets are the original FxSound's own files, byte
      for byte, so that a preset means the same thing in both programs.
    * The interface artwork under assets/images is the original's, from its
-     repository, apart from five Settings icons CrossFX drew to match. The
+     repository, apart from six Settings icons CrossFX drew to match. The
      two paragraphs after this one say which are whose.
    * The translation tables assets/translations/*.txt are the original
      FxSound's own JUCE LocalisedStrings files, extracted from the
@@ -85,9 +85,9 @@ Comment:
  draws in the original's likeness. Not the original's logotype or its five
  bars, which CrossFX does not carry.
 
-Files: assets/images/applications.svg assets/images/browser.svg
- assets/images/customization.svg assets/images/experimental.svg
- assets/images/microphone.svg
+Files: assets/images/applications.svg assets/images/assistant.svg
+ assets/images/browser.svg assets/images/customization.svg
+ assets/images/experimental.svg assets/images/microphone.svg
 Copyright: 2026 CrossFX contributors
 License: AGPL-3.0-or-later
 Comment:
