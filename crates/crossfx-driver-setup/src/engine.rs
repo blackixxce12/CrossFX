@@ -186,6 +186,8 @@ struct Run<'a, O, S, C> {
     /// E0's preconditions refused the run for its token or its place (not elevated, not the
     /// installed image): such a run writes nothing, not even `FxvadOutcome`.
     refused_before_place: bool,
+    /// The marker's value before this run changed it, for a revert when the change fails.
+    declined_before: Option<bool>,
 }
 
 impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
@@ -203,6 +205,72 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
             lines: Vec::new(),
             app_dir: None,
             refused_before_place: false,
+            declined_before: None,
+        }
+    }
+
+    /// Write the declined marker before an irreversible change, read back that it took, and
+    /// remember the value to restore if the change fails. A dry run never calls this. On a
+    /// failed write it says why and returns exit 20 with nothing else changed.
+    fn set_declined(&mut self, declined: bool, why: &str) -> Result<(), Exit> {
+        let was = self.os.fx_vad_declined();
+        if was == declined {
+            return Ok(());
+        }
+        match self.os.set_fx_vad_declined(declined) {
+            Ok(()) if self.os.fx_vad_declined() == declined => {
+                if self.declined_before.is_none() {
+                    self.declined_before = Some(was);
+                }
+                self.say(format!(
+                    "the declined marker is set to {} ({why})",
+                    u32::from(declined)
+                ));
+                Ok(())
+            }
+            Ok(()) => {
+                let _ = self.os.set_fx_vad_declined(was);
+                self.say(format!(
+                    "the declined marker did not read back as {} ({why}); nothing was changed",
+                    u32::from(declined)
+                ));
+                Err(Exit::Failed)
+            }
+            Err(error) => {
+                if self.os.fx_vad_declined() != was {
+                    let _ = self.os.set_fx_vad_declined(was);
+                }
+                self.say(format!(
+                    "the declined marker could not be changed ({why}): {error}; nothing was changed"
+                ));
+                Err(Exit::Failed)
+            }
+        }
+    }
+
+    /// Put the declined marker back if this run changed it and then failed.
+    fn revert_declined(&mut self) {
+        let Some(was) = self.declined_before.take() else {
+            return;
+        };
+        if self.os.fx_vad_declined() == was {
+            return;
+        }
+        match self.os.set_fx_vad_declined(was) {
+            Ok(()) if self.os.fx_vad_declined() == was => {
+                self.say(format!(
+                    "the declined marker is restored to {}: the run failed and changed nothing",
+                    u32::from(was)
+                ));
+            }
+            Ok(()) => self.say(format!(
+                "the declined marker could not be restored to {}: it does not read back",
+                u32::from(was)
+            )),
+            Err(error) => self.say(format!(
+                "the declined marker could not be restored to {}: {error}",
+                u32::from(was)
+            )),
         }
     }
 
@@ -465,6 +533,16 @@ pub fn install(
     if run.refused_before_place {
         run.say("FxvadOutcome is not written: the run was refused before its place was checked");
     } else {
+        // A successful install means the user wants the driver again: the declined marker was
+        // cleared before the change (or for row 6's current device). A failed run puts back what
+        // it cleared, so a decline is never lost by an attempt that changed nothing.
+        let success = matches!(exit, Exit::Changed | Exit::RestartNeeded)
+            || (exit == Exit::Nothing && run.declined_before.is_some());
+        if !success {
+            run.revert_declined();
+        } else if run.declined_before.is_some() {
+            run.say("the driver is installed: the declined marker is cleared");
+        }
         let end = run.os.now().max(start);
         if let Err(error) = run.os.write_outcome(u32::from(exit.code()), end) {
             run.say(format!("FxvadOutcome could not be written: {error}"));
@@ -507,6 +585,27 @@ fn install_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> E
                 // DriverOutcome).
                 if row == 11 && exit == Exit::Nothing {
                     run.say(format!("setup.action={}", crate::json::SETUP_ACTION_NONE));
+                }
+                // Row 6: CrossFX's driver is already current (or waits for its restart): an
+                // explicit install clears a stale decline even when nothing else changes. Row 11
+                // (`--owned-only` with nothing of CrossFX's) leaves the user's decline alone.
+                if row == 6 && matches!(exit, Exit::Nothing | Exit::RestartNeeded) {
+                    // Clearing a stale marker writes HKLM, and the outcome that follows is
+                    // written too: both take E0's guard (elevated, installed image, single-run
+                    // lock). A copy elsewhere or a token without elevation still reports the
+                    // row's "nothing to do" exit, but writes nothing at all (`begin` already
+                    // logged the refusal and marked it before the place check for `install`).
+                    // A busy lock is the helper's real time-out and is recorded as one.
+                    if !run.begun() {
+                        match run.begin() {
+                            Ok(_) => {}
+                            Err(_) if run.refused_before_place => return exit,
+                            Err(refusal) => return refusal,
+                        }
+                    }
+                    if let Err(marker) = run.set_declined(false, "row 6") {
+                        return marker;
+                    }
                 }
                 return exit;
             }
@@ -714,6 +813,12 @@ fn transaction<O: Os, S: RecordStore, C: Clock>(
             return Exit::PackageDamaged;
         }
     };
+    // An actual install, update or repair means the user wants the driver again: clear a stale
+    // decline before the irreversible change. A failed write stops here with everything unchanged;
+    // a failed transaction below puts the marker back.
+    if let Err(exit) = run.set_declined(false, "install") {
+        return exit;
+    }
     match action {
         Action::Install { stage } => full_install(run, facts, &checked.inf, *stage),
         Action::Update { instance } => update(run, facts, &checked.inf, instance, true, true),
@@ -1195,6 +1300,13 @@ pub fn remove(
 ) -> Report {
     let mut run = Run::new(os, store, deadline, options);
     let exit = remove_run(&mut run);
+    // A removal of CrossFX's device is a user's choice: remember it so an upgrade does not bring
+    // the driver back automatically and CrossFX does not offer it again. The marker was written
+    // before the removal started; a run that did not remove anything puts the old value back. A
+    // dry run changes nothing, and `forget` keeps the device.
+    if !options.dry_run && !matches!(exit, Exit::Changed | Exit::RestartNeeded) {
+        run.revert_declined();
+    }
     run.report(exit)
 }
 
@@ -1225,6 +1337,31 @@ fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Ex
                 return exit;
             }
             continue;
+        }
+        // R2d: a CrossFX that runs where nobody is at the keyboard (another user's session)
+        // plays through the device; neither a removal nor its dry run touches it, and the app
+        // must not offer a removal there. R2b stays the dry run's shared-driver answer (exit 4).
+        if let RemovePlan::Remove { shared, owned, .. } = &plan {
+            if owned.is_some() && run.os.crossfx_unattended() {
+                run.say(
+                    "R2d: CrossFX runs in a session nobody is at (another user's, perhaps); \
+                     its device stays: forget keeps it",
+                );
+                return Exit::Unattended;
+            }
+            if dry {
+                if *shared {
+                    run.say(
+                        "R2b: another installer has installed a driver on CrossFX's device since",
+                    );
+                }
+                return plan_exit(*shared);
+            }
+            // The marker goes in before any irreversible step, read back, and is restored by
+            // remove() if the run does not finish the removal.
+            if let Err(exit) = run.set_declined(true, "remove") {
+                return exit;
+            }
         }
         match plan {
             RemovePlan::FxsoundInstalled { owned, keep_record } => {
@@ -1267,24 +1404,6 @@ fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Ex
                 }
                 run.say("R2: nothing of CrossFX's is installed");
                 return Exit::Nothing;
-            }
-            RemovePlan::Remove { shared, owned, .. } if dry => {
-                if shared {
-                    run.say(
-                        "R2b: another installer has installed a driver on CrossFX's device since",
-                    );
-                }
-                // R2d: a CrossFX that runs where nobody is at the keyboard (another user's
-                // session) plays through the device; both installers act on exit 4 as "No" and
-                // run `forget`, which keeps it. Asked only when a device is CrossFX's to remove.
-                let kept = !shared && owned.is_some() && run.os.crossfx_unattended();
-                if kept {
-                    run.say(
-                        "R2d: CrossFX runs in a session nobody is at (another user's, perhaps); \
-                         its device stays: forget keeps it",
-                    );
-                }
-                return plan_exit(shared || kept);
             }
             RemovePlan::Remove { recover: true, .. } => {
                 if let Err(stop) = run.check("row 3") {

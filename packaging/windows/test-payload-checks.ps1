@@ -153,8 +153,40 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner', 'CrossFxMsiActions')
     $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome',
         'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')
+    $regLocator = @()
+    $upgrade = @()
+    $conditions = @()
+    $uiSequence = @()
+    $executeSequence = @()
+    $targets = @{}
     if ($Driver) {
-        $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck', 'FxvadOutcomeEnsure')
+        $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck',
+            'FxvadOutcomeEnsure', 'FxvadDeclineNote', 'FxvadDeclinedState')
+        $regLocator = @(
+            , @('FxvadDeclinedValue', '2', 'SOFTWARE\CrossFX', 'FxvadDeclined', '18')
+        )
+        $upgrade = @(
+            , @('513', 'WIX_UPGRADE_DETECTED')
+        )
+        $conditions = @(
+            , @('FxvadDriver', '0', 'NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType <> 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = "#1" AND WIX_UPGRADE_DETECTED))')
+            , @('FxvadDriver', '101', 'UILevel < 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType <> 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = "#1" AND WIX_UPGRADE_DETECTED)))')
+        )
+        $uiSequence = @(
+            , @('MigrateFeatureStates', '', '1200')
+            , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1201')
+        )
+        $executeSequence = @(
+            , @('MigrateFeatureStates', '', '1200')
+            , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1201')
+            , @('FxvadDeclineNote', 'NOT REMOVE AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1', '6586')
+        )
+        $targets = @{
+            'FxvadDeclinedState' = 'FxvadDeclinedState'
+            'FxvadDeclineNote' = 'FxvadDeclineNote'
+            'SetFxvadRemove' = '"[System64Folder]cmd.exe" /d /s /v:on /c "for %h in ("[INSTALLFOLDER]crossfx-driver-setup.exe") do @(%h remove --dry-run & set e=!errorlevel!& if !e!==0 (%h remove) else if !e!==3 (%h remove) else if !e!==4 (%h forget) else if !e!==15 (%h forget))"'
+            'SetFxvadForgetOutcome' = '"[System64Folder]cmd.exe" /d /s /c "for %v in (FxvadOutcome FxvadOutcomeTime FxvadDeclined) do @[System64Folder]reg.exe delete HKLM\SOFTWARE\CrossFX /v %v /f /reg:64"'
+        }
     }
     if ($Ci) {
         $actions += @('CiFailAfterFxvadInstall', 'CiHideFxvadHelper')
@@ -165,6 +197,12 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
         Binaries = $binaries
         Actions = $actions
         Bundled = @($(if ($Driver) { '#1' } else { '#0' }))
+        Targets = $targets
+        RegLocator = $regLocator
+        Upgrade = $upgrade
+        Conditions = $conditions
+        InstallUISequence = $uiSequence
+        InstallExecuteSequence = $executeSequence
     }
 }
 $noDriverExpected = @{}
@@ -218,6 +256,65 @@ Test-Case 'T-B7: no false alarm on words that only hold the letters' {
     $facts = New-Facts -Driver
     $facts.Actions = @($facts.Actions) + @('WixCloseApplications', 'Vapour', 'SetApostrophe2')
     Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver
+}
+
+# ---- T-DRV: the driver-decline marker, feature migration and exit 15 in the .msi ----
+
+Test-Case 'T-DRV: the driver form passes the decline marker, state action and uninstaller lines' {
+    Assert-MsiDriverDecline 'driver.msi' (New-Facts -Driver)
+}
+Test-Case 'T-DRV: an Upgrade row without feature migration fails' {
+    $facts = New-Facts -Driver
+    $facts.Upgrade = @(, @('1', 'WIX_UPGRADE_DETECTED'))
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'migrate features'
+}
+Test-Case 'T-DRV: a non-raw or non-64-bit FxvadDeclined search fails' {
+    $facts = New-Facts -Driver
+    $facts.RegLocator = @(, @('FxvadDeclinedValue', '2', 'SOFTWARE\CrossFX', 'FxvadDeclined', '4'))
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'not raw 64-bit'
+}
+Test-Case 'T-DRV: the old integer FXVADDECLINED condition fails' {
+    $facts = New-Facts -Driver
+    $facts.Conditions = @(
+        , @('FxvadDriver', '0', 'NOT Installed AND (FXVADDECLINED = 1 AND WIX_UPGRADE_DETECTED)')
+        , @('FxvadDriver', '101', 'UILevel < 5 AND NOT (NOT Installed AND (FXVADDECLINED = 1 AND WIX_UPGRADE_DETECTED))')
+    )
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'does not test FXVADDECLINED'
+}
+Test-Case 'T-DRV: missing decline custom actions fail' {
+    foreach ($missing in @('FxvadDeclineNote', 'FxvadDeclinedState')) {
+        $facts = New-Facts -Driver
+        $facts.Actions = @($facts.Actions | Where-Object { $_ -ne $missing })
+        Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' "no $missing custom action"
+    }
+    $facts = New-Facts -Driver
+    $facts.Targets = $facts.Targets.Clone()
+    $facts.Targets['FxvadDeclinedState'] = 'SomeOtherEntry'
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'not the FxvadDeclinedState DLL entry'
+}
+Test-Case 'T-DRV: FxvadDeclinedState must follow MigrateFeatureStates in both sequences' {
+    $facts = New-Facts -Driver
+    $facts.InstallUISequence = @(
+        , @('MigrateFeatureStates', '', '1200')
+        , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1199')
+    )
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'does not follow MigrateFeatureStates'
+    $facts = New-Facts -Driver
+    $facts.InstallExecuteSequence = @(
+        , @('MigrateFeatureStates', '', '1200')
+        , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1201')
+    )
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'FxvadDeclineNote rows'
+}
+Test-Case 'T-DRV: the old errorlevel ladder and a forget without FxvadDeclined fail' {
+    $facts = New-Facts -Driver
+    $facts.Targets = $facts.Targets.Clone()
+    $facts.Targets['SetFxvadRemove'] = 'cmd.exe /d /s /c "for %h in (h) do @(%h remove --dry-run & if not errorlevel 5 if errorlevel 4 (%h forget))"'
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' '/v:on'
+    $facts = New-Facts -Driver
+    $facts.Targets = $facts.Targets.Clone()
+    $facts.Targets['SetFxvadForgetOutcome'] = 'cmd.exe /d /s /c "for %v in (FxvadOutcome FxvadOutcomeTime) do @reg.exe delete HKLM\SOFTWARE\CrossFX /v %v /f /reg:64"'
+    Assert-Throws { Assert-MsiDriverDecline 'driver.msi' $facts } 'T-DRV:' 'FxvadDeclined'
 }
 Test-Case 'T-B2: an FxSound LLC installer tool in the payload fails' {
     $files = $goodFiles + @(, @('fTool', 'cTool', 'DfxSetupDrv.exe', 'INSTALLFOLDER'))

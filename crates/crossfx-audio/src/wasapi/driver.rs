@@ -63,6 +63,8 @@ pub(crate) struct InstallFacts {
     pub(crate) outcome: Option<u32>,
     /// `FxvadOutcomeTime`, a UTC FILETIME.
     pub(crate) outcome_time: Option<u64>,
+    /// `FxvadDeclined = 1`: the user removed the driver or declined it in the installer.
+    pub(crate) declined: bool,
     /// When the running Windows booted, a UTC FILETIME.
     pub(crate) boot: Option<u64>,
     /// The original FxSound is installed: its UpgradeCode is registered per machine with Windows
@@ -266,6 +268,7 @@ pub(crate) fn facts(
                 .record
                 .as_ref()
                 .and_then(|record| record.installed_date),
+            declined: install.declined,
         },
         other_driver: other,
         other_kind,

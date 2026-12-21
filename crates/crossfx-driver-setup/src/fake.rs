@@ -156,6 +156,8 @@ pub struct Fake {
     /// FILETIME now; advances by one second per call.
     pub now: u64,
     pub outcome: Vec<(u32, u64)>,
+    /// `FxvadDeclined = 1` under `HKLM\SOFTWARE\CrossFX`.
+    pub declined: bool,
     pub install_ends: InstallEnds,
     /// The fake's monotonic clock, shared with [`FakeClock`].
     pub clock: Rc<Cell<Duration>>,
@@ -248,6 +250,7 @@ impl Fake {
             crash_after: None,
             now: 133_900_000_000_000_000,
             outcome: Vec::new(),
+            declined: false,
             install_ends: InstallEnds::Works,
             clock: Rc::new(Cell::new(Duration::ZERO)),
             slow: None,
@@ -720,6 +723,16 @@ impl Os for Fake {
     fn write_outcome(&mut self, code: u32, time: u64) -> Result<(), OsError> {
         self.call("!outcome", &code.to_string())?;
         self.outcome.push((code, time));
+        Ok(())
+    }
+
+    fn fx_vad_declined(&mut self) -> bool {
+        self.declined
+    }
+
+    fn set_fx_vad_declined(&mut self, declined: bool) -> Result<(), OsError> {
+        self.call("!declined", if declined { "1" } else { "0" })?;
+        self.declined = declined;
         Ok(())
     }
 }

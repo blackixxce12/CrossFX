@@ -1482,6 +1482,33 @@ impl Os for WindowsOs {
     fn write_outcome(&mut self, code: u32, time: u64) -> Result<(), OsError> {
         write_outcome(code, time)
     }
+
+    fn fx_vad_declined(&mut self) -> bool {
+        read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_DECLINED) == Some(1)
+    }
+
+    fn set_fx_vad_declined(&mut self, declined: bool) -> Result<(), OsError> {
+        // The marker is an HKLM write: only between `begin_change`'s checks and the drop that
+        // releases them (elevation, the installed image, the single-run lock). `lock` is Some
+        // only after `begin_change` passed all three, so without it nothing is written.
+        if self.lock.is_none() {
+            return Err(OsError::new("FxvadDeclined: no change guard", 0));
+        }
+        let value = RegValue::Dword(u32::from(declined));
+        journal::set_machine_value(fxvad::INSTALL_KEY, fxvad::FXVAD_DECLINED, &value).map_err(
+            |e| match e {
+                JournalError::Os { call, code } => OsError::new(call, code),
+                _ => OsError::new("FxvadDeclined", 0),
+            },
+        )?;
+        // The caller contracts on the value having taken: read it back through the ordinary
+        // unelevated view, not the write's own success.
+        if read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_DECLINED) == Some(u32::from(declined)) {
+            Ok(())
+        } else {
+            Err(OsError::new("FxvadDeclined read-back", 0))
+        }
+    }
 }
 
 /// The INF file of a driver node.
@@ -1557,6 +1584,22 @@ mod tests {
         let units = units(&bytes);
         assert_eq!(units.len(), fxvad::HARDWARE_ID.len() + 2);
         assert_eq!(&units[units.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn a_declined_marker_write_without_the_change_guard_is_refused() {
+        // A fresh WindowsOs holds no single-run lock: begin_change is the only way to get one,
+        // after its elevation and place checks. Both directions are refused before any registry
+        // access (nothing is written by this test).
+        let mut os = WindowsOs::new();
+        assert!(
+            <WindowsOs as Os>::set_fx_vad_declined(&mut os, false).is_err(),
+            "clearing without the guard must be refused"
+        );
+        assert!(
+            <WindowsOs as Os>::set_fx_vad_declined(&mut os, true).is_err(),
+            "setting without the guard must be refused"
+        );
     }
 
     #[test]

@@ -518,7 +518,83 @@ fn the_packages_driver_feature_is_1_1_0s() {
             condition.contains("WIX_NATIVE_MACHINE = 43620"),
             "{condition}"
         );
+        assert!(
+            condition.contains("(FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED)"),
+            "an upgrade after a removal or decline leaves the feature off: {condition}"
+        );
     }
+    // The decline marker (1.2.0): read from HKLM\\SOFTWARE\\CrossFX as FXVADDECLINED and
+    // recorded by the deferred FxvadDeclineNote when the feature is offered and left out.
+    // WiX has no `integer` RegistrySearch type (WIX0021); `raw` returns a DWORD 1 as "#1".
+    let declined = tag_with(&wxs, "Property", "Id", "FXVADDECLINED");
+    assert_eq!(attribute(declined, "Secure"), Some("yes"));
+    let declined_search = tag_with(&wxs, "RegistrySearch", "Id", "FxvadDeclinedValue");
+    assert_eq!(attribute(declined_search, "Root"), Some("HKLM"));
+    assert_eq!(attribute(declined_search, "Key"), Some(fxvad::INSTALL_KEY));
+    assert_eq!(
+        attribute(declined_search, "Name"),
+        Some(fxvad::FXVAD_DECLINED)
+    );
+    assert_eq!(attribute(declined_search, "Type"), Some("raw"));
+    assert_eq!(attribute(declined_search, "Bitness"), Some("always64"));
+    let handled = tag_with(&wxs, "Property", "Id", "FXVADDECLINEDHANDLED");
+    assert_eq!(attribute(handled, "Secure"), Some("yes"));
+    let note = tag_with(&wxs, "CustomAction", "Id", "FxvadDeclineNote");
+    assert_eq!(attribute(note, "BinaryRef"), Some("CrossFxMsiActions"));
+    assert_eq!(attribute(note, "DllEntry"), Some("FxvadDeclineNote"));
+    assert_eq!(attribute(note, "Execute"), Some("deferred"));
+    assert_eq!(attribute(note, "Impersonate"), Some("no"));
+    assert_eq!(attribute(note, "Return"), Some("ignore"));
+    let scheduled: Vec<String> = tags(&wxs, "Custom")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Action") == Some("FxvadDeclineNote"))
+        .map(|tag| attribute(tag, "Condition").unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(
+        scheduled,
+        [
+            "NOT REMOVE AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1"
+        ]
+    );
+    let scheduled_tag = tags(&wxs, "Custom")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("FxvadDeclineNote"))
+        .expect("FxvadDeclineNote is scheduled");
+    assert_eq!(attribute(scheduled_tag, "Before"), Some("InstallFinalize"));
+    // The post-migration guard: an immediate action after MigrateFeatureStates in both
+    // sequences, so a removed/declined feature is not restored by feature migration (Level 0 is
+    // evaluated before migration), unless ADDLOCAL names the driver or ALL (the CA checks it).
+    let state = tag_with(&wxs, "CustomAction", "Id", "FxvadDeclinedState");
+    assert_eq!(attribute(state, "BinaryRef"), Some("CrossFxMsiActions"));
+    assert_eq!(attribute(state, "DllEntry"), Some("FxvadDeclinedState"));
+    assert_eq!(attribute(state, "Execute"), Some("immediate"));
+    assert_eq!(attribute(state, "Return"), Some("ignore"));
+    let state_scheduled: Vec<(&str, &str)> = tags(&wxs, "Custom")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Action") == Some("FxvadDeclinedState"))
+        .map(|tag| {
+            (
+                attribute(tag, "After").unwrap_or(""),
+                attribute(tag, "Condition").unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state_scheduled,
+        [
+            (
+                "MigrateFeatureStates",
+                "WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED"
+            ),
+            (
+                "MigrateFeatureStates",
+                "WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED"
+            )
+        ],
+        "one in InstallUISequence, one in InstallExecuteSequence"
+    );
+    assert!(wxs.contains("<InstallUISequence>"));
+    assert!(wxs.contains("After=\"MigrateFeatureStates\""));
     assert_eq!(
         hidden
             .iter()
@@ -789,20 +865,21 @@ fn the_packages_driver_steps_are_1_1_0s() {
     assert_eq!(set("SetFxvadOutcomeEnsure"), "[FXVADRUNSTART]");
     let remove = set("SetFxvadRemove");
     assert!(
-        remove.starts_with("&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;"),
+        remove.starts_with("&quot;[System64Folder]cmd.exe&quot; /d /s /v:on /c &quot;"),
         "{remove}"
     );
     let branches = [
         format!("for %h in ({helper}) do @("),
-        "%h remove --dry-run &amp; ".to_owned(),
-        "if not errorlevel 5 if errorlevel 4 (%h forget) ".to_owned(),
-        "else if errorlevel 3 (%h remove) ".to_owned(),
-        "else if not errorlevel 1 if errorlevel 0 (%h remove))&quot;".to_owned(),
+        "%h remove --dry-run &amp; set e=!errorlevel!&amp; ".to_owned(),
+        "if !e!==0 (%h remove) ".to_owned(),
+        "else if !e!==3 (%h remove) ".to_owned(),
+        "else if !e!==4 (%h forget) ".to_owned(),
+        "else if !e!==15 (%h forget))&quot;".to_owned(),
     ];
     assert_eq!(
         remove,
         format!(
-            "&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;{}",
+            "&quot;[System64Folder]cmd.exe&quot; /d /s /v:on /c &quot;{}",
             branches.concat()
         )
     );
@@ -832,18 +909,35 @@ fn the_packages_driver_steps_are_1_1_0s() {
             "REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"
         );
         let value = set("SetFxvadForgetOutcome");
-        let key = format!("&quot;HKLM\\{}&quot;", fxvad::INSTALL_KEY);
-        let deletes: Vec<&str> = value.split("reg.exe&quot; delete ").skip(1).collect();
-        assert_eq!(deletes.len(), 2, "{value}");
-        for (delete, name) in deletes
-            .iter()
-            .zip([fxvad::FXVAD_OUTCOME, fxvad::FXVAD_OUTCOME_TIME])
-        {
-            assert!(
-                delete.starts_with(&format!("{key} /v {name} /f /reg:64")),
-                "{delete}"
-            );
+        // One reg.exe delete per value through cmd's for, so the stored data stays within the
+        // CustomAction table's 255 characters.
+        assert!(
+            value.starts_with("&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;for %v in ("),
+            "{value}"
+        );
+        assert!(
+            value.contains(") do @[System64Folder]reg.exe delete "),
+            "{value}"
+        );
+        assert!(
+            value.contains("(FxvadOutcome FxvadOutcomeTime FxvadDeclined)"),
+            "{value}"
+        );
+        for name in [
+            fxvad::FXVAD_OUTCOME,
+            fxvad::FXVAD_OUTCOME_TIME,
+            fxvad::FXVAD_DECLINED,
+        ] {
+            assert!(value.contains(name), "{name} in {value}");
         }
+        assert_eq!(value.matches("reg.exe delete ").count(), 1, "{value}");
+        assert!(
+            value.contains(&format!(
+                "delete HKLM\\{} /v %v /f /reg:64&quot;",
+                fxvad::INSTALL_KEY
+            )),
+            "{value}"
+        );
         assert!(!value.contains(fxvad::RECORD_KEY));
     }
     // 1.2.0 carries the APO actions in every form (R4-D43); the dedicated test below checks them.
@@ -1000,6 +1094,7 @@ fn every_setup_program_runs_the_drivers_uninstall_step() {
             "RegDeleteValue(HKLM64, CrossFxKey, '{}');",
             fxvad::FXVAD_OUTCOME_TIME
         ),
+        "RegDeleteValue(HKLM64, CrossFxKey, FxvadDeclinedValue);",
         "UninstallLogging=yes",
         "english.FxvadRemoveQuestion=",
         "russian.FxvadRemoveQuestion=",
@@ -1300,7 +1395,8 @@ fn the_installers_carry_the_apo_files_and_actions() {
     }
     assert!(!wxs.contains("ApoOutcomeInit"));
     assert!(!wxs.contains("APODRIVEROUTCOME"));
-    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 14);
+    // The APO components/actions plus FxvadDeclineNote's client-Windows condition (1.2.0).
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 15);
     // The deferred ApoRegister runs after the deferred FxvadOutcomeEnsure in the execution script,
     // not only after a SetProperty (SEC-A1); its SetProperty is before the action.
     let deferred_register = tags(&wxs, "Custom")
@@ -1503,7 +1599,7 @@ fn the_setup_programs_driver_step_holds() {
     ));
     let default = routine(&iss, "procedure SetTaskDefaults;");
     assert!(default.contains(
-        "  if DriverOffered and (EarlierDriver = 'no') and (TaskSwitch('fxvad') = -1) then\n"
+        "  if DriverOffered and ((EarlierDriver = 'no') or DriverDeclined) and (TaskSwitch('fxvad') = -1) then\n"
     ));
     assert!(!default.contains("WizardSelectTasks('fxvad')"));
     // The silent opt-in is the driver's own name on the command line and nothing else.
@@ -2704,5 +2800,92 @@ fn the_apo_release_gate_admits_this_release() {
         println!("Apo gate: release-gate.toml admits this release");
     } else {
         println!("Apo gate: schema ok; not a release build, the release rule is not checked");
+    }
+}
+
+/// The durable driver choice (1.2.0): the installers read `FxvadDeclined = 1` under
+/// `HKLM\SOFTWARE\CrossFX` so an upgrade after a removal or a decline does not restore the driver
+/// (the wizard leaves the task unticked unless the command line names it; the .msi leaves the
+/// feature off unless explicitly chosen), record an explicit decline, never un-check a fresh
+/// wizard's default, and the uninstallers delete the marker so a fresh install starts at its
+/// defaults.
+#[test]
+fn the_driver_decline_marker_is_read_written_and_removed() {
+    use crossfx_core::fxvad;
+    let iss = text("crossfx.iss");
+    assert_eq!(
+        pascal_const(&iss, "FxvadDeclinedValue"),
+        fxvad::FXVAD_DECLINED
+    );
+    let init = routine(&iss, "procedure InitializeWizard;");
+    assert!(init.contains(
+        "RegQueryDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, DriverDeclinedDword)"
+    ));
+    assert!(init.contains("DriverDeclined := DriverDeclinedDword <> 0;"));
+    // Read before CreateDriverPages/SetTaskDefaults; the wizard's fresh default stays ticked.
+    let read = init.find("DriverDeclinedDword").expect("marker read");
+    assert!(read < init.find("CreateDriverPages;").expect("pages"));
+    let defaults = routine(&iss, "procedure SetTaskDefaults;");
+    assert!(defaults.contains(
+        "if DriverOffered and ((EarlierDriver = 'no') or DriverDeclined) and (TaskSwitch('fxvad') = -1) then"
+    ));
+    assert!(!defaults.contains("WizardSelectTasks('fxvad')"));
+    // An explicit decline in the wizard (offered and left unticked) records the marker.
+    let step = &iss[iss
+        .find("procedure CurStepChanged(")
+        .expect("CurStepChanged")..];
+    let decline = step
+        .find("if PlanOffered and not WizardIsTaskSelected('fxvad') then")
+        .expect("explicit decline branch");
+    let write = step
+        .find("RegWriteDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, 1)")
+        .expect("marker write");
+    assert!(decline < write);
+    // The write is read back and a failure is logged as such.
+    assert!(step.contains(
+        "RegQueryDWordValue(HKLM64, CrossFxKey, FxvadDeclinedValue, DriverDeclinedDword) and"
+    ));
+    assert!(step.contains("(DriverDeclinedDword = 1) then"));
+    assert!(step.contains("the declined marker did not read back as 1"));
+    // A real uninstall removes it (outside <?ifdef Fxvad?>: every setup program).
+    let common = outside_fxvad(&iss);
+    assert!(common.contains("RegDeleteValue(HKLM64, CrossFxKey, FxvadDeclinedValue);"));
+    // Exit 15 (another session) is kept without a question, in the dry run and after remove.
+    let uninstall = routine(&common, "procedure DriverUninstallStep;");
+    for wanted in [
+        "0, 4:",
+        "15:",
+        "Log('CrossFX runs in a session nobody is at: the device is kept');",
+        "Verb := 'forget';",
+    ] {
+        assert!(
+            uninstall.contains(wanted),
+            "DriverUninstallStep lacks {wanted}"
+        );
+    }
+    let verb_done = routine(
+        &common,
+        "function DriverVerbDone(const Verb: String; Code: Integer; const Lines: TArrayOfString): Boolean;",
+    );
+    assert!(verb_done.contains("15:\n      // R2d: CrossFX runs in a session nobody is at; the device is kept.\n      UninstallNote := CustomMessage('FxvadKeptElsewhere');"));
+    // The .msi and setup both distinguish exit 4 (foreign driver: question) from 15 (unattended).
+    let wxs = text("crossfx.wxs");
+    assert!(wxs.contains("else if !e!==15 (%h forget)"));
+}
+
+/// The CI legs (driver-legs.ps1) also exercise the declined marker: after removing the feature the
+/// marker must be 1, a same-version upgrade must not restore the driver or lose the marker, and a
+/// real uninstall must remove it with the other installer values.
+#[test]
+fn the_driver_legs_check_the_declined_marker_after_removal_upgrade_and_uninstall() {
+    let legs = text("driver-legs.ps1");
+    for wanted in [
+        "'FxvadOutcomeTime', 'FxvadDeclined'",
+        "$name's Modify did not record the declined marker",
+        "Assert (-not (Test-ActionRan $declinedText 'FxvadInstall'))",
+        "$name's upgrade after the removal lost the declined marker",
+        "Install-Msi $firstCiServerMsi '' $declinedLog",
+    ] {
+        assert!(legs.contains(wanted), "driver-legs.ps1 lacks {wanted}");
     }
 }

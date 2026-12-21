@@ -80,6 +80,19 @@ pub const N4_AFTER_RESTART: &str = "The FxSound driver installed by CrossFX's se
                                     after the restart. Run CrossFX's setup program again (or \
                                     change the .msi installation) and choose the FxSound driver, \
                                     or choose another audio mode.";
+/// N4 where the local helper and package can install the driver here: the single-click button
+/// replaces the advice to run setup or change the .msi installation.
+pub const N4_INSTALL: &str = "The FxSound driver is not installed. Choose “Install driver” to \
+                              install it, or choose another audio mode.";
+/// N4's "is gone" where the local `Install driver` button is offered.
+pub const N4_GONE_INSTALL: &str = "The FxSound driver CrossFX installed is gone, perhaps removed \
+                                   with the original FxSound. Choose “Install driver” to install \
+                                   it again, or choose another audio mode.";
+/// N4's exit-30 variant where the local `Install driver` button is offered.
+pub const N4_AFTER_RESTART_INSTALL: &str = "The FxSound driver installed by CrossFX's setup did \
+                                            not start after the restart. Choose “Install \
+                                            driver” to install it again, or choose another \
+                                            audio mode.";
 /// N5: the driver's device is disabled in Device Manager (problem code 22).
 pub const N5_DISABLED_DEVICE: &str = "The FxSound driver's device is disabled in Device Manager.";
 /// N5: the driver's endpoint is disabled in Sound settings.
@@ -168,7 +181,18 @@ impl DriverNotice {
     /// driver selected does not.
     #[must_use]
     pub fn text(self, edition: Edition) -> String {
+        self.text_with(edition, false)
+    }
+
+    /// The notice's text with whether the local `Install driver` button is available here: the
+    /// three N4 variants then point at that single click instead of running setup or changing the
+    /// `.msi` installation.
+    #[must_use]
+    pub fn text_with(self, edition: Edition, local_install: bool) -> String {
         match self {
+            Self::NotInstalled if local_install => tr(N4_INSTALL),
+            Self::Gone if local_install => tr(N4_GONE_INSTALL),
+            Self::NotStartedAfterRestart if local_install => tr(N4_AFTER_RESTART_INSTALL),
             Self::NotInstalled => tr(N4),
             Self::Gone if edition == Edition::Msi => tr(N4_GONE_MSI),
             Self::Gone => tr(N4_GONE),
@@ -221,6 +245,16 @@ pub fn entry_label(entry: Entry) -> String {
 /// `reason`'s label, translated, with its number where it has one ("Not working (code 52)").
 #[must_use]
 pub fn reason_label(reason: Reason) -> String {
+    reason_label_for(reason, false)
+}
+
+/// [`reason_label`] with whether the local `Install driver` button is available: the two labels
+/// that send the user to setup or to change the `.msi` installation then name the button instead.
+#[must_use]
+pub fn reason_label_for(reason: Reason, local_install: bool) -> String {
+    if local_install && matches!(reason, Reason::NotInstalled | Reason::MsiFeatureOff) {
+        return tr(NOT_INSTALLED_LOCAL);
+    }
     let number = reason.number().map(|n| n.to_string()).unwrap_or_default();
     tr_args(reason.label(), &[number.as_str()])
 }
@@ -228,9 +262,15 @@ pub fn reason_label(reason: Reason) -> String {
 /// Notice N7 for `unavailable`, with `effective` the entry CrossFX runs instead.
 #[must_use]
 pub fn n7(unavailable: Unavailable, effective: Entry) -> String {
+    n7_with(unavailable, effective, false)
+}
+
+/// [`n7`] with whether the local `Install driver` button is available.
+#[must_use]
+pub fn n7_with(unavailable: Unavailable, effective: Entry, local_install: bool) -> String {
     let chosen = entry_label(unavailable.entry);
     let instead = entry_label(effective);
-    let reason = reason_label(unavailable.reason);
+    let reason = reason_label_for(unavailable.reason, local_install);
     // The reason's label is a sentence of its own: no full stop of its own to double.
     let reason = reason.trim_end_matches('.');
     tr_args(N7, &[&chosen, &instead, reason])
@@ -379,6 +419,128 @@ pub const APO_TIMEOUT_NOTICE: &str = "The APO helper did not finish in time.";
 /// Notice: removal phase 2 waits for a Windows restart.
 pub const APO_REMOVAL_PENDING_NOTICE: &str =
     "The APO will finish being removed after Windows restarts.";
+
+// ---- the FxSound driver's actions in the selector and notices (1.2.0) -------------------------
+// The driver is FxSound LLC's, installed by CrossFX's setup; the wording keeps "installed by
+// CrossFX" ("the FxSound driver installed by CrossFX" / "that CrossFX's setup carries") and never
+// says CrossFX made or owns it. Buttons, tooltips and confirmations, then the notices the actions
+// and the offer show.
+
+/// «Удалить драйвер» / "Remove driver": the secondary action on entry 3 while CrossFX's device is
+/// there. Below its question and its tooltip.
+pub const REMOVE_DRIVER_BUTTON: &str = "Remove driver";
+/// What «Удалить драйвер» does, on hover.
+pub const REMOVE_DRIVER_NOTE: &str = "Removes the FxSound driver installed by CrossFX. Drivers \
+                                       from other programs are not touched.";
+/// The question before removing the driver.
+pub const DRIVER_REMOVE_QUESTION: &str = "Remove the FxSound driver installed by CrossFX?";
+/// The question when the helper's dry run says another program has put a driver on CrossFX's
+/// device (exit 4): default No, as the uninstallers ask. Another session (exit 15) is never asked
+/// about, it is kept without a question ([`DRIVER_UNATTENDED_LEFT_NOTICE`]).
+pub const DRIVER_REMOVE_SHARED_QUESTION: &str = "Another program has installed a driver on \
+                                                   CrossFX's device. Remove the device anyway? \
+                                                   Choose No to leave it in place.";
+/// The question before installing the driver from the local helper and package.
+pub const DRIVER_INSTALL_QUESTION: &str = "Install the FxSound driver that CrossFX's setup \
+                                            carries? Windows asks for administrator permission.";
+/// The offer after another program's FxSound driver (often the original's) is gone and no FxSound
+/// driver is installed: a notice with [`crate::state::INSTALL_DRIVER_BUTTON`], never a startup
+/// window. Neutral about which program's driver was there, since another program's driver triggers
+/// it too.
+pub const DRIVER_OFFER_NOTICE: &str = "No FxSound driver is installed now. CrossFX can install the \
+                                        FxSound driver that its setup carries.";
+/// The helper's `install` ended 0 or 2: the driver is installed.
+pub const DRIVER_INSTALLED_NOTICE: &str = "The FxSound driver installed by CrossFX is installed.";
+/// The helper's `remove` ended 0: the driver was removed.
+pub const DRIVER_REMOVED_NOTICE: &str = "The FxSound driver installed by CrossFX was removed.";
+/// The helper's `remove` ended 30: Windows asks for a restart.
+pub const DRIVER_RESTART_REMOVE_NOTICE: &str =
+    "Restart Windows to finish removing the FxSound driver.";
+/// The helper's `remove` ended 2: nothing of CrossFX's was installed.
+pub const DRIVER_NOTHING_TO_REMOVE_NOTICE: &str =
+    "No FxSound driver installed by CrossFX was found. Nothing was removed.";
+/// The helper's `remove` ended 3 or 9: the original FxSound is installed or a program named
+/// FxSound.exe runs; nothing was changed.
+pub const DRIVER_ORIGINAL_PROTECTED_NOTICE: &str = "The original FxSound is installed or running, \
+                                                      so CrossFX left the FxSound driver \
+                                                      untouched.";
+/// The helper left a device another program has put a driver on (exit 4, or 5 and 6 for remove):
+/// nothing was removed.
+pub const DRIVER_SHARED_LEFT_NOTICE: &str = "Another program has installed a driver on CrossFX's \
+                                              device, so the device was left in place. Nothing was \
+                                              removed.";
+/// The helper's `remove` or `remove --dry-run` found CrossFX running in another user's session
+/// (exit 15, R2d): the device and everything else were left in place; the app never asks to remove
+/// a device there.
+pub const DRIVER_UNATTENDED_LEFT_NOTICE: &str = "CrossFX is running in another user's session, so \
+                                                 the FxSound driver was left in place. Nothing was \
+                                                 removed.";
+/// The helper's `install` or `remove` found CrossFX's device disabled (exit 7): left disabled.
+pub const DRIVER_DISABLED_NOTICE: &str = "The FxSound driver's device is disabled in Device \
+                                          Manager, so CrossFX left it as it is.";
+/// The helper refused to run (exit 10): not from CrossFX's folder, or not elevated.
+pub const DRIVER_REFUSED_NOTICE: &str = "The driver helper was refused: it runs only from \
+                                         CrossFX's folder, with administrator rights. Nothing was \
+                                         changed.";
+/// The helper is the wrong architecture (exit 11).
+pub const DRIVER_WRONG_ARCH_NOTICE: &str = "The FxSound driver is not available on this \
+                                            computer's architecture. Nothing was changed.";
+/// The helper's package files are absent or differ (exit 12, install only).
+pub const DRIVER_PACKAGE_DAMAGED_NOTICE: &str = "A file of the FxSound driver package is missing \
+                                                 or damaged, so the driver was not installed.";
+/// The helper reached its time limit (exit 13).
+pub const DRIVER_TIME_LIMIT_NOTICE: &str = "The driver helper reached its time limit. Run the \
+                                            same action again to finish or undo it.";
+/// The helper failed and rolled back (exit 20) during an install.
+pub const DRIVER_FAILED_INSTALL_NOTICE: &str = "The FxSound driver could not be installed: the \
+                                                driver helper failed and left nothing changed.";
+/// The helper failed and rolled back (exit 20) during a removal.
+pub const DRIVER_FAILED_REMOVE_NOTICE: &str = "The FxSound driver could not be removed: the \
+                                               driver helper failed and left the driver in place.";
+/// The helper's rollback did not finish (exit 21).
+pub const DRIVER_ROLLBACK_INCOMPLETE_NOTICE: &str = "Changing the FxSound driver failed, and \
+                                                     undoing the change did not finish. Run the \
+                                                     same action again to complete the undo.";
+/// The engine did not confirm it handed the playback default back (or could not): the removal did
+/// not start and the driver is untouched.
+pub const DRIVER_NO_HANDBACK_NOTICE: &str = "CrossFX could not hand the playback default back, so \
+                                             the FxSound driver was left in place. Nothing was \
+                                             removed.";
+/// The helper's `install` ended 5 or 6: another program's FxSound driver is present and working or
+/// broken; CrossFX does not change another program's device.
+pub const DRIVER_OTHER_PRESENT_NOTICE: &str = "An FxSound driver installed by another program is \
+                                                present, so CrossFX left it untouched.";
+/// The administrator prompt was cancelled: nothing was changed.
+pub const DRIVER_CANCELLED_NOTICE: &str = "The FxSound driver was not changed: the administrator \
+                                            prompt was cancelled.";
+/// The helper ended with an unexpected failure `%s` (its exit code).
+pub const DRIVER_FAILED_NOTICE: &str = "The FxSound driver could not be changed (code %s).";
+/// The helper could not run or did not finish: no code to name.
+pub const DRIVER_FAILED_GENERIC_NOTICE: &str = "The FxSound driver could not be changed.";
+/// The helper did not exit within the window's time limit.
+pub const DRIVER_TIMEOUT_NOTICE: &str = "The driver helper did not finish in time.";
+/// The helper is not beside an installed CrossFX (the portable copy), or could not be started.
+pub const DRIVER_HELPER_MISSING_NOTICE: &str = "The FxSound driver helper is missing. Run \
+                                                  CrossFX's setup program to manage the FxSound \
+                                                  driver.";
+
+/// [`DRIVER_FAILED_NOTICE`] with the helper's exit code.
+#[must_use]
+pub fn driver_failed_notice(code: u32) -> String {
+    tr_args(DRIVER_FAILED_NOTICE, &[&code.to_string()])
+}
+
+/// [`DRIVER_FAILED_NOTICE`] with a signed exit code as the process reported it: negative or
+/// abnormal ends keep their signed value and hex form, never a substituted `1`.
+#[must_use]
+pub fn driver_failed_code_notice(code: i32) -> String {
+    let text = if code < 0 {
+        format!("{code} (0x{:08X})", code.cast_unsigned())
+    } else {
+        code.to_string()
+    };
+    tr_args(DRIVER_FAILED_NOTICE, &[&text])
+}
 
 /// [`APO_FAILED_NOTICE`] with the helper's exit code.
 #[must_use]
@@ -533,7 +695,7 @@ const REMEDY_REMOVED_MSI: &str = "To install the driver again, change CrossFX's 
                                   twice (Windows Settings > Apps > CrossFX > Modify): first clear \
                                   the FxSound driver, then select it again. Or uninstall CrossFX \
                                   and install the .msi again.";
-const REMEDY_RESTART_PENDING: &str = "Restart Windows to finish installing the FxSound driver.";
+pub const REMEDY_RESTART_PENDING: &str = "Restart Windows to finish installing the FxSound driver.";
 const REMEDY_NO_ENDPOINT: &str = "Windows has not given the driver a playback device yet. Wait a \
                                   moment; if it stays so, restart Windows or look at the device \
                                   in Device Manager.";
@@ -565,6 +727,23 @@ const REMEDY_NO_DRIVER_OWN_THERE: &str = "No FxSound driver from another program
 const REMEDY_NO_DRIVER_NONE: &str = "No FxSound driver from another program is installed, and \
                                      CrossFX's setup cannot install one here. Use a virtual \
                                      cable.";
+/// The reasons' labels where the local `Install driver` button is offered: the status line and
+/// the Details dialog name the button instead of setup or the `.msi` installation.
+const NOT_INSTALLED_LOCAL: &str = "Not installed: choose “Install driver”";
+/// Remedies where the local `Install driver` button can install from CrossFX's own helper and
+/// package: one click instead of running setup or changing the `.msi` installation.
+const REMEDY_INSTALL_FAILED_INSTALL: &str = "Choose “Install driver” to try installing the FxSound \
+                                             driver again. CrossFX's README explains the code.";
+const REMEDY_NOT_INSTALLED_INSTALL: &str = "Choose “Install driver” to install the FxSound Audio \
+                                            Enhancer driver CrossFX's setup carries.";
+const REMEDY_MSI_FEATURE_OFF_INSTALL: &str = "Choose “Install driver” to install the FxSound \
+                                              Audio Enhancer driver without changing the .msi \
+                                              installation.";
+const REMEDY_REMOVED_INSTALL: &str = "Choose “Install driver” to install the FxSound driver \
+                                      again.";
+const REMEDY_NO_DRIVER_INSTALL: &str = "No FxSound driver from another program is installed. \
+                                        Choose “Install driver” to install the FxSound driver \
+                                        CrossFX's setup carries; it then appears as “%s”.";
 
 /// One of the panel's seven captioned lines, in the order the pane draws them (§7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -705,6 +884,18 @@ pub enum OwnDriver {
 /// and 2, whose texts are their own.
 #[must_use]
 pub fn remedy(reason: Reason, edition: Edition, own: OwnDriver) -> Option<String> {
+    remedy_for(reason, edition, own, false)
+}
+
+/// [`remedy`] with whether the local `Install driver` button is offered: the states the button
+/// covers then name it instead of setup or changing the `.msi` installation.
+#[must_use]
+pub fn remedy_for(
+    reason: Reason,
+    edition: Edition,
+    own: OwnDriver,
+    local_install: bool,
+) -> Option<String> {
     let msi = edition == Edition::Msi;
     let other_entry = || entry_label(Entry::FxsoundOther);
     let own_entry = || entry_label(Entry::FxsoundCrossfx);
@@ -714,12 +905,16 @@ pub fn remedy(reason: Reason, edition: Edition, own: OwnDriver) -> Option<String
         }
         Reason::OriginalInstalled => tr_args(REMEDY_ORIGINAL_INSTALLED, &[&other_entry()]),
         Reason::Arm64 => tr(REMEDY_ARM64),
+        Reason::InstallFailed(_) if local_install => tr(REMEDY_INSTALL_FAILED_INSTALL),
         Reason::InstallFailed(_) if msi => tr(REMEDY_INSTALL_FAILED_MSI),
         Reason::InstallFailed(_) => tr(REMEDY_INSTALL_FAILED),
+        Reason::NotInstalled if local_install => tr(REMEDY_NOT_INSTALLED_INSTALL),
         Reason::NotInstalled => tr(REMEDY_NOT_INSTALLED),
+        Reason::MsiFeatureOff if local_install => tr(REMEDY_MSI_FEATURE_OFF_INSTALL),
         Reason::MsiFeatureOff => tr(REMEDY_MSI_FEATURE_OFF),
         Reason::NoDriverInSetup => tr(REMEDY_NO_DRIVER_IN_SETUP),
         Reason::ZipEdition => tr(REMEDY_ZIP_EDITION),
+        Reason::Removed if local_install => tr(REMEDY_REMOVED_INSTALL),
         Reason::Removed if msi => tr(REMEDY_REMOVED_MSI),
         Reason::Removed => tr(REMEDY_REMOVED),
         Reason::RestartPending => tr(REMEDY_RESTART_PENDING),
@@ -731,6 +926,9 @@ pub fn remedy(reason: Reason, edition: Edition, own: OwnDriver) -> Option<String
         Reason::NoDriver => match own {
             OwnDriver::There => tr_args(REMEDY_NO_DRIVER_OWN_THERE, &[&own_entry()]),
             OwnDriver::Unreachable => tr(REMEDY_NO_DRIVER_NONE),
+            OwnDriver::Installable if local_install => {
+                tr_args(REMEDY_NO_DRIVER_INSTALL, &[&own_entry()])
+            }
             OwnDriver::Installable if msi => tr_args(REMEDY_NO_DRIVER_MSI, &[&own_entry()]),
             OwnDriver::Installable => tr_args(REMEDY_NO_DRIVER, &[&own_entry()]),
         },
@@ -804,6 +1002,17 @@ pub struct ModesPane {
     pub apo_pending_removal: bool,
     /// The latest live APO status from the engine ([`crossfx_core::apo::ApoStatusSnapshot`]).
     pub apo: Option<crossfx_core::apo::ApoStatusSnapshot>,
+    /// The installed helper and bundled package are present and the facts allow installing the
+    /// FxSound driver locally: x64, an installed `setup.exe` or `.msi` copy that carries it, no
+    /// original FxSound or other FxSound driver, no CrossFX devnode, no restart pending. Entry 3
+    /// then offers «Установить драйвер» / "Install driver" instead of the setup/releases link.
+    pub driver_install_available: bool,
+    /// The helper is present and entry 3's devnode is CrossFX's to remove: not while the original
+    /// FxSound is installed or running, and not outside the console session or in another user's
+    /// session. Entry 3 shows «Удалить драйвер» / "Remove driver".
+    pub driver_remove_available: bool,
+    /// The driver helper runs (a dry run, install or removal): the driver buttons are disabled.
+    pub driver_busy: bool,
 }
 
 /// The primary action of entry 1 for its current reason (rev 4 R4-D42).
@@ -972,7 +1181,7 @@ impl ModesPane {
         let subject =
             hovered.or_else(|| selected.is_none().then(|| self.panel_entry(chosen, None)));
         if let Some(reason) = subject.and_then(|entry| self.reason(entry)) {
-            return Some(reason_label(reason));
+            return Some(reason_label_for(reason, self.driver_install_available));
         }
         if let Some(halt) = &self.halt {
             return Some(halt.label());
@@ -1033,6 +1242,14 @@ impl ModesPane {
             }
             Entry::FxsoundCrossfx => match self.reason(entry)? {
                 Reason::NotInstalled
+                | Reason::MsiFeatureOff
+                | Reason::Removed
+                | Reason::InstallFailed(_)
+                    if self.driver_install_available =>
+                {
+                    Some(NoticeLink::InstallDriver)
+                }
+                Reason::NotInstalled
                 | Reason::NoDriverInSetup
                 | Reason::ZipEdition
                 | Reason::Removed => Some(e3_driver_link(self.edition())),
@@ -1040,6 +1257,12 @@ impl ModesPane {
             },
             Entry::Apo | Entry::FxsoundOther => None,
         }
+    }
+
+    /// Whether entry 3 shows its secondary «Удалить драйвер» / "Remove driver" button now.
+    #[must_use]
+    pub fn remove_driver_available(&self, entry: Entry) -> bool {
+        entry == Entry::FxsoundCrossfx && self.driver_remove_available
     }
 }
 
@@ -1207,10 +1430,11 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
         ))
     }));
     blocks.push(spatial_once());
+    let local_install = pane.driver_install_available;
     if let Some(reason) = pane.reason(entry)
-        && let Some(remedy) = remedy(reason, pane.edition(), pane.own_driver())
+        && let Some(remedy) = remedy_for(reason, pane.edition(), pane.own_driver(), local_install)
     {
-        blocks.push(captioned(reason_label(reason), remedy));
+        blocks.push(captioned(reason_label_for(reason, local_install), remedy));
     }
     ModeDetails {
         title: tr(DRIVER_DETAILS_TITLE),
@@ -2322,6 +2546,162 @@ mod tests {
         busy.apo_busy = true;
         assert!(busy.remove_disabled());
         assert!(details(Entry::Apo, &busy).apo_busy);
+    }
+
+    #[test]
+    fn entry_threes_install_button_replaces_the_link_only_where_locally_installable() {
+        let facts = pc(false, false);
+        let mut modes_pane = pane(&AudioMode::Auto, &facts, None);
+        assert_eq!(
+            modes_pane.action(Entry::FxsoundCrossfx, false),
+            Some(NoticeLink::CrossfxSetup)
+        );
+        assert!(!modes_pane.remove_driver_available(Entry::FxsoundCrossfx));
+        modes_pane.driver_install_available = true;
+        assert_eq!(
+            modes_pane.action(Entry::FxsoundCrossfx, false),
+            Some(NoticeLink::InstallDriver)
+        );
+        assert_eq!(NoticeLink::InstallDriver.label(), "Install driver");
+        assert_eq!(NoticeLink::InstallDriver.url(), None);
+        assert!(NoticeLink::InstallDriver.note().is_some());
+        // A working devnode has no install button; only Remove driver where the flags say so.
+        let working = pane(&AudioMode::Auto, &pc(true, true), None);
+        assert_eq!(working.action(Entry::FxsoundCrossfx, false), None);
+        assert!(!working.remove_driver_available(Entry::FxsoundCrossfx));
+        let mut removable = working;
+        removable.driver_remove_available = true;
+        assert!(removable.remove_driver_available(Entry::FxsoundCrossfx));
+        assert!(!removable.remove_driver_available(Entry::Cable));
+    }
+
+    #[test]
+    fn local_install_texts_and_raw_helper_codes_replace_the_installer_instructions() {
+        // The three N4 variants with the local button name it instead of setup or the .msi.
+        assert_eq!(
+            DriverNotice::NotInstalled.text_with(Edition::Setup, true),
+            "The FxSound driver is not installed. Choose “Install driver” to install it, or choose another audio mode."
+        );
+        assert_eq!(
+            DriverNotice::Gone.text_with(Edition::Msi, true),
+            "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Choose “Install driver” to install it again, or choose another audio mode."
+        );
+        assert_eq!(
+            DriverNotice::NotStartedAfterRestart.text_with(Edition::Setup, true),
+            "The FxSound driver installed by CrossFX's setup did not start after the restart. Choose “Install driver” to install it again, or choose another audio mode."
+        );
+        // Without the local button the installer instructions stay as they were.
+        assert!(
+            DriverNotice::Gone
+                .text_with(Edition::Msi, false)
+                .contains("change CrossFX's installation")
+        );
+        assert!(
+            DriverNotice::NotInstalled
+                .text_with(Edition::Setup, false)
+                .contains("Run CrossFX's setup program")
+        );
+
+        // The status labels and remedies name the button only where it is offered.
+        for reason in [Reason::NotInstalled, Reason::MsiFeatureOff] {
+            assert_eq!(
+                reason_label_for(reason, true),
+                "Not installed: choose “Install driver”"
+            );
+            assert_ne!(reason_label_for(reason, true), reason_label(reason));
+        }
+        assert_eq!(
+            reason_label_for(Reason::NotInstalled, false),
+            reason_label(Reason::NotInstalled)
+        );
+        let unavailable = Unavailable {
+            entry: Entry::FxsoundCrossfx,
+            reason: Reason::NotInstalled,
+        };
+        assert!(
+            n7_with(unavailable, Entry::Cable, true)
+                .contains("Not installed: choose “Install driver”")
+        );
+        assert_ne!(
+            n7_with(unavailable, Entry::Cable, true),
+            n7(unavailable, Entry::Cable)
+        );
+        let local_remedies = [
+            (
+                Reason::InstallFailed(20),
+                Edition::Setup,
+                OwnDriver::Installable,
+                "try installing the FxSound driver again",
+            ),
+            (
+                Reason::NotInstalled,
+                Edition::Setup,
+                OwnDriver::Installable,
+                "install the FxSound Audio Enhancer driver CrossFX's setup carries",
+            ),
+            (
+                Reason::MsiFeatureOff,
+                Edition::Msi,
+                OwnDriver::Installable,
+                "without changing the .msi installation",
+            ),
+            (
+                Reason::Removed,
+                Edition::Msi,
+                OwnDriver::Installable,
+                "install the FxSound driver again",
+            ),
+            (
+                Reason::NoDriver,
+                Edition::Setup,
+                OwnDriver::Installable,
+                "it then appears as",
+            ),
+        ];
+        for (reason, edition, own, wanted) in local_remedies {
+            let text = remedy_for(reason, edition, own, true).expect("a remedy");
+            assert!(text.contains("Choose “Install driver”"), "{text}");
+            assert!(text.contains(wanted), "{text}");
+            assert_ne!(Some(text), remedy(reason, edition, own));
+        }
+        // Reasons the button cannot fix keep their own instructions.
+        assert_eq!(
+            remedy_for(
+                Reason::ZipEdition,
+                Edition::Zip,
+                OwnDriver::Installable,
+                true
+            ),
+            remedy(Reason::ZipEdition, Edition::Zip, OwnDriver::Installable)
+        );
+        assert_eq!(
+            remedy_for(
+                Reason::OriginalInstalled,
+                Edition::Setup,
+                OwnDriver::Unreachable,
+                true
+            ),
+            remedy(
+                Reason::OriginalInstalled,
+                Edition::Setup,
+                OwnDriver::Unreachable
+            )
+        );
+
+        // Raw exit codes: non-negative decimal, negative signed with its 32-bit hex form.
+        assert_eq!(driver_failed_code_notice(411), driver_failed_notice(411));
+        assert_eq!(
+            driver_failed_code_notice(-1),
+            "The FxSound driver could not be changed (code -1 (0xFFFFFFFF))."
+        );
+        assert_eq!(
+            driver_failed_code_notice(i32::MIN),
+            "The FxSound driver could not be changed (code -2147483648 (0x80000000))."
+        );
+        assert_eq!(
+            driver_failed_code_notice(0),
+            "The FxSound driver could not be changed (code 0)."
+        );
     }
 
     #[test]

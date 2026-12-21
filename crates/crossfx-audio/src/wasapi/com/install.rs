@@ -283,6 +283,7 @@ pub(crate) fn read() -> InstallFacts {
         bundled: number(fxvad::FXVAD_BUNDLED) == Some(1),
         outcome: number(fxvad::FXVAD_OUTCOME).and_then(|n| u32::try_from(n).ok()),
         outcome_time: number(fxvad::FXVAD_OUTCOME_TIME),
+        declined: number(fxvad::FXVAD_DECLINED) == Some(1),
         boot: boot_time(),
         original_installed: original_installed(),
         arm64: arm64(),

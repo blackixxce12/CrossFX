@@ -17,8 +17,7 @@ pub enum Exit {
     /// 3: kept: the original FxSound is installed.
     FxsoundInstalled,
     /// 4: `--dry-run` only: `remove` had better keep CrossFX's device (the installers answer
-    /// `forget`): another program has installed a driver on it, or CrossFX runs in a session
-    /// nobody is at (R2b, R2d).
+    /// `forget`): another program has installed a driver on it since (R2b).
     SharedDevice,
     /// 5: nothing: an FxSound driver installed by another program is present and working.
     OtherWorking,
@@ -39,6 +38,11 @@ pub enum Exit {
     PackageDamaged,
     /// 13: the time limit was reached; the next run finishes or undoes it.
     TimeLimit,
+    /// 15: CrossFX runs in a session nobody is at (another user's, or one switched away from):
+    /// `remove` and `remove --dry-run` keep CrossFX's device (R2d). Not a refusal of the user's:
+    /// the installers answer `forget`, which keeps the device, and the app never offers to remove
+    /// it there.
+    Unattended,
     /// 20: failed and rolled back.
     Failed,
     /// 21: the rollback is incomplete.
@@ -49,7 +53,7 @@ pub enum Exit {
 
 impl Exit {
     /// Every code, in the table's order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Changed,
         Self::Nothing,
         Self::FxsoundInstalled,
@@ -63,6 +67,7 @@ impl Exit {
         Self::WrongArch,
         Self::PackageDamaged,
         Self::TimeLimit,
+        Self::Unattended,
         Self::Failed,
         Self::RollbackIncomplete,
         Self::RestartNeeded,
@@ -85,6 +90,7 @@ impl Exit {
             Self::WrongArch => 11,
             Self::PackageDamaged => 12,
             Self::TimeLimit => crossfx_hardening::EXIT_TIME_LIMIT,
+            Self::Unattended => 15,
             Self::Failed => 20,
             Self::RollbackIncomplete => 21,
             Self::RestartNeeded => 30,
@@ -110,8 +116,7 @@ impl Exit {
             Self::Nothing => "nothing to do",
             Self::FxsoundInstalled => "kept: the original FxSound is installed",
             Self::SharedDevice => {
-                "CrossFX's device should stay: another program has installed a driver on it since, \
-                 or CrossFX runs in a session nobody is at"
+                "CrossFX's device should stay: another program has installed a driver on it since"
             }
             Self::OtherWorking => {
                 "an FxSound driver installed by another program is present and working"
@@ -129,6 +134,9 @@ impl Exit {
             Self::PackageDamaged => "a package file is absent or its hash differs",
             Self::TimeLimit => {
                 "the time limit was reached; run the setup again to complete or undo it"
+            }
+            Self::Unattended => {
+                "CrossFX runs in a session nobody is at; the device stays: forget keeps it"
             }
             Self::Failed => "failed and rolled back",
             Self::RollbackIncomplete => "failed; the rollback is incomplete",
@@ -152,10 +160,11 @@ mod tests {
         let codes: Vec<u8> = Exit::ALL.iter().map(|e| e.code()).collect();
         assert_eq!(
             codes,
-            [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 21, 30],
+            [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 20, 21, 30],
             "rev 2 §3.2.6 plus rev 3's exit 9"
         );
         assert!(!codes.contains(&14), "exit 14 is withdrawn (OD23)");
+        assert_eq!(Exit::Unattended.code(), 15);
         // The failures the app reads back as `install_failed`, and the restart.
         let failures: Vec<u32> = [
             Exit::PackageDamaged,

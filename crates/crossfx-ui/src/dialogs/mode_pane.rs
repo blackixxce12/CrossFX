@@ -31,8 +31,8 @@ use super::{
     DialogResponse, TextButton, draw_fitted, draw_truncated, link_in, normal_font, small_font,
 };
 use crate::modes::{
-    self, APO_REMOVE, AUDIO_MODE_HEADING, ApoPrimary, CHOOSE_AUTOMATICALLY, DETAILS, Line,
-    ModesPane, RIGHT_CLICK_TIP,
+    self, APO_BUSY_TIP, APO_REMOVE, AUDIO_MODE_HEADING, ApoPrimary, CHOOSE_AUTOMATICALLY, DETAILS,
+    Line, ModesPane, REMOVE_DRIVER_BUTTON, REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
 };
 use crate::state::NoticeLink;
 use crate::theme::{FxColor, Palette};
@@ -468,8 +468,15 @@ pub fn show(
         .as_ref()
         .map(NoticeLink::label)
         .or_else(|| primary.map(ApoPrimary::label));
-    let remove_available = modes_pane.remove_available(shown);
-    let remove_label = remove_available.then(|| tr(APO_REMOVE));
+    let apo_remove = modes_pane.remove_available(shown);
+    let driver_remove = modes_pane.remove_driver_available(shown);
+    let remove_label = if apo_remove {
+        Some(tr(APO_REMOVE))
+    } else if driver_remove {
+        Some(tr(REMOVE_DRIVER_BUTTON))
+    } else {
+        None
+    };
     let (details_rect, action_rect, remove_rect) = button_rects_with(
         ui.ctx(),
         rects.buttons,
@@ -482,17 +489,24 @@ pub fn show(
         response.push(SettingsAction::ShowModeDetails(shown));
     }
     if let (Some(link), Some(label), Some(rect)) = (link, action_label.as_deref(), action_rect) {
-        let button = TextButton::new(label).show(ui, rect, palette, id.with("action"));
+        let disabled = link == NoticeLink::InstallDriver && modes_pane.driver_busy;
+        let button =
+            TextButton::new(label)
+                .enabled(!disabled)
+                .show(ui, rect, palette, id.with("action"));
         focus_inside |= button.has_focus();
         if button.clicked()
+            && !disabled
             && let Some(action) = link_action(link.clone())
         {
             response.push(action);
         }
-        if !state.settings.hide_help_tooltips
-            && let Some(note) = link.note()
-        {
-            let _ = button.on_hover_text(note);
+        if !state.settings.hide_help_tooltips {
+            if disabled {
+                let _ = button.on_hover_text(tr(APO_BUSY_TIP));
+            } else if let Some(note) = link.note() {
+                let _ = button.on_hover_text(note);
+            }
         }
     } else if let (Some(primary), Some(label), Some(rect)) =
         (primary, action_label.as_deref(), action_rect)
@@ -516,20 +530,35 @@ pub fn show(
         }
     }
     if let (Some(label), Some(rect)) = (remove_label.as_deref(), remove_rect) {
-        let disabled = modes_pane.remove_disabled();
+        let driver = shown == Entry::FxsoundCrossfx;
+        let disabled = if driver {
+            modes_pane.driver_busy
+        } else {
+            modes_pane.remove_disabled()
+        };
         let button =
             TextButton::new(label)
                 .enabled(!disabled)
                 .show(ui, rect, palette, id.with("remove"));
         focus_inside |= button.has_focus();
         if button.clicked() && !disabled {
-            response.push(SettingsAction::ApoRemove);
+            response.push(if driver {
+                SettingsAction::RemoveDriver
+            } else {
+                SettingsAction::ApoRemove
+            });
         }
-        if !state.settings.hide_help_tooltips
-            && disabled
-            && let Some(tip) = modes_pane.primary_tip(ApoPrimary::SetUp)
-        {
-            let _ = button.on_hover_text(tip);
+        if !state.settings.hide_help_tooltips {
+            if driver {
+                let tip = if disabled {
+                    tr(APO_BUSY_TIP)
+                } else {
+                    tr(REMOVE_DRIVER_NOTE)
+                };
+                let _ = button.on_hover_text(tip);
+            } else if disabled && let Some(tip) = modes_pane.primary_tip(ApoPrimary::SetUp) {
+                let _ = button.on_hover_text(tip);
+            }
         }
     }
 
@@ -557,6 +586,7 @@ pub fn show(
 pub fn link_action(link: NoticeLink) -> Option<SettingsAction> {
     match link {
         NoticeLink::VbCable => Some(SettingsAction::GetVbCable),
+        NoticeLink::InstallDriver => Some(SettingsAction::InstallDriver),
         other => other
             .url()
             .map(|url| SettingsAction::OpenUrl(url.to_owned())),
@@ -1335,6 +1365,92 @@ mod tests {
         assert_eq!(
             harness.click(&open, close.center(), PointerButton::Primary),
             [SettingsAction::CloseModeDetails]
+        );
+    }
+
+    #[test]
+    fn entry_three_shows_install_and_remove_driver_buttons_and_hides_them_while_busy() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+
+        // Locally installable: "Install driver" replaces the setup/releases link; clicking it
+        // emits InstallDriver, and no Remove driver button is shown.
+        let mut installable = state(AudioMode::Auto, Some(facts(true, false)));
+        installable.modes.driver_install_available = true;
+        harness.point(&installable, rects.rows[2].center());
+        let texts = harness.frame(&installable, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Install driver"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Download CrossFX setup…"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Remove driver"), "{texts:?}");
+        let (_, action, _) =
+            button_rects_with(&harness.ctx, rects.buttons, Some("Install driver"), None);
+        assert_eq!(
+            harness.click(
+                &installable,
+                action.expect("install button").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::InstallDriver]
+        );
+
+        // Busy: the install button is disabled and a click does nothing.
+        let mut busy = installable.clone();
+        busy.modes.driver_busy = true;
+        harness.point(&busy, rects.rows[2].center());
+        assert!(
+            harness
+                .click(
+                    &busy,
+                    action.expect("install button").center(),
+                    PointerButton::Primary
+                )
+                .is_empty()
+        );
+
+        // Whose devnode is present: secondary "Remove driver" on the right; clicking it emits
+        // RemoveDriver. No install action beside it.
+        let mut installed = state(
+            AudioMode::Auto,
+            Some(ModeFacts {
+                crossfx_driver: CrossfxDriverFacts {
+                    devnode: Some(DriverState::Working),
+                    edition: Edition::Setup,
+                    bundled: true,
+                    ..CrossfxDriverFacts::default()
+                },
+                cable: true,
+                ..ModeFacts::default()
+            }),
+        );
+        installed.modes.driver_remove_available = true;
+        harness.point(&installed, rects.rows[2].center());
+        let texts = harness.frame(&installed, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Remove driver"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Install driver"), "{texts:?}");
+        let (_, _, remove) =
+            button_rects_with(&harness.ctx, rects.buttons, None, Some("Remove driver"));
+        assert_eq!(
+            harness.click(
+                &installed,
+                remove.expect("remove button").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::RemoveDriver]
+        );
+        // While a driver helper runs, Remove driver is disabled too.
+        let mut busy_remove = installed.clone();
+        busy_remove.modes.driver_busy = true;
+        assert!(
+            harness
+                .click(
+                    &busy_remove,
+                    remove.expect("remove button").center(),
+                    PointerButton::Primary
+                )
+                .is_empty()
         );
     }
 

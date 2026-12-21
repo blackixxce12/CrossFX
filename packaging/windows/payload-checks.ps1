@@ -716,16 +716,130 @@ function Get-FileDescription([string]$path) {
     return ([string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileDescription).Trim()
 }
 
-# What T-B2, T-B4m and T-B7 read from a built .msi, read-only: its payload (Get-MsiPayload), its
-# features, the names in its Binary table, its custom actions and the FxvadBundled value it writes.
+# What T-B2, T-B4m, T-B7 and the driver-decline check read from a built .msi, read-only: its
+# payload (Get-MsiPayload), its features, the names in its Binary table, its custom actions, the
+# action targets, the relevant table rows and the FxvadBundled value it writes.
 function Read-MsiFacts([string]$msi) {
+    $targets = @{}
+    $actionRows = Get-MsiRows $msi 'SELECT `Action`, `Target` FROM `CustomAction`' 2
+    foreach ($row in $actionRows) {
+        $targets[[string]$row[0]] = [string]$row[1]
+    }
     return @{
         Payload = (Get-MsiPayload $msi)
         Features = @(Get-MsiColumn $msi 'SELECT `Feature` FROM `Feature`')
         Binaries = @(Get-MsiColumn $msi 'SELECT `Name` FROM `Binary`')
         Actions = @(Get-MsiColumn $msi 'SELECT `Action` FROM `CustomAction`')
         Bundled = @(Get-MsiColumn $msi 'SELECT `Value` FROM `Registry` WHERE `Name` = ''FxvadBundled''')
+        Targets = $targets
+        RegLocator = (Get-MsiRows $msi 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5)
+        Upgrade = (Get-MsiRows $msi 'SELECT `Attributes`, `ActionProperty` FROM `Upgrade`' 2)
+        Conditions = (Get-MsiRows $msi 'SELECT `Feature_`, `Level`, `Condition` FROM `Condition`' 3)
+        InstallUISequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`' 3)
+        InstallExecuteSequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)
     }
+}
+
+# The driver-decline fix (1.2.0) in a driver-bearing .msi: the Upgrade row migrates features (bit
+# 0x200); the FxvadDeclined value is found as raw 64-bit (type 0x12); the Level conditions test
+# FXVADDECLINED = "#1" and never the unquoted integer form; FxvadDeclinedState and FxvadDeclineNote
+# exist and are scheduled after MigrateFeatureStates / before InstallFinalize in both sequences;
+# the uninstaller's cmd.exe handles exits 0/3/4/15 with delayed expansion; and the forget outcome
+# removes the FxvadDeclined marker too. Throws with a T-DRV message on any mismatch.
+function Assert-MsiDriverDecline([string]$name, [hashtable]$facts) {
+    $upgrade = @($facts.Upgrade | Where-Object { [string]$_[1] -eq 'WIX_UPGRADE_DETECTED' })
+    if ($upgrade.Count -lt 1) {
+        throw "T-DRV: $name has no Upgrade row for WIX_UPGRADE_DETECTED"
+    }
+    if ((([int]$upgrade[0][0]) -band 512) -eq 0) {
+        throw "T-DRV: $name's Upgrade row for WIX_UPGRADE_DETECTED does not migrate features (attributes $($upgrade[0][0]))"
+    }
+    $locator = @($facts.RegLocator | Where-Object { [string]$_[0] -eq 'FxvadDeclinedValue' })
+    if ($locator.Count -ne 1) {
+        throw "T-DRV: $name has $($locator.Count) FxvadDeclinedValue registry searches, not 1"
+    }
+    $loc = $locator[0]
+    if ([string]$loc[1] -ne '2' -or [string]$loc[2] -ne 'SOFTWARE\CrossFX' -or [string]$loc[3] -ne 'FxvadDeclined') {
+        throw "T-DRV: $name's FxvadDeclinedValue search is not HKLM\SOFTWARE\CrossFX\FxvadDeclined: $($loc -join ' | ')"
+    }
+    $type = [int]$loc[4]
+    if ((($type -band 16) -eq 0) -or (($type -band 2) -eq 0)) {
+        throw "T-DRV: $name's FxvadDeclinedValue search type $type is not raw 64-bit (0x12)"
+    }
+    foreach ($level in @('0', '101')) {
+        $rows = @($facts.Conditions | Where-Object { [string]$_[0] -eq 'FxvadDriver' -and [string]$_[1] -eq $level })
+        if ($rows.Count -ne 1) {
+            throw "T-DRV: $name has $($rows.Count) FxvadDriver level $level conditions, not 1"
+        }
+        $condition = [string]$rows[0][2]
+        if ($condition.IndexOf('FXVADDECLINED = "#1" AND WIX_UPGRADE_DETECTED', [System.StringComparison]::Ordinal) -lt 0) {
+            throw "T-DRV: $name's FxvadDriver level $level condition does not test FXVADDECLINED = `"#1`" on an upgrade: $condition"
+        }
+        if ($condition.IndexOf('FXVADDECLINED = 1', [System.StringComparison]::Ordinal) -ge 0) {
+            throw "T-DRV: $name's FxvadDriver level $level condition still uses the integer form FXVADDECLINED = 1: $condition"
+        }
+    }
+    $actions = @($facts.Actions)
+    foreach ($required in @('FxvadDeclineNote', 'FxvadDeclinedState')) {
+        if ($actions -cnotcontains $required) {
+            throw "T-DRV: $name has no $required custom action"
+        }
+    }
+    if (-not $facts.Targets.ContainsKey('FxvadDeclinedState') -or
+        [string]$facts.Targets['FxvadDeclinedState'] -ne 'FxvadDeclinedState') {
+        throw "T-DRV: $name's FxvadDeclinedState action is not the FxvadDeclinedState DLL entry"
+    }
+    if (-not $facts.Targets.ContainsKey('SetFxvadRemove')) {
+        throw "T-DRV: $name has no SetFxvadRemove target"
+    }
+    $remove = [string]$facts.Targets['SetFxvadRemove']
+    foreach ($part in @('/v:on', '!e!==15', '!e!==4 (%h forget)')) {
+        if ($remove.IndexOf($part, [System.StringComparison]::Ordinal) -lt 0) {
+            throw "T-DRV: $name's SetFxvadRemove lacks ${part}: $remove"
+        }
+    }
+    if ($remove.IndexOf('if not errorlevel', [System.StringComparison]::Ordinal) -ge 0) {
+        throw "T-DRV: $name's SetFxvadRemove still uses the old errorlevel ladder: $remove"
+    }
+    if (-not $facts.Targets.ContainsKey('SetFxvadForgetOutcome')) {
+        throw "T-DRV: $name has no SetFxvadForgetOutcome target"
+    }
+    $forget = [string]$facts.Targets['SetFxvadForgetOutcome']
+    if ($forget.IndexOf('FxvadDeclined', [System.StringComparison]::Ordinal) -lt 0 -or
+        $forget.IndexOf('reg.exe delete', [System.StringComparison]::Ordinal) -lt 0) {
+        throw "T-DRV: $name's FxvadForgetOutcome does not remove FxvadDeclined: $forget"
+    }
+    foreach ($sequence in @(
+            @{ Name = 'InstallUISequence'; Rows = $facts.InstallUISequence },
+            @{ Name = 'InstallExecuteSequence'; Rows = $facts.InstallExecuteSequence })) {
+        $seqName = [string]$sequence.Name
+        $rows = @($sequence.Rows)
+        $migrate = @($rows | Where-Object { [string]$_[0] -eq 'MigrateFeatureStates' })
+        $state = @($rows | Where-Object { [string]$_[0] -eq 'FxvadDeclinedState' })
+        if ($migrate.Count -ne 1) {
+            throw "T-DRV: $seqName has $($migrate.Count) MigrateFeatureStates rows, not 1"
+        }
+        if ($state.Count -ne 1) {
+            throw "T-DRV: $seqName has $($state.Count) FxvadDeclinedState rows, not 1"
+        }
+        if ([string]$state[0][1] -ne 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED') {
+            throw "T-DRV: $seqName's FxvadDeclinedState condition is '$($state[0][1])'"
+        }
+        if ([int]$state[0][2] -le [int]$migrate[0][2]) {
+            throw "T-DRV: $seqName's FxvadDeclinedState does not follow MigrateFeatureStates ($($state[0][2]) vs $($migrate[0][2]))"
+        }
+        if ($seqName -eq 'InstallExecuteSequence') {
+            $note = @($rows | Where-Object { [string]$_[0] -eq 'FxvadDeclineNote' })
+            if ($note.Count -ne 1) {
+                throw "T-DRV: $seqName has $($note.Count) FxvadDeclineNote rows, not 1"
+            }
+            $want = 'NOT REMOVE AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1'
+            if ([string]$note[0][1] -ne $want) {
+                throw "T-DRV: $seqName's FxvadDeclineNote condition is '$($note[0][1])'"
+            }
+        }
+    }
+    Write-Host "T-DRV ${name}: decline marker raw 64-bit, Level conditions quoted, state CA in both sequences, uninstaller exits 0/3/4/15"
 }
 
 # T-B2, T-B4m and T-B7 over a .msi's facts (Read-MsiFacts, or a test's made-up ones):
@@ -779,6 +893,9 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     $wantBundled = if ($WithDriver) { '#1' } else { '#0' }
     if ($bundled.Count -ne 1 -or $bundled[0] -ne $wantBundled) {
         throw "T-B4m: $name writes FxvadBundled = $($bundled -join ', '), not $wantBundled"
+    }
+    if ($WithDriver) {
+        Assert-MsiDriverDecline $name $facts
     }
     Write-Host "T-B4m/T-B7 ${name}: features $($features -join ', '); binaries $($binaries -join ', '); $($actions.Count) custom actions, APO actions present$(if ($CiServer) { '' } else { ', no CI-only' })"
 }

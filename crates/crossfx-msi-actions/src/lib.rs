@@ -49,7 +49,14 @@
 
 mod msi;
 
-pub use msi::{ApoRunInit, ApoUnhook, FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit};
+pub use msi::{
+    ApoRunInit, ApoUnhook, FxvadDeclineNote, FxvadDeclinedState, FxvadOutcomeEnsure,
+    FxvadRestartCheck, FxvadRunInit,
+};
+
+/// The property `FxvadDeclinedState` sets once it has handled (or kept) the declined feature in
+/// the upgrade: the execute sequence then leaves a choice made on the wizard's feature page alone.
+pub const DECLINED_HANDLED_PROPERTY: &str = "FXVADDECLINEDHANDLED";
 
 /// The property `FxvadRunInit` sets to this run's GUID.
 pub const RUN_ID_PROPERTY: &str = "FXVADRUNID";
@@ -161,5 +168,24 @@ mod tests {
         assert!(!wxs.contains("ApoOutcomeInit"));
         assert!(wxs.contains("DllEntry=\"WixQuietExec\" Execute=\"deferred\""));
         assert!(wxs.contains("After=\"FxvadOutcomeEnsure\""));
+    }
+
+    #[test]
+    fn the_decline_actions_are_exported_and_the_package_schedules_them() {
+        let wxs = include_str!("../../../packaging/windows/crossfx.wxs");
+        assert!(wxs.contains("DllEntry=\"FxvadDeclineNote\""));
+        assert!(wxs.contains("DllEntry=\"FxvadDeclinedState\""));
+        assert!(wxs.contains("FxvadDeclined"));
+        assert!(wxs.contains("Type=\"raw\""));
+        for piece in wxs.split("<RegistrySearch").skip(1) {
+            let tag = piece.split("/>").next().unwrap_or(piece);
+            assert!(!tag.contains("Type=\"integer\""), "RegistrySearch: {tag}");
+        }
+        assert!(wxs.contains("FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED"));
+        assert!(!wxs.contains("FXVADDECLINED = 1"));
+        assert!(wxs.contains("After=\"MigrateFeatureStates\""));
+        assert!(wxs.contains("FXVADDECLINEDHANDLED"));
+        assert_eq!(crossfx_core::fxvad::FXVAD_DECLINED, "FxvadDeclined");
+        assert_eq!(DECLINED_HANDLED_PROPERTY, "FXVADDECLINEDHANDLED");
     }
 }

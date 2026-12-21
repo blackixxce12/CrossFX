@@ -1553,6 +1553,13 @@ pub enum SettingsAction {
     /// Entry 1's secondary «Удалить APO…»: the window asks its confirmation, then the engine is
     /// told to disengage and the elevated helper removes the registration.
     ApoRemove,
+    /// Entry 3's «Удалить драйвер»: the window asks its confirmation, then the helper's dry run
+    /// decides whether a question about another program's driver is needed before the elevated
+    /// removal.
+    RemoveDriver,
+    /// Entry 3's «Установить драйвер»: the window asks its confirmation, then the elevated helper
+    /// installs the FxSound driver CrossFX's setup carries. Also the notice's install link.
+    InstallDriver,
 
     // ---- the dialog "Device effects" ([`super::device_effects`]; Windows) ---------------------
     /// Settings ▸ Audio ▸ "Device effects…": open the dialog over the window.

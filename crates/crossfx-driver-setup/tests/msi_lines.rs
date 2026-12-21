@@ -102,11 +102,13 @@ fn every_line_the_msi_runs_the_helper_with_is_one_of_its_own() {
         Command::Rollback {
             record_id: run_id.to_owned(),
         },
-        // FxvadRemove: the dry run, then forget on 4, remove on 3, remove on 0.
+        // FxvadRemove: the dry run, then remove on 0 or 3, forget on 4 (foreign driver) or 15
+        // (another session).
         Command::Remove { dry_run: true },
+        Command::Remove { dry_run: false },
+        Command::Remove { dry_run: false },
         Command::Forget,
-        Command::Remove { dry_run: false },
-        Command::Remove { dry_run: false },
+        Command::Forget,
     ];
     assert_eq!(parsed, expected, "{lines:#?}");
 }

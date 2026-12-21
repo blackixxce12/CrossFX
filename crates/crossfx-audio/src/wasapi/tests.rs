@@ -1275,6 +1275,62 @@ fn the_power_off_gives_the_default_back_and_stops_and_the_power_on_takes_it_agai
 }
 
 #[test]
+fn setting_the_default_answers_with_whether_the_default_was_handed_back() {
+    // The usual power off: the default goes back to the speakers; the answer says it was released.
+    let mut h = harness();
+    h.start();
+    h.forget();
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    let messages = h.messages();
+    assert!(
+        messages.contains(&AudioToUi::DefaultHandedBack {
+            direction: OUT,
+            released: true,
+        }),
+        "{messages:?}"
+    );
+    assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
+    // The microphone direction answers with its own direction too.
+    h.forget();
+    h.send(UiToAudio::SetAsDefault {
+        direction: IN,
+        want: false,
+    });
+    let messages = h.messages();
+    assert!(
+        messages.contains(&AudioToUi::DefaultHandedBack {
+            direction: IN,
+            released: true,
+        }),
+        "{messages:?}"
+    );
+
+    // No real device left to give the playback default back to: it stays on the virtual device
+    // and the answer says it was not released (the app keeps the driver then).
+    let mut h = harness();
+    h.start();
+    h.forget();
+    h.engine
+        .endpoints
+        .retain(|endpoint| endpoint.direction != OUT || endpoint.id == fxsound().id);
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    let messages = h.messages();
+    assert!(
+        messages.contains(&AudioToUi::DefaultHandedBack {
+            direction: OUT,
+            released: false,
+        }),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn starting_with_the_power_off_takes_nothing_and_plays_nothing() {
     let mut h = harness_with(
         vec![speakers(), fxsound(), microphone()],

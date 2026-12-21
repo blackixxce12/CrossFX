@@ -12,8 +12,9 @@ use std::process::Command;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
-    INSTALLMESSAGE_INFO, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle, MsiCreateRecord,
-    MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW, MsiSetMode, MsiSetPropertyW,
+    INSTALLMESSAGE_INFO, INSTALLSTATE_ABSENT, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle,
+    MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW, MsiSetFeatureStateW,
+    MsiSetMode, MsiSetPropertyW,
 };
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
@@ -28,7 +29,7 @@ use crossfx_hardening::journal;
 
 use crate::{
     APO_EXIT_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
-    RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
+    DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
 };
 
 /// `ERROR_SUCCESS` as a custom action returns it.
@@ -174,6 +175,103 @@ pub extern "system" fn FxvadOutcomeEnsure(install: MSIHANDLE) -> u32 {
             install,
             &format!("FxvadOutcomeEnsure: the failure could not be recorded: {error}"),
         ),
+    }
+    DONE
+}
+
+/// Records that the driver feature was offered and left out: sets `FxvadDeclined = 1`
+/// ([`fxvad::FXVAD_DECLINED`]) under `HKLM\SOFTWARE\CrossFX` in the 64-bit view. DEFERRED, as
+/// LocalSystem (`Impersonate="no"`): the only way to write `HKLM` from a custom action. The
+/// package schedules it only when the feature is absent and could have been offered; a chosen
+/// feature is installed by the helper, which clears the marker on success. Returns
+/// `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn FxvadDeclineNote(install: MSIHANDLE) -> u32 {
+    match journal::set_machine_value(
+        fxvad::INSTALL_KEY,
+        fxvad::FXVAD_DECLINED,
+        &RegValue::Dword(1),
+    ) {
+        Ok(()) if read_dword(fxvad::FXVAD_DECLINED) == Some(1) => log(
+            install,
+            "FxvadDeclineNote: the driver feature was left out; FxvadDeclined = 1 is recorded",
+        ),
+        Ok(()) => log(
+            install,
+            "FxvadDeclineNote: the declined marker did not read back as 1",
+        ),
+        Err(error) => log(
+            install,
+            &format!("FxvadDeclineNote: the declined marker could not be recorded: {error}"),
+        ),
+    }
+    DONE
+}
+
+/// Whether an `ADDLOCAL` value explicitly asks for the driver feature: any token naming
+/// `FxvadDriver` or `ALL` (case-insensitive, comma or semicolon separated).
+fn explicitly_requests_driver(addlocal: Option<&str>) -> bool {
+    addlocal.is_some_and(|value| {
+        value.split([',', ';']).map(str::trim).any(|token| {
+            token.eq_ignore_ascii_case("ALL") || token.eq_ignore_ascii_case("FxvadDriver")
+        })
+    })
+}
+
+/// An upgrade after the user removed or declined the driver: MigrateFeatureStates runs after
+/// CostFinalize's Level conditions and can restore the old product's installed feature, so this
+/// immediate action follows it in both sequences and turns `FxvadDriver` absent again when
+/// `FxvadDeclined = 1` is in the 64-bit HKLM view and the command line did not request the
+/// feature explicitly (`ADDLOCAL` naming `FxvadDriver` or `ALL`). It sets
+/// `FXVADDECLINEDHANDLED = 1` so the execute sequence does not undo a choice made later on the
+/// wizard's feature page. Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn FxvadDeclinedState(install: MSIHANDLE) -> u32 {
+    if read_dword(fxvad::FXVAD_DECLINED) != Some(1) {
+        log(
+            install,
+            "FxvadDeclinedState: no declined marker; the feature state is left to migration",
+        );
+        return DONE;
+    }
+    let addlocal = get_property(install, "ADDLOCAL");
+    if explicitly_requests_driver(addlocal.as_deref()) {
+        log(
+            install,
+            &format!(
+                "FxvadDeclinedState: ADDLOCAL={:?} explicitly asks for the driver; the feature stays as requested",
+                addlocal.as_deref().unwrap_or_default()
+            ),
+        );
+    } else {
+        let feature = wide("FxvadDriver");
+        // SAFETY: the installation's handle and a NUL-terminated feature name that outlives the
+        // call.
+        let status =
+            unsafe { MsiSetFeatureStateW(install, PCWSTR(feature.as_ptr()), INSTALLSTATE_ABSENT) };
+        if status == DONE {
+            log(
+                install,
+                "FxvadDeclinedState: the declined driver feature is turned absent after feature migration",
+            );
+        } else {
+            log(
+                install,
+                &format!(
+                    "FxvadDeclinedState: MsiSetFeatureState(FxvadDriver, ABSENT) returned {status}"
+                ),
+            );
+        }
+    }
+    if !set_property(install, DECLINED_HANDLED_PROPERTY, "1") {
+        log(
+            install,
+            &format!(
+                "FxvadDeclinedState: {DECLINED_HANDLED_PROPERTY} could not be set; the execute sequence may repeat the check"
+            ),
+        );
     }
     DONE
 }
@@ -474,5 +572,23 @@ fn log(install: MSIHANDLE, text: &str) {
             MsiProcessMessage(install, INSTALLMESSAGE_INFO, record);
         }
         MsiCloseHandle(record);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explicitly_requests_driver;
+
+    #[test]
+    fn only_an_addlocal_token_naming_the_driver_or_all_is_an_explicit_request() {
+        assert!(!explicitly_requests_driver(None));
+        assert!(!explicitly_requests_driver(Some("")));
+        assert!(!explicitly_requests_driver(Some("CrossFX")));
+        assert!(explicitly_requests_driver(Some("ALL")));
+        assert!(explicitly_requests_driver(Some("CrossFX,FxvadDriver")));
+        assert!(explicitly_requests_driver(Some("CrossFX; fxvaddriver")));
+        assert!(!explicitly_requests_driver(Some(
+            "CrossFX,FxvadDriverExtra"
+        )));
     }
 }
