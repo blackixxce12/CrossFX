@@ -1401,10 +1401,16 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
             };
             let (small, normal) = (small_font(), normal_font());
             check(
-                "the heading",
-                &i18n::tr(modes::AUDIO_MODE_HEADING),
+                "the output tab",
+                &i18n::tr(modes::AUDIO_OUTPUT_HEADING),
                 &normal,
-                rects.heading.width(),
+                rects.output_tab.width(),
+            );
+            check(
+                "the input tab",
+                &i18n::tr(modes::AUDIO_INPUT_HEADING),
+                &normal,
+                rects.input_tab.width(),
             );
             check(
                 "the link",
@@ -1515,6 +1521,152 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
                 }
             }
         });
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_every_string_of_the_audio_input_tab_at_its_own_size() {
+    use crossfx_core::apo::MicApo as ApoKind;
+    use crossfx_core::audio_mode::{
+        InputEntry, InputFacts, InputReason, SelectedMicrophone, resolve_input,
+    };
+    use crossfx_ui::dialogs::{normal_font, small_font};
+    use crossfx_ui::modes::InputLine;
+    use crossfx_ui::state::NoticeLink;
+    let rects = mode_pane::rects(experimental_pane_rect());
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        with_fonts(|ctx| {
+            let mut check = |what: &str, text: &str, font: &egui::FontId, room: f32| {
+                let width = line_width(ctx, text, font.clone());
+                if width > room + SLACK {
+                    found.push(format!(
+                        "{code}: {what} {text:?} is {width:.1} points, its room {room:.1}"
+                    ));
+                }
+            };
+            let (small, normal) = (small_font(), normal_font());
+            for (entry, row) in InputEntry::ALL.into_iter().zip(rects.input_rows) {
+                check(
+                    "an input row label",
+                    &modes::input_entry_label(entry),
+                    &normal,
+                    mode_pane::row_label_rect(row).width(),
+                );
+            }
+            for reason in InputReason::ALL {
+                check(
+                    "an input reason label",
+                    &modes::input_reason_label(reason),
+                    &small,
+                    rects.status.width(),
+                );
+            }
+            let column = mode_pane::caption_column(ctx);
+            for line in InputLine::ALL {
+                check("an input caption", &line.caption(), &small, column);
+                for entry in InputEntry::ALL {
+                    check(
+                        &format!("an input value of {entry} {line:?}"),
+                        &modes::input_value(entry, line),
+                        &small,
+                        mode_pane::value_rect(rects.details[0], column).width(),
+                    );
+                }
+            }
+            let details = line_width(ctx, &i18n::tr(modes::DETAILS), normal.clone());
+            let pad = mode_pane::geometry::BUTTON_PAD;
+            let gap = mode_pane::geometry::BUTTON_GAP;
+            let link = NoticeLink::VbCable;
+            let action = line_width(ctx, &link.label(), normal.clone());
+            if details + action + 2.0 * pad + gap > rects.buttons.width() + SLACK {
+                found.push(format!(
+                    "{code}: input Details and VB-CABLE need too much room"
+                ));
+            }
+            for label in [
+                i18n::tr(modes::APO_SET_UP),
+                i18n::tr(modes::APO_RESTORE),
+                i18n::tr(modes::APO_START_NOW),
+            ] {
+                let action = line_width(ctx, &label, normal.clone());
+                let remove = line_width(ctx, &i18n::tr(modes::APO_REMOVE), normal.clone());
+                if details + action + remove + pad + gap > rects.buttons.width() + SLACK {
+                    found.push(format!(
+                        "{code}: input Details, {label:?} and Remove APO do not fit the row"
+                    ));
+                }
+            }
+        });
+        // The painted input tab in its states: nothing cut, overlapped or off the window.
+        let base = || {
+            let mut state = settings_state(
+                Platform::WINDOWS,
+                SettingsTab::Experimental,
+                WindowsParity::Off,
+            );
+            state.experimental_audio_tab = crossfx_ui::dialogs::settings::AudioTab::Input;
+            state
+        };
+        let facts = InputFacts {
+            windows_11: true,
+            installed: true,
+            mic_apo: ApoKind::Default,
+            input_enabled: true,
+            selected: SelectedMicrophone::Eligible { registered: true },
+            output_apo: true,
+            ..InputFacts::default()
+        };
+        let cases: [(&str, crossfx_core::AudioInputMode, InputFacts); 5] = [
+            ("apo", crossfx_core::AudioInputMode::Auto, facts),
+            (
+                "not set up",
+                crossfx_core::AudioInputMode::Apo,
+                InputFacts {
+                    selected: SelectedMicrophone::Eligible { registered: false },
+                    ..facts
+                },
+            ),
+            (
+                "cable missing",
+                crossfx_core::AudioInputMode::Cable,
+                InputFacts {
+                    output_apo: true,
+                    ..facts
+                },
+            ),
+            (
+                "input off",
+                crossfx_core::AudioInputMode::Apo,
+                InputFacts {
+                    input_enabled: false,
+                    selected: SelectedMicrophone::Eligible { registered: false },
+                    ..facts
+                },
+            ),
+            (
+                "capture registered",
+                crossfx_core::AudioInputMode::Auto,
+                InputFacts {
+                    capture_registered: true,
+                    ..facts
+                },
+            ),
+        ];
+        for (what, mode, input_facts) in cases {
+            let mut state = base();
+            state.settings.audio_input_mode = mode.clone();
+            state.settings.input_enabled = input_facts.input_enabled;
+            state.modes.input = Some(resolve_input(&mode, &input_facts));
+            let window = format!("{code} windows settings-experimental audio-input {what}");
+            found.extend(problems(
+                &window,
+                WINDOW_SIZE,
+                &settings_window(&state),
+                |p| designed_cut(&window, p),
+            ));
+        }
         found
     });
 }
@@ -2634,6 +2786,7 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
             ..ModesPane::default()
         };
         s.settings.audio_mode = AudioMode::Apo;
+        s.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
         s.settings.input_enabled = true;
         s.capture_microphone = Some(ApoMicrophoneSnapshot {
             path: path.to_owned(),
@@ -2688,7 +2841,7 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
     let not_set_up = state("none", "not_set_up", Some("not_set_up"), Some(true));
     assert_eq!(
         not_set_up.capture_setup_action(),
-        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoSetUp)
+        Some(crossfx_ui::dialogs::settings::SettingsAction::InputApoSetUp)
     );
     assert_eq!(
         not_set_up.capture_path_line().as_deref(),
@@ -2702,7 +2855,7 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
     let not_registered = state("none", "not_registered", Some("not_set_up"), Some(true));
     assert_eq!(
         not_registered.capture_setup_action(),
-        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+        Some(crossfx_ui::dialogs::settings::SettingsAction::InputApoRepair)
     );
     assert_eq!(
         not_registered.capture_path_line().as_deref(),
@@ -2715,7 +2868,7 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
     let not_loaded = state("none", "not_loaded", Some("not_loaded"), None);
     assert_eq!(
         not_loaded.capture_setup_action(),
-        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+        Some(crossfx_ui::dialogs::settings::SettingsAction::InputApoRepair)
     );
     assert_eq!(
         not_loaded.capture_path_line().as_deref(),
@@ -2728,7 +2881,7 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
     let restart_pending = state("none", "restart_pending", Some("restart_pending"), None);
     assert_eq!(
         restart_pending.capture_setup_action(),
-        Some(crossfx_ui::dialogs::settings::SettingsAction::ApoRepair)
+        Some(crossfx_ui::dialogs::settings::SettingsAction::InputApoRepair)
     );
     assert_eq!(
         restart_pending.capture_path_line().as_deref(),

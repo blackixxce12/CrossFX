@@ -15,12 +15,11 @@ use crossfx_core::apo::{
     ApoAckState, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO,
     CaptureApoHoldOutcome, MIC_APO,
 };
-use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
+use crossfx_core::audio_mode::{InputFacts, MicApoPath, SelectedMicrophone, resolve_input};
 use crossfx_core::messages::{AudioToUi, InputDspParams};
 
 use super::capture_apo::{
-    self, CAPTURE_DISENGAGE_BOUND, CAPTURE_LOAD_TIMEOUT, CaptureHeartbeatView, CapturePathDecision,
-    CapturePathInputs, CaptureProbe,
+    self, CAPTURE_DISENGAGE_BOUND, CAPTURE_LOAD_TIMEOUT, CaptureHeartbeatView, CaptureProbe,
 };
 use super::{Engine, System};
 
@@ -210,57 +209,60 @@ impl<S: System> Engine<S> {
     /// returns `None { reason: "pc_sound_in_mic" }` when the setting is on; the cable/lane path
     /// carries the mixing. The policy is documented in [`capture_apo`].
     pub(crate) fn resolve_capture_path(&mut self, now: Instant) {
-        let inputs = CapturePathInputs {
-            cable_installed: crate::InstalledCables::among(&self.endpoints).cable,
+        let cable_installed = crate::InstalledCables::among(&self.endpoints).cable;
+        let plan = super::endpoints::plan(
+            &self.endpoints,
+            self.output_kinds(),
+            self.lanes.output.enabled,
+            None,
+            |id| self.in_users_use(id),
+        );
+        let cable_free = plan.input.is_some();
+        // Even before the output lane has rebuilt its stream (for instance while an APO
+        // disengagement is acknowledged), the plan names the cable it takes: that is what makes
+        // the cable unavailable to the input.
+        let output_claims_cable = cable_installed
+            && !cable_free
+            && self.lanes.output.enabled
+            && plan
+                .output
+                .as_ref()
+                .is_some_and(|device| device.kind.is_cable());
+        let cable_in_use = plan.input_in_use && !cable_free;
+        let facts = InputFacts {
+            cable_installed,
+            cable_free,
+            output_claims_cable,
+            cable_in_use,
+            output_apo: self.output_apo_for_capture(),
             windows_11: self.capture_probe.windows_11,
             arm64: self.capture_probe.arm64,
             installed: self.capture_probe.installed,
             smart_app_control: self.capture_probe.smart_app_control,
-            apo_effective: self.apo_effective(),
-            apo_chosen: self.audio_mode == crossfx_core::AudioMode::Apo,
+            outside_console: !self.console,
             mic_apo: MIC_APO,
             input_enabled: self.lanes.input.enabled,
-            selected: Some(
-                self.capture_probe
-                    .selected
-                    .unwrap_or(SelectedMicrophone::None),
-            ),
+            selected: self
+                .capture_probe
+                .selected
+                .unwrap_or(SelectedMicrophone::None),
             pc_sound_in_mic: self.pc_sound_in_mic,
+            restart_pending: self.capture_probe.restart_pending,
+            load_failed: self.capture_load_failed,
+            capture_registered: self.capture_probe.com_ok
+                || !self.capture_probe.listed.is_empty()
+                || !self.capture_probe.registered.is_empty()
+                || !self.capture_probe.missing_context.is_empty()
+                || self.capture_probe.restart_pending,
+            capture_pending: self.capture_probe.restart_pending,
         };
-        let mut decision = capture_apo::decide_path(&inputs);
-        if self.capture_probe.restart_pending && matches!(decision.path, MicApoPath::Apo) {
-            // The registration is listed but Windows has not rebuilt its audio graphs since the
-            // helper's write: not engaged/loaded yet; UI offers «Запустить сейчас…» (repair).
-            decision = CapturePathDecision {
-                path: MicApoPath::None {
-                    reason: "restart_pending",
-                },
-                reason: Some("restart_pending"),
-                pc_sound_unavailable: false,
-            };
-        }
-        if self.capture_load_failed
-            && matches!(
-                decision.path,
-                MicApoPath::Apo
-                    | MicApoPath::None {
-                        reason: "not_set_up"
-                    }
-            )
-        {
-            decision = CapturePathDecision {
-                path: MicApoPath::None {
-                    reason: "not_loaded",
-                },
-                reason: Some("not_loaded"),
-                pc_sound_unavailable: false,
-            };
-        }
+        let resolution = resolve_input(&self.audio_input_mode, &facts);
+        let decision = capture_apo::decide_path(resolution);
         if self.capture_path.as_ref() == Some(&decision) {
             return;
         }
-        let old = self.capture_path.replace(decision);
-        let path_changed = old.map(|old| old.path) != Some(decision.path);
+        let old = self.capture_path.replace(decision.clone());
+        let path_changed = old.as_ref().map(|old| old.path) != Some(decision.path);
         if path_changed {
             self.capture_watchdog.reset();
             self.reset_capture_heartbeat();
@@ -279,25 +281,34 @@ impl<S: System> Engine<S> {
             path_label(decision.path),
             decision.reason
         );
+        self.notify(AudioToUi::AudioInput(decision.resolution.clone()));
         self.publish_capture_status(now, true);
         self.publish_attachment(crossfx_core::DeviceDirection::Input);
+        if self.input_uses_capture_rules() {
+            // The original FxSound's process is checked on the frequent beat while the input
+            // runs or targets the capture APO, whatever the output mode (1.2.1). Arm it now so a
+            // start directly in a non-APO output does not wait for the slow fallback beat.
+            self.next_original_check = self.next_original_check.min(now);
+        }
         let input = &mut self.lanes.input;
         input.needs_rules |= input.enabled;
     }
 
-    /// Whether the resolved microphone path is the cable/lane one.
-    pub(crate) fn capture_path_is_cable(&self) -> bool {
-        matches!(
-            self.capture_path.map(|decision| decision.path),
-            Some(MicApoPath::Cable)
-        )
+    /// Whether the input path uses the capture rules (path `apo`, or the capture APO is the
+    /// set-up target `intended`): no virtual input lane, no stream and no error; the lane target
+    /// is the selected microphone.
+    pub(crate) fn input_uses_capture_rules(&self) -> bool {
+        self.capture_path.as_ref().is_some_and(|decision| {
+            matches!(decision.path, MicApoPath::Apo)
+                || decision.resolution.intended == Some(crossfx_core::audio_mode::InputEntry::Apo)
+        })
     }
 
     /// The selected microphone the capture blob may be written to: the resolved path is `apo`
     /// and the probe names this microphone registered.
     fn capture_target(&self) -> Option<String> {
         if !matches!(
-            self.capture_path.map(|decision| decision.path),
+            self.capture_path.as_ref().map(|decision| decision.path),
             Some(MicApoPath::Apo)
         ) {
             return None;
@@ -316,10 +327,9 @@ impl<S: System> Engine<S> {
             && !self.capture_probe.restart_pending
             && self.capture_hold.is_none()
             && matches!(
-                self.capture_path.map(|decision| decision.path),
+                self.capture_path.as_ref().map(|decision| decision.path),
                 Some(MicApoPath::Apo)
             )
-            && self.apo_effective()
             && self.lanes.input.enabled
             && self.lanes.input.want_default
             && self.asleep_since.is_none()
@@ -331,7 +341,7 @@ impl<S: System> Engine<S> {
     /// capture APO is engaged or wants to be, or a calibration hold waits for its ack.
     pub(crate) fn capture_wants_fast_sync(&self) -> bool {
         (matches!(
-            self.capture_path.map(|decision| decision.path),
+            self.capture_path.as_ref().map(|decision| decision.path),
             Some(MicApoPath::Apo)
         ) || self.capture_session.engaged
             || self.capture_hold.is_some())
@@ -418,8 +428,8 @@ impl<S: System> Engine<S> {
     /// Whether the temporary capture-only calibration stream should run now: capture APO path
     /// effective, the calibration wizard asked for its measurement stream
     /// (`CaptureMeasurement`, deliberately not `KeepInputAwake`: the meters' keep-awake must
-    /// never open a microphone in this path), a registered target exists, and — when the
-    /// microphone is not RAW-capable — the hold has disengaged the blob (the wizard's own shared
+    /// never open a microphone in this path), a registered target exists, and вЂ” when the
+    /// microphone is not RAW-capable вЂ” the hold has disengaged the blob (the wizard's own shared
     /// capture stream then creates the new lock the hold waits for).
     fn capture_measurement_wanted(&self) -> Option<String> {
         if !self.capture_measurement
@@ -433,7 +443,7 @@ impl<S: System> Engine<S> {
             return None;
         }
         if !matches!(
-            self.capture_path.map(|decision| decision.path),
+            self.capture_path.as_ref().map(|decision| decision.path),
             Some(MicApoPath::Apo)
         ) {
             return None;
@@ -997,19 +1007,16 @@ impl<S: System> Engine<S> {
     /// The capture blob writer, heartbeat poll, calibration hold and watchdog (plan 3.1/3.22).
     pub(crate) fn sync_capture(&mut self, now: Instant) {
         self.last_now = now;
-        // Retry a failed disengaged-blob write even outside APO mode (leaving APO, power off,
-        // exit): a stale engaged blob must not survive a transient CAPX failure.
+        // Retry a failed disengaged-blob write even outside the capture APO path (power off,
+        // exit, path changed): a stale engaged blob must not survive a transient CAPX failure.
         self.retry_disengage_capture_writes(now);
-        if !self.apo_effective() && !self.capture_session.engaged && self.capture_hold.is_none() {
-            self.stop_capture_measurement("outside APO mode");
-            self.capture_hb_view = CaptureHeartbeatView::default();
-            self.publish_capture_status(now, false);
-            return;
-        }
         self.tick_capture_hold(now);
         self.sync_capture_measurement(now);
         let mut params = self.drain_capture_params();
-        let active = self.apo_effective();
+        let active = self
+            .capture_path
+            .as_ref()
+            .is_some_and(|decision| matches!(decision.path, MicApoPath::Apo));
         let target = if active && self.lanes.input.enabled {
             self.capture_target()
         } else {
@@ -1130,13 +1137,18 @@ impl<S: System> Engine<S> {
     /// The microphone (capture APO) status snapshot for `--status --json`, `--watch`, the
     /// selector and the Settings > Microphone pane.
     pub(crate) fn capture_status_snapshot(&self) -> ApoMicrophoneSnapshot {
-        let decision = self.capture_path.unwrap_or(CapturePathDecision {
-            path: MicApoPath::None {
-                reason: "needs_cable",
+        let fallback = capture_apo::decide_path(resolve_input(
+            &self.audio_input_mode,
+            &InputFacts {
+                mic_apo: MIC_APO,
+                selected: self
+                    .capture_probe
+                    .selected
+                    .unwrap_or(SelectedMicrophone::None),
+                ..InputFacts::default()
             },
-            reason: Some("needs_cable"),
-            pc_sound_unavailable: false,
-        });
+        ));
+        let decision = self.capture_path.as_ref().unwrap_or(&fallback);
         let selected_id = self.capture_probe.selected_id.as_deref();
         let reference_name = self.capture_last_heartbeat.and_then(|heartbeat| {
             let id = heartbeat.reference_id_text();
@@ -1152,7 +1164,7 @@ impl<S: System> Engine<S> {
             }
         });
         let mut snapshot = capture_apo::status_snapshot(
-            &decision,
+            decision,
             selected_id,
             self.capture_probe.selected_name.as_deref(),
             self.capture_probe.raw_supported,

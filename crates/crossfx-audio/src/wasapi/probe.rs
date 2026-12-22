@@ -293,6 +293,49 @@ impl crate::InstalledCables {
 /// resolve on (the selector design §7.8). Read only, like [`crate::InstalledCables::read`]: the
 /// endpoints' property stores, the configuration manager's devnodes and CrossFX's registry keys;
 /// no client is opened and nothing is changed.
+/// The capture APO ("CrossFX microphone") facts as the engine's capture probe reads them, for
+/// `--self-test`'s `audio_input` check (1.2.1): independent of the render APO facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneProbe {
+    /// The selected microphone and its capture eligibility.
+    pub selected: crossfx_core::audio_mode::SelectedMicrophone,
+    /// A capture registration waits for an Audiosrv restart.
+    pub restart_pending: bool,
+    /// Negative load verdict for the capture effect (the read-only probe has none).
+    pub load_failed: bool,
+    /// A capture registration (COM, list or pending) exists for the input APO.
+    pub capture_registered: bool,
+    /// A capture registration is pending its Audiosrv restart.
+    pub capture_pending: bool,
+    /// Windows 11 host.
+    pub windows_11: bool,
+    /// Native ARM64 host.
+    pub arm64: bool,
+    /// Installed setup/.msi copy.
+    pub installed: bool,
+    /// Smart App Control enforcing.
+    pub smart_app_control: bool,
+    /// This CrossFX runs outside the active console session.
+    pub outside_console: bool,
+}
+
+impl Default for MicrophoneProbe {
+    fn default() -> Self {
+        Self {
+            selected: crossfx_core::audio_mode::SelectedMicrophone::None,
+            restart_pending: false,
+            load_failed: false,
+            capture_registered: false,
+            capture_pending: false,
+            windows_11: false,
+            arm64: false,
+            installed: false,
+            smart_app_control: false,
+            outside_console: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeProbe {
     /// The resolver's facts (`crossfx_core::audio_mode::resolve`).
@@ -302,6 +345,8 @@ pub struct ModeProbe {
     pub devices: Vec<(String, crossfx_core::audio_mode::Entry)>,
     /// Every active playback endpoint, by name.
     pub playback: Vec<String>,
+    /// The capture APO facts for the selected microphone, read separately from the render APO.
+    pub microphone: MicrophoneProbe,
 }
 
 impl ModeProbe {
@@ -311,9 +356,21 @@ impl ModeProbe {
     /// # Errors
     /// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
     pub fn read() -> Result<Self, AudioError> {
+        Self::read_for_input(None)
+    }
+
+    /// Read the facts with `selected_input` as the selected microphone endpoint id (the settings'
+    /// saved input device), or the Windows default microphone when absent or not listed.
+    ///
+    /// # Errors
+    /// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
+    pub fn read_for_input(selected_input: Option<&str>) -> Result<Self, AudioError> {
+        let wanted = selected_input
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         std::thread::Builder::new()
             .name("crossfx-modes".to_owned())
-            .spawn(|| {
+            .spawn(move || {
                 let _apartment = com::Apartment::join()
                     .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))?;
                 let enumerator = com::Enumerator::new()
@@ -333,7 +390,42 @@ impl ModeProbe {
                 let apo = super::apo::probe_apo_facts(&all, &scan.install, console);
                 let mut facts = super::driver::facts(&all, &scan, |_| !console, apo.facts);
                 facts.mode.outside_console = !console;
-                Ok(Self::among(&all, facts.mode, &facts.owned))
+                let selected_id = wanted
+                    .as_deref()
+                    .filter(|id| all.iter().any(|endpoint| endpoint.id == *id))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        enumerator
+                            .defaults(DeviceDirection::Input)
+                            .main()
+                            .map(str::to_owned)
+                    });
+                let capture = super::apo::probe_capture_facts(
+                    &enumerator,
+                    &all,
+                    selected_id.as_deref(),
+                    console,
+                    &scan.install,
+                );
+                let microphone = MicrophoneProbe {
+                    selected: capture
+                        .selected
+                        .unwrap_or(crossfx_core::audio_mode::SelectedMicrophone::None),
+                    restart_pending: capture.restart_pending,
+                    load_failed: false,
+                    capture_registered: capture.com_ok
+                        || !capture.listed.is_empty()
+                        || !capture.registered.is_empty()
+                        || !capture.missing_context.is_empty()
+                        || capture.restart_pending,
+                    capture_pending: capture.restart_pending,
+                    windows_11: capture.windows_11,
+                    arm64: capture.arm64,
+                    installed: capture.installed,
+                    smart_app_control: capture.smart_app_control,
+                    outside_console: !capture.console,
+                };
+                Ok(Self::among(&all, facts.mode, &facts.owned, microphone))
             })
             .map_err(|error| AudioError::WindowsAudioUnavailable(error.to_string()))?
             .join()
@@ -349,6 +441,7 @@ impl ModeProbe {
         endpoints: &[Endpoint],
         facts: crossfx_core::audio_mode::ModeFacts,
         owned: &[String],
+        microphone: MicrophoneProbe,
     ) -> Self {
         use crossfx_core::audio_mode::Entry;
         let playback: Vec<&Endpoint> = endpoints
@@ -375,6 +468,7 @@ impl ModeProbe {
                 .iter()
                 .map(|endpoint| endpoint.label().to_owned())
                 .collect(),
+            microphone,
         }
     }
 }

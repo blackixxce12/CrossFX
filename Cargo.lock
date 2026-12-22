@@ -640,7 +640,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crossfx-aec"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "realfft",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-apo-setup"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "crossfx-hardening",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-audio"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossbeam-channel",
  "crossfx-aec",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arc-swap",
  "dirs",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-driver-setup"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "crossfx-hardening",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-dsp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "crossfx-preset",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-hardening"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "windows 0.101.0",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-msi-actions"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "crossfx-hardening",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-policy"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "windows 0.101.0",
  "windows-core 0.101.0",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-preset"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "jiff",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-rnnoise"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "easyfft",
  "once_cell",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossfx-core",
  "crossfx-dsp",

@@ -67,6 +67,27 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.2.1" date="2026-12-22">
+      <description>
+        <p>
+          Settings &gt; Experimental now has two tabs: Audio output, with the four sound modes,
+          and Audio input, with CrossFX microphone (APO) or Virtual cable. The microphone path is
+          independent of the output mode: an explicit capture APO runs on Windows 11 x64 beside a
+          virtual cable and whatever output mode is chosen; an explicit Virtual cable never falls
+          back to the APO; Choose automatically keeps 1.2.0's rule. The APO helper can register,
+          repair and remove the capture side alone, and the two tabs remove only their own side.
+        </p>
+        <p>
+          The driver-bearing x64 setup program and .msi always place the FxSound driver package
+          in drivers\fxvad\x64 (not on ARM64), even when the driver is not chosen, so Install
+          driver is available later; Install driver appears in the Audio output panel by default
+          where local installation is possible. Remove driver is offered only for CrossFX's own
+          device and never while the original FxSound is installed or running. Another program's
+          FxSound driver has its own honest reason and remedy.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.2.0" date="2026-12-22">
       <description>
         <p>

@@ -11,7 +11,7 @@ use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MINOR, APO_LEASE_MS, APO_RENEW_MS, ApoAckState, ApoCaptureBlob,
     ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo, REF_ROLE,
 };
-use crossfx_core::audio_mode::{MicApoFacts, MicApoPath, SelectedMicrophone, resolve_mic_path};
+use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
 use crossfx_core::messages::InputDspParams;
 
 /// The capture APO fact probe as the engine reads it (Windows backend; fake in tests).
@@ -372,78 +372,53 @@ impl CaptureWatchdog {
     }
 }
 
-/// What the engine knows about the selected microphone at one settle.
-#[derive(Debug, Clone)]
-pub(crate) struct CapturePathInputs {
-    pub cable_installed: bool,
-    pub windows_11: bool,
-    pub arm64: bool,
-    pub installed: bool,
-    pub smart_app_control: bool,
-    /// APO mode is actually effective (render resolver) right now. During a set-up the mode may
-    /// be chosen but not effective yet (`apo_chosen`), so the selected microphone still reports
-    /// `not_set_up` for the setup action while never being engaged.
-    pub apo_effective: bool,
-    /// The user's chosen mode is APO even while the render effect is not effective yet.
-    pub apo_chosen: bool,
-    pub mic_apo: MicApo,
-    pub input_enabled: bool,
-    pub selected: Option<SelectedMicrophone>,
-    pub pc_sound_in_mic: bool,
-}
-
-/// The resolved capture path plus the honest reason (path `None`'s reason, or the blocked
-/// PC-sound-in-mic policy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The resolved capture path and input resolution plus the honest reason (path `None`'s reason,
+/// or the blocked PC-sound-in-mic policy).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapturePathDecision {
     pub path: MicApoPath,
     /// Reason code (`None` for `Cable`/`Apo`).
     pub reason: Option<&'static str>,
-    /// `pc_sound_in_mic` is on while the path would otherwise be the capture APO: the capture APO
-    /// has no lane/output mixing point, so the feature is unavailable in this path; it requires
-    /// the cable/lane path (documented policy; the cable path carries the existing lane mixing).
+    /// `pc_sound_in_mic` is on while the path is the capture APO's honest block: the capture APO
+    /// has no lane/output mixing point, so the feature requires the cable/lane path.
     pub pc_sound_unavailable: bool,
+    /// The full input resolution (choice, path, entries, facts) published to the app/UI.
+    pub resolution: crossfx_core::audio_mode::InputResolution,
 }
 
-/// Resolve the capture path and enforce the PC-sound-in-mic policy: the cable wins; without a
-/// cable and with `pc_sound_in_mic` on, the capture APO has no lane/output mix point, so the
-/// resolved path is `None { reason: "pc_sound_in_mic" }` (the microphone is not processed in the
-/// capture APO while the feature is on; the cable/lane path carries the mixing), the status/UI
-/// report `pc_sound_in_mic_blocked = true` and `mic_apo_due` excludes the stale path so task C
-/// removes/does not register the capture effect. This branch has no real `pc_sound_in_in_mic`
-/// setting yet (it passes `false`); the integration branch wires its setting into `inputs`.
-#[must_use]
-pub(crate) fn decide_path(inputs: &CapturePathInputs) -> CapturePathDecision {
-    let facts = MicApoFacts {
-        cable_installed: inputs.cable_installed,
-        windows_11: inputs.windows_11,
-        arm64: inputs.arm64,
-        installed: inputs.installed,
-        smart_app_control: inputs.smart_app_control,
-        apo_effective: inputs.apo_effective,
-        apo_chosen: inputs.apo_chosen,
-        mic_apo: inputs.mic_apo,
-        input_enabled: inputs.input_enabled,
-        selected: inputs.selected.unwrap_or(SelectedMicrophone::None),
-        pc_sound_in_mic: inputs.pc_sound_in_mic,
-    };
-    let path = resolve_mic_path(&facts);
-    let reason = match path {
-        MicApoPath::Cable | MicApoPath::Apo => None,
-        MicApoPath::None { reason } => Some(reason),
-    };
-    let pc_sound_unavailable = inputs.pc_sound_in_mic
-        && matches!(
+impl CapturePathDecision {
+    /// A decision from an input resolution (1.2.1): the capture path mirrors `resolution.path`.
+    #[must_use]
+    pub fn from_resolution(resolution: crossfx_core::audio_mode::InputResolution) -> Self {
+        use crossfx_core::audio_mode::{InputPath, InputReason};
+        let (path, reason) = match resolution.path {
+            InputPath::Cable => (MicApoPath::Cable, None),
+            InputPath::Apo => (MicApoPath::Apo, None),
+            InputPath::None(reason) => (
+                MicApoPath::None {
+                    reason: reason.code(),
+                },
+                Some(reason.code()),
+            ),
+        };
+        let pc_sound_unavailable = resolution.path == InputPath::None(InputReason::PcSoundInMic);
+        Self {
             path,
-            MicApoPath::None {
-                reason: "pc_sound_in_mic"
-            }
-        );
-    CapturePathDecision {
-        path,
-        reason,
-        pc_sound_unavailable,
+            reason,
+            pc_sound_unavailable,
+            resolution,
+        }
     }
+}
+
+/// Resolve the capture path on `resolution` (1.2.1): the engine has already resolved the input
+/// choice via `crossfx_core::audio_mode::resolve_input`; this is the thin bridge to the status
+/// snapshot and path checks.
+#[must_use]
+pub(crate) fn decide_path(
+    resolution: crossfx_core::audio_mode::InputResolution,
+) -> CapturePathDecision {
+    CapturePathDecision::from_resolution(resolution)
 }
 
 /// Build the app/status snapshot (`--status --json` `apo.microphone`) from the engine's state.
@@ -542,91 +517,106 @@ pub(crate) fn disengage_capture_blob(now_ft: u64) -> ApoCaptureBlob {
 mod tests {
     use super::*;
     use crossfx_core::apo::{EchoVerdict, decode_capture_blob, encode_capture_blob};
+    use crossfx_core::audio_mode::InputFacts;
 
     #[test]
     fn path_cable_wins_and_none_reports_honest_reasons() {
-        let base = CapturePathInputs {
+        use crossfx_core::audio_mode::resolve_input;
+        let base = InputFacts {
             cable_installed: false,
+            cable_free: false,
+            output_claims_cable: false,
+            cable_in_use: false,
+            output_apo: true,
             windows_11: true,
             arm64: false,
             installed: true,
             smart_app_control: false,
-            apo_effective: true,
-            apo_chosen: true,
+            outside_console: false,
             mic_apo: MicApo::Default,
             input_enabled: true,
-            selected: Some(SelectedMicrophone::Eligible { registered: true }),
+            selected: SelectedMicrophone::Eligible { registered: true },
             pc_sound_in_mic: false,
+            restart_pending: false,
+            load_failed: false,
+            capture_registered: true,
+            capture_pending: false,
         };
-        assert_eq!(decide_path(&base).path, MicApoPath::Apo);
+        let path = |facts: InputFacts| {
+            let res = resolve_input(&crossfx_core::AudioInputMode::Auto, &facts);
+            let d = decide_path(res);
+            (d.path, d.reason, d.pc_sound_unavailable)
+        };
+        assert_eq!(path(base), (MicApoPath::Apo, None, false));
         assert_eq!(
-            decide_path(&CapturePathInputs {
+            path(InputFacts {
                 cable_installed: true,
-                ..base.clone()
+                cable_free: true,
+                ..base
             })
-            .path,
+            .0,
             MicApoPath::Cable
         );
-        let blocked = decide_path(&CapturePathInputs {
+        let blocked = path(InputFacts {
             pc_sound_in_mic: true,
-            ..base.clone()
+            ..base
         });
         assert_eq!(
-            blocked.path,
+            blocked.0,
             MicApoPath::None {
                 reason: "pc_sound_in_mic"
             }
         );
-        assert!(blocked.pc_sound_unavailable);
+        assert!(blocked.2);
         for (edit, reason) in [
             (
-                CapturePathInputs {
+                InputFacts {
                     windows_11: false,
-                    ..base.clone()
+                    ..base
                 },
                 "windows_10",
             ),
             (
-                CapturePathInputs {
+                InputFacts {
                     mic_apo: MicApo::None,
-                    ..base.clone()
+                    ..base
                 },
                 "mic_apo_none",
             ),
             (
-                CapturePathInputs {
+                InputFacts {
                     input_enabled: false,
-                    ..base.clone()
+                    ..base
                 },
                 "input_off",
             ),
             (
-                CapturePathInputs {
-                    selected: None,
-                    ..base.clone()
+                InputFacts {
+                    selected: SelectedMicrophone::None,
+                    ..base
                 },
-                "needs_cable",
+                "no_microphone",
             ),
             (
-                CapturePathInputs {
-                    selected: Some(SelectedMicrophone::Ineligible {
+                InputFacts {
+                    selected: SelectedMicrophone::Ineligible {
                         reason: "vendor_effects",
-                    }),
-                    ..base.clone()
+                    },
+                    ..base
                 },
                 "vendor_effects",
             ),
             (
-                CapturePathInputs {
-                    selected: Some(SelectedMicrophone::Eligible { registered: false }),
-                    ..base.clone()
+                InputFacts {
+                    selected: SelectedMicrophone::Eligible { registered: false },
+                    ..base
                 },
                 "not_set_up",
             ),
         ] {
-            let d = decide_path(&edit);
-            assert_eq!(d.path, MicApoPath::None { reason });
-            assert_eq!(d.reason, Some(reason));
+            let (p, r, _) = path(edit);
+            assert_eq!(p, MicApoPath::None { reason });
+            assert_eq!(r, Some(reason));
         }
     }
 
@@ -723,12 +713,21 @@ mod tests {
         assert!(!heartbeat_acknowledges_disengage(&hb, ft, 10));
         assert_eq!(EchoVerdict::Absent.label(), "absent");
         assert_eq!(processing_mode_code(MicApo::CommunicationsOnly), 1);
+        let decision =
+            CapturePathDecision::from_resolution(crossfx_core::audio_mode::resolve_input(
+                &crossfx_core::AudioInputMode::Auto,
+                &InputFacts {
+                    output_apo: true,
+                    windows_11: true,
+                    installed: true,
+                    mic_apo: MicApo::Default,
+                    input_enabled: true,
+                    selected: SelectedMicrophone::Eligible { registered: true },
+                    ..InputFacts::default()
+                },
+            ));
         let snap = status_snapshot(
-            &CapturePathDecision {
-                path: MicApoPath::Apo,
-                reason: None,
-                pc_sound_unavailable: false,
-            },
+            &decision,
             Some("mic"),
             Some("Microphone"),
             Some(true),
@@ -1029,20 +1028,23 @@ mod tests {
 
     #[test]
     fn path_blocked_by_pc_sound_reports_policy_and_cable_does_not() {
-        let inputs = CapturePathInputs {
-            cable_installed: false,
+        let inputs = InputFacts {
+            output_apo: true,
             windows_11: true,
             arm64: false,
             installed: true,
             smart_app_control: false,
-            apo_effective: true,
-            apo_chosen: true,
+            outside_console: false,
             mic_apo: MicApo::Default,
             input_enabled: true,
-            selected: Some(SelectedMicrophone::Eligible { registered: true }),
+            selected: SelectedMicrophone::Eligible { registered: true },
             pc_sound_in_mic: true,
+            ..InputFacts::default()
         };
-        let d = decide_path(&inputs);
+        let d = decide_path(crossfx_core::audio_mode::resolve_input(
+            &crossfx_core::AudioInputMode::Auto,
+            &inputs,
+        ));
         assert_eq!(
             d.path,
             MicApoPath::None {

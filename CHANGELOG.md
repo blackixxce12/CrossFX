@@ -5,7 +5,133 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] — 2026-12-22
+## [1.2.1] - 2026-12-22
+
+CrossFX 1.2.1 makes the Windows sound modes and microphone independent choices and makes
+**Install driver** and **Remove driver** honest about what is installed. Settings > Experimental
+now has two tabs: **Audio output** (the four sound modes: APO, Virtual cable, FxSound driver
+installed by CrossFX, FxSound driver installed separately) and **Audio input** (CrossFX
+microphone (APO) or Virtual cable, with Choose automatically as the default). The microphone path
+no longer depends on the output mode: an explicit CrossFX microphone (APO) runs on Windows 11 x64
+even beside a virtual cable and whatever the output uses; an explicit Virtual cable never falls
+back to the APO; `auto` keeps 1.2.0's behaviour. The driver-bearing x64 setup program and `.msi`
+now always place the driver package files in `drivers\fxvad\x64` (not on ARM64) so that Install
+driver is available later, and the driver actions respect the original FxSound's running process.
+Presets and their sound are unchanged; settings files of 1.2.0 and earlier read as before.
+
+### Added
+- **Audio input tab (Windows).** Settings > Experimental > Audio input offers **CrossFX microphone
+  (APO)** and **Virtual cable** (with **Choose automatically** as the saved default). It shows
+  both rows with their honest reasons, the status line, **Choose automatically** and right-click
+  reset, seven captioned detail lines (Needs, Windows 10, Echo reference, PC sound, Voice Clarity,
+  Default device, The original FxSound), **Details...**, **Set up...** / **Restore** /
+  **Start now...** and a capture-only **Remove APO...**. The Audio output tab keeps the four sound
+  modes; its Microphone line now says "Chosen in Audio input" and its Details point to the new
+  tab. Tabs are keyboard accessible (Tab, Enter/Space, Left/Right on a focused tab).
+- **Independent microphone path.** `audio_input_mode = "auto" | "apo" | "cable"` in
+  `settings.toml` (default `auto`; absent in older files; unknown values kept verbatim and run as
+  `auto`). `input_enabled` remains the microphone processing switch. Explicit `apo` runs the
+  capture effect regardless of the output mode and of an installed virtual cable; explicit `cable`
+  requires a free virtual cable (a second cable when the output claims the only one), never falls
+  back to the APO, and reports `no_cable`, `needs_second_cable` or `cable_in_use`. `auto` keeps
+  1.2.0's rule: a free virtual cable first, then the capture APO only with an APO output and no
+  free cable (eligible registered microphone -> `apo`, unregistered -> `not_set_up` with the
+  Set up action, others their honest reason); with a non-APO output and no free cable, the
+  microphone stays unprocessed and says why. While microphone processing is off both rows can be
+  chosen and saved, the status says "Microphone processing is off", and no helper is started.
+- **Capture-only and render-only APO helper actions.** `crossfx-apo-setup.exe` accepts
+  `register --capture-only`, `repair --capture-only`, `remove --capture-only` and
+  `remove --render-only` (the existing `remove` without flags still removes both for the
+  uninstaller). Capture-only registration runs the same elevation, journal, host, Console SID
+  and DLL checks as path E, touches only the capture registration, and its Audiosrv restart rule
+  looks only at capture endpoints and active recording sessions, never at the render fail-closed
+  rule unless the shared DLL was replaced while a render registration is present (then it also
+  records the render restart pending and checks active render sessions). Render-only removal
+  keeps the capture registration, its journal entries and capture COM;
+  the pending-removal finalizer and task C preserve the microphone side in that case. The Audio
+  output tab removes only the render effect; the Audio input tab removes only the capture effect.
+- **Status, watch, command line and self-test.** `--status --json` adds `audio_input` (chosen,
+  effective, intended, path, state, unavailable, entries, capture_registered, capture_pending)
+  and the text status adds an `audio_input:` line; `--watch` emits `audio_input` (JSON and plain).
+  `--audio-input-mode=auto|apo|cable` (alias `--audio_input_mode`) sets and saves the choice and
+  prints a deterministic note for `apo` pointing to Settings > Experimental > Audio input.
+  `--self-test` adds an `audio_input` check. `--audio-mode` and `--audio-mode=apo` notes now name
+  Settings > Experimental > Audio output.
+- **Microphone notice and microphone pane (Windows).** A grey microphone or a no-cable notice now
+  names both paths where the capture APO can run (virtual cable or CrossFX microphone (APO)) and
+  opens Settings > Experimental > Audio input (in the main window via a notice link); where the
+  APO is not supported it keeps the VB-CABLE wording and link. Settings > Microphone shows the
+  capture layout whenever the input path is the capture APO or its set-up target, independent of
+  the output mode, with honest reasons for `input_off`, `pc_sound_in_mic`, `no_microphone`,
+  `no_cable`, `needs_second_cable`, `cable_in_use` and the capture states.
+- **Honest driver installation (Windows).** Driver-bearing x64 setup program and `.msi` install
+  the FxSound driver package files in `drivers\fxvad\x64` on every non-ARM64 machine even when the
+  driver itself is not chosen, so **Install driver** in Settings can install it later; on ARM64
+  the files are not installed. In the `.msi` the package components belong to the main CrossFX
+  feature and the `FxvadDriver` feature remains the choice whether to install the driver. The
+  Audio output panel shows **Install driver** by default when no mode runs and local installation
+  is possible, without hovering entry 3. Entry 3 has a new honest reason
+  `other_driver_present` when another program's FxSound driver is present, with a neutral remedy,
+  and it is never offered as installable. **Remove driver** is shown only when CrossFX's own
+  devnode exists and not while the original FxSound is installed or running; a reliable
+  `FxSound.exe` process check blocks install and remove and hides the action while the original
+  runs. The licence-files text, notices and README describe the package placed even when the
+  driver is not chosen.
+
+### Changed
+- **Leaving the output APO no longer disengages the capture effect.** The capture path, capture
+  writer, input rules, device pick, detach/attach and original-FxSound check are independent of
+  `apo_effective`/`apo_chosen`; output mode changes and cable plans resolve the input path again
+  after the output rules run. Choosing the cable output with the only cable makes an `auto` or
+  explicit-cable input report `needs_second_cable` and never turns to the APO; a free second cable
+  or a freed cable restores it.
+- **Original FxSound checking while the capture APO runs.** `check_original` is armed on the
+  frequent beat whenever the input uses the capture rules, including a non-APO output with an
+  explicit APO input, and warns with the APO wording; starting the original disengages the capture
+  blob and quitting re-engages it.
+- **Capture registration in status.** `audio_input` reports `capture_registered` and
+  `capture_pending`; the Audio input tab's Remove APO appears for a capture registration even
+  when the render effect is not registered.
+- **Capture-only setup and removal notices.** New confirmation texts for setting up, restoring
+  and removing CrossFX's microphone effect, translated in all 29 languages, and new translated
+  labels and details for the Audio input tab, its reasons and the no-cable notice.
+- **Installer texts and docs.** `packaging/windows/README.txt` (English and Russian), README,
+  ARCHITECTURE, ROADMAP, man page and metainfo describe the two audio tabs, the independent input
+  choice, the helper flags, `audio_input` status/watch and the package files installed with the
+  driver-bearing installers.
+
+### Fixed
+- **Input status and capture due races.** `mic_apo_due` is `None` until both the input resolution
+  and capture snapshot exist, stays `None` during the start-up `input_off` before the input lane
+  has its device (so a stored registration is not removed on every start), stays `""` when
+  microphone processing is off or an explicit cable cannot run, keeps the selected microphone
+  GUID through a successful input set-up until both the new input resolution and capture snapshot
+  confirm it (a stale resolution from before the new choice cannot drop the hold), and clears
+  when the input switches to a cable or becomes ineligible. `input_enabled = false` clears stale
+  unavailability and setup targets; unknown `audio_input_mode` values are preserved verbatim in
+  the resolution.
+- **Capture-only helper with a shared DLL update.** If a capture-only set-up replaces the shared
+  APO DLL while the render effect is registered, the helper records the render restart pending and
+  its safe restart gate checks active render sessions too (an older render pending is preserved);
+  the restarted audio service makes the new DLL live for both effects. A failed capture sync keeps
+  an active capture pending marker instead of clearing it.
+- **Input reasons and UI states.** Input reasons use their own stable codes and labels
+  (`input_off`, `no_microphone`, `no_cable`, `needs_second_cable`, `cable_in_use`,
+  `pc_sound_in_mic`, ...); an explicit choice that is unavailable does not raise N7 when no
+  fallback entry runs; unavailable APO rows are focusable and show their reason while pending
+  restart/reload rows remain selectable with their repair action; the Audio input tab's
+  remembered row resets when switching tabs. A busy second cable reports `cable_in_use` instead of
+  asking for a second cable, pending/not-loaded entry hints follow the resolved path, input
+  details show the cable explanation once and no playback spatial-sound section, and driver
+  details say when the original FxSound blocks installation. The `--audio-input-mode=apo` note no
+  longer promises a fallback, the grey-microphone notice prefers Audio input wherever the capture
+  APO is selectable, and `--self-test audio_input` reads the capture probe and the real cable
+  count instead of the render facts.
+- **Driver package and removal checks.** The ARM64 exclusion and CRLF/catalog checks cover the
+  always-installed package files; the driver helper's reliable process check is covered by tests
+  for install, remove and the original's start/stop.
+
+## [1.2.0] - 2026-12-22
 
 CrossFX 1.2.0 adds the **APO mode** on Windows 11: CrossFX's own audio effect now runs inside
 Windows' audio engine on the chosen speakers or headphones, with no virtual device and no cable

@@ -26,19 +26,18 @@
 //! dialog ([`super::mode_details`]), which this pane opens with
 //! [`SettingsAction::ShowModeDetails`].
 
-use super::settings::{SettingsAction, SettingsState, experimental, parity_row};
-use super::{
-    DialogResponse, TextButton, draw_fitted, draw_truncated, link_in, normal_font, small_font,
-};
+use super::settings::{AudioTab, SettingsAction, SettingsState, experimental, parity_row};
+use super::{DialogResponse, TextButton, draw_fitted, link_in, normal_font, small_font};
 use crate::modes::{
-    self, APO_BUSY_TIP, APO_REMOVE, AUDIO_MODE_HEADING, ApoPrimary, CHOOSE_AUTOMATICALLY, DETAILS,
-    Line, ModesPane, REMOVE_DRIVER_BUTTON, REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
+    self, APO_BUSY_TIP, APO_REMOVE, AUDIO_INPUT_HEADING, AUDIO_OUTPUT_HEADING, ApoPrimary,
+    CHOOSE_AUTOMATICALLY, DETAILS, InputLine, Line, ModesPane, REMOVE_DRIVER_BUTTON,
+    REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
 };
 use crate::state::NoticeLink;
 use crate::theme::{FxColor, Palette};
-use crossfx_core::AudioMode;
-use crossfx_core::audio_mode::{Entry, Reason};
+use crossfx_core::audio_mode::{Entry, InputEntry, Reason};
 use crossfx_core::i18n::tr;
+use crossfx_core::{AudioInputMode, AudioMode};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui,
     pos2, vec2,
@@ -88,10 +87,18 @@ pub mod geometry {
 /// Where each part of the selector goes, from the pane's rectangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModeRects {
-    /// The heading line.
+    /// The tab row (Audio output / Audio input, 24 pt).
     pub heading: Rect,
-    /// The four rows, in the owner's order ([`Entry::ALL`]).
+    /// The Audio output tab hit area (left half of `heading`).
+    pub output_tab: Rect,
+    /// The Audio input tab hit area (right half of `heading`).
+    pub input_tab: Rect,
+    /// The four output rows, in the owner's order ([`Entry::ALL`]).
     pub rows: [Rect; 4],
+    /// The two input rows (APO, cable).
+    pub input_rows: [Rect; 2],
+    /// The free note area under the input rows.
+    pub input_note: Rect,
     /// The status line.
     pub status: Rect,
     /// The line of the "Choose automatically" link.
@@ -117,7 +124,12 @@ pub fn rects(pane: Rect) -> ModeRects {
         )
     };
     let heading = strip(0.0, HEADING_HEIGHT);
+    let mid = heading.left() + heading.width() / 2.0;
+    let output_tab = Rect::from_min_max(heading.min, pos2(mid - 8.0, heading.max.y));
+    let input_tab = Rect::from_min_max(pos2(mid + 8.0, heading.min.y), heading.max);
     let rows = std::array::from_fn(|i| strip(HEADING_HEIGHT + i as f32 * ROW_HEIGHT, ROW_HEIGHT));
+    let input_rows = std::array::from_fn(|i| rows[i]);
+    let input_note = Rect::from_min_max(rows[2].min, rows[3].max);
     let status_top = HEADING_HEIGHT + 4.0 * ROW_HEIGHT;
     let status = strip(status_top, STATUS_HEIGHT);
     let auto = strip(status_top + STATUS_HEIGHT, AUTO_HEIGHT);
@@ -130,7 +142,11 @@ pub fn rects(pane: Rect) -> ModeRects {
     );
     ModeRects {
         heading,
+        output_tab,
+        input_tab,
         rows,
+        input_rows,
+        input_note,
         status,
         auto,
         details,
@@ -155,6 +171,11 @@ pub fn caption_column(ctx: &Context) -> f32 {
     Line::ALL
         .into_iter()
         .map(|line| small_width(ctx, &line.caption()))
+        .chain(
+            crate::modes::InputLine::ALL
+                .into_iter()
+                .map(|line| small_width(ctx, &line.caption())),
+        )
         .fold(0.0_f32, f32::max)
         .ceil()
         .min(geometry::CAPTION_MAX)
@@ -335,14 +356,21 @@ pub fn show(
     let rects = rects(pane);
     let id = id.with("audio-modes");
 
-    draw_truncated(
-        ui.painter(),
-        &tr(AUDIO_MODE_HEADING),
-        normal_font(),
-        palette.color(FxColor::HighlightedText),
-        rects.heading,
-        Align2::LEFT_CENTER,
-    );
+    draw_audio_tabs(ui, rects, state, palette, id.with("tabs"), response);
+    // The remembered row belongs to one tab (4.2): switching tabs drops both tabs' look-at.
+    let last_tab_id = id.with("last-tab");
+    let last_tab: Option<AudioTab> = ui.data(|data| data.get_temp::<AudioTab>(last_tab_id));
+    if last_tab != Some(state.experimental_audio_tab) {
+        ui.data_mut(|data| {
+            data.insert_temp(last_tab_id, state.experimental_audio_tab);
+            data.insert_temp::<Option<Entry>>(id.with("looked-at"), None);
+            data.insert_temp::<Option<InputEntry>>(id.with("input").with("looked-at"), None);
+        });
+    }
+    if state.experimental_audio_tab == AudioTab::Input {
+        draw_input_pane(ui, rects, state, palette, id.with("input"), response);
+        return;
+    }
 
     // The rows, which decide what the lines under them are about.
     let selected = modes_pane.selected(chosen);
@@ -579,6 +607,373 @@ pub fn show(
     }
 }
 
+/// Draw the Audio output / Audio input tabs in the 24-pt heading row (1.2.1). A click or
+/// Enter/Space activates a tab; Left/Right on a focused tab switches tabs.
+fn draw_audio_tabs(
+    ui: &mut Ui,
+    rects: ModeRects,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let active = state.experimental_audio_tab;
+    let tabs = [
+        (AudioTab::Output, rects.output_tab, tr(AUDIO_OUTPUT_HEADING)),
+        (AudioTab::Input, rects.input_tab, tr(AUDIO_INPUT_HEADING)),
+    ];
+    let mut focus_on_tab = false;
+    for (tab, rect, label) in tabs {
+        let selected = tab == active;
+        let response_row = ui.interact(
+            rect,
+            id.with(("tab", tab == AudioTab::Input)),
+            Sense::click(),
+        );
+        response_row.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &label)
+        });
+        if response_row.has_focus() {
+            focus_on_tab = true;
+        }
+        let colour = if selected {
+            palette.color(FxColor::HighlightedText)
+        } else {
+            palette.color(FxColor::DefaultText)
+        };
+        if selected {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(4),
+                palette.color_alpha(FxColor::HighlightedFill, 0.35),
+            );
+        } else if response_row.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(4),
+                palette.color_alpha(FxColor::DefaultFill, 0.5),
+            );
+        }
+        if response_row.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+                StrokeKind::Inside,
+            );
+        }
+        draw_fitted(
+            ui.painter(),
+            &label,
+            normal_font(),
+            colour,
+            rect.shrink2(vec2(8.0, 0.0)),
+            Align2::CENTER_CENTER,
+        );
+        if response_row.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if response_row.clicked() && tab != active {
+            response.push(SettingsAction::SetAudioTab(tab));
+        }
+    }
+    if focus_on_tab {
+        let left =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+        let right =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+        if left && active != AudioTab::Output {
+            response.push(SettingsAction::SetAudioTab(AudioTab::Output));
+        }
+        if right && active != AudioTab::Input {
+            response.push(SettingsAction::SetAudioTab(AudioTab::Input));
+        }
+    }
+}
+
+/// One row of the Audio input selector.
+#[allow(clippy::too_many_arguments)]
+fn input_row(
+    ui: &mut Ui,
+    rect: Rect,
+    entry: InputEntry,
+    selected: bool,
+    selectable: bool,
+    reason_text: Option<&str>,
+    palette: Palette,
+    id: Id,
+) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let label = modes::input_entry_label(entry);
+    response.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::selected(egui::Role::RadioButton, selectable, selected, &label);
+        info.hint_text = reason_text.map(str::to_owned);
+        info
+    });
+    let colour = if selectable {
+        palette.color(FxColor::HighlightedText)
+    } else {
+        palette.color(FxColor::HintText)
+    };
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(4),
+            palette.color_alpha(FxColor::DefaultFill, 0.5),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+            StrokeKind::Inside,
+        );
+    }
+    paint_radio(ui, rect, selected, colour);
+    draw_fitted(
+        ui.painter(),
+        &label,
+        normal_font(),
+        colour,
+        row_label_rect(rect),
+        Align2::LEFT_CENTER,
+    );
+    if selectable && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Draw the Audio input tab (1.2.1).
+fn draw_input_pane(
+    ui: &mut Ui,
+    rects: ModeRects,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let chosen = &state.settings.audio_input_mode;
+    let modes_pane = &state.modes;
+    let selected = modes_pane.input_selected(chosen);
+    let explicit = chosen.chosen().entry_input().is_some();
+    let mut attention: Option<InputEntry> = None;
+    let mut focused_any = false;
+    let mut picked = None;
+    let mut reset = false;
+    for (index, entry) in InputEntry::ALL.into_iter().enumerate() {
+        let reason = modes_pane.input_reason(entry);
+        let reason_text = reason.map(modes::input_reason_label);
+        let selectable = modes_pane.input_selectable(entry);
+        let mut row = input_row(
+            ui,
+            rects.input_rows[index],
+            entry,
+            selected == Some(entry),
+            selectable,
+            reason_text.as_deref(),
+            palette,
+            id.with(("row", index)),
+        );
+        if row.hovered() {
+            attention = Some(entry);
+        }
+        if row.has_focus() {
+            focused_any = true;
+            if attention.is_none() {
+                attention = Some(entry);
+            }
+        }
+        if selectable && row.clicked() {
+            picked = Some(entry);
+        }
+        if row.secondary_clicked() && explicit {
+            reset = true;
+        }
+        if explicit && !state.settings.hide_help_tooltips {
+            row = row.on_hover_text(tr(RIGHT_CLICK_TIP));
+        }
+        let _ = row;
+    }
+    if let Some(entry) = picked {
+        match entry {
+            InputEntry::Cable => {
+                if *chosen != AudioInputMode::Cable {
+                    response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Cable));
+                }
+            }
+            InputEntry::Apo => {
+                let off = !state.settings.input_enabled;
+                let not_set_up = modes_pane.input_reason(InputEntry::Apo)
+                    == Some(crossfx_core::audio_mode::InputReason::NotSetUp)
+                    || modes_pane.input_primary_action() == Some(ApoPrimary::SetUp);
+                if off {
+                    if *chosen != AudioInputMode::Apo {
+                        response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Apo));
+                    }
+                } else if not_set_up {
+                    response.push(SettingsAction::InputApoSetUp);
+                } else if *chosen != AudioInputMode::Apo {
+                    response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Apo));
+                }
+            }
+        }
+    } else if reset {
+        response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Auto));
+    }
+
+    let remembered_id = id.with("looked-at");
+    let remembered: Option<InputEntry> = ui
+        .data(|data| data.get_temp::<Option<InputEntry>>(remembered_id))
+        .flatten();
+    let looked_at = attention.or(remembered);
+    let shown = modes_pane.input_panel_entry(chosen, looked_at);
+
+    if let Some(status) = modes_pane.input_status_line(chosen, looked_at) {
+        draw_fitted(
+            ui.painter(),
+            &status,
+            small_font(),
+            palette.color(FxColor::DefaultText),
+            rects.status,
+            Align2::LEFT_CENTER,
+        );
+    }
+    let mut focus_inside = focused_any;
+    if explicit {
+        let link = link_in(
+            ui,
+            rects.auto,
+            &tr(CHOOSE_AUTOMATICALLY),
+            small_font(),
+            palette,
+            Align2::LEFT_CENTER,
+            id.with("auto"),
+        );
+        focus_inside |= link.has_focus();
+        if link.clicked() {
+            response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Auto));
+        }
+    }
+    if !state.settings.input_enabled {
+        draw_fitted(
+            ui.painter(),
+            &tr("Microphone processing is off"),
+            small_font(),
+            palette.color(FxColor::HintText),
+            rects.input_note,
+            Align2::LEFT_CENTER,
+        );
+    }
+
+    let column = caption_column(ui.ctx());
+    for (line, rect) in InputLine::ALL.into_iter().zip(rects.details) {
+        draw_fitted(
+            ui.painter(),
+            &line.caption(),
+            small_font(),
+            palette.color(FxColor::HintText),
+            caption_rect(rect, column),
+            Align2::LEFT_CENTER,
+        );
+        draw_fitted(
+            ui.painter(),
+            &modes::input_value(shown, line),
+            small_font(),
+            palette.color(FxColor::DefaultText),
+            value_rect(rect, column),
+            Align2::LEFT_CENTER,
+        );
+    }
+
+    let link = modes_pane.input_action(shown, state.cable_missing);
+    let primary = modes_pane.input_primary_action();
+    let action_label = link
+        .as_ref()
+        .map(NoticeLink::label)
+        .or_else(|| primary.map(ApoPrimary::label));
+    let remove = modes_pane.input_remove_available();
+    let remove_label = remove.then(|| tr(APO_REMOVE));
+    let (details_rect, action_rect, remove_rect) = button_rects_with(
+        ui.ctx(),
+        rects.buttons,
+        action_label.as_deref(),
+        remove_label.as_deref(),
+    );
+    let details = TextButton::new(&tr(DETAILS)).show(ui, details_rect, palette, id.with("details"));
+    focus_inside |= details.has_focus();
+    if details.clicked() {
+        response.push(SettingsAction::ShowInputDetails(shown));
+    }
+    if let (Some(link), Some(label), Some(rect)) = (link, action_label.as_deref(), action_rect) {
+        let button = TextButton::new(label).enabled(!modes_pane.apo_busy).show(
+            ui,
+            rect,
+            palette,
+            id.with("action"),
+        );
+        focus_inside |= button.has_focus();
+        if button.clicked()
+            && !modes_pane.apo_busy
+            && let Some(action) = link_action(link)
+        {
+            response.push(action);
+        }
+    } else if let (Some(primary), Some(label), Some(rect)) =
+        (primary, action_label.as_deref(), action_rect)
+    {
+        let disabled = modes_pane.primary_disabled(primary) || !state.settings.input_enabled;
+        let button =
+            TextButton::new(label)
+                .enabled(!disabled)
+                .show(ui, rect, palette, id.with("action"));
+        focus_inside |= button.has_focus();
+        if button.clicked() && !disabled {
+            response.push(match primary {
+                ApoPrimary::SetUp => SettingsAction::InputApoSetUp,
+                ApoPrimary::Restore | ApoPrimary::StartNow => SettingsAction::InputApoRepair,
+            });
+        }
+        if !state.settings.hide_help_tooltips {
+            if !state.settings.input_enabled {
+                let _ = button.on_hover_text(tr("Microphone processing is off"));
+            } else if let Some(tip) = modes_pane.primary_tip(primary) {
+                let _ = button.on_hover_text(tip);
+            }
+        }
+    }
+    if let (Some(label), Some(rect)) = (remove_label.as_deref(), remove_rect) {
+        let disabled = modes_pane.remove_disabled();
+        let button =
+            TextButton::new(label)
+                .enabled(!disabled)
+                .show(ui, rect, palette, id.with("remove"));
+        focus_inside |= button.has_focus();
+        if button.clicked() && !disabled {
+            response.push(SettingsAction::InputApoRemove);
+        }
+        if !state.settings.hide_help_tooltips && disabled {
+            let _ = button.on_hover_text(tr(APO_BUSY_TIP));
+        }
+    }
+
+    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
+    let pointer_inside = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| group.contains(pos));
+    let next = attention.or_else(|| {
+        (pointer_inside || focus_inside)
+            .then_some(remembered)
+            .flatten()
+    });
+    if next != remembered {
+        ui.data_mut(|data| data.insert_temp(remembered_id, next));
+        ui.ctx().request_repaint();
+    }
+}
+
 /// What a click on an action button does: VB-CABLE's page has an action of its own, the other
 /// buttons open the page the link names. `None` for a link with no page, which is a notice's own
 /// ("Try again", "Step aside"): no selector button is one.
@@ -601,7 +996,8 @@ mod tests {
     use crossfx_core::audio_mode::{
         ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts, resolve,
     };
-    use crossfx_core::{Platform, Settings, ThemeMode};
+    use crossfx_core::i18n;
+    use crossfx_core::{AudioInputMode, Platform, Settings, ThemeMode};
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
 
     /// Windows' Experimental pane in the state `chosen`, resolved on `facts`.
@@ -816,14 +1212,22 @@ mod tests {
         let mut harness = Harness::new();
         let windows = state(AudioMode::Auto, Some(facts(true, false)));
         let texts = harness.frame(&windows, vec![]).texts;
-        for text in ["Audio mode", "APO", "Virtual cable", "Details…"] {
+        for text in [
+            "Audio output",
+            "Audio input",
+            "APO",
+            "Virtual cable",
+            "Details…",
+        ] {
             assert!(texts.iter().any(|t| t == text), "{text:?} in {texts:?}");
         }
         let mut linux = state(AudioMode::Auto, Some(facts(true, false)));
         linux.platform = Platform::LINUX;
         let texts = harness.frame(&linux, vec![]).texts;
         assert!(
-            !texts.iter().any(|t| t == "Audio mode" || t == "Details…"),
+            !texts
+                .iter()
+                .any(|t| t == "Audio output" || t == "Audio input" || t == "Details…"),
             "{texts:?}"
         );
     }
@@ -1176,7 +1580,7 @@ mod tests {
             "One at a time",
             "Calls, exclusive sound and more",
             "FxSound device, while processing",
-            "Needs a virtual cable",
+            "Chosen in Audio input",
             "Not installed beside it",
             "Details…",
             "Download CrossFX setup…",
@@ -1543,5 +1947,371 @@ mod tests {
             let texts = harness.frame(&st, vec![]).texts;
             assert!(texts.iter().any(|t| t == "Remove APO…"), "{texts:?}");
         }
+    }
+
+    // ---- 1.2.1: Audio output / Audio input tabs and the input selector -------------------------
+
+    fn input_facts() -> crossfx_core::audio_mode::InputFacts {
+        crossfx_core::audio_mode::InputFacts {
+            windows_11: true,
+            installed: true,
+            mic_apo: crossfx_core::apo::MicApo::Default,
+            input_enabled: true,
+            selected: crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: true },
+            ..crossfx_core::audio_mode::InputFacts::default()
+        }
+    }
+
+    fn input_state(
+        mode: AudioInputMode,
+        input_facts: crossfx_core::audio_mode::InputFacts,
+    ) -> SettingsState {
+        let mut state = state(AudioMode::Auto, Some(facts(true, false)));
+        state.settings.audio_input_mode = mode.clone();
+        state.settings.input_enabled = input_facts.input_enabled;
+        state.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
+        state.modes.input = Some(crossfx_core::audio_mode::resolve_input(&mode, &input_facts));
+        state
+    }
+
+    #[test]
+    fn the_audio_tabs_draw_and_switch_between_output_and_input() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let output = state(AudioMode::Auto, Some(facts(true, false)));
+        let frame = harness.frame(&output, vec![]);
+        assert!(frame.texts.iter().any(|t| t == "Audio output"));
+        assert!(frame.texts.iter().any(|t| t == "Audio input"));
+        assert!(!frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"));
+
+        assert_eq!(
+            harness.click(&output, rects.input_tab.center(), PointerButton::Primary),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Input
+            )]
+        );
+        let mut input = output.clone();
+        input.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
+        let frame = harness.frame(&input, vec![]);
+        assert!(
+            frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"),
+            "{:?}",
+            frame.texts
+        );
+        assert!(frame.texts.iter().any(|t| t == "Virtual cable"));
+        assert!(
+            frame
+                .texts
+                .iter()
+                .any(|t| t == "Setup.exe or .msi, supported microphone"),
+            "{:?}",
+            frame.texts
+        );
+        assert_eq!(
+            harness.click(&input, rects.output_tab.center(), PointerButton::Primary),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Output
+            )]
+        );
+    }
+
+    #[test]
+    fn input_rows_choose_save_and_start_setup_as_the_design_says() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        // auto on an APO output, eligible microphone not set up yet.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.selected =
+            crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false };
+        let needs_setup = input_state(AudioInputMode::Auto, facts);
+        let row = |index: usize| rects.input_rows[index].center();
+        assert_eq!(
+            harness.click(&needs_setup, row(0), PointerButton::Primary),
+            [SettingsAction::InputApoSetUp]
+        );
+        let texts = harness.frame(&needs_setup, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Not set up yet"), "{texts:?}");
+        assert_eq!(
+            harness.click(&needs_setup, row(1), PointerButton::Primary),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Cable)]
+        );
+
+        // Explicit cable already chosen: clicking it changes nothing; APO starts setup.
+        let cable_state = input_state(AudioInputMode::Cable, facts);
+        assert!(
+            harness
+                .click(&cable_state, row(1), PointerButton::Primary)
+                .is_empty()
+        );
+        assert_eq!(
+            harness.click(&cable_state, row(0), PointerButton::Primary),
+            [SettingsAction::InputApoSetUp]
+        );
+
+        // APO available: clicking chooses the explicit APO choice.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        let registered = input_state(AudioInputMode::Auto, facts);
+        assert_eq!(
+            harness.click(&registered, row(0), PointerButton::Primary),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Apo)]
+        );
+        assert_eq!(
+            harness.click(&registered, row(1), PointerButton::Primary),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Cable)]
+        );
+    }
+
+    #[test]
+    fn the_input_auto_link_right_click_and_off_switch_follow_the_choice() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.selected =
+            crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false };
+        let explicit = input_state(AudioInputMode::Apo, facts);
+        let frame = harness.frame(&explicit, vec![]);
+        assert!(
+            frame.texts.iter().any(|t| t == "Choose automatically"),
+            "{:?}",
+            frame.texts
+        );
+        let auto_link = pos2(rects.auto.left() + 20.0, rects.auto.center().y);
+        assert_eq!(
+            harness.click(&explicit, auto_link, PointerButton::Primary),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Auto)]
+        );
+        assert_eq!(
+            harness.click(
+                &explicit,
+                rects.input_rows[0].center(),
+                PointerButton::Secondary
+            ),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Auto)]
+        );
+
+        // Microphone processing off: clicking APO only saves the choice (no UAC).
+        let mut off_facts = input_facts();
+        off_facts.input_enabled = false;
+        let off = input_state(AudioInputMode::Auto, off_facts);
+        let frame = harness.frame(&off, vec![]);
+        assert!(
+            frame
+                .texts
+                .iter()
+                .any(|t| t == "Microphone processing is off"),
+            "{:?}",
+            frame.texts
+        );
+        assert_eq!(
+            harness.click(&off, rects.input_rows[0].center(), PointerButton::Primary),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Apo)]
+        );
+    }
+
+    #[test]
+    fn input_unavailable_rows_show_the_reason_and_the_cable_button_opens_vb_cable() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        // Explicit APO unavailable on Windows 10: greyed, not selectable, reason shown.
+        let mut win10 = input_facts();
+        win10.windows_11 = false;
+        win10.output_apo = true;
+        let win10 = input_state(AudioInputMode::Apo, win10);
+        let frame = harness.point(&win10, rects.input_rows[0].center());
+        assert!(
+            frame.texts.iter().any(|t| t == "Windows 11 only"),
+            "{:?}",
+            frame.texts
+        );
+        assert!(
+            harness
+                .click(&win10, rects.input_rows[0].center(), PointerButton::Primary)
+                .is_empty(),
+            "an unavailable APO row is not selectable"
+        );
+
+        // Explicit cable with no cable: keeps the choice, says why and offers VB-CABLE.
+        let cable = input_state(AudioInputMode::Cable, input_facts());
+        harness.point(&cable, rects.input_rows[1].center());
+        let label = NoticeLink::VbCable.label();
+        let (details_rect, action_rect) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let texts = harness.frame(&cable, vec![]).texts;
+        assert!(
+            texts.iter().any(|t| t == "No virtual cable installed"),
+            "{texts:?}"
+        );
+        let action = action_rect.expect("the VB-CABLE button");
+        assert_eq!(
+            harness.click(&cable, action.center(), PointerButton::Primary),
+            [SettingsAction::GetVbCable]
+        );
+        assert_eq!(
+            harness.click(&cable, details_rect.center(), PointerButton::Primary),
+            [SettingsAction::ShowInputDetails(InputEntry::Cable)]
+        );
+        assert!(
+            harness
+                .click(&cable, rects.input_rows[1].center(), PointerButton::Primary)
+                .is_empty(),
+            "choosing the cable already chosen changes nothing"
+        );
+    }
+
+    #[test]
+    fn input_primary_actions_and_capture_remove_work_from_the_input_tab() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let registered = |facts: &mut crossfx_core::audio_mode::InputFacts| {
+            facts.output_apo = true;
+            input_state(AudioInputMode::Apo, *facts)
+        };
+        let mut pending = input_facts();
+        pending.restart_pending = true;
+        let pending = registered(&mut pending);
+        let label = ApoPrimary::StartNow.label();
+        let frame = harness.frame(&pending, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        let (_, action_rect) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        assert_eq!(
+            harness.click(
+                &pending,
+                action_rect.expect("start now").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::InputApoRepair]
+        );
+
+        let mut not_loaded = input_facts();
+        not_loaded.load_failed = true;
+        let not_loaded = registered(&mut not_loaded);
+        let label = ApoPrimary::Restore.label();
+        let frame = harness.frame(&not_loaded, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        let (_, action_rect) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        assert_eq!(
+            harness.click(
+                &not_loaded,
+                action_rect.expect("restore").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::InputApoRepair]
+        );
+
+        // Capture registration present: the capture-only Remove APO button appears.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.capture_registered = true;
+        let with_capture = input_state(AudioInputMode::Auto, facts);
+        let label = i18n::tr("Remove APO…");
+        let (_, _, remove_rect) =
+            button_rects_with(&harness.ctx, rects.buttons, None, Some(&label));
+        let frame = harness.frame(&with_capture, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        assert_eq!(
+            harness.click(
+                &with_capture,
+                remove_rect.expect("remove").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::InputApoRemove]
+        );
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        let without_capture = input_state(AudioInputMode::Auto, facts);
+        let texts = harness.frame(&without_capture, vec![]).texts;
+        assert!(!texts.iter().any(|t| t == &label), "{texts:?}");
+    }
+
+    fn tab_id(input: bool) -> Id {
+        Id::unique("fx_settings_dialog")
+            .with("audio-modes")
+            .with("tabs")
+            .with(("tab", input))
+    }
+
+    #[test]
+    fn audio_tabs_take_the_keyboard_and_arrows_switch_them() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut output = state(AudioMode::Auto, Some(facts(true, false)));
+        // Enter on the focused (inactive) Audio input tab switches to it.
+        harness.focus(&output, tab_id(true));
+        assert_eq!(
+            harness.key(&output, Key::Enter),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Input
+            )]
+        );
+        // With Input active, Enter/Space on the Output tab switch back.
+        output.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
+        harness.focus(&output, tab_id(false));
+        assert_eq!(
+            harness.key(&output, Key::Space),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Output
+            )]
+        );
+        // Arrows on a focused tab switch to the other tab, never past its end.
+        output.experimental_audio_tab = crate::dialogs::settings::AudioTab::Output;
+        harness.focus(&output, tab_id(false));
+        assert_eq!(
+            harness.key(&output, Key::ArrowRight),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Input
+            )]
+        );
+        assert!(harness.key(&output, Key::ArrowLeft).is_empty());
+        output.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
+        harness.focus(&output, tab_id(true));
+        assert_eq!(
+            harness.key(&output, Key::ArrowLeft),
+            [SettingsAction::SetAudioTab(
+                crate::dialogs::settings::AudioTab::Output
+            )]
+        );
+        assert!(harness.key(&output, Key::ArrowRight).is_empty());
+        // Clicking the active tab does nothing.
+        let input = {
+            let mut s = state(AudioMode::Auto, Some(facts(true, false)));
+            s.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
+            s
+        };
+        assert!(
+            harness
+                .click(&input, rects.input_tab.center(), PointerButton::Primary)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_pending_capture_apo_row_is_selectable_and_shows_its_repair_action() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.restart_pending = true;
+        let pending = input_state(AudioInputMode::Auto, facts);
+        // From auto, clicking APO saves the explicit choice during its pending restart.
+        assert_eq!(
+            harness.click(
+                &pending,
+                rects.input_rows[0].center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::SetAudioInputMode(AudioInputMode::Apo)]
+        );
+        // The panel offers the repair action and says the state.
+        let texts = harness.frame(&pending, vec![]).texts;
+        assert!(
+            texts.iter().any(|t| t == "Starts after Windows restarts"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Restore" || t == "Start now…"),
+            "{texts:?}"
+        );
     }
 }

@@ -911,10 +911,7 @@ fn another_programs_driver_is_entry_threes_reason_after_the_protective_ones() {
     );
     let mut arm64 = base;
     arm64.crossfx_driver.arm64 = true;
-    assert_eq!(
-        arm64.reason(Entry::FxsoundCrossfx),
-        Some(Reason::Arm64)
-    );
+    assert_eq!(arm64.reason(Entry::FxsoundCrossfx), Some(Reason::Arm64));
     let mut pending = base;
     pending.crossfx_driver.restart_pending = true;
     assert_eq!(
@@ -1109,4 +1106,413 @@ fn the_edition_is_the_installers_word_only_for_the_installed_copy() {
             "running from elsewhere"
         );
     }
+}
+
+// ---- audio input resolution (1.2.1) --------------------------------------------------------
+
+fn input_ready() -> InputFacts {
+    InputFacts {
+        windows_11: true,
+        installed: true,
+        mic_apo: crate::apo::MicApo::Default,
+        input_enabled: true,
+        selected: SelectedMicrophone::Eligible { registered: true },
+        ..InputFacts::default()
+    }
+}
+
+#[test]
+fn input_auto_keeps_120_cable_first_and_never_takes_apo_without_an_apo_output() {
+    let with_cable = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        output_apo: false,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &with_cable);
+    assert_eq!(res.path, InputPath::Cable);
+    assert_eq!(res.effective, Some(InputEntry::Cable));
+    assert_eq!(res.intended, None);
+    assert_eq!(res.unavailable, None);
+
+    // Non-APO output, no free cable: no capture APO and no setup target in auto.
+    let no_cable = InputFacts {
+        cable_installed: true,
+        cable_free: false,
+        output_claims_cable: true,
+        output_apo: false,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &no_cable);
+    assert_eq!(res.path, InputPath::None(InputReason::NeedsSecondCable));
+    assert_eq!(res.effective, None);
+    assert_eq!(res.intended, None);
+    assert_eq!(res.unavailable, None);
+    assert_eq!(
+        res.status(InputEntry::Cable).reason,
+        Some(InputReason::NeedsSecondCable)
+    );
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        None,
+        "APO is available explicitly"
+    );
+
+    let missing = InputFacts {
+        output_apo: false,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &missing);
+    assert_eq!(res.path, InputPath::None(InputReason::NoCable));
+    assert_eq!(res.intended, None);
+    assert_eq!(res.unavailable, None);
+}
+
+#[test]
+fn input_auto_on_an_apo_output_registers_nothing_and_sets_up_only_when_unregistered() {
+    let base = InputFacts {
+        output_apo: true,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &base);
+    assert_eq!(res.path, InputPath::Apo);
+    assert_eq!(res.effective, Some(InputEntry::Apo));
+
+    let unregistered = InputFacts {
+        selected: SelectedMicrophone::Eligible { registered: false },
+        ..base
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &unregistered);
+    assert_eq!(res.path, InputPath::None(InputReason::NotSetUp));
+    assert_eq!(res.intended, Some(InputEntry::Apo));
+    assert_eq!(res.effective, None);
+
+    let pending = InputFacts {
+        restart_pending: true,
+        ..base
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &pending);
+    assert_eq!(res.path, InputPath::None(InputReason::RestartPending));
+    assert_eq!(res.intended, Some(InputEntry::Apo));
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        Some(InputReason::RestartPending),
+        "the entry status agrees with the path"
+    );
+
+    let not_loaded = InputFacts {
+        load_failed: true,
+        ..base
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &not_loaded);
+    assert_eq!(res.path, InputPath::None(InputReason::NotLoaded));
+    assert_eq!(res.intended, Some(InputEntry::Apo));
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        Some(InputReason::NotLoaded)
+    );
+
+    let vendor = InputFacts {
+        selected: SelectedMicrophone::Ineligible {
+            reason: "vendor_effects",
+        },
+        ..base
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &vendor);
+    assert_eq!(res.path, InputPath::None(InputReason::VendorEffects));
+    assert_eq!(res.intended, None);
+
+    let win10 = InputFacts {
+        windows_11: false,
+        ..base
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &win10);
+    assert_eq!(res.path, InputPath::None(InputReason::Windows10));
+    assert_eq!(res.intended, None);
+}
+
+#[test]
+fn input_explicit_apo_is_independent_of_output_and_cable() {
+    // An installed free cable does not beat an explicit APO when the microphone is registered.
+    let cable = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        output_apo: false,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &cable);
+    assert_eq!(res.path, InputPath::Apo);
+    assert_eq!(res.effective, Some(InputEntry::Apo));
+    assert_eq!(res.unavailable, None);
+
+    // Eligible but unregistered: the target is APO even with a free cable (no fallback).
+    let unregistered = InputFacts {
+        selected: SelectedMicrophone::Eligible { registered: false },
+        ..cable
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &unregistered);
+    assert_eq!(res.path, InputPath::None(InputReason::NotSetUp));
+    assert_eq!(res.intended, Some(InputEntry::Apo));
+    assert_eq!(res.effective, None, "no cable fallback");
+    assert_eq!(res.unavailable, None);
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        Some(InputReason::NotSetUp)
+    );
+
+    let pending = InputFacts {
+        restart_pending: true,
+        ..cable
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &pending);
+    assert_eq!(res.path, InputPath::None(InputReason::RestartPending));
+    assert_eq!(res.intended, Some(InputEntry::Apo));
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        Some(InputReason::RestartPending),
+        "the explicit entry status shows the pending restart, not not_set_up"
+    );
+    let pending_unregistered = InputFacts {
+        selected: SelectedMicrophone::Eligible { registered: false },
+        restart_pending: true,
+        ..cable
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &pending_unregistered);
+    assert_eq!(res.path, InputPath::None(InputReason::RestartPending));
+    assert_eq!(
+        res.status(InputEntry::Apo).reason,
+        Some(InputReason::RestartPending)
+    );
+
+    // Genuinely unavailable (Windows 10): the explicit choice stays saved, reports unavailable,
+    // and the effective path falls back to auto without the APO (a free cable here).
+    let win10_with_cable = InputFacts {
+        windows_11: false,
+        ..cable
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &win10_with_cable);
+    assert_eq!(res.chosen, crate::AudioInputMode::Apo);
+    assert_eq!(res.path, InputPath::Cable);
+    assert_eq!(res.effective, Some(InputEntry::Cable));
+    assert_eq!(
+        res.unavailable,
+        Some(InputUnavailable {
+            entry: InputEntry::Apo,
+            reason: InputReason::Windows10
+        })
+    );
+    let win10_no_cable = InputFacts {
+        windows_11: false,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Apo, &win10_no_cable);
+    assert_eq!(res.path, InputPath::None(InputReason::NoCable));
+    assert_eq!(res.effective, None);
+    assert_eq!(res.unavailable.unwrap().reason, InputReason::Windows10);
+
+    for (facts, reason) in [
+        (
+            InputFacts {
+                arm64: true,
+                ..cable
+            },
+            InputReason::Arm64,
+        ),
+        (
+            InputFacts {
+                installed: false,
+                ..cable
+            },
+            InputReason::NotInstalled,
+        ),
+        (
+            InputFacts {
+                smart_app_control: true,
+                ..cable
+            },
+            InputReason::SmartAppControl,
+        ),
+        (
+            InputFacts {
+                outside_console: true,
+                ..cable
+            },
+            InputReason::OtherSession,
+        ),
+        (
+            InputFacts {
+                mic_apo: crate::apo::MicApo::None,
+                ..cable
+            },
+            InputReason::MicApoNone,
+        ),
+        (
+            InputFacts {
+                selected: SelectedMicrophone::None,
+                ..cable
+            },
+            InputReason::NoMicrophone,
+        ),
+        (
+            InputFacts {
+                pc_sound_in_mic: true,
+                ..cable
+            },
+            InputReason::PcSoundInMic,
+        ),
+    ] {
+        let res = resolve_input(&crate::AudioInputMode::Apo, &facts);
+        assert_eq!(res.unavailable.unwrap().reason, reason);
+    }
+}
+
+#[test]
+fn input_explicit_cable_has_no_apo_fallback_and_reports_its_reason() {
+    let free = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Cable, &free);
+    assert_eq!(res.path, InputPath::Cable);
+    assert_eq!(res.effective, Some(InputEntry::Cable));
+    assert_eq!(res.unavailable, None);
+
+    for (facts, reason) in [
+        (
+            InputFacts {
+                cable_installed: false,
+                ..input_ready()
+            },
+            InputReason::NoCable,
+        ),
+        (
+            InputFacts {
+                cable_installed: true,
+                cable_free: false,
+                output_claims_cable: true,
+                ..input_ready()
+            },
+            InputReason::NeedsSecondCable,
+        ),
+        (
+            InputFacts {
+                cable_installed: true,
+                cable_free: false,
+                cable_in_use: true,
+                ..input_ready()
+            },
+            InputReason::CableInUse,
+        ),
+    ] {
+        let res = resolve_input(&crate::AudioInputMode::Cable, &facts);
+        assert_eq!(res.path, InputPath::None(reason));
+        assert_eq!(res.effective, None);
+        assert_eq!(res.intended, None);
+        assert_eq!(
+            res.status(InputEntry::Apo).reason,
+            None,
+            "eligible APO not taken"
+        );
+        assert_eq!(
+            res.unavailable,
+            Some(InputUnavailable {
+                entry: InputEntry::Cable,
+                reason
+            })
+        );
+    }
+}
+
+#[test]
+fn input_off_clears_path_target_and_unavailability_but_keeps_the_saved_choice() {
+    let off = InputFacts {
+        input_enabled: false,
+        windows_11: false,
+        cable_installed: true,
+        cable_free: true,
+        ..input_ready()
+    };
+    for mode in [
+        crate::AudioInputMode::Auto,
+        crate::AudioInputMode::Apo,
+        crate::AudioInputMode::Cable,
+    ] {
+        let res = resolve_input(&mode, &off);
+        assert_eq!(res.path, InputPath::None(InputReason::InputOff));
+        assert_eq!(res.effective, None);
+        assert_eq!(res.intended, None);
+        assert_eq!(res.unavailable, None);
+        assert_eq!(res.chosen, mode);
+    }
+}
+
+#[test]
+fn unknown_input_values_are_kept_verbatim_and_run_as_auto() {
+    let facts = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..input_ready()
+    };
+    let saved = crate::AudioInputMode::Other("future-mode".into());
+    let res = resolve_input(&saved, &facts);
+    assert_eq!(res.chosen, saved);
+    assert_eq!(res.path, InputPath::Cable, "unknown runs as auto");
+    assert_eq!(
+        resolve_input(&saved, &input_ready()).path,
+        InputPath::None(InputReason::NoCable)
+    );
+}
+
+#[test]
+fn capture_registration_includes_pending_and_com() {
+    let facts = InputFacts {
+        capture_registered: false,
+        capture_pending: true,
+        ..input_ready()
+    };
+    let res = resolve_input(&crate::AudioInputMode::Auto, &facts);
+    assert!(res.capture_registered());
+    let facts = InputFacts {
+        capture_registered: true,
+        ..input_ready()
+    };
+    assert!(resolve_input(&crate::AudioInputMode::Auto, &facts).capture_registered());
+}
+
+#[test]
+fn input_cable_in_use_is_reported_when_a_second_cable_is_occupied() {
+    let facts = InputFacts {
+        cable_installed: true,
+        cable_free: false,
+        output_claims_cable: true,
+        cable_in_use: true,
+        output_apo: false,
+        ..input_ready()
+    };
+    let auto = resolve_input(&crate::AudioInputMode::Auto, &facts);
+    assert_eq!(auto.path, InputPath::None(InputReason::CableInUse));
+    assert_eq!(
+        auto.status(InputEntry::Cable).reason,
+        Some(InputReason::CableInUse)
+    );
+    let explicit = resolve_input(&crate::AudioInputMode::Cable, &facts);
+    assert_eq!(explicit.path, InputPath::None(InputReason::CableInUse));
+    assert_eq!(
+        explicit.unavailable,
+        Some(InputUnavailable {
+            entry: InputEntry::Cable,
+            reason: InputReason::CableInUse
+        })
+    );
+    // The output claims the only cable and nothing else holds a cable: still a second one needed.
+    let one = InputFacts {
+        cable_in_use: false,
+        ..facts
+    };
+    let explicit = resolve_input(&crate::AudioInputMode::Cable, &one);
+    assert_eq!(
+        explicit.unavailable.unwrap().reason,
+        InputReason::NeedsSecondCable
+    );
 }

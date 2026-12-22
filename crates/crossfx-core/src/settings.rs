@@ -631,6 +631,12 @@ pub struct Settings {
     /// has none and chooses automatically. Linux keeps and ignores it.
     #[serde(skip_serializing_if = "crate::AudioMode::is_auto")]
     pub audio_mode: crate::AudioMode,
+    /// The microphone's audio input choice (Windows only, 1.2.1): `auto` (free cable first, as in
+    /// 1.2.0), `apo` (CrossFX microphone) or `cable` (virtual cable). Independent of
+    /// [`Settings::audio_mode`]; absent in 1.2.0 files and read as `auto`; unknown values are kept
+    /// verbatim. Linux keeps and ignores it.
+    #[serde(default, skip_serializing_if = "crate::AudioInputMode::is_auto")]
+    pub audio_input_mode: crate::AudioInputMode,
     /// Notice A9's record ([`crate::audio_mode::UpgradeNotice`], the selector design D34): absent in a
     /// 1.0 file, which is what A9 is for, and `checked` in a file 1.1 creates ([`Settings::load_from`]
     /// finding none), so a new installation never sees A9; the first start that decides A9 writes
@@ -880,6 +886,7 @@ impl Default for Settings {
             export_unshifted: false,
             windows_microphone: false,
             audio_mode: crate::AudioMode::Auto,
+            audio_input_mode: crate::AudioInputMode::Auto,
             audio_mode_notice: None,
             known_processors: Vec::new(),
             fxvad_restart_seen: None,

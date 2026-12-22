@@ -70,6 +70,10 @@ pub struct Options {
     pub restart_audio: bool,
     /// `--no-restart` (always wins over `--restart-audio`).
     pub no_restart: bool,
+    /// `--capture-only` (1.2.1): register/repair/remove only the microphone capture APO.
+    pub capture_only: bool,
+    /// `--render-only` (1.2.1): remove only the render APO.
+    pub render_only: bool,
     /// The build's default-on constant (`APO_DEFAULT_ON`; a parameter for tests).
     pub apo_default_on: bool,
 }
@@ -83,6 +87,8 @@ impl Default for Options {
             record_id: None,
             restart_audio: false,
             no_restart: false,
+            capture_only: false,
+            render_only: false,
             apo_default_on: decide::APO_DEFAULT_ON,
         }
     }
@@ -1474,6 +1480,7 @@ fn path_e_with_capture<O: Os>(
             state_changed = true;
         }
     } else if !cap.registered
+        && !cap.failed
         && let Some(state) = state.as_mut()
         && (state.capture_restart_pending
             || state.capture_audiosrv_pid != 0
@@ -1594,6 +1601,8 @@ pub fn register<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &O
             }
         }
         report
+    } else if options.capture_only {
+        capture_only_path_e(os, deadline, options, RegisterMode::Register)
     } else {
         path_e_with_capture(os, deadline, options, RegisterMode::Register)
     }
@@ -1602,7 +1611,321 @@ pub fn register<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &O
 /// `repair` (path E, «Восстановить» / «Запустить сейчас…»).
 #[must_use]
 pub fn repair<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
-    path_e_with_capture(os, deadline, options, RegisterMode::Repair)
+    if options.capture_only {
+        capture_only_path_e(os, deadline, options, RegisterMode::Repair)
+    } else {
+        path_e_with_capture(os, deadline, options, RegisterMode::Repair)
+    }
+}
+
+/// Path E for the microphone capture only (`register/repair --capture-only`, 1.2.1): performs
+/// every register_explicit check (elevation/placement/lock through `begin_mutation`, host/SAC,
+/// console SID, journal integrity, DLL finalization) and then only the capture sync; render COM,
+/// lists and `EngineState.Registered` are never touched. An Audiosrv restart on `--restart-audio`
+/// is gated on active recording sessions of the affected capture endpoints (and never on the
+/// empty render fail-closed rule); only capture pending fields are cleared.
+#[allow(clippy::too_many_lines)]
+fn capture_only_path_e<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+    mode: RegisterMode,
+) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    if let Err(report) = deadline_check(deadline, "capture-only begin") {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let win11 = is_windows_11(host.windows_build);
+    let x64 = host.native_arch == NativeArch::X64;
+    if !win11 || !x64 || host.sac_enforcing {
+        return Report::new(
+            Exit::Refused,
+            "refused: the APO needs Windows 11 x64 without Smart App Control enforcing",
+        );
+    }
+    if host.console_user_sid.is_none() {
+        return Report::new(
+            Exit::Refused,
+            "refused: the active console user SID is unavailable (no fallback to IU); nothing changed",
+        );
+    }
+    match load_journal(os) {
+        JournalLoad::Absent | JournalLoad::Valid(_) => {}
+        JournalLoad::Tampered => {
+            return Report::new(
+                Exit::JournalTampered,
+                "refused: the journal is tampered or of an unknown format; nothing changed",
+            );
+        }
+        JournalLoad::Error(error) => return os_failure("journal read", &error),
+    }
+    if let Err(error) = os.read_state() {
+        return os_failure("EngineState read", &error);
+    }
+    let dll = decide::dll_path(&host.program_files);
+    let dll_str = dll.to_string_lossy().into_owned();
+    let dll_replaced = match os.finalize_dll(&dll) {
+        Ok(finalize) if finalize.is_ok() => matches!(finalize, DllFinalize::Replaced),
+        Ok(_) => {
+            return Report::new(
+                Exit::WrongArchOrDll,
+                "refused: the APO DLL is missing or not built for this machine's architecture; nothing changed",
+            );
+        }
+        Err(error) => return os_failure("DLL finalize", &error),
+    };
+    if let Err(report) = deadline_check(deadline, "capture-only sync") {
+        return report;
+    }
+    let cap = crate::capture::path_e(
+        os,
+        &host,
+        &dll_str,
+        options.record_id.as_deref(),
+        crossfx_core::apo::MIC_APO,
+    );
+    let mut report = Report::with_lines(
+        if cap.failed {
+            Exit::Failed
+        } else if cap.changed {
+            Exit::Changed
+        } else {
+            Exit::Nothing
+        },
+        cap.lines.clone(),
+    );
+    let mut state = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let mut state_changed = false;
+    if let Some(existing) = state.as_mut()
+        && (existing.capture_restart_pending
+            || existing.capture_audiosrv_pid != 0
+            || existing.capture_boot_id != 0)
+        && !crate::capture::capture_restart_pending_active(
+            existing.capture_restart_pending,
+            existing.capture_audiosrv_pid,
+            existing.capture_boot_id,
+            aud.pid,
+            &host,
+        )
+    {
+        existing.capture_restart_pending = false;
+        existing.capture_audiosrv_pid = 0;
+        existing.capture_boot_id = 0;
+        state_changed = true;
+    }
+    let render_was_pending = state.as_ref().is_some_and(|state| state.restart_pending);
+    if dll_replaced && report.exit == Exit::Nothing {
+        report.exit = Exit::Changed;
+        report
+            .lines
+            .push("capture-only: the staged APO DLL replaced the installed one".to_owned());
+    }
+    // The DLL is shared with the render APO. If the final DLL was replaced while a render
+    // registration is present (state record, render journal entries or a listed render
+    // endpoint), the old DLL may still be mapped in audiodg for playback: record the render
+    // restart pending like path E does (never clear an existing render RestartPending here) and
+    // let the restart gate below take the render side into account.
+    let render_registered = if dll_replaced {
+        let state_registered = state.as_ref().is_some_and(|state| state.registered);
+        let journal_render = match load_journal(os) {
+            JournalLoad::Valid(journal) => journal.endpoints.iter().any(|e| e.flow != "capture"),
+            JournalLoad::Absent => false,
+            JournalLoad::Tampered | JournalLoad::Error(_) => true,
+        };
+        let endpoints_render = match os.list_endpoints() {
+            Ok(endpoints) => any_endpoint_listed(&endpoints),
+            Err(_) => true,
+        };
+        state_registered || journal_render || endpoints_render
+    } else {
+        false
+    };
+    let render_dll_pending = dll_replaced && render_registered;
+    if render_dll_pending {
+        let state = state.get_or_insert_with(|| {
+            EngineState::fresh(VERSION, os.now_filetime(), aud.pid, host.boot_marker)
+        });
+        if !state.restart_pending {
+            state.restart_pending = true;
+            state_changed = true;
+        }
+    }
+    let needs_restart = cap.needs_restart || (dll_replaced && cap.registered);
+    if needs_restart {
+        let state = state.get_or_insert_with(|| {
+            EngineState::fresh(VERSION, os.now_filetime(), aud.pid, host.boot_marker)
+        });
+        if !state.capture_restart_pending
+            || state.capture_audiosrv_pid != aud.pid
+            || state.capture_boot_id != host.boot_marker
+        {
+            state.capture_restart_pending = true;
+            state.capture_audiosrv_pid = aud.pid;
+            state.capture_boot_id = host.boot_marker;
+            state_changed = true;
+        }
+    } else if !cap.registered
+        && !cap.failed
+        && let Some(state) = state.as_mut()
+        && (state.capture_restart_pending
+            || state.capture_audiosrv_pid != 0
+            || state.capture_boot_id != 0)
+    {
+        state.capture_restart_pending = false;
+        state.capture_audiosrv_pid = 0;
+        state.capture_boot_id = 0;
+        state_changed = true;
+    }
+    let restart_requested = options.restart_audio && !options.no_restart;
+    let capture_pending = state.as_ref().is_some_and(|state| {
+        crate::capture::capture_restart_pending_active(
+            state.capture_restart_pending,
+            state.capture_audiosrv_pid,
+            state.capture_boot_id,
+            aud.pid,
+            &host,
+        )
+    });
+    let mut restart_performed = false;
+    if restart_requested && (capture_pending || render_dll_pending) && !cap.failed {
+        let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
+        let mut affected: Vec<String> = Vec::new();
+        if let JournalLoad::Valid(journal) = load_journal(os) {
+            for entry in &journal.endpoints {
+                if entry.flow == "capture" && !affected.contains(&entry.guid) {
+                    affected.push(entry.guid.clone());
+                }
+            }
+        }
+        match os.list_capture_endpoints() {
+            Ok(endpoints) => {
+                for ep in &endpoints {
+                    if crate::capture::capture_endpoint_listed(ep) && !affected.contains(&ep.guid) {
+                        affected.push(ep.guid.clone());
+                    }
+                }
+            }
+            Err(_) => {
+                // Unknown capture endpoints: fail closed and keep the pending registration.
+                if let Some(state) = state.as_mut() {
+                    state.last_error = "capture_endpoints".to_owned();
+                    state.last_outcome = OUTCOME_PARTIAL.to_owned();
+                    state_changed = true;
+                }
+                report.exit = Exit::Failed;
+                report
+                    .lines
+                    .push("failed: capture endpoint enumeration for the restart".to_owned());
+                if state_changed
+                    && let Some(state) = state.as_ref()
+                    && let Err(error) = os.write_state(state)
+                {
+                    report
+                        .lines
+                        .push(format!("failed: EngineState write ({error})"));
+                }
+                return report;
+            }
+        }
+        // A blocked render session check (or an unknown list) only keeps the restart pending.
+        let render_active = if render_dll_pending {
+            match os.list_endpoints() {
+                Ok(endpoints) => {
+                    let mut guids = endpoints_with_reference(&endpoints);
+                    if let JournalLoad::Valid(journal) = load_journal(os) {
+                        for entry in &journal.endpoints {
+                            if entry.flow != "capture" && !guids.contains(&entry.guid) {
+                                guids.push(entry.guid.clone());
+                            }
+                        }
+                    }
+                    guids.is_empty() || os.active_render_sessions(&guids)
+                }
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        let active = !affected.is_empty() && os.active_capture_sessions(&affected);
+        if !original_blocks && !active && !render_active {
+            match os.restart_audiosrv() {
+                Ok(status) => {
+                    restart_performed = true;
+                    log_old_dll_cleanup(os, &dll, &mut report.lines);
+                    report.lines.push(if capture_pending && render_dll_pending {
+                        "Audiosrv restarted; pending render and capture APOs are live now"
+                            .to_owned()
+                    } else if capture_pending {
+                        "Audiosrv restarted; pending capture registration is live now".to_owned()
+                    } else {
+                        "Audiosrv restarted; the replaced APO DLL is live now".to_owned()
+                    });
+                    let now = os.now_filetime();
+                    if let Some(state) = state.as_mut() {
+                        state.capture_restart_pending = false;
+                        state.capture_audiosrv_pid = 0;
+                        state.capture_boot_id = 0;
+                        // Only the render pending raised by this run's DLL replacement is
+                        // cleared; an older render pending stays as the decision requires.
+                        if render_dll_pending && !render_was_pending {
+                            state.restart_pending = false;
+                        }
+                        state.version = VERSION.to_owned();
+                        state.at = now;
+                        state.audiosrv_pid = status.pid;
+                        state.boot_id = host.boot_marker;
+                        state_changed = true;
+                    }
+                    if report.exit == Exit::Nothing {
+                        report.exit = Exit::Changed;
+                    }
+                }
+                Err(error) => {
+                    report.exit = Exit::Failed;
+                    report
+                        .lines
+                        .push(format!("failed: Audiosrv restart ({error})"));
+                    if let Some(state) = state.as_mut() {
+                        state.version = VERSION.to_owned();
+                        state.at = os.now_filetime();
+                        state.last_outcome = OUTCOME_PARTIAL.to_owned();
+                        state.last_error = "audiosrv_restart".to_owned();
+                        state.audiosrv_pid = aud.pid;
+                        state.boot_id = host.boot_marker;
+                        state_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let _ = mode;
+    if state_changed
+        && let Some(state) = state.as_ref()
+        && let Err(error) = os.write_state(state)
+    {
+        report.exit = Exit::Failed;
+        report
+            .lines
+            .push(format!("failed: EngineState write ({error})"));
+    }
+    if report.exit == Exit::Nothing && !restart_performed {
+        report.lines.push(format!(
+            "capture-only: {} ({})",
+            Exit::Nothing.meaning(),
+            "nothing changed"
+        ));
+    }
+    report
 }
 
 /// Hidden SYSTEM verb `task-c`: capture registrations no longer due are removed by CAS; reads the
@@ -2947,6 +3270,30 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
     if let Err(report) = begin_mutation(os, deadline) {
         return report;
     }
+    if options.capture_only {
+        // 1.2.1: the Audio input tab removes only the capture registration; render stays.
+        let cap = crate::capture::cleanup_for_removal(os, None, true);
+        let mut report = Report::with_lines(
+            if cap.failed {
+                Exit::Failed
+            } else if cap.changed {
+                Exit::Changed
+            } else {
+                Exit::Nothing
+            },
+            cap.lines.clone(),
+        );
+        if report.exit == Exit::Nothing {
+            report
+                .lines
+                .push("capture-only: nothing to remove".to_owned());
+        }
+        return report;
+    }
+    if options.render_only {
+        // 1.2.1: the Audio output tab removes only the render registration; capture stays.
+        return removal(os, deadline, options, RemovalVerb::Remove, true, true);
+    }
     let cap = crate::capture::cleanup_for_removal(os, None, true);
     if cap.failed {
         return Report::with_lines(
@@ -2954,7 +3301,7 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
             [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
         );
     }
-    let mut report = removal(os, deadline, options, RemovalVerb::Remove, true);
+    let mut report = removal(os, deadline, options, RemovalVerb::Remove, true, false);
     report.lines.extend(cap.lines);
     if cap.changed && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
@@ -2980,7 +3327,7 @@ pub fn unhook<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
             [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
         );
     }
-    let mut report = removal(os, deadline, options, RemovalVerb::Unhook, true);
+    let mut report = removal(os, deadline, options, RemovalVerb::Unhook, true, false);
     report.lines.extend(cap.lines);
     if cap.changed && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
@@ -3034,6 +3381,7 @@ fn removal<O: Os>(
     options: &Options,
     verb: RemovalVerb,
     begun: bool,
+    render_only: bool,
 ) -> Report {
     if !begun && let Err(report) = begin_mutation(os, deadline) {
         return report;
@@ -3054,6 +3402,12 @@ fn removal<O: Os>(
     let (journal, tampered) = match journal_load {
         JournalLoad::Absent => (None, false),
         JournalLoad::Valid(journal) => (Some(journal), false),
+        JournalLoad::Tampered if render_only => {
+            return Report::new(
+                Exit::JournalTampered,
+                "refused: the journal is tampered or of an unknown format; nothing changed",
+            );
+        }
         JournalLoad::Tampered => (None, true),
         JournalLoad::Error(error) => return os_failure("journal read", &error),
     };
@@ -3078,7 +3432,11 @@ fn removal<O: Os>(
     let pending_before = state_before
         .as_ref()
         .is_some_and(|s| s.pending_removal || s.last_outcome == OUTCOME_PENDING_REMOVAL);
-    let journal_entries_nonempty = journal.as_ref().is_some_and(|j| !j.endpoints.is_empty());
+    let journal_entries_nonempty = journal.as_ref().is_some_and(|j| {
+        j.endpoints
+            .iter()
+            .any(|entry| !render_only || entry.flow != "capture")
+    });
 
     // ---- Phase 1: CAS-unhook endpoint lists, then prove zero references remain ----
     let mut changed_lists = false;
@@ -3095,6 +3453,9 @@ fn removal<O: Os>(
             RemovalVerb::Unhook => Stage::Unhooking,
         };
         for entry in &j.endpoints {
+            if render_only && entry.flow == "capture" {
+                continue;
+            }
             match cas_unhook_entry(os, entry) {
                 Ok(changed) => changed_lists |= changed,
                 Err(error) => {
@@ -3172,6 +3533,9 @@ fn removal<O: Os>(
             let mut guids = endpoints_with_reference(&initial_endpoints);
             if let Some(j) = &journal_for_phase1 {
                 for entry in &j.endpoints {
+                    if render_only && entry.flow == "capture" {
+                        continue;
+                    }
                     if !guids.contains(&entry.guid) {
                         guids.push(entry.guid.clone());
                     }
@@ -3263,6 +3627,9 @@ fn removal<O: Os>(
         .collect();
     if let Some(j) = &journal_for_phase1 {
         for entry in &j.endpoints {
+            if render_only && entry.flow == "capture" {
+                continue;
+            }
             if !context_guids.contains(&entry.guid) {
                 context_guids.push(entry.guid.clone());
             }
@@ -3330,7 +3697,26 @@ fn removal<O: Os>(
         }
     }
     let had_journal = journal_for_phase1.is_some() || tampered;
-    if had_journal && os.delete_journal().is_err() {
+    let mut journal_kept = false;
+    if render_only && let Some(kept) = journal_for_phase1.as_ref().and_then(journal_without_render)
+    {
+        if let Err(error) = os.write_journal(&kept) {
+            let now_state = os.now_filetime();
+            let _ = write_removal_failure_state(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud_after,
+                now_state,
+                verb,
+                "journal_write",
+            );
+            return os_failure("journal write", &error);
+        }
+        journal_kept = true;
+    }
+    let journal_removed = had_journal && !journal_kept && os.delete_journal().is_err();
+    if journal_removed {
         let now_state = os.now_filetime();
         let _ = write_removal_failure_state(
             os,
@@ -3344,10 +3730,11 @@ fn removal<O: Os>(
         return Report::new(Exit::Failed, "failed: the journal could not be deleted");
     }
     let final_now = os.now_filetime();
+    let journal_changed = had_journal && !journal_kept;
     let removed_something = changed_lists
         || context_deleted
         || com_was_present
-        || had_journal
+        || journal_changed
         || pending_before
         || state_before.as_ref().is_some_and(|s| s.registered);
     let mut lines = Vec::new();
@@ -3733,6 +4120,16 @@ fn rollback_record<O: Os>(
     )
 }
 
+/// The journal with only its capture entries (and capture COM ownership) left after a render-only
+/// removal, or `None` when nothing capture-related needs the journal. Validated before returning.
+fn journal_without_render(journal: &Journal) -> Option<Journal> {
+    let mut kept = journal.clone();
+    kept.endpoints.retain(|entry| entry.flow == "capture");
+    kept.stage = Stage::Done;
+    let keep = !kept.endpoints.is_empty() || kept.capture_com_written;
+    (keep && validate_journal(&kept)).then_some(kept)
+}
+
 /// Record a finalizer failure in `EngineState` while keeping the pending removal and the
 /// scheduled task (the next Windows start retries).
 fn record_finalizer_failure<O: Os>(
@@ -3760,15 +4157,18 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
     if let Err(report) = begin_mutation(os, deadline) {
         return report;
     }
-    let capture_final = crate::capture::finalize_cleanup(os);
-    if capture_final.failed {
-        return Report::with_lines(
-            Exit::Failed,
-            vec![format!(
-                "finalizer: capture cleanup failed: {}",
-                capture_final.lines.join("; ")
-            )],
-        );
+    let capture_remains = crate::capture::capture_registration_present(os);
+    if !capture_remains {
+        let capture_final = crate::capture::finalize_cleanup(os);
+        if capture_final.failed {
+            return Report::with_lines(
+                Exit::Failed,
+                vec![format!(
+                    "finalizer: capture cleanup failed: {}",
+                    capture_final.lines.join("; ")
+                )],
+            );
+        }
     }
     let host = match os.host_facts() {
         Ok(host) => host,
@@ -3881,6 +4281,9 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         .collect();
     if let JournalLoad::Valid(journal) = &journal_load {
         for entry in &journal.endpoints {
+            if capture_remains && entry.flow == "capture" {
+                continue;
+            }
             if !context_guids.contains(&entry.guid) {
                 context_guids.push(entry.guid.clone());
             }
@@ -3913,7 +4316,19 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         }
     }
     let had_journal = os.journal_present();
+    let mut journal_kept = false;
+    if capture_remains
+        && let JournalLoad::Valid(journal) = &journal_load
+        && let Some(kept) = journal_without_render(journal)
+    {
+        if let Err(error) = os.write_journal(&kept) {
+            let _ = record_finalizer_failure(os, &state, "journal_write", now);
+            return os_failure("finalizer: journal write", &error);
+        }
+        journal_kept = true;
+    }
     if (had_journal || matches!(journal_load, JournalLoad::Tampered))
+        && !journal_kept
         && os.delete_journal().is_err()
     {
         let _ = record_finalizer_failure(os, &state, "journal_delete", now);
@@ -3968,9 +4383,12 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         }
         true
     };
-    let mut lines = vec![
-        "finalizer: pending removal finished after the Windows restart; COM, context keys and journal are gone".to_owned(),
-    ];
+    let mut lines = vec![if journal_kept {
+        "finalizer: pending render-only removal finished after the Windows restart; the microphone registration stays"
+            .to_owned()
+    } else {
+        "finalizer: pending removal finished after the Windows restart; COM, context keys and journal are gone".to_owned()
+    }];
     if let Err(error) = os.delete_finalize_task() {
         if state_was_deleted {
             // State is gone but the task remains: try to restore the pending state (with its file

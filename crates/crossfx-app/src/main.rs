@@ -142,7 +142,8 @@ use crossfx_ui::{
     layout,
     modes::{
         APO_REMOVE_QUESTION, APO_REPAIR_QUESTION, APO_SETUP_QUESTION, DRIVER_INSTALL_QUESTION,
-        DRIVER_REMOVE_QUESTION, DRIVER_REMOVE_SHARED_QUESTION,
+        DRIVER_REMOVE_QUESTION, DRIVER_REMOVE_SHARED_QUESTION, INPUT_APO_REMOVE_QUESTION,
+        INPUT_APO_REPAIR_QUESTION, INPUT_APO_SETUP_QUESTION,
     },
     state::{NoticeLink, PresetEntry},
     theme,
@@ -1524,6 +1525,14 @@ enum Confirm {
     /// No (the default choice the wording asks for) leaves the device in place and says nothing
     /// was removed. Exit 15 (a session nobody is at) is never asked about.
     RemoveDriverShared,
+    /// Audio input tab's «Настроить…» / "Set up…" (1.2.1): the helper runs
+    /// `register --capture-only --restart-audio` after the answer.
+    InputApoSetUp,
+    /// Audio input tab's «Восстановить» / «Запустить сейчас…»: the helper runs
+    /// `repair --capture-only --restart-audio` after the answer.
+    InputApoRepair,
+    /// Audio input tab's «Удалить APO…»: the helper runs `remove --capture-only --restart-audio`.
+    InputApoRemove,
 }
 
 impl Confirm {
@@ -1539,6 +1548,9 @@ impl Confirm {
             Self::ApoSetUp => tr(APO_SETUP_QUESTION),
             Self::ApoRepair => tr(APO_REPAIR_QUESTION),
             Self::ApoRemove => tr(APO_REMOVE_QUESTION),
+            Self::InputApoSetUp => tr(INPUT_APO_SETUP_QUESTION),
+            Self::InputApoRepair => tr(INPUT_APO_REPAIR_QUESTION),
+            Self::InputApoRemove => tr(INPUT_APO_REMOVE_QUESTION),
             Self::InstallDriver => tr(DRIVER_INSTALL_QUESTION),
             Self::RemoveDriver => tr(DRIVER_REMOVE_QUESTION),
             Self::RemoveDriverShared => tr(DRIVER_REMOVE_SHARED_QUESTION),
@@ -1557,6 +1569,9 @@ impl Confirm {
             | Self::ApoSetUp
             | Self::ApoRepair
             | Self::ApoRemove
+            | Self::InputApoSetUp
+            | Self::InputApoRepair
+            | Self::InputApoRemove
             | Self::InstallDriver
             | Self::RemoveDriver
             | Self::RemoveDriverShared => template.to_owned(),
@@ -1868,6 +1883,15 @@ impl<'a> Shell<'a> {
         if let Some(state) = &mut self.settings {
             state.tab = dialogs::SettingsTab::Audio;
             state.device_effects_open = true;
+        }
+    }
+
+    /// Settings > Experimental > Audio input: the button of a microphone notice (1.2.1).
+    fn open_audio_input(&mut self) {
+        self.open_settings();
+        if let Some(state) = &mut self.settings {
+            state.tab = dialogs::SettingsTab::Experimental;
+            state.experimental_audio_tab = dialogs::settings::AudioTab::Input;
         }
     }
 
@@ -2424,6 +2448,18 @@ impl<'a> Shell<'a> {
                     self.confirm = Some(Confirm::ApoRemove);
                     continue;
                 }
+                SettingsAction::InputApoSetUp => {
+                    self.confirm = Some(Confirm::InputApoSetUp);
+                    continue;
+                }
+                SettingsAction::InputApoRepair => {
+                    self.confirm = Some(Confirm::InputApoRepair);
+                    continue;
+                }
+                SettingsAction::InputApoRemove => {
+                    self.confirm = Some(Confirm::InputApoRemove);
+                    continue;
+                }
                 // Entry 3's driver actions ask first too; the UAC prompt follows on the answer.
                 SettingsAction::RemoveDriver => {
                     self.confirm = Some(Confirm::RemoveDriver);
@@ -2553,6 +2589,9 @@ impl<'a> Shell<'a> {
             | Confirm::ApoSetUp
             | Confirm::ApoRepair
             | Confirm::ApoRemove
+            | Confirm::InputApoSetUp
+            | Confirm::InputApoRepair
+            | Confirm::InputApoRemove
             | Confirm::InstallDriver
             | Confirm::RemoveDriver => {
                 let action = match confirm {
@@ -2561,6 +2600,9 @@ impl<'a> Shell<'a> {
                     Confirm::ApoSetUp => SettingsAction::ApoSetUp,
                     Confirm::ApoRepair => SettingsAction::ApoRepair,
                     Confirm::ApoRemove => SettingsAction::ApoRemove,
+                    Confirm::InputApoSetUp => SettingsAction::InputApoSetUp,
+                    Confirm::InputApoRepair => SettingsAction::InputApoRepair,
+                    Confirm::InputApoRemove => SettingsAction::InputApoRemove,
                     Confirm::InstallDriver => SettingsAction::InstallDriver,
                     Confirm::RemoveDriver => SettingsAction::RemoveDriver,
                     Confirm::Delete { .. } | Confirm::UpdateCheck | Confirm::RemoveDriverShared => {
@@ -2979,6 +3021,9 @@ impl eframe::App for Shell<'_> {
                 UiAction::OpenSettings => self.open_settings(),
                 UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) if !self.pane_open() => {
                     self.open_device_effects();
+                }
+                UiAction::OpenNoticeLink(NoticeLink::AudioInput) if !self.pane_open() => {
+                    self.open_audio_input();
                 }
                 // A pane owns the window while it is open, as the original's modal dialogs do.
                 UiAction::OpenMenu if !self.pane_open() => self.menu.toggle(),
@@ -4964,6 +5009,9 @@ mod confirmation_tests {
                     Confirm::ApoSetUp,
                     Confirm::ApoRepair,
                     Confirm::ApoRemove,
+                    Confirm::InputApoSetUp,
+                    Confirm::InputApoRepair,
+                    Confirm::InputApoRemove,
                     Confirm::InstallDriver,
                     Confirm::RemoveDriver,
                     Confirm::RemoveDriverShared,
@@ -4981,6 +5029,9 @@ mod confirmation_tests {
                         Confirm::ApoSetUp => APO_SETUP_QUESTION,
                         Confirm::ApoRepair => APO_REPAIR_QUESTION,
                         Confirm::ApoRemove => APO_REMOVE_QUESTION,
+                        Confirm::InputApoSetUp => INPUT_APO_SETUP_QUESTION,
+                        Confirm::InputApoRepair => INPUT_APO_REPAIR_QUESTION,
+                        Confirm::InputApoRemove => INPUT_APO_REMOVE_QUESTION,
                         Confirm::InstallDriver => DRIVER_INSTALL_QUESTION,
                         Confirm::RemoveDriver => DRIVER_REMOVE_QUESTION,
                         Confirm::RemoveDriverShared => DRIVER_REMOVE_SHARED_QUESTION,
@@ -5206,6 +5257,55 @@ mod confirmation_tests {
             assert!(shell.confirm.is_none());
             assert!(shell.settings.is_some(), "the pane stays open");
         }
+    }
+
+    #[test]
+    fn input_apo_actions_ask_first_and_keep_the_pane_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_settings();
+        for (action, confirm) in [
+            (SettingsAction::InputApoSetUp, Confirm::InputApoSetUp),
+            (SettingsAction::InputApoRepair, Confirm::InputApoRepair),
+            (SettingsAction::InputApoRemove, Confirm::InputApoRemove),
+        ] {
+            let mut state = shell.settings.take().expect("the pane is open");
+            let closed = shell.act_on_settings(std::slice::from_ref(&action), &mut state);
+            assert!(!closed);
+            shell.settings = Some(state);
+            assert_eq!(shell.confirm.as_ref(), Some(&confirm));
+            assert_ne!(
+                shell.confirm.as_ref().map(asked),
+                Some(tr(APO_SETUP_QUESTION)),
+                "the input set-up has its own question"
+            );
+            shell.answer(ConfirmChoice::No);
+            assert!(shell.confirm.is_none());
+            assert!(shell.settings.is_some(), "the pane stays open");
+        }
+    }
+
+    #[test]
+    fn the_audio_input_notice_opens_settings_on_its_experimental_input_tab() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_audio_input();
+        let state = shell.settings.as_ref().expect("Settings is open");
+        assert_eq!(state.tab, dialogs::SettingsTab::Experimental);
+        assert_eq!(
+            state.experimental_audio_tab,
+            dialogs::settings::AudioTab::Input
+        );
+        // Opened the ordinary way, Settings comes up on the Audio output tab.
+        shell.settings = None;
+        shell.open_settings();
+        let state = shell.settings.as_ref().expect("Settings is open");
+        assert_eq!(
+            state.experimental_audio_tab,
+            dialogs::settings::AudioTab::Output
+        );
     }
 
     #[test]

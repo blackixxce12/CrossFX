@@ -359,6 +359,18 @@ pub struct Cli {
     )]
     pub audio_mode: Option<crossfx_core::AudioMode>,
 
+    /// The microphone's audio input on Windows (Settings > Experimental > Audio input, 1.2.1):
+    /// `auto`, `apo` ("CrossFX microphone (APO)") or `cable`, in any case; saved independently of
+    /// `--audio-mode`. `apo` is saved and set up in Settings by its confirmation, with a
+    /// deterministic note on stderr and no prompt from the command line.
+    #[arg(
+        long = "audio-input-mode",
+        alias = "audio_input_mode",
+        value_name = "auto|apo|cable",
+        value_parser = parse_audio_input_mode
+    )]
+    pub audio_input_mode: Option<crossfx_core::AudioInputMode>,
+
     /// Number of equalizer bands: 5, 10, 15, 20 or 31.
     ///
     /// `--num_bands=<n>` — `docs/COMMAND_LINE_OPTIONS.md:27`, `FxController.cpp:283-293`, `:468-473`.
@@ -928,6 +940,8 @@ pub enum Command {
     ExportUnshifted(bool),
     /// The sound mode on Windows (`--audio-mode`, item 3.5), saved.
     AudioMode(crossfx_core::AudioMode),
+    /// The microphone's audio input on Windows (`--audio-input-mode`, 1.2.1), saved.
+    AudioInputMode(crossfx_core::AudioInputMode),
     Window(WindowCommand),
     /// `(band index, Hz)` pairs. The caller refuses the whole list, naming the bands, when one of
     /// them is past the live band count (0.4.0 audit #51) — that count is not knowable here.
@@ -1140,6 +1154,9 @@ impl Cli {
         }
         if let Some(mode) = &self.audio_mode {
             commands.push(Command::AudioMode(mode.clone()));
+        }
+        if let Some(mode) = &self.audio_input_mode {
+            commands.push(Command::AudioInputMode(mode.clone()));
         }
         commands
     }
@@ -1369,7 +1386,7 @@ impl Command {
             // to take away.
             Self::WindowsParity { .. } | Self::ExportUnshifted(_) => true,
             // Saved like `--language`; the engine starts on the saved choice.
-            Self::AudioMode(_) => true,
+            Self::AudioMode(_) | Self::AudioInputMode(_) => true,
             // Past §4.3: the presets are read by step 4, so the band lists, the effects and every
             // preset command work on the preset the start has selected, as they would a moment
             // later on the running instance — where `initConfig` drops them without a word.
@@ -1476,7 +1493,7 @@ impl Command {
             Self::ExportUnshifted(_) => ParityClass::Never,
             // CrossFX's own, Windows' way to reach the sound: the original has no such option, and
             // no level hides it.
-            Self::AudioMode(_) => ParityClass::Never,
+            Self::AudioMode(_) | Self::AudioInputMode(_) => ParityClass::Never,
         }
     }
 }
@@ -1611,6 +1628,13 @@ pub(crate) fn parse_audio_mode(value: &str) -> Result<crossfx_core::AudioMode, S
     crossfx_core::AudioMode::parse(value).ok_or_else(|| {
         format!("expected auto, apo, cable, fxsound-crossfx or fxsound-other, got `{value}`")
     })
+}
+
+/// `--audio-input-mode`'s value: `auto`, `apo` or `cable`, in any case. Unknown values are refused
+/// here; the settings file keeps one it reads.
+pub(crate) fn parse_audio_input_mode(value: &str) -> Result<crossfx_core::AudioInputMode, String> {
+    crossfx_core::AudioInputMode::parse(value)
+        .ok_or_else(|| format!("expected auto, apo or cable, got `{value}`"))
 }
 
 /// `--noise-suppression`'s value; D-Bus's `SetNoiseSuppression` reads its argument with it too.

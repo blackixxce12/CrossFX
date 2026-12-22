@@ -762,6 +762,14 @@ pub struct App {
     /// the engine first read the endpoints, without an engine, and always on Linux, which has no
     /// sound modes.
     audio_mode: Option<crossfx_core::audio_mode::Resolution>,
+    /// The microphone's audio input resolution (Windows, 1.2.1; `AudioToUi::AudioInput`):
+    /// independent of the output sound mode, for the Audio input tab, status and mic_apo_due.
+    audio_input: Option<crossfx_core::audio_mode::InputResolution>,
+    /// An input APO set-up/repair helper run is in progress or just finished: `mic_apo_due`
+    /// keeps the selected microphone GUID until the new input resolution/snapshot arrives.
+    apo_input_setup: bool,
+    /// The completion pending belongs to the input side (set on a succeeded input helper run).
+    apo_input_completion: bool,
     /// The FxSound driver's app surface (`driver`): what the lanes' trouble and the notices N1–N11
     /// keep between the engine's messages.
     driver: driver::DriverSurface,
@@ -883,9 +891,10 @@ impl App {
                 hide_tooltips: settings.hide_help_tooltips,
                 windows_parity: settings.windows_parity.offered_or_below(),
                 microphone_hidden: settings.microphone_hidden(crossfx_core::PLATFORM),
-                microphone_needs_cable: cable_missing
-                    && !(crossfx_core::apo::MIC_APO.shipped()
-                        && settings.audio_mode == crossfx_core::AudioMode::Apo),
+                // Until the engine's first input resolution and capture snapshot say whether
+                // the capture APO is usable here, no microphone is known to be pickable without
+                // a cable; `refresh_microphone_cable` updates this as soon as they arrive.
+                microphone_needs_cable: cable_missing,
                 pc_sound_on: settings.pc_sound_in_mic,
                 ..UiState::default()
             },
@@ -977,6 +986,9 @@ impl App {
             help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
+            audio_input: None,
+            apo_input_setup: false,
+            apo_input_completion: false,
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(persist),
             apo_status: None,
@@ -1408,10 +1420,14 @@ impl App {
                 }
                 self.raise_notice(text);
                 // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
-                // page only when the capture APO wording wasn't used (supported means the notice
-                // points at APO mode and VB-CABLE has no link there).
-                if needs_cable && self.cable_missing && !supported {
-                    self.state.notice_link = Some(NoticeLink::VbCable);
+                // page when the capture APO wording wasn't used; otherwise it opens the Audio
+                // input tab where both paths are chosen (1.2.1).
+                if needs_cable && self.cable_missing {
+                    self.state.notice_link = Some(if supported {
+                        NoticeLink::AudioInput
+                    } else {
+                        NoticeLink::VbCable
+                    });
                 }
             }
             // Something that works but that the user should know — one Bluetooth headset on both
@@ -1512,6 +1528,7 @@ impl App {
             // The sound mode's resolution (Windows): kept for the selector, `--status` and
             // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
+            AudioToUi::AudioInput(resolution) => self.adopt_audio_input(resolution),
             AudioToUi::DefaultHandedBack {
                 direction,
                 released,
@@ -1756,13 +1773,18 @@ impl App {
     }
 
     /// Say why no microphone can be picked, with the way to a cable: where the capture APO is
-    /// supported the notice prefers APO mode, with no VB-CABLE button.
+    /// supported the notice prefers the Audio input tab (both paths are chosen there), otherwise
+    /// it links to VB-CABLE's page.
     fn say_microphone_needs_cable(&mut self) {
         let supported = self.capture_apo_supported();
         self.raise_notice(Words::new(move || {
             crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
         }));
-        self.state.notice_link = (!supported).then_some(NoticeLink::VbCable);
+        self.state.notice_link = Some(if supported {
+            NoticeLink::AudioInput
+        } else {
+            NoticeLink::VbCable
+        });
         self.keep_the_notice_longer();
     }
 
@@ -2065,6 +2087,10 @@ impl App {
             }
             // The window opens the dialog.
             UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) => {
+                self.state.dismiss_notification();
+            }
+            // The window opens Settings > Experimental > Audio input.
+            UiAction::OpenNoticeLink(NoticeLink::AudioInput) => {
                 self.state.dismiss_notification();
             }
             // The offer's (and N4/E3's) button installs the driver straight away: the UAC prompt
@@ -4130,6 +4156,9 @@ impl App {
             help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
+            audio_input: None,
+            apo_input_setup: false,
+            apo_input_completion: false,
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(false),
             apo_status: None,
@@ -5589,6 +5618,7 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
         audio_mode: settings.audio_mode.clone(),
+        audio_input_mode: settings.audio_input_mode.clone(),
         pc_sound_in_mic: settings.pc_sound_in_mic,
         // The programs notice N10's answers named: asked about at once (never stood aside for
         // without the user's word, 1.1.5).
@@ -6683,6 +6713,8 @@ impl App {
                 self.open_vb_cable_page();
             }
             A::MicrophoneNeedsCable => {
+                state.tab = crossfx_ui::dialogs::settings::SettingsTab::Experimental;
+                state.experimental_audio_tab = crossfx_ui::dialogs::settings::AudioTab::Input;
                 if self.microphone_needs_cable_now() {
                     self.say_microphone_needs_cable();
                 }
@@ -6840,6 +6872,29 @@ impl App {
             }
             A::ShowModeDetails(entry) => state.mode_details = Some(*entry),
             A::CloseModeDetails => state.mode_details = None,
+            A::SetAudioTab(tab) => {
+                state.experimental_audio_tab = *tab;
+                state.mode_details = None;
+                state.input_mode_details = None;
+            }
+            A::SetAudioInputMode(mode) => {
+                self.set_audio_input_mode(mode.clone());
+                state.settings.audio_input_mode = mode.clone();
+            }
+            A::InputApoSetUp => {
+                self.start_input_apo_set_up();
+                state.modes = self.modes_pane();
+            }
+            A::InputApoRepair => {
+                self.start_input_apo_repair();
+                state.modes = self.modes_pane();
+            }
+            A::InputApoRemove => {
+                self.start_input_apo_remove();
+                state.modes = self.modes_pane();
+            }
+            A::ShowInputDetails(entry) => state.input_mode_details = Some(*entry),
+            A::CloseInputModeDetails => state.input_mode_details = None,
             // The window asks its confirmation before these reach here (rev 4 R4-D42); the
             // action itself starts the elevated helper on its own thread.
             A::ApoSetUp => {
@@ -6999,6 +7054,7 @@ impl App {
         state.cable_missing = self.cable_missing;
         state.capture_microphone = self.apo_microphone_snapshot().cloned();
         state.capture_apo_supported = self.capture_apo_supported();
+        state.audio_input.clone_from(&self.audio_input);
         state.hotkeys = self.hotkey_pane();
         state.updates = self.updates_pane();
         state.diagnostics = self.diagnostics_pane();

@@ -1,9 +1,43 @@
 # Roadmap
 
-What has shipped in CrossFX 1.2.0, and what may come after it. It is a plan, not a promise: there
-are no dates, and something that turns out not to work well is changed or left out. What has
-already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
+What has shipped in CrossFX 1.2.1 and 1.2.0, and what may come after them. It is a plan, not a
+promise: there are no dates, and something that turns out not to work well is changed or left out.
+What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.2.1
+
+### Audio output and Audio input as two independent choices (Windows)
+
+Shipped in CrossFX 1.2.1: Settings > Experimental now has two sub-tabs, **Audio output** (the four
+sound modes: APO, Virtual cable, FxSound driver installed by CrossFX, FxSound driver installed
+separately) and **Audio input** (CrossFX microphone (APO) or Virtual cable, with Choose
+automatically as the default). The microphone path no longer follows the output mode: explicit
+**CrossFX microphone (APO)** runs the capture effect on Windows 11 x64 even with a virtual cable
+installed and whatever the output runs on; explicit **Virtual cable** uses a free cable (a second
+one when the output claims the only one) and never falls back to the APO; `auto` keeps 1.2.0's
+rule (a free cable first, the capture APO only with an APO output and no free cable). The Audio
+input tab shows the path, honest reasons, seven detail lines, Details, Set up / Restore / Start
+now and a capture-only Remove APO; the Audio output tab's Remove APO removes only the render
+effect. The helper gained `register`/`repair --capture-only`, `remove --capture-only` and `remove
+--render-only`; `--status --json` adds `audio_input` and `--watch` emits `audio_input`;
+`--audio-input-mode=auto|apo|cable` sets the saved choice (`audio_input_mode` in `settings.toml`,
+absent in older files and read as `auto`); `--self-test` adds `audio_input`. The microphone
+notice now names both paths and opens Settings > Experimental > Audio input. Presets and their
+sound are unchanged.
+
+### Honest Install driver and Remove driver (Windows)
+
+Shipped in CrossFX 1.2.1: a driver-bearing x64 setup or `.msi` always places the FxSound driver
+package files in `drivers\fxvad\x64` (not on ARM64), even when the driver itself is not installed,
+so **Install driver** is available later; **Install driver** appears in the Audio output panel
+without hovering entry 3 where no mode runs and installing locally is possible. **Remove driver**
+is offered only for CrossFX's own devnode, and both actions are blocked (and their buttons
+hidden or disabled) while the original FxSound is installed or its process runs, using a reliable
+process check. Another program's FxSound driver on entry 3 has its own reason and neutral remedy.
+The licence-files line and notices describe the package placed even when the driver is not
+chosen. Unchanged: the driver pin, its bytes, the owner-approved policy to never remove a driver
+while the original FxSound is installed, and the FxSound LLC conditions.
 
 ## CrossFX 1.2.0
 
@@ -15,8 +49,8 @@ FxSound LLC's driver nor a virtual cable, your speakers stay the default device,
 slider is simply theirs, and the sound is processed at the rate your device is set to (16–192 kHz,
 2–8 channels; the virtual device stops at 48 kHz). The driver stays the first choice where it is
 installed; the effect steps in where there is none and can be chosen in Settings > Experimental >
-Audio mode. The effect is unsigned, so Smart App Control blocks it and CrossFX goes on with the
-driver or a cable. Exclusive-mode streams, calls on devices with a separate communications mode,
+Audio output (Audio mode in 1.2.0). The effect is unsigned, so Smart App Control blocks it and
+CrossFX goes on with the driver or a cable. Exclusive-mode streams, calls on devices with a separate communications mode,
 RAW render streams, unknown modes and unsupported formats play unprocessed; application presets
 and speaker calibration are not available in APO render mode.
 

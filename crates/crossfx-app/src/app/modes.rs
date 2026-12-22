@@ -26,10 +26,13 @@
 //! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
 //! and `--audio-mode` only saves the choice.
 
-use crossfx_core::audio_mode::{A9, Entry, Reason, Resolution, Unavailable, UpgradeNotice, a9};
+use crossfx_core::audio_mode::{
+    A9, Entry, InputEntry, InputPath, InputReason, InputResolution, Reason, Resolution,
+    SelectedMicrophone, Unavailable, UpgradeNotice, a9,
+};
 use crossfx_core::i18n::tr;
 use crossfx_core::messages::UiToAudio;
-use crossfx_core::{AudioMode, PLATFORM};
+use crossfx_core::{AudioInputMode, AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::modes::{self, APO_CALLS_NOTICE, Halt, ModesPane};
 use crossfx_ui::state::NoticeLink;
@@ -37,17 +40,25 @@ use crossfx_ui::state::NoticeLink;
 use super::App;
 use super::driver::Aside;
 use super::words::Words;
-use crate::commands::{ApoStatus, AudioModeStatus};
+use crate::commands::{ApoStatus, AudioInputStatus, AudioModeStatus};
 
 /// The note `--audio-mode` writes on stderr on a platform without sound modes.
 pub const NO_AUDIO_MODES: &str = "sound modes exist on Windows only: the choice is saved and \
                                   changes nothing here";
 
-/// The note `--audio-mode=apo` writes on stderr on Windows (rev 4 R4-D42): deterministic, no
-/// administrator prompt from the command line; the APO is set up in Settings by its confirmation.
+/// The note `--audio-mode=apo` writes on stderr on Windows (rev 4 R4-D42; output/input split
+/// 1.2.1): deterministic, no administrator prompt from the command line; the APO is set up in
+/// Settings by its confirmation.
 pub const APO_NEEDS_SETUP_NOTE: &str = "APO mode is saved. Set it up in Settings > Experimental \
-                                         > Audio mode, where CrossFX asks for confirmation and \
+                                         > Audio output, where CrossFX asks for confirmation and \
                                          administrator permission; it uses another mode until then.";
+
+/// The note `--audio-input-mode=apo` writes on stderr on Windows (1.2.1): saved, set up in the
+/// Audio input tab by its confirmation; no administrator prompt from the command line.
+pub const INPUT_APO_NEEDS_SETUP_NOTE: &str = "Audio input APO is saved. Set it up in Settings > \
+                                               Experimental > Audio input, where CrossFX asks for \
+                                               confirmation and administrator permission; until \
+                                               then the microphone is not processed by the APO.";
 
 /// What N7 says for `resolution`: the explicit choice that cannot run and the entry CrossFX runs
 /// instead, or `None` — for `auto`, for a choice that runs, and where nothing runs at all, which is
@@ -73,6 +84,69 @@ impl App {
         self.audio_mode
             .as_ref()
             .map(|resolution| AudioModeStatus::of(resolution, self.waits_for_the_original()))
+    }
+
+    /// The audio input resolution as the engine last sent it (Windows, 1.2.1).
+    #[must_use]
+    pub const fn audio_input(&self) -> Option<&InputResolution> {
+        self.audio_input.as_ref()
+    }
+
+    /// The `audio_input` object of `--status` and `--watch`.
+    #[must_use]
+    pub fn audio_input_status(&self) -> Option<AudioInputStatus> {
+        if !PLATFORM.audio_modes {
+            return None;
+        }
+        self.audio_input.as_ref().map(AudioInputStatus::of)
+    }
+
+    /// Queue the `audio_input` watch event when it changed.
+    pub(super) fn note_audio_input(&mut self) {
+        self.note(|published, app| published.audio_input(app.audio_input_status()));
+    }
+
+    /// Choose the microphone's audio input mode (Settings > Experimental > Audio input,
+    /// `--audio-input-mode`, 1.2.1): saved and sent to the engine; independent of the output mode.
+    pub fn set_audio_input_mode(&mut self, mode: AudioInputMode) {
+        if self.settings.audio_input_mode != mode {
+            self.settings.audio_input_mode = mode.clone();
+            self.persist_settings();
+        }
+        if let Some(engine) = &self.engine {
+            engine.send(UiToAudio::SetAudioInputMode(mode));
+        }
+        self.refresh_microphone_cable();
+    }
+
+    /// What `--audio-input-mode=<mode>` adds on stderr, without failing.
+    #[must_use]
+    pub fn audio_input_note(&self, mode: &AudioInputMode) -> Option<String> {
+        if !PLATFORM.audio_modes {
+            return Some(NO_AUDIO_MODES.to_owned());
+        }
+        (*mode == AudioInputMode::Apo).then(|| INPUT_APO_NEEDS_SETUP_NOTE.to_owned())
+    }
+
+    /// Take the engine's audio input resolution: keep it, raise the input N7 notice when an
+    /// explicit choice newly cannot run and another path runs instead, refresh the microphone
+    /// pane and the paper record (`mic_apo_due`), and publish `--watch`.
+    pub(super) fn adopt_audio_input(&mut self, resolution: InputResolution) {
+        let n7_before = self
+            .audio_input
+            .as_ref()
+            .and_then(|r| r.unavailable.zip(r.effective));
+        let n7_now = resolution.unavailable.zip(resolution.effective);
+        self.audio_input = Some(resolution);
+        self.clear_apo_completion_when_resolved();
+        if let Some((unavailable, effective)) = n7_now
+            && Some((unavailable, effective)) != n7_before
+        {
+            self.raise_notice(Words::new(move || modes::input_n7(unavailable, effective)));
+        }
+        self.refresh_microphone_cable();
+        self.note_mode_record();
+        self.note_audio_input();
     }
 
     /// Whether the effective entry's lane stands aside for the original FxSound now: the selector's
@@ -150,27 +224,63 @@ impl App {
             return Some(String::new());
         }
         let snapshot = self.apo_microphone.as_ref()?;
-        let setting_up = self.apo_busy || self.apo_completion_pending;
-        let eligible_due = snapshot.path == "apo"
-            || (snapshot.path == "none"
-                && (matches!(
-                    snapshot.state.as_str(),
-                    "not_set_up" | "not_registered" | "restart_pending"
-                ) || (setting_up && snapshot.state == "lane_mode")));
+        // Until the engine has sent the input resolution the path is unknown: preserve the
+        // stored due rather than clearing a registration on a startup race.
+        let resolution = self.audio_input.as_ref()?;
+        // At a start (and hand-over) the engine resolves the capture facts before the input
+        // lane has received its device and is enabled, so it briefly reports input_off with
+        // `facts.input_enabled == false` while the settings still say the lane is on. That is
+        // not the user switching microphone processing off: keep the stored due unknown.
+        if matches!(resolution.path, InputPath::None(InputReason::InputOff))
+            && self
+                .settings
+                .lane_enabled(crossfx_core::DeviceDirection::Input)
+            && !resolution.facts.input_enabled
+        {
+            return None;
+        }
+        let setting_up_input = self.apo_input_setup || self.apo_input_completion;
+        let chosen_apo = self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
+            || resolution.chosen.chosen() == AudioInputMode::Apo;
+        let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
+        // While an input set-up runs (or waits for its resolution to confirm), the helper must
+        // find the selected microphone GUID even if the path before the helper was a cable (for
+        // example setting up the APO from Audio input while auto or explicit cable is running).
+        if setting_up_input
+            && matches!(
+                resolution.facts.selected,
+                SelectedMicrophone::Eligible { .. }
+            )
+        {
+            return Some(
+                selected
+                    .and_then(crossfx_core::apo::canonical_endpoint_guid)
+                    .unwrap_or_default(),
+            );
+        }
+        let eligible_due = match resolution.path {
+            InputPath::Apo => true,
+            InputPath::None(
+                InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded,
+            ) => {
+                chosen_apo
+                    || resolution.intended == Some(InputEntry::Apo)
+                    || (resolution.chosen.chosen() == AudioInputMode::Auto
+                        && resolution.facts.output_apo)
+                    || setting_up_input
+            }
+            InputPath::None(InputReason::InputOff) | InputPath::Cable | InputPath::None(_) => false,
+        };
         if !eligible_due {
             return Some(String::new());
         }
-        let Some(endpoint) = snapshot.endpoint.as_deref().filter(|id| !id.is_empty()) else {
-            return Some(String::new());
-        };
-        let effective_apo = self
-            .audio_mode
-            .as_ref()
-            .and_then(|resolution| resolution.effective)
-            == Some(Entry::Apo);
-        if !(effective_apo || self.apo_busy || self.apo_completion_pending) {
+        if resolution.chosen.chosen() == AudioInputMode::Cable && resolution.unavailable.is_some() {
+            // Explicit cable: never the capture APO, even while no free cable exists.
             return Some(String::new());
         }
+        let Some(endpoint) = selected else {
+            return Some(String::new());
+        };
         Some(crossfx_core::apo::canonical_endpoint_guid(endpoint).unwrap_or_default())
     }
 
@@ -182,35 +292,36 @@ impl App {
         if !crossfx_core::apo::MIC_APO.shipped() {
             return false;
         }
+        if let Some(input) = &self.audio_input {
+            return crossfx_core::audio_mode::input_capture_system_supported(&input.facts);
+        }
         self.audio_mode.as_ref().is_some_and(|resolution| {
             let apo = resolution.facts.apo;
             apo.shipped && apo.windows_11 && !apo.arm64 && apo.installed && !apo.smart_app_control
         })
     }
 
-    /// Whether this copy can use the capture APO on the selected microphone: system support plus
-    /// a selected microphone that is eligible for it (path `apo`, or its setup states
-    /// `not_set_up`/`not_registered`/`restart_pending`). Vendor effects/ineligible microphones,
-    /// Windows 10/ARM64/SAC/portable copies get false so the virtual-cable remedy stays.
+    /// Whether the capture APO ("CrossFX microphone") can be selected on the current
+    /// microphone: system support and a selected eligible microphone not blocked by
+    /// "Your PC's sound along with the microphone". Independent of the output mode and of the
+    /// currently resolved input path (1.2.1): the Audio input tab offers the APO choice even
+    /// when `auto` now runs the cable or nothing.
     #[must_use]
     pub fn capture_apo_supported(&self) -> bool {
-        if !self.capture_apo_system_supported() {
+        if !self.capture_apo_system_supported() || self.apo_microphone.is_none() {
             return false;
         }
-        let Some(snapshot) = self.apo_microphone.as_ref() else {
-            return false;
-        };
-        snapshot.path == "apo"
-            || (snapshot.path == "none"
-                && matches!(
-                    snapshot.state.as_str(),
-                    "not_set_up" | "not_registered" | "restart_pending" | "not_loaded"
-                ))
+        self.audio_input.as_ref().is_some_and(|resolution| {
+            matches!(
+                resolution.facts.selected,
+                SelectedMicrophone::Eligible { .. }
+            ) && !resolution.facts.pc_sound_in_mic
+        })
     }
 
     /// Whether a microphone may be picked without a virtual cable: the host supports the capture
-    /// APO, APO mode is chosen/effective (including set-up) and the engine has reported the
-    /// capture snapshot. Otherwise the list stays greyed and offers VB-CABLE.
+    /// APO, the input can use or set up the capture APO, and the engine has reported the capture
+    /// snapshot.
     #[must_use]
     pub fn capture_microphone_pickable(&self) -> bool {
         self.capture_apo_system_supported()
@@ -218,15 +329,23 @@ impl App {
             && self.apo_microphone.is_some()
     }
 
-    /// Whether the capture APO path is the microphone's resolved path or APO mode is chosen for
-    /// it: Settings > Microphone allows picking a microphone without a cable in that case.
+    /// Whether the microphone's input can use the capture APO (effective or as its set-up target):
+    /// Settings > Microphone allows picking a microphone without a cable in that case.
     #[must_use]
     pub fn capture_microphone_mode(&self) -> bool {
-        self.settings.audio_mode == AudioMode::Apo
-            || self
-                .audio_mode
-                .as_ref()
-                .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+        self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
+            || self.audio_input.as_ref().is_some_and(|resolution| {
+                matches!(resolution.path, InputPath::Apo)
+                    || resolution.intended == Some(InputEntry::Apo)
+                    || matches!(
+                        resolution.path,
+                        InputPath::None(
+                            InputReason::NotSetUp
+                                | InputReason::RestartPending
+                                | InputReason::NotLoaded
+                        )
+                    )
+            })
     }
 
     /// What the helper's `EngineState` record said for the status: `registered_by` and
@@ -248,6 +367,44 @@ impl App {
     /// momentarily become empty and wake task C to remove the fresh registration).
     pub(super) fn clear_apo_completion_when_resolved(&mut self) {
         if !self.apo_completion_pending {
+            return;
+        }
+        if self.apo_input_completion {
+            // An input set-up succeeded: cleared once the input resolution confirms the new
+            // state; an APO-effective path also waits until the capture snapshot leaves the
+            // stale pre-setup `lane_mode` (so `mic_apo_due` never empties in the hand-over).
+            let Some(resolution) = self.audio_input.as_ref() else {
+                return;
+            };
+            // The engine can report one more resolution from before the helper finished (for
+            // example a RefreshApo reply that still carries the old choice/facts). Do not let
+            // that stale event drop the hold before the new choice's resolution arrives.
+            if resolution.chosen.chosen() != self.settings.audio_input_mode.chosen() {
+                return;
+            }
+            if matches!(resolution.path, InputPath::None(InputReason::InputOff))
+                && self
+                    .settings
+                    .lane_enabled(crossfx_core::DeviceDirection::Input)
+                && !resolution.facts.input_enabled
+            {
+                return;
+            }
+            let stale_lane_mode = self
+                .apo_microphone
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.path == "none" && snapshot.state == "lane_mode");
+            let resolved = match resolution.path {
+                InputPath::Apo => !stale_lane_mode,
+                InputPath::None(InputReason::NotSetUp) => false,
+                InputPath::None(InputReason::RestartPending | InputReason::NotLoaded)
+                | InputPath::Cable
+                | InputPath::None(_) => true,
+            };
+            if resolved {
+                self.apo_completion_pending = false;
+                self.apo_input_completion = false;
+            }
             return;
         }
         let effective_apo = self
@@ -319,6 +476,7 @@ impl App {
             driver_install_available,
             driver_remove_available,
             driver_busy: self.driver_busy(),
+            input: self.audio_input.clone(),
         }
     }
 
@@ -331,6 +489,13 @@ impl App {
                 .audio_mode
                 .clone_from(&self.settings.audio_mode);
         }
+        if state.settings.audio_input_mode != self.settings.audio_input_mode {
+            state
+                .settings
+                .audio_input_mode
+                .clone_from(&self.settings.audio_input_mode);
+        }
+        state.audio_input.clone_from(&self.audio_input);
         let pane = self.modes_pane();
         if state.modes != pane {
             state.modes = pane;

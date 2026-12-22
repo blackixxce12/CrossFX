@@ -7,7 +7,10 @@
 //! `crossfx-core`, and the constants here.
 
 use crossfx_core::AudioMode;
-use crossfx_core::audio_mode::{Edition, Entry, ModeFacts, Reason, Resolution, Unavailable};
+use crossfx_core::audio_mode::{
+    Edition, Entry, InputEntry, InputPath, InputReason, InputResolution, InputUnavailable,
+    ModeFacts, Reason, Resolution, Unavailable,
+};
 use crossfx_core::i18n::{tr, tr_args};
 
 use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
@@ -27,7 +30,7 @@ pub const E3_DRIVER: &str = "No playback device: add the FxSound driver";
 
 /// Notice A9 (the selector design §7.9, D34): once, to a 1.0 user whose sound mode 1.1 changed.
 pub const A9: &str = "CrossFX 1.1 now uses “%s” instead of “%s”. To go back, choose it in \
-                      Settings > Experimental > Audio mode.";
+                      Settings > Experimental > Audio output.";
 
 // ---- the driver's notices (the driver design §4.9: N1–N6, N8–N11) ----------------------------
 
@@ -314,7 +317,37 @@ pub const fn e3_driver_link(edition: Edition) -> NoticeLink {
 // ---- the selector pane (the selector design §7.0–§7.4; the driver design §4.1) ---------------
 
 /// The heading over the four rows: «Режим звука».
-pub const AUDIO_MODE_HEADING: &str = "Audio mode";
+/// The two sub-tabs of Experimental's audio selector (1.2.1).
+pub const AUDIO_OUTPUT_HEADING: &str = "Audio output";
+pub const AUDIO_INPUT_HEADING: &str = "Audio input";
+/// The title of the Audio input entry's Details dialog.
+pub const AUDIO_INPUT_DETAILS_TITLE: &str = "Audio input details";
+/// The output panel's Microphone line (1.2.1): the microphone is chosen in the Audio input tab.
+const OUTPUT_INPUT_CHOSEN: &str = "Chosen in Audio input";
+const OUTPUT_INPUT_LONG: &str = "Choose the microphone path in Settings > Experimental > Audio \
+                                 input: CrossFX microphone (APO) or Virtual cable.";
+/// The Audio input details paragraphs and values.
+const INPUT_DETAILS_APO: &str = "CrossFX's microphone effect in Windows' audio engine on the \
+                                 selected eligible microphone, independent of the output mode. \
+                                 Windows chooses the echo reference; with the output on a driver \
+                                 or a cable it may be a virtual device. If calls hear echo, \
+                                 choose Virtual cable as the audio input.";
+const INPUT_DETAILS_CABLE: &str = "The ordinary microphone lane through a virtual cable with \
+                                   echo cancellation, as in the other modes. A free virtual cable \
+                                   is needed; when the output uses a cable, a second cable is \
+                                   needed for the microphone.";
+const INPUT_APO_NEEDS: &str = "Setup.exe or .msi, supported microphone";
+const INPUT_CABLE_NEEDS: &str = "A free virtual cable, e.g. VB-CABLE";
+const INPUT_ECHO_WINDOWS: &str = "Chosen by Windows";
+const INPUT_ECHO_SETTINGS: &str = "As set in Microphone settings";
+const INPUT_PC_SOUND_APO: &str = "Not available; needs a cable";
+const INPUT_PC_SOUND_CABLE: &str = "Available";
+const INPUT_VOICE_CLARITY_APO: &str = "Likely off while set up";
+const INPUT_VOICE_CLARITY_CABLE: &str = "Unchanged";
+const INPUT_DEFAULT_APO: &str = "Stays your microphone";
+const INPUT_DEFAULT_CABLE: &str = "The cable while recording";
+const CAPTION_PC_SOUND: &str = "PC sound";
+const CAPTION_VOICE_CLARITY: &str = "Voice Clarity";
 /// The rows' tooltip (unless help tips are hidden): the right-click that is the shortcut for
 /// [`CHOOSE_AUTOMATICALLY`] (§7.2).
 pub const RIGHT_CLICK_TIP: &str = "Right-click to choose automatically";
@@ -344,22 +377,6 @@ const CAPTION_ORIGINAL: &str = "The original FxSound";
 const APO_NEEDS: &str = "CrossFX's setup.exe or .msi";
 const APO_WINDOWS_10: &str = "No, Windows 11 only";
 const APO_UNPROCESSED: &str = "Exclusive sound, some devices";
-const APO_MICROPHONE: &str = "Via a cable, echo cancelled";
-/// The capture APO build's short microphone line (plan 3.2): processed in Windows, or via a cable.
-const APO_MICROPHONE_CAPTURE: &str = "In Windows, or via a cable";
-/// Its long form's three sentences, with the browser example chosen by `BROWSER_RAW`
-/// (`true`/`unknown` name browsers; `false` without the example), the echo reference named by
-/// `REF_ROLE` (`communications` or console/`unknown`), the Voice Clarity note, and the
-/// `CommunicationsOnly` clause appended (selector design 7.3).
-const APO_MICROPHONE_LONG_CABLE: &str = "With a virtual cable installed: through it, with echo \
-                                          cancellation and your choice of \"Echo reference\", \
-                                          as in the other modes.";
-const APO_MICROPHONE_LONG_EFFECT: &str = "Without one, on a microphone without the maker's own \
-                                           effects: CrossFX's microphone effect in Windows' \
-                                           audio engine, with echo cancellation; Windows chooses \
-                                           the echo reference (its default %s device), and \
-                                           Windows' Voice Clarity is likely off on that \
-                                           microphone while the effect is set up there.";
 const APO_MICROPHONE_LONG_RAW_BROWSER: &str = "Apps that open the microphone in RAW mode, such as \
                                                 browsers, get it unprocessed on microphones that \
                                                 support RAW.";
@@ -371,8 +388,6 @@ const APO_MICROPHONE_CALLS_ONLY: &str = "CrossFX's effect processes only apps th
 const APO_DETAILS_CALLS: &str = "Calls are processed too. For calls on speakers, turn on \
                                   CrossFX's microphone processing so its echo cancellation \
                                   removes the processed sound.";
-const APO_REF_CONSOLE: &str = "console";
-const APO_REF_COMMUNICATIONS: &str = "communications";
 const APO_DEFAULT_DEVICE: &str = "Stays your device";
 const APO_ORIGINAL: &str = "CrossFX pauses while it runs";
 /// Notice A10 (rev 4 R4-D42; §7.9): once per run when APO mode is effective and the
@@ -401,13 +416,8 @@ const APO_DETAILS_SWITCHING: &str = "While it runs, Windows applies CrossFX to t
 const APO_DETAILS_SCOPE: &str = "It processes 16-192 kHz and 2-8 channels. RAW and unknown \
                                  playback modes, exclusive-mode sound, some devices and protected \
                                  content may play unprocessed. The effect is unsigned.";
-const APO_DETAILS_MICROPHONE: &str = "The microphone is not processed by this effect. In this \
-                                      mode the microphone goes through the ordinary lane and a \
-                                      virtual cable with echo cancellation, as in other modes.";
-const APO_DETAILS_MICROPHONE_NO_CABLE: &str = "The microphone is not processed by this effect. \
-                                               With no virtual cable installed, the microphone is \
-                                               not processed in this mode; Settings > Microphone \
-                                               offers VB-CABLE.";
+const APO_DETAILS_MICROPHONE: &str = "The microphone is chosen separately in Settings > \
+                                      Experimental > Audio input.";
 const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effect. Windows asks for \
                                      administrator permission and may restart the audio service.";
 const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
@@ -438,6 +448,18 @@ pub const APO_REPAIR_QUESTION: &str = "Repair the APO now? Windows asks for admi
 pub const APO_REMOVE_QUESTION: &str = "Remove the APO now? Windows asks for administrator \
                                        permission; sound stops briefly and apps may need \
                                        restarting.";
+/// Confirmation before `register --capture-only --restart-audio` (Audio input tab, 1.2.1).
+pub const INPUT_APO_SETUP_QUESTION: &str = "Set up CrossFX's microphone effect now? Windows asks \
+                                             for administrator permission; recording may stop \
+                                             briefly.";
+/// Confirmation before `repair --capture-only --restart-audio`.
+pub const INPUT_APO_REPAIR_QUESTION: &str = "Restore CrossFX's microphone effect now? Windows asks \
+                                              for administrator permission; recording may stop \
+                                              briefly.";
+/// Confirmation before `remove --capture-only --restart-audio`.
+pub const INPUT_APO_REMOVE_QUESTION: &str = "Remove CrossFX's microphone effect now? Windows asks \
+                                              for administrator permission; recording stops \
+                                              briefly.";
 /// Notice: the UAC prompt was cancelled.
 pub const APO_CANCELLED_NOTICE: &str =
     "The administrator prompt was cancelled: nothing was changed.";
@@ -609,12 +631,6 @@ const CABLE_UNPROCESSED_LONG: &str = "Apps sent to their own device, calls on th
 const CABLE_DEFAULT_DEVICE: &str = "The cable, while processing";
 const CABLE_DEFAULT_DEVICE_LONG: &str = "The cable while CrossFX processes, given back when it \
                                          stops";
-const CABLE_MICROPHONE: &str = "Needs a second cable";
-const CABLE_MICROPHONE_LONG: &str =
-    "Needs a second virtual cable; echo cancellation as in the other modes";
-const CABLE_MICROPHONE_THERE: &str = "A second cable is installed";
-const CABLE_MICROPHONE_THERE_LONG: &str =
-    "Uses the second virtual cable; echo cancellation as in the other modes";
 const CABLE_ORIGINAL: &str = "CrossFX steps aside";
 const CABLE_ORIGINAL_LONG: &str = "CrossFX steps aside while it runs";
 
@@ -631,13 +647,6 @@ const DRIVER_OTHER_NEEDS_LONG: &str =
 const DRIVER_DEFAULT_DEVICE: &str = "FxSound device, while processing";
 const DRIVER_DEFAULT_DEVICE_LONG: &str =
     "The FxSound device while CrossFX processes, given back when it stops";
-const DRIVER_MICROPHONE: &str = "Needs a virtual cable";
-const DRIVER_MICROPHONE_LONG: &str = "Needs a virtual cable: the FxSound driver records nothing; \
-                                      echo cancellation as in the other modes";
-const DRIVER_MICROPHONE_THERE: &str = "A virtual cable is installed";
-const DRIVER_MICROPHONE_THERE_LONG: &str = "Uses the installed virtual cable: the FxSound driver \
-                                            records nothing; echo cancellation as in the other \
-                                            modes";
 const DRIVER_ORIGINAL: &str = "Not installed beside it";
 const DRIVER_ORIGINAL_LONG: &str = "CrossFX's setup does not install the driver while the original \
                                     FxSound is installed, and never removes a driver while the \
@@ -828,35 +837,23 @@ impl Line {
 /// cables the microphone could go through ([`ModesPane::microphone_cables`]): its line says that
 /// the one it needs is installed where it is.
 #[must_use]
-pub fn value(entry: Entry, line: Line, cables: u8) -> String {
+pub fn value(entry: Entry, line: Line, _cables: u8) -> String {
     match (entry, line) {
         (Entry::Apo, Line::Needs) => tr(APO_NEEDS),
         (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
         (Entry::Apo, Line::AppPresets) => tr("No"),
         (Entry::Apo, Line::Unprocessed) => tr(APO_UNPROCESSED),
-        (Entry::Apo, Line::Microphone) => {
-            if crossfx_core::apo::MIC_APO.shipped() {
-                tr(APO_MICROPHONE_CAPTURE)
-            } else {
-                tr(APO_MICROPHONE)
-            }
-        }
+        (_, Line::Microphone) => tr(OUTPUT_INPUT_CHOSEN),
         (Entry::Apo, Line::DefaultDevice) => tr(APO_DEFAULT_DEVICE),
         (Entry::Apo, Line::Original) => tr(APO_ORIGINAL),
         (Entry::Cable, Line::Needs) => tr(CABLE_NEEDS),
         (Entry::Cable, Line::DefaultDevice) => tr(CABLE_DEFAULT_DEVICE),
-        (Entry::Cable, Line::Microphone) if cables >= 2 => tr(CABLE_MICROPHONE_THERE),
-        (Entry::Cable, Line::Microphone) => tr(CABLE_MICROPHONE),
         (Entry::Cable, Line::Original) => tr(CABLE_ORIGINAL),
         (Entry::FxsoundCrossfx, Line::Needs) => tr(DRIVER_NEEDS),
         (Entry::FxsoundOther, Line::Needs) => tr(DRIVER_OTHER_NEEDS),
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
             tr(DRIVER_DEFAULT_DEVICE)
         }
-        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) if cables >= 1 => {
-            tr(DRIVER_MICROPHONE_THERE)
-        }
-        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => tr(DRIVER_MICROPHONE),
         (Entry::FxsoundCrossfx, Line::Original) => tr(DRIVER_ORIGINAL),
         (Entry::FxsoundOther, Line::Original) => tr(DRIVER_OTHER_ORIGINAL),
         // What the lane modes treat alike: the cable's. Since 1.2 the application presets work
@@ -872,7 +869,7 @@ pub fn value(entry: Entry, line: Line, cables: u8) -> String {
 /// same five lines as the cable; what plays unprocessed is the cable's text, for the lane modes
 /// treat the same streams alike.
 #[must_use]
-pub fn long_form(entry: Entry, line: Line, cables: u8) -> Option<String> {
+pub fn long_form(entry: Entry, line: Line, _cables: u8) -> Option<String> {
     match (entry, line) {
         (Entry::Cable, Line::Needs) => Some(tr(CABLE_NEEDS_LONG)),
         (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::AppPresets) => {
@@ -882,65 +879,19 @@ pub fn long_form(entry: Entry, line: Line, cables: u8) -> Option<String> {
             Some(tr(CABLE_UNPROCESSED_LONG))
         }
         (Entry::Cable, Line::DefaultDevice) => Some(tr(CABLE_DEFAULT_DEVICE_LONG)),
-        (Entry::Cable, Line::Microphone) if cables >= 2 => Some(tr(CABLE_MICROPHONE_THERE_LONG)),
-        (Entry::Cable, Line::Microphone) => Some(tr(CABLE_MICROPHONE_LONG)),
+        (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => {
+            Some(tr(OUTPUT_INPUT_LONG))
+        }
         (Entry::Cable, Line::Original) => Some(tr(CABLE_ORIGINAL_LONG)),
         (Entry::FxsoundCrossfx, Line::Needs) => Some(tr(DRIVER_NEEDS_LONG)),
         (Entry::FxsoundOther, Line::Needs) => Some(tr(DRIVER_OTHER_NEEDS_LONG)),
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
             Some(tr(DRIVER_DEFAULT_DEVICE_LONG))
         }
-        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) if cables >= 1 => {
-            Some(tr(DRIVER_MICROPHONE_THERE_LONG))
-        }
-        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => {
-            Some(tr(DRIVER_MICROPHONE_LONG))
-        }
         (Entry::FxsoundCrossfx, Line::Original) => Some(tr(DRIVER_ORIGINAL_LONG)),
         (Entry::FxsoundOther, Line::Original) => Some(tr(DRIVER_OTHER_ORIGINAL_LONG)),
         _ => None,
     }
-}
-
-/// The capture APO build's long microphone sentence for `cables` installed virtual cables, with
-/// `browser_names` (`BROWSER_RAW`), `comms_only` (`CommunicationsOnly`) and
-/// `ref_communications` (`REF_ROLE`) variants (plan 3.2); the Details dialog and tests share it.
-#[must_use]
-pub fn apo_microphone_long_variant(
-    browser_names: bool,
-    comms_only: bool,
-    ref_communications: bool,
-) -> String {
-    let role = if ref_communications {
-        tr(APO_REF_COMMUNICATIONS)
-    } else {
-        tr(APO_REF_CONSOLE)
-    };
-    let args: [&str; 1] = [role.as_str()];
-    let effect = tr_args(APO_MICROPHONE_LONG_EFFECT, &args);
-    let raw = if browser_names {
-        tr(APO_MICROPHONE_LONG_RAW_BROWSER)
-    } else {
-        tr(APO_MICROPHONE_LONG_RAW)
-    };
-    let mut text = format!("{} {} {}", tr(APO_MICROPHONE_LONG_CABLE), effect, raw);
-    if comms_only {
-        text.push(' ');
-        text.push_str(&tr(APO_MICROPHONE_CALLS_ONLY));
-    }
-    text
-}
-
-/// The Details dialog's microphone paragraph for the build's constants (the three sentences of
-/// 7.3: cable, Windows effect with the Voice Clarity note and reference role, RAW apps).
-#[must_use]
-pub fn apo_microphone_details(_cables: u8) -> String {
-    let comms_only = crossfx_core::apo::MIC_APO == crossfx_core::apo::MicApo::CommunicationsOnly;
-    apo_microphone_long_variant(
-        crossfx_core::apo::BROWSER_RAW.names_browsers(),
-        comms_only,
-        crossfx_core::apo::REF_ROLE.names_communications(),
-    )
 }
 
 /// What CrossFX's own driver, entry 3, is on the facts: what entry 4's `no_driver` remedy points to
@@ -1097,6 +1048,8 @@ pub struct ModesPane {
     pub driver_remove_available: bool,
     /// The driver helper runs (a dry run, install or removal): the driver buttons are disabled.
     pub driver_busy: bool,
+    /// The engine's last audio input resolution (Windows, 1.2.1): independent of the output.
+    pub input: Option<crossfx_core::audio_mode::InputResolution>,
 }
 
 /// The primary action of entry 1 for its current reason (rev 4 R4-D42).
@@ -1373,6 +1326,335 @@ impl ModesPane {
     }
 }
 
+/// An input entry's name, translated.
+#[must_use]
+pub fn input_entry_label(entry: InputEntry) -> String {
+    tr(entry.label())
+}
+
+/// An input reason's label, translated.
+#[must_use]
+pub fn input_reason_label(reason: InputReason) -> String {
+    tr(reason.label())
+}
+
+/// Notice N7 for an input choice that cannot run and the entry used instead.
+#[must_use]
+pub fn input_n7(unavailable: InputUnavailable, effective: InputEntry) -> String {
+    let chosen = input_entry_label(unavailable.entry);
+    let instead = input_entry_label(effective);
+    let reason = input_reason_label(unavailable.reason);
+    let reason = reason.trim_end_matches('.');
+    tr_args(N7, &[&chosen, &instead, reason])
+}
+
+/// One of the Audio input tab's seven captioned lines (1.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputLine {
+    /// What must be installed.
+    Needs,
+    /// Whether it works on Windows 10.
+    Windows10,
+    /// What the echo canceller uses as its reference.
+    EchoReference,
+    /// PC sound along with the microphone.
+    PcSound,
+    /// Voice Clarity on the selected microphone.
+    VoiceClarity,
+    /// What becomes of the default recording device.
+    DefaultDevice,
+    /// What it does while the original FxSound runs.
+    Original,
+}
+
+impl InputLine {
+    /// The seven lines, top to bottom.
+    pub const ALL: [Self; 7] = [
+        Self::Needs,
+        Self::Windows10,
+        Self::EchoReference,
+        Self::PcSound,
+        Self::VoiceClarity,
+        Self::DefaultDevice,
+        Self::Original,
+    ];
+
+    /// The line's caption, translated.
+    #[must_use]
+    pub fn caption(self) -> String {
+        match self {
+            Self::Needs => tr(CAPTION_NEEDS),
+            Self::Windows10 => tr(CAPTION_WINDOWS_10),
+            Self::EchoReference => tr("Echo reference"),
+            Self::PcSound => tr(CAPTION_PC_SOUND),
+            Self::VoiceClarity => tr(CAPTION_VOICE_CLARITY),
+            Self::DefaultDevice => tr(CAPTION_DEFAULT_DEVICE),
+            Self::Original => tr(CAPTION_ORIGINAL),
+        }
+    }
+}
+
+/// `entry`'s short value of `line` in the Audio input tab, translated.
+#[must_use]
+pub fn input_value(entry: InputEntry, line: InputLine) -> String {
+    match (entry, line) {
+        (InputEntry::Apo, InputLine::Needs) => tr(INPUT_APO_NEEDS),
+        (InputEntry::Cable, InputLine::Needs) => tr(INPUT_CABLE_NEEDS),
+        (InputEntry::Apo, InputLine::Windows10) => tr(APO_WINDOWS_10),
+        (InputEntry::Cable, InputLine::Windows10) => tr("Yes"),
+        (InputEntry::Apo, InputLine::EchoReference) => tr(INPUT_ECHO_WINDOWS),
+        (InputEntry::Cable, InputLine::EchoReference) => tr(INPUT_ECHO_SETTINGS),
+        (InputEntry::Apo, InputLine::PcSound) => tr(INPUT_PC_SOUND_APO),
+        (InputEntry::Cable, InputLine::PcSound) => tr(INPUT_PC_SOUND_CABLE),
+        (InputEntry::Apo, InputLine::VoiceClarity) => tr(INPUT_VOICE_CLARITY_APO),
+        (InputEntry::Cable, InputLine::VoiceClarity) => tr(INPUT_VOICE_CLARITY_CABLE),
+        (InputEntry::Apo, InputLine::DefaultDevice) => tr(INPUT_DEFAULT_APO),
+        (InputEntry::Cable, InputLine::DefaultDevice) => tr(INPUT_DEFAULT_CABLE),
+        (InputEntry::Apo, InputLine::Original) => tr(APO_ORIGINAL),
+        (InputEntry::Cable, InputLine::Original) => tr(CABLE_ORIGINAL),
+    }
+}
+
+impl ModesPane {
+    /// The input resolution, if the engine has sent one.
+    #[must_use]
+    pub const fn input_resolution(&self) -> Option<&InputResolution> {
+        self.input.as_ref()
+    }
+
+    /// The entry whose input radio is shown: the one in use, else the set-up target
+    /// (`intended`), else the user's explicit pick (even while it cannot run or processing is
+    /// off), else none (`auto`).
+    #[must_use]
+    pub fn input_selected(&self, chosen: &crossfx_core::AudioInputMode) -> Option<InputEntry> {
+        let explicit = chosen.chosen().entry_input();
+        let Some(resolution) = &self.input else {
+            return explicit;
+        };
+        resolution.effective.or(resolution.intended).or(explicit)
+    }
+
+    /// Why `entry` cannot run: its entry reason, or the input path's setup/off state for APO.
+    #[must_use]
+    pub fn input_reason(&self, entry: InputEntry) -> Option<InputReason> {
+        let Some(resolution) = &self.input else {
+            return match entry {
+                InputEntry::Apo => Some(InputReason::NotSetUp),
+                InputEntry::Cable => Some(InputReason::NoCable),
+            };
+        };
+        if let Some(reason) = resolution.status(entry).reason {
+            return Some(reason);
+        }
+        match (entry, resolution.path) {
+            (
+                InputEntry::Apo,
+                InputPath::None(
+                    reason @ (InputReason::RestartPending
+                    | InputReason::NotLoaded
+                    | InputReason::InputOff),
+                ),
+            ) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Whether a click chooses `entry` in the Audio input tab: the virtual cable always (the
+    /// choice is kept with its reason), and APO when usable or while not set up yet (the click
+    /// starts its set-up; when a registration waits for its restart or reload the row is still
+    /// selectable, with its repair action shown). A genuinely unavailable APO row is greyed and
+    /// only reports why; while microphone processing is off both rows are selectable to save a
+    /// choice for later.
+    #[must_use]
+    pub fn input_selectable(&self, entry: InputEntry) -> bool {
+        if entry == InputEntry::Cable {
+            return true;
+        }
+        let Some(resolution) = &self.input else {
+            return true;
+        };
+        resolution.path == InputPath::None(InputReason::InputOff)
+            || matches!(
+                resolution.status(entry).reason,
+                None | Some(
+                    InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded
+                )
+            )
+    }
+
+    /// The entry whose input panel and buttons show: hovered/focused, else selected/intended, else
+    /// the path fallback (cable's panel when the cable is what is missing or in use, APO's when
+    /// it is the target or the only entry with a reason to show).
+    #[must_use]
+    pub fn input_panel_entry(
+        &self,
+        chosen: &crossfx_core::AudioInputMode,
+        hovered: Option<InputEntry>,
+    ) -> InputEntry {
+        if let Some(entry) = hovered.or_else(|| self.input_selected(chosen)) {
+            return entry;
+        }
+        if let Some(resolution) = &self.input {
+            match resolution.path {
+                InputPath::Cable => return InputEntry::Cable,
+                InputPath::Apo => return InputEntry::Apo,
+                InputPath::None(
+                    InputReason::NoCable | InputReason::NeedsSecondCable | InputReason::CableInUse,
+                ) => return InputEntry::Cable,
+                InputPath::None(
+                    InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded,
+                ) => return InputEntry::Apo,
+                InputPath::None(_) => {}
+            }
+        }
+        if chosen.chosen() == crossfx_core::AudioInputMode::Cable
+            || matches!(
+                self.input_reason(InputEntry::Apo),
+                Some(reason)
+                    if !matches!(
+                        reason,
+                        InputReason::NotSetUp
+                            | InputReason::RestartPending
+                            | InputReason::NotLoaded
+                            | InputReason::InputOff
+                    )
+            )
+        {
+            return InputEntry::Cable;
+        }
+        InputEntry::Apo
+    }
+
+    /// The input status line, translated.
+    #[must_use]
+    pub fn input_status_line(
+        &self,
+        chosen: &crossfx_core::AudioInputMode,
+        hovered: Option<InputEntry>,
+    ) -> Option<String> {
+        if let Some(entry) = hovered
+            && let Some(reason) = self.input_reason(entry)
+        {
+            return Some(input_reason_label(reason));
+        }
+        let resolution = self.input.as_ref()?;
+        if resolution.path == InputPath::None(InputReason::InputOff) {
+            return Some(input_reason_label(InputReason::InputOff));
+        }
+        if let Some(unavailable) = resolution.unavailable
+            && resolution.path
+                != match unavailable.entry {
+                    InputEntry::Apo => InputPath::Apo,
+                    InputEntry::Cable => InputPath::Cable,
+                }
+        {
+            return Some(input_reason_label(unavailable.reason));
+        }
+        match resolution.path {
+            InputPath::Apo | InputPath::Cable => Some(if chosen.chosen().is_auto() {
+                tr(CHOSEN_AUTOMATICALLY)
+            } else {
+                tr(IN_USE)
+            }),
+            InputPath::None(reason) => Some(input_reason_label(reason)),
+        }
+    }
+
+    /// The input entry's primary action: set up/restore/start the capture APO when it is the
+    /// target and microphone processing is on.
+    #[must_use]
+    pub fn input_primary_action(&self) -> Option<ApoPrimary> {
+        let resolution = self.input.as_ref()?;
+        if resolution.path == InputPath::Apo {
+            return None;
+        }
+        if matches!(resolution.path, InputPath::None(InputReason::InputOff)) {
+            return None;
+        }
+        match resolution.path {
+            InputPath::None(InputReason::NotSetUp) => Some(ApoPrimary::SetUp),
+            InputPath::None(InputReason::RestartPending) => Some(ApoPrimary::StartNow),
+            InputPath::None(InputReason::NotLoaded) => Some(ApoPrimary::Restore),
+            _ => None,
+        }
+    }
+
+    /// A link button for the shown input entry (VB-CABLE while no cable is installed).
+    #[must_use]
+    pub fn input_action(&self, entry: InputEntry, cable_missing: bool) -> Option<NoticeLink> {
+        if entry != InputEntry::Cable {
+            return None;
+        }
+        let no_cable = match &self.input {
+            Some(resolution) => match resolution.path {
+                InputPath::None(InputReason::NoCable) => true,
+                _ => resolution.status(InputEntry::Cable).reason == Some(InputReason::NoCable),
+            },
+            None => cable_missing,
+        };
+        no_cable.then_some(NoticeLink::VbCable)
+    }
+
+    /// Whether the Audio input tab shows the capture-only Remove APO button: a capture
+    /// registration (COM/list) or pending capture registration exists.
+    #[must_use]
+    pub fn input_remove_available(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(InputResolution::capture_registered)
+    }
+}
+
+/// The Audio input entry's Details dialog.
+#[must_use]
+pub fn input_details(entry: InputEntry, pane: &ModesPane) -> ModeDetails {
+    let plain = |text: String| DetailsBlock {
+        caption: None,
+        text,
+        link: false,
+    };
+    let mut blocks = vec![plain(match entry {
+        InputEntry::Apo => tr(INPUT_DETAILS_APO),
+        InputEntry::Cable => tr(INPUT_DETAILS_CABLE),
+    })];
+    if entry == InputEntry::Apo {
+        if crossfx_core::apo::BROWSER_RAW.names_browsers() {
+            blocks.push(plain(tr(APO_MICROPHONE_LONG_RAW_BROWSER)));
+        } else {
+            blocks.push(plain(tr(APO_MICROPHONE_LONG_RAW)));
+        }
+        if crossfx_core::apo::MIC_APO == crossfx_core::apo::MicApo::CommunicationsOnly {
+            blocks.push(plain(tr(APO_MICROPHONE_CALLS_ONLY)));
+        }
+    }
+    if let Some(reason) = pane.input_reason(entry) {
+        let remedy = match reason {
+            InputReason::NotSetUp => Some(tr(APO_REMEDY_NOT_SET_UP)),
+            InputReason::RestartPending => Some(tr(APO_REMEDY_RESTART_PENDING)),
+            InputReason::NotLoaded => Some(tr(APO_REMEDY_NOT_LOADED)),
+            InputReason::NoCable | InputReason::NeedsSecondCable | InputReason::CableInUse => {
+                Some(tr(CABLE_NEEDS_LONG))
+            }
+            InputReason::PcSoundInMic => Some(tr(INPUT_PC_SOUND_APO)),
+            _ => None,
+        };
+        if let Some(text) = remedy {
+            blocks.push(DetailsBlock {
+                caption: Some(input_reason_label(reason)),
+                text,
+                link: false,
+            });
+        }
+    }
+    ModeDetails {
+        title: tr(AUDIO_INPUT_DETAILS_TITLE),
+        heading: Some(input_entry_label(entry)),
+        blocks,
+        remove_apo: entry == InputEntry::Apo && pane.input_remove_available(),
+        apo_busy: pane.remove_disabled(),
+    }
+}
+
 /// One paragraph of a Details dialog, with the caption it answers where it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailsBlock {
@@ -1444,13 +1726,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
             blocks.push(plain(tr(APO_DETAILS_SWITCHING)));
             blocks.push(plain(tr(APO_DETAILS_SCOPE)));
             blocks.push(plain(tr(APO_DETAILS_CALLS)));
-            blocks.push(plain(if crossfx_core::apo::MIC_APO.shipped() {
-                apo_microphone_details(pane.microphone_cables())
-            } else if pane.microphone_cables() >= 1 {
-                tr(APO_DETAILS_MICROPHONE)
-            } else {
-                tr(APO_DETAILS_MICROPHONE_NO_CABLE)
-            }));
+            blocks.push(plain(tr(APO_DETAILS_MICROPHONE)));
             ModeDetails {
                 title,
                 heading,
@@ -1541,7 +1817,11 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
     }));
     blocks.push(spatial_once());
     let local_install = pane.driver_install_available;
-    if let Some(reason) = pane.reason(entry)
+    if entry == Entry::FxsoundCrossfx && pane.original_running {
+        // While the original FxSound runs, CrossFX neither installs nor removes its driver;
+        // setup instructions would contradict the status line and the disabled action.
+        blocks.push(plain(tr(WAITING_FOR_THE_ORIGINAL)));
+    } else if let Some(reason) = pane.reason(entry)
         && let Some(remedy) = remedy_for(reason, pane.edition(), pane.own_driver(), local_install)
     {
         blocks.push(captioned(reason_label_for(reason, local_install), remedy));
@@ -1558,7 +1838,10 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossfx_core::audio_mode::{ApoFacts, CrossfxDriverFacts, Entry, Reason, Unavailable};
+    use crossfx_core::audio_mode::{
+        ApoFacts, CrossfxDriverFacts, Entry, InputFacts, Reason, SelectedMicrophone, Unavailable,
+        resolve_input,
+    };
 
     #[test]
     fn n7_quotes_both_entries_and_ends_with_the_reason_as_a_sentence() {
@@ -1606,7 +1889,7 @@ mod tests {
         assert_eq!(
             a9(Entry::FxsoundCrossfx, Entry::Cable),
             "CrossFX 1.1 now uses “FxSound driver (installed by CrossFX)” instead of “Virtual \
-             cable”. To go back, choose it in Settings > Experimental > Audio mode."
+             cable”. To go back, choose it in Settings > Experimental > Audio output."
         );
     }
 
@@ -1641,7 +1924,10 @@ mod tests {
             "the original installed"
         );
         assert!(!not(|d| d.bundled = false), "FxvadBundled = 0");
-        assert!(!e3_offers_the_driver(&offerable, true), "the original running");
+        assert!(
+            !e3_offers_the_driver(&offerable, true),
+            "the original running"
+        );
         let mut other = offerable;
         other.other_driver = Some(DriverState::Working);
         assert!(
@@ -1900,60 +2186,54 @@ mod tests {
         assert_eq!(apo(Line::AppPresets), "No");
         assert_eq!(apo(Line::Unprocessed), "Exclusive sound, some devices");
         assert_eq!(apo(Line::DefaultDevice), "Stays your device");
-        assert_eq!(apo(Line::Microphone), "In Windows, or via a cable");
+        assert_eq!(apo(Line::Microphone), "Chosen in Audio input");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
         // Entry 2's: the cable has presets for applications, one at a time (item 3.6, W7/W8).
         let cable = |line| value(Entry::Cable, line, 0);
         assert_eq!(cable(Line::Windows10), "Yes");
         assert_eq!(cable(Line::AppPresets), "One at a time");
-        assert_eq!(cable(Line::Microphone), "Needs a second cable");
+        assert_eq!(cable(Line::Microphone), "Chosen in Audio input");
         assert_eq!(Line::Microphone.caption(), "Microphone");
     }
 
     #[test]
-    fn the_microphone_line_says_the_cable_it_needs_is_installed_where_it_is() {
-        let text = |entry, cables| {
-            let pane = ModesPane {
-                resolution: Some(crossfx_core::audio_mode::resolve(
-                    &AudioMode::Auto,
-                    &crossfx_core::audio_mode::ModeFacts {
-                        cable: cables > 0,
-                        microphone_cables: cables,
-                        ..Default::default()
-                    },
-                )),
-                halt: None,
-                ..ModesPane::default()
-            };
-            let long = details(entry, &pane)
-                .blocks
-                .into_iter()
-                .find(|block| block.caption == Some(Line::Microphone.caption()))
-                .expect("a microphone paragraph");
-            (
-                value(entry, Line::Microphone, pane.microphone_cables()),
-                long.text,
-            )
-        };
-        let starts = |entry, cables, short: &str, long: &str| {
-            let (a, b) = text(entry, cables);
-            assert_eq!(a, short, "{entry}, {cables}");
-            assert!(b.starts_with(long), "{entry}, {cables}: {b}");
-        };
-        for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
-            starts(entry, 0, "Needs a virtual cable", "Needs a virtual cable:");
-            for cables in [1, 2] {
-                let long = "Uses the installed virtual cable:";
-                starts(entry, cables, "A virtual cable is installed", long);
+    fn the_output_microphone_line_points_to_audio_input_and_input_entries_have_their_lines() {
+        for entry in Entry::ALL {
+            assert_eq!(
+                value(entry, Line::Microphone, 0),
+                "Chosen in Audio input",
+                "{entry}"
+            );
+        }
+        for entry in [Entry::Cable, Entry::FxsoundCrossfx, Entry::FxsoundOther] {
+            assert_eq!(
+                long_form(entry, Line::Microphone, 0).as_deref(),
+                Some(OUTPUT_INPUT_LONG),
+                "{entry}"
+            );
+        }
+        assert!(long_form(Entry::Apo, Line::Microphone, 0).is_none());
+        assert_eq!(InputLine::ALL.len(), 7);
+        for line in InputLine::ALL {
+            assert!(!line.caption().is_empty());
+            for entry in InputEntry::ALL {
+                let text = input_value(entry, line);
+                assert!(!text.is_empty() && !text.contains("%s"), "{text:?}");
             }
         }
-        // The cable mode's speakers take the first one.
-        for cables in [0, 1] {
-            let long = "Needs a second virtual cable;";
-            starts(Entry::Cable, cables, "Needs a second cable", long);
-        }
-        let long = "Uses the second virtual cable;";
-        starts(Entry::Cable, 2, "A second cable is installed", long);
+        assert_eq!(
+            input_entry_label(InputEntry::Apo),
+            "CrossFX microphone (APO)"
+        );
+        assert_eq!(input_entry_label(InputEntry::Cable), "Virtual cable");
+        assert_eq!(
+            input_value(InputEntry::Apo, InputLine::EchoReference),
+            "Chosen by Windows"
+        );
+        assert_eq!(
+            input_value(InputEntry::Cable, InputLine::EchoReference),
+            "As set in Microphone settings"
+        );
     }
 
     #[test]
@@ -1972,7 +2252,7 @@ mod tests {
             three(Line::DefaultDevice),
             "FxSound device, while processing"
         );
-        assert_eq!(three(Line::Microphone), "Needs a virtual cable");
+        assert_eq!(three(Line::Microphone), "Chosen in Audio input");
         // What the lane modes treat alike is the cable's: Windows 10, no application presets in
         // this version (item 3.6 is 1.2.0's), the same streams played unprocessed.
         for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
@@ -2010,8 +2290,7 @@ mod tests {
         );
         assert_eq!(
             long(Entry::FxsoundOther, Line::Microphone),
-            "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in \
-             the other modes"
+            OUTPUT_INPUT_LONG
         );
         assert!(
             long(Entry::FxsoundCrossfx, Line::Original)
@@ -2073,10 +2352,7 @@ mod tests {
         assert_eq!(apo.blocks[2].text, APO_DETAILS_SCOPE);
         assert!(apo.blocks[2].text.contains("RAW") && apo.blocks[2].text.contains("unknown"));
         assert_eq!(apo.blocks[3].text, tr(APO_DETAILS_CALLS));
-        assert_eq!(
-            apo.blocks[4].text,
-            apo_microphone_details(pane_.microphone_cables())
-        );
+        assert_eq!(apo.blocks[4].text, tr(APO_DETAILS_MICROPHONE));
         assert!(!apo.remove_apo, "nothing is registered yet");
         // Entry 2: the six long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);
@@ -2722,7 +2998,10 @@ mod tests {
         facts.other_driver = Some(DriverState::Working);
         let auto = AudioMode::Auto;
         let mut pane = pane(&auto, &facts, None);
-        assert_eq!(pane.reason(Entry::FxsoundCrossfx), Some(Reason::OtherDriverPresent));
+        assert_eq!(
+            pane.reason(Entry::FxsoundCrossfx),
+            Some(Reason::OtherDriverPresent)
+        );
         assert_eq!(pane.own_driver(), OwnDriver::Unreachable);
         assert_eq!(pane.action(Entry::FxsoundCrossfx, false), None);
         pane.driver_install_available = true;
@@ -2732,7 +3011,8 @@ mod tests {
             "OtherDriverPresent has no setup link even with local install enabled"
         );
         assert_eq!(
-            pane.status_line(&auto, Some(Entry::FxsoundCrossfx)).as_deref(),
+            pane.status_line(&auto, Some(Entry::FxsoundCrossfx))
+                .as_deref(),
             Some("Another program's FxSound driver is present")
         );
         assert_eq!(
@@ -2764,7 +3044,8 @@ mod tests {
         pane.original_running = true;
         assert_eq!(pane.action(Entry::FxsoundCrossfx, false), None);
         assert_eq!(
-            pane.status_line(&auto, Some(Entry::FxsoundCrossfx)).as_deref(),
+            pane.status_line(&auto, Some(Entry::FxsoundCrossfx))
+                .as_deref(),
             Some("Waiting: the original FxSound is running")
         );
         // The default panel for a fresh install with the driver locally installable is entry 3,
@@ -2775,6 +3056,39 @@ mod tests {
         assert_eq!(
             pane.panel_entry(&AudioMode::Auto, Some(Entry::Apo)),
             Entry::Apo
+        );
+    }
+
+    #[test]
+    fn driver_details_states_when_the_original_fxsound_blocks_install() {
+        let auto = AudioMode::Auto;
+        let facts = pc(false, false);
+        let mut pane = pane(&auto, &facts, None);
+        pane.driver_install_available = true;
+        let reason = pane
+            .reason(Entry::FxsoundCrossfx)
+            .expect("entry 3 has a reason");
+        let remedy = remedy_for(
+            reason,
+            pane.edition(),
+            pane.own_driver(),
+            pane.driver_install_available,
+        )
+        .expect("remedy");
+        pane.original_running = true;
+        let details = details(Entry::FxsoundCrossfx, &pane);
+        assert!(
+            details
+                .blocks
+                .iter()
+                .any(|block| block.text == WAITING_FOR_THE_ORIGINAL),
+            "Details says the original FxSound is running: {:?}",
+            details.blocks
+        );
+        assert!(
+            !details.blocks.iter().any(|block| block.text == remedy),
+            "Details must not offer setup instructions while the original runs: {:?}",
+            details.blocks
         );
     }
 
@@ -2922,5 +3236,253 @@ mod tests {
         );
         // A sentence that ends with a stop of its own is not stopped twice.
         assert_eq!(n6(&format!("{warning}.")), text);
+    }
+
+    // ---- 1.2.1: the Audio input tab's model ----------------------------------------------------
+
+    fn input_facts_for(selected: SelectedMicrophone) -> InputFacts {
+        InputFacts {
+            windows_11: true,
+            installed: true,
+            mic_apo: crossfx_core::apo::MicApo::Default,
+            input_enabled: true,
+            selected,
+            ..InputFacts::default()
+        }
+    }
+
+    fn input_pane(mode: &crossfx_core::AudioInputMode, facts: InputFacts) -> ModesPane {
+        ModesPane {
+            input: Some(resolve_input(mode, &facts)),
+            ..ModesPane::default()
+        }
+    }
+
+    #[test]
+    fn input_panel_status_radio_and_actions_follow_the_resolution() {
+        let auto = crossfx_core::AudioInputMode::Auto;
+        let cable = crossfx_core::AudioInputMode::Cable;
+        let apo = crossfx_core::AudioInputMode::Apo;
+
+        // auto, non-APO output, no cable: Cable's panel shows the honest reason and the button.
+        let pane = input_pane(
+            &auto,
+            input_facts_for(SelectedMicrophone::Eligible { registered: true }),
+        );
+        assert_eq!(pane.input_selected(&auto), None);
+        assert_eq!(pane.input_panel_entry(&auto, None), InputEntry::Cable);
+        assert_eq!(
+            pane.input_status_line(&auto, None).as_deref(),
+            Some("No virtual cable installed")
+        );
+        assert_eq!(
+            pane.input_action(InputEntry::Cable, false),
+            Some(NoticeLink::VbCable)
+        );
+        assert_eq!(pane.input_primary_action(), None);
+        assert!(!pane.input_remove_available());
+
+        // auto with an APO output, eligible microphone not set up: APO's panel and Set up.
+        let facts = InputFacts {
+            output_apo: true,
+            selected: SelectedMicrophone::Eligible { registered: false },
+            ..input_facts_for(SelectedMicrophone::None)
+        };
+        let pane = input_pane(&auto, facts);
+        let resolution = pane.input_resolution().unwrap();
+        assert_eq!(resolution.path, InputPath::None(InputReason::NotSetUp));
+        assert_eq!(resolution.intended, Some(InputEntry::Apo));
+        assert_eq!(pane.input_selected(&auto), Some(InputEntry::Apo));
+        assert_eq!(pane.input_panel_entry(&auto, None), InputEntry::Apo);
+        assert_eq!(
+            pane.input_status_line(&auto, None).as_deref(),
+            Some("Not set up yet")
+        );
+        assert_eq!(pane.input_primary_action(), Some(ApoPrimary::SetUp));
+        assert!(pane.input_selectable(InputEntry::Apo));
+
+        // Explicit APO, registered, free cable installed: APO wins over the cable.
+        let facts = InputFacts {
+            cable_installed: true,
+            cable_free: true,
+            ..input_facts_for(SelectedMicrophone::Eligible { registered: true })
+        };
+        let pane = input_pane(&apo, facts);
+        assert_eq!(pane.input_selected(&apo), Some(InputEntry::Apo));
+        assert_eq!(
+            pane.input_status_line(&apo, None).as_deref(),
+            Some("In use")
+        );
+        assert_eq!(pane.input_action(InputEntry::Apo, false), None);
+
+        // Explicit APO, input off: saved choice selected, status says processing is off, and a
+        // click is allowed to save the choice without starting setup.
+        let facts = InputFacts {
+            input_enabled: false,
+            output_apo: true,
+            ..input_facts_for(SelectedMicrophone::Eligible { registered: false })
+        };
+        let pane = input_pane(&apo, facts);
+        assert_eq!(pane.input_selected(&apo), Some(InputEntry::Apo));
+        assert_eq!(
+            pane.input_status_line(&apo, None).as_deref(),
+            Some("Microphone processing is off")
+        );
+        assert_eq!(pane.input_primary_action(), None);
+        assert!(pane.input_selectable(InputEntry::Apo));
+        assert_eq!(pane.input_panel_entry(&auto, None), InputEntry::Apo);
+
+        // Explicit APO genuinely unavailable (Windows 10) with a free cable: cable runs, reason
+        // reported, APO row not selectable.
+        let facts = InputFacts {
+            windows_11: false,
+            cable_installed: true,
+            cable_free: true,
+            ..input_facts_for(SelectedMicrophone::Eligible { registered: true })
+        };
+        let pane = input_pane(&apo, facts);
+        assert_eq!(pane.input_selected(&apo), Some(InputEntry::Cable));
+        assert_eq!(
+            pane.input_status_line(&apo, None).as_deref(),
+            Some("Windows 11 only")
+        );
+        assert!(!pane.input_selectable(InputEntry::Apo));
+        assert_eq!(
+            pane.input_reason(InputEntry::Apo),
+            Some(InputReason::Windows10)
+        );
+
+        // Explicit cable, no cable: none path, honest reason, no APO fallback.
+        let facts = input_facts_for(SelectedMicrophone::Eligible { registered: true });
+        let pane = input_pane(&cable, facts);
+        assert_eq!(
+            pane.input_selected(&cable),
+            Some(InputEntry::Cable),
+            "the saved choice stays shown"
+        );
+        assert_eq!(
+            pane.input_status_line(&cable, None).as_deref(),
+            Some("No virtual cable installed")
+        );
+        assert_eq!(
+            pane.input_action(InputEntry::Cable, false),
+            Some(NoticeLink::VbCable)
+        );
+        assert_eq!(pane.input_primary_action(), None);
+
+        // Restart pending / not loaded: Restore and Start now are the primary actions.
+        for (facts, action, label) in [
+            (
+                InputFacts {
+                    restart_pending: true,
+                    selected: SelectedMicrophone::Eligible { registered: true },
+                    ..input_facts_for(SelectedMicrophone::None)
+                },
+                ApoPrimary::StartNow,
+                "Starts after Windows restarts",
+            ),
+            (
+                InputFacts {
+                    load_failed: true,
+                    selected: SelectedMicrophone::Eligible { registered: false },
+                    ..input_facts_for(SelectedMicrophone::None)
+                },
+                ApoPrimary::Restore,
+                "Windows did not load CrossFX's effect",
+            ),
+        ] {
+            let pane = input_pane(&apo, facts);
+            assert_eq!(pane.input_primary_action(), Some(action));
+            assert_eq!(pane.input_status_line(&apo, None).as_deref(), Some(label));
+        }
+
+        // Capture registration or pending shows the capture-only Remove APO action.
+        let mut facts = input_facts_for(SelectedMicrophone::Eligible { registered: true });
+        facts.capture_registered = true;
+        let pane = input_pane(&auto, facts);
+        assert!(pane.input_remove_available());
+        facts.capture_registered = false;
+        facts.capture_pending = true;
+        let pane = input_pane(&auto, facts);
+        assert!(pane.input_remove_available());
+        facts.capture_pending = false;
+        let pane = input_pane(&auto, facts);
+        assert!(!pane.input_remove_available());
+    }
+
+    #[test]
+    fn input_n7_and_details_quote_the_input_entries_and_reasons() {
+        let text = input_n7(
+            InputUnavailable {
+                entry: InputEntry::Apo,
+                reason: InputReason::Windows10,
+            },
+            InputEntry::Cable,
+        );
+        assert!(text.contains("CrossFX microphone (APO)"), "{text}");
+        assert!(text.contains("Virtual cable"), "{text}");
+        assert!(text.contains("Windows 11 only."), "{text}");
+        assert!(!text.contains("only.."), "{text}");
+
+        let facts = InputFacts {
+            output_apo: true,
+            selected: SelectedMicrophone::Eligible { registered: false },
+            ..input_facts_for(SelectedMicrophone::None)
+        };
+        let pane = input_pane(&crossfx_core::AudioInputMode::Auto, facts);
+        let apo = input_details(InputEntry::Apo, &pane);
+        assert_eq!(apo.title, "Audio input details");
+        assert_eq!(apo.heading.as_deref(), Some("CrossFX microphone (APO)"));
+        assert!(
+            apo.blocks[0].text.contains("Windows"),
+            "{}",
+            apo.blocks[0].text
+        );
+        assert!(
+            apo.blocks
+                .iter()
+                .any(|block| block.caption.as_deref() == Some("Not set up yet"))
+        );
+        assert!(!apo.remove_apo);
+        let cable = input_details(InputEntry::Cable, &pane);
+        assert_eq!(cable.heading.as_deref(), Some("Virtual cable"));
+        assert!(
+            cable
+                .blocks
+                .iter()
+                .any(|block| block.caption.as_deref() == Some("No virtual cable installed"))
+        );
+    }
+
+    #[test]
+    fn input_cable_details_are_single_and_do_not_offer_remove_apo() {
+        let facts = InputFacts {
+            capture_registered: true,
+            ..input_facts_for(SelectedMicrophone::Eligible { registered: true })
+        };
+        let pane = input_pane(&crossfx_core::AudioInputMode::Auto, facts);
+        let cable = input_details(InputEntry::Cable, &pane);
+        assert!(!cable.remove_apo, "cable Details has no Remove APO action");
+        assert!(
+            !cable.blocks.iter().any(|block| block.text == SPATIAL_ONCE),
+            "spatial sound belongs to playback, not the microphone input: {:?}",
+            cable.blocks
+        );
+        let long = tr(CABLE_NEEDS_LONG);
+        assert_eq!(
+            cable
+                .blocks
+                .iter()
+                .filter(|block| block.text == long)
+                .count(),
+            1,
+            "the cable explanation is shown once as the reason remedy: {:?}",
+            cable.blocks
+        );
+        let apo = input_details(InputEntry::Apo, &pane);
+        assert!(
+            apo.remove_apo,
+            "APO Details keeps Remove APO while the capture APO is registered"
+        );
     }
 }

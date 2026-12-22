@@ -1599,6 +1599,21 @@ pub fn finalize_cleanup<O: Os>(os: &mut O) -> CaptureReport {
     cleanup_for_removal(os, None, true)
 }
 
+/// Whether any capture registration remains (listed endpoint, capture journal ownership, or the
+/// capture COM class). A render-only pending removal uses this so its finalizer never cleans the
+/// microphone side.
+pub fn capture_registration_present<O: Os>(os: &mut O) -> bool {
+    if let Ok(JournalRead::Present(journal)) = os.read_journal()
+        && (journal.endpoints.iter().any(|e| e.flow == "capture") || journal.capture_com_written)
+    {
+        return true;
+    }
+    if any_capture_reference_left(os).unwrap_or(true) {
+        return true;
+    }
+    matches!(os.read_capture_com_state(), Ok(com) if com_present(&com))
+}
+
 /// Plan/status JSON document for one capture endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptureEndpointDocument {

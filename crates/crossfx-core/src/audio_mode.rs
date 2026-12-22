@@ -30,10 +30,11 @@ use serde::{Deserialize, Serialize};
 mod resolve;
 
 pub use resolve::{
-    A9, ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, EntryStatus, MicApoFacts,
-    MicApoPath, ModeFacts, Reason, Resolution, SelectedMicrophone, Unavailable, a9,
-    capture_apo_system_supported, capture_microphone_eligible, mic_path_pc_sound_requires_cable,
-    resolve, resolve_mic_path,
+    A9, ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, EntryStatus, InputEntry,
+    InputEntryStatus, InputFacts, InputPath, InputReason, InputResolution, InputUnavailable,
+    MicApoFacts, MicApoPath, ModeFacts, Reason, Resolution, SelectedMicrophone, Unavailable, a9,
+    capture_apo_system_supported, capture_microphone_eligible, input_capture_system_supported,
+    mic_path_pc_sound_requires_cable, resolve, resolve_input, resolve_mic_path,
 };
 
 /// The sound mode the user chose, as `settings.toml` and `--audio-mode` spell it.
@@ -142,6 +143,118 @@ impl std::fmt::Display for AudioMode {
 impl Serialize for AudioMode {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.key())
+    }
+}
+
+/// The microphone's audio input choice (`audio_input_mode` in `settings.toml`, 1.2.1): `auto`,
+/// `apo` ("CrossFX microphone") or `cable` (virtual cable). It is independent of the output
+/// [`AudioMode`]; `auto` keeps the 1.2.0 rule (a free cable wins; on an APO output the capture
+/// APO is chosen when the selected microphone is eligible), and an explicit `apo` wins over an
+/// installed cable. Unknown values are kept verbatim and run as `auto`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum AudioInputMode {
+    /// "Choose automatically" (`auto`): no explicit choice.
+    #[default]
+    Auto,
+    /// "CrossFX microphone (APO)" (`apo`).
+    Apo,
+    /// "Virtual cable" (`cable`).
+    Cable,
+    /// A later version's value, kept verbatim; runs as [`AudioInputMode::Auto`].
+    Other(String),
+}
+
+impl AudioInputMode {
+    /// Every value this version knows.
+    pub const KNOWN: [Self; 3] = [Self::Auto, Self::Apo, Self::Cable];
+
+    /// The value as `settings.toml` and `--audio-input-mode` spell it.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Auto => "auto",
+            Self::Apo => "apo",
+            Self::Cable => "cable",
+            Self::Other(text) => text,
+        }
+    }
+
+    /// The known mode `text` names, in any case and with spaces round it.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        Self::KNOWN
+            .into_iter()
+            .find(|mode| mode.key().eq_ignore_ascii_case(text))
+    }
+
+    /// The mode a `settings.toml` value stands for; never fails (unknown strings kept, other
+    /// kinds read as `auto` with a warning).
+    #[must_use]
+    pub fn from_toml(value: &toml::Value) -> Self {
+        match value {
+            toml::Value::String(text) => Self::parse(text).unwrap_or_else(|| {
+                log::warn!(
+                    "settings.toml: audio_input_mode = {value} is not an audio input mode this \
+                     version knows; choosing automatically, and keeping the value"
+                );
+                Self::Other(text.clone())
+            }),
+            other => {
+                log::warn!(
+                    "settings.toml: audio_input_mode = {other} is not an audio input mode; \
+                     using auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    /// Whether this is `auto`, which the file does not hold.
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// The choice the resolver starts from: the mode itself, except that an unknown value runs
+    /// as `auto`.
+    #[must_use]
+    pub fn chosen(&self) -> Self {
+        match self {
+            Self::Other(_) => Self::Auto,
+            known => known.clone(),
+        }
+    }
+
+    /// The input entry an explicit choice names, or `None` for `auto` and unknown values.
+    #[must_use]
+    pub const fn entry_input(&self) -> Option<crate::audio_mode::InputEntry> {
+        match self {
+            Self::Apo => Some(crate::audio_mode::InputEntry::Apo),
+            Self::Cable => Some(crate::audio_mode::InputEntry::Cable),
+            Self::Auto | Self::Other(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AudioInputMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.key())
+    }
+}
+
+/// Written as its key; an [`AudioInputMode::Other`] verbatim.
+impl Serialize for AudioInputMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// Never fails: see [`AudioInputMode::from_toml`].
+impl<'de> Deserialize<'de> for AudioInputMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(Self::from_toml(&value))
     }
 }
 

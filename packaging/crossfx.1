@@ -11,7 +11,7 @@
 .\"
 .\" Copyright (C) 2026 CrossFX contributors
 .\" Licensed under the GNU Affero General Public License, version 3 or later.
-.TH CROSSFX 1 "2026-12-22" "crossfx 1.2.0" "User Commands"
+.TH CROSSFX 1 "2026-12-22" "crossfx 1.2.1" "User Commands"
 .SH NAME
 crossfx \- system-wide audio enhancement for PipeWire
 .SH SYNOPSIS
@@ -443,15 +443,15 @@ replaces a held name.
 The same for the microphone lane: select the capture device the voice chain
 reads from, or detach the lane with
 .BR off .
-A playback device named here is an error rather than a guess. On Windows, while
-no virtual cable is installed (1.1.3), no microphone can be picked unless APO
-mode's capture effect is supported on the host and available for the selected
-microphone (1.2: then APO mode lets you pick it without a cable): the whole
-command line is refused with exit status 1 and the sentence \(lqCrossFX needs a
-virtual cable to process the microphone, such as VB\-CABLE.\(rq, or where the
-capture APO is supported \(lqCrossFX can process the microphone without a
-virtual cable in APO mode. Choose APO in Settings > Experimental > Audio
-mode.\(rq, so that a
+A playback device named here is an error rather than a guess. On Windows a
+microphone can be picked only when the Audio input path is usable: a free
+virtual cable, or CrossFX microphone (APO) where the host and the selected
+microphone support it (1.2.1: Settings \(-> Experimental \(-> Audio input
+chooses between them; the capture APO no longer depends on the output mode).
+Otherwise the whole command line is refused with exit status 1 and the sentence
+\(lqCrossFX needs a virtual cable to process the microphone, such as
+VB\-CABLE.\(rq, or where the capture APO is supported the sentence naming both
+paths and Settings \(-> Experimental \(-> Audio input, so that a
 .B \-\-preset
 after it does not go to the speakers.
 .B \-\-input=off
@@ -581,7 +581,7 @@ the choice waits.
 .TP
 .BI \-\-audio\-mode= auto|apo|cable|fxsound\-crossfx|fxsound\-other
 Windows: how CrossFX reaches the sound applications play, the choice of
-Settings \(-> Experimental \(-> Audio mode; saved
+Settings \(-> Experimental \(-> Audio output; saved
 .RB ( audio_mode
 in
 .IR settings.toml ).
@@ -597,14 +597,15 @@ the FxSound driver installed by CrossFX and
 one installed separately (by the original FxSound).
 .B apo
 is CrossFX's own render effect in Windows' audio engine (Windows 11 x64; the
-setup program or .msi on x64 carries it), and on the microphone its capture
-effect \(lqCrossFX microphone\(rq when no virtual cable is installed and the
-selected microphone is eligible: the choice is accepted and saved, and
+setup program or .msi on x64 carries it): the choice is accepted and saved, and
 no elevation is raised from the command line. Set-up and removal are done from
-Settings \(-> Experimental \(-> Audio mode by confirmation (Set up..., Restore,
-Start now..., Remove APO...), which asks for administrator rights; set-up and
-restore also register or repair the capture effect on the selected due
-microphone. A chosen mode
+Settings \(-> Experimental \(-> Audio output by confirmation (Set up...,
+Restore, Start now..., Remove APO...), which asks for administrator rights;
+Set up also registers the capture effect when it is due for the selected
+microphone, and Remove APO there removes only the render registration. The
+microphone's own choice is
+.BR \-\-audio\-input\-mode .
+A chosen mode
 that cannot run stays chosen and comes back when it can; meanwhile CrossFX runs
 .B auto
 without it, the window says why, and for an unavailable
@@ -615,6 +616,33 @@ object of
 .BR \-\-status .
 On Linux, which has no sound modes, the choice is saved with a note on standard
 error and changes nothing. The exit status is 0 in every case.
+.TP
+.BI \-\-audio\-input\-mode= auto|apo|cable
+Windows (1.2.1): how CrossFX processes the microphone, the choice of
+Settings \(-> Experimental \(-> Audio input; saved
+.RB ( audio_input_mode
+in
+.IR settings.toml ;
+absent in older files and read as
+.BR auto ).
+.B auto
+chooses a free virtual cable first, else CrossFX microphone (APO) on an APO
+output when the selected microphone is eligible (unregistered: Set up... in
+Audio input), else none with the honest reason; explicit
+.B apo
+runs the capture effect on Windows 11 x64 on an eligible microphone regardless
+of the output mode and of an installed virtual cable; explicit
+.B cable
+requires a free virtual cable (a second one when the output claims the only
+one) and never falls back to the APO. A choice that cannot run stays saved and
+comes back when it can; meanwhile CrossFX runs
+.B auto
+without it and the window says why. The input in use is the
+.B audio_input
+object of
+.BR \-\-status .
+On Linux the choice is saved with a note on standard error and changes
+nothing. The exit status is 0 in every case.
 .TP
 .B \-\-force
 With
@@ -926,7 +954,14 @@ when the choice cannot run,
 .I ", waiting: original_fxsound"
 while the original FxSound holds the device, and
 .I unknown
-for the mode before the audio engine has read the devices) and
+for the mode before the audio engine has read the devices),
+.B audio_input
+(1.2.1: the microphone input path and choice, for example
+.IR "audio_input: apo (auto)" ,
+.IR "audio_input: cable (apo), unavailable: apo windows_10" ,
+or
+.IR "audio_input: none (cable), state: no_cable" )
+and
 .BR apo
 (the state word: a reason code or
 .IR usable ,
@@ -1036,7 +1071,7 @@ document); after that
 .BR power ", " preset_changed ", " device_changed ", " devices_changed ", "
 .BR audio_state ", " direction ", " notice ", " echo_cancel ", " calibrated ", "
 .BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " audio_mode ,
-.BR apo ", " pc_sound_in_mic ", " window " and " quit
+.BR audio_input ", " apo ", " pc_sound_in_mic ", " window " and " quit
 as they happen;
 .B windows_parity
 carries the new
@@ -1046,6 +1081,13 @@ carries the new
 .B audio_mode
 object of the status
 .RB ( chosen ", " effective ", " reason ", " waiting ", " entries )
+whenever one of them changes;
+.B audio_input
+(Windows, 1.2.1) carries the
+.B audio_input
+object of the status
+.RB ( chosen ", " path ", " effective ", " intended ", " state ", " unavailable ,
+.BR entries ", " capture_registered ", " capture_pending )
 whenever one of them changes;
 .B pc_sound_in_mic
 (Windows, 1.2) carries
@@ -1146,6 +1188,9 @@ rather than as failures when there is none, so the test is meaningful in a
 container with no session; when they are there, it only checks that something
 answers on their sockets. It writes nothing, not even a broken settings file
 aside. On Windows it also checks
+.B audio_input
+(1.2.1: the input path resolved from the settings file and the probed facts)
+and
 .B apo_registration
 (registry-only: whether the APO's COM class, DLL, AudioEngine entry, context key
 and eligible endpoint lists agree, ok with "not set up" while the APO is not set
@@ -1642,8 +1687,9 @@ produces it. For the other entries:
 (cable);
 .BR original_installed ", " arm64 ", " install_failed ", " not_installed ,
 .BR msi_feature_off ", " no_driver_in_setup ", " zip_edition ", " removed ,
-.B restart_pending
-(the FxSound driver installed by CrossFX);
+.B restart_pending ", " other_driver_present
+(the FxSound driver installed by CrossFX; the last when another program's
+FxSound driver is present and CrossFX has no devnode of its own);
 .BR no_endpoint ", " disabled_device ", " disabled_endpoint ", " problem_code ,
 .B other_session
 (either FxSound driver); and
@@ -1651,6 +1697,66 @@ produces it. For the other entries:
 (the one installed separately).
 .B null
 on Linux, and until the audio engine has read the devices.
+.TP
+.B audio_input
+Windows (1.2.1): the microphone's audio input, as under
+.BR \-\-audio\-input\-mode .
+.B chosen
+(the saved choice:
+.BR auto ", " apo ", " cable
+or a later version's value verbatim, which runs as
+.BR auto ),
+.B path
+.RB ( apo ", " cable " or " none ),
+.B effective
+(the entry in use,
+.B apo
+or
+.BR cable ,
+or
+.B null ),
+.B intended
+(the set-up target,
+.B apo
+while the capture effect is not set up, not loaded or waits for a restart, else
+.BR null ),
+.B state
+(the honest reason code of a
+.B none
+path, including
+.BR input_off ", " not_set_up ", " restart_pending ", " not_loaded ", " no_cable ,
+.BR needs_second_cable ", " cable_in_use ", " pc_sound_in_mic
+and the eligibility reasons
+.BR windows_10 ", " arm64 ", " not_installed ", " smart_app_control ,
+.BR other_session ", " mic_apo_none ", " enhancements_off ", " vendor_effects ,
+.BR effect_pack ", " device_format ", " ineligible ", " no_microphone ,
+or
+.B null ),
+.B unavailable
+.RB ( null ,
+or an object of
+.B id
+.RB ( apo " or " cable )
+and
+.BR reason ,
+when an explicit choice cannot run and fell back to
+.B auto
+without it),
+.B entries
+(the two input entries in the selector's order, each an object of
+.BR id ,
+.B available
+and
+.BR reason ,
+with the input namespace of reason codes: the same codes as above besides the
+output-only ones),
+.B capture_registered
+(a capture registration exists: capture COM, listed endpoint, context keys or
+pending registration) and
+.B capture_pending
+(a capture registration waits for its Audiosrv restart).
+.B null
+on Linux and until the audio engine has resolved the input.
 .TP
 .B apo
 Windows (1.2): the APO mode's status. In a build without the APO only

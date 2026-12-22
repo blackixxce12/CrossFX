@@ -435,12 +435,24 @@ pub fn run(env: &Environment) -> Report {
         checks.push(check_windows_audio(service.as_ref()));
         let running = matches!(service, Some(crate::win::audio::Service::Running));
         // The sound mode, resolved on the facts the engine would read (the selector design §7.8):
-        // the endpoints, the driver's devnodes and CrossFX's registry keys, read only.
-        let probe =
-            running.then(|| crossfx_audio::ModeProbe::read().map_err(|err| err.to_string()));
+        // the endpoints, the driver's devnodes and CrossFX's registry keys, read only. The input
+        // check needs the capture probe for the microphone the settings select.
+        let (chosen_input, input_enabled, pc_sound_in_mic) = chosen_audio_input(&env.settings_path);
+        let input_device = chosen_input_device(&env.settings_path);
+        let probe = running.then(|| {
+            crossfx_audio::ModeProbe::read_for_input(Some(&input_device))
+                .map_err(|err| err.to_string())
+        });
         let mode = ModeCheck::of(probe, &chosen_audio_mode(&env.settings_path));
         checks.push(check_virtual_device(env.probe_audio, &mode));
         checks.push(check_audio_mode(env.probe_audio, &mode));
+        checks.push(check_audio_input(
+            env.probe_audio,
+            &mode,
+            &chosen_input,
+            input_enabled,
+            pc_sound_in_mic,
+        ));
         // Right after `audio_mode` (rev 4 R4-D42): the APO's registration, registry-only.
         let registration = (running && crossfx_core::apo::APO_SHIPPED)
             .then(crate::win::apo_state::read_registration);
@@ -505,6 +517,8 @@ enum ModeCheck {
         devices: Vec<(String, crossfx_core::audio_mode::Entry)>,
         /// Every active playback device, by name.
         playback: Vec<String>,
+        /// The capture APO facts for the selected microphone.
+        microphone: crossfx_audio::MicrophoneProbe,
     },
 }
 
@@ -522,6 +536,7 @@ impl ModeCheck {
                 resolution: crossfx_core::audio_mode::resolve(chosen, &probe.facts),
                 devices: probe.devices,
                 playback: probe.playback,
+                microphone: probe.microphone,
             },
         }
     }
@@ -536,6 +551,116 @@ fn chosen_audio_mode(path: &Path) -> crossfx_core::AudioMode {
         .and_then(|text| toml::from_str::<Settings>(&text).ok())
         .map(|settings| settings.audio_mode)
         .unwrap_or_default()
+}
+
+/// The audio input choice and the settings it depends on, read only: defaults for a file that is
+/// not there or does not parse (whose own check says so).
+#[cfg(windows)]
+fn chosen_audio_input(path: &Path) -> (crossfx_core::AudioInputMode, bool, bool) {
+    let settings = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Settings>(&text).ok())
+        .unwrap_or_default();
+    (
+        settings.audio_input_mode,
+        settings.input_enabled,
+        settings.pc_sound_in_mic,
+    )
+}
+
+/// The input device the settings file selects, read only (empty when absent or unparsable).
+#[cfg(windows)]
+fn chosen_input_device(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Settings>(&text).ok())
+        .map(|settings| {
+            settings
+                .device_name(crossfx_core::DeviceDirection::Input)
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
+/// The input resolution `--self-test` summarizes for the chosen input mode on the probe's facts.
+#[cfg(windows)]
+fn self_test_input_facts(
+    resolution: &crossfx_core::audio_mode::Resolution,
+    microphone: &crossfx_audio::MicrophoneProbe,
+    input_enabled: bool,
+    pc_sound_in_mic: bool,
+) -> crossfx_core::audio_mode::InputFacts {
+    use crossfx_core::audio_mode::{InputFacts, Reason};
+    let facts = &resolution.facts;
+    let apo = facts.apo;
+    let output_cable = resolution.effective == Some(crossfx_core::audio_mode::Entry::Cable);
+    let cable_installed = facts.cable && facts.microphone_cables >= 1;
+    let free_cables = if output_cable {
+        facts.microphone_cables.saturating_sub(1)
+    } else {
+        facts.microphone_cables
+    };
+    let cable_free = cable_installed && free_cables >= 1;
+    let output_claims_cable = output_cable && cable_installed && free_cables == 0;
+    let output_apo = resolution.effective == Some(crossfx_core::audio_mode::Entry::Apo)
+        || (resolution.chosen.chosen() == crossfx_core::AudioMode::Apo
+            && match apo.reason() {
+                Some(Reason::RestartPending) => true,
+                Some(Reason::ApoNotSetUp) => !apo.removed_by_user,
+                _ => false,
+            });
+    InputFacts {
+        cable_installed,
+        cable_free,
+        output_claims_cable,
+        cable_in_use: false,
+        output_apo,
+        windows_11: microphone.windows_11,
+        arm64: microphone.arm64,
+        installed: microphone.installed,
+        smart_app_control: microphone.smart_app_control,
+        outside_console: microphone.outside_console,
+        mic_apo: crossfx_core::apo::MIC_APO,
+        input_enabled,
+        selected: microphone.selected,
+        pc_sound_in_mic,
+        restart_pending: microphone.restart_pending,
+        load_failed: microphone.load_failed,
+        capture_registered: microphone.capture_registered,
+        capture_pending: microphone.capture_pending,
+    }
+}
+
+/// The microphone's audio input (1.2.1): its resolution on the probe's facts, as `--status`
+/// writes it (`apo (auto)`, `none (apo), state: not_set_up`).
+#[cfg(windows)]
+fn check_audio_input(
+    probed: bool,
+    mode: &ModeCheck,
+    chosen: &crossfx_core::AudioInputMode,
+    input_enabled: bool,
+    pc_sound_in_mic: bool,
+) -> Check {
+    const NAME: &str = "audio_input";
+    match mode {
+        ModeCheck::NotRead if probed => Check::skip(
+            NAME,
+            "without the audio service there is nothing to choose from",
+        ),
+        ModeCheck::NotRead => Check::skip(NAME, "not probed"),
+        ModeCheck::Unreadable(_) => Check::skip(NAME, "the playback devices cannot be listed"),
+        ModeCheck::Read {
+            resolution,
+            microphone,
+            ..
+        } => {
+            let facts =
+                self_test_input_facts(resolution, microphone, input_enabled, pc_sound_in_mic);
+            let input = crossfx_core::audio_mode::resolve_input(chosen, &facts);
+            let line = crate::commands::AudioInputStatus::of(&input).line();
+            Check::ok(NAME, line)
+        }
+    }
 }
 
 /// The virtual playback device the effective sound mode stands on (mode-aware, the selector design
@@ -558,6 +683,7 @@ fn check_virtual_device(probed: bool, mode: &ModeCheck) -> Check {
             resolution,
             devices,
             playback,
+            ..
         } => match resolution.effective {
             Some(entry) => match devices.iter().find(|(_, serves)| *serves == entry) {
                 Some((device, _)) => Check::ok(NAME, format!("{device} ({entry})")),
@@ -570,24 +696,22 @@ fn check_virtual_device(probed: bool, mode: &ModeCheck) -> Check {
                     playback.join(", ")
                 };
                 // FxSound.exe running is checked directly, as the window does (1.2.1).
-                let original_running =
-                    crossfx_audio::wasapi_guard::original_fxsound_running();
-                let remedy = if crossfx_ui::modes::e3_offers_the_driver(
-                    &resolution.facts,
-                    original_running,
-                ) {
-                    format!(
-                        "add the FxSound driver with CrossFX's setup ({}), or install VB-CABLE \
+                let original_running = crossfx_audio::wasapi_guard::original_fxsound_running();
+                let remedy =
+                    if crossfx_ui::modes::e3_offers_the_driver(&resolution.facts, original_running)
+                    {
+                        format!(
+                            "add the FxSound driver with CrossFX's setup ({}), or install VB-CABLE \
                          ({}) or another virtual cable",
-                        crossfx_ui::state::CROSSFX_RELEASES_PAGE,
-                        crossfx_ui::state::VB_CABLE_PAGE,
-                    )
-                } else {
-                    format!(
-                        "install VB-CABLE ({}) or another virtual cable",
-                        crossfx_ui::state::VB_CABLE_PAGE,
-                    )
-                };
+                            crossfx_ui::state::CROSSFX_RELEASES_PAGE,
+                            crossfx_ui::state::VB_CABLE_PAGE,
+                        )
+                    } else {
+                        format!(
+                            "install VB-CABLE ({}) or another virtual cable",
+                            crossfx_ui::state::VB_CABLE_PAGE,
+                        )
+                    };
                 Check::fail(
                     NAME,
                     format!("no virtual playback device among {among}: {remedy}"),
@@ -2028,6 +2152,7 @@ pub(crate) mod tests {
                     | "windows_audio"
                     | "virtual_device"
                     | "audio_mode"
+                    | "audio_input"
                     | "apo_registration"
                     | "fxsound_driver"
                     | "original_fxsound"
@@ -2216,6 +2341,7 @@ pub(crate) mod tests {
                 "windows_audio",
                 "virtual_device",
                 "audio_mode",
+                "audio_input",
                 "apo_registration",
                 "fxsound_driver",
                 "original_fxsound",
@@ -2266,6 +2392,7 @@ pub(crate) mod tests {
                 facts,
                 devices: Vec::new(),
                 playback: Vec::new(),
+                microphone: Default::default(),
             })),
             &crossfx_core::AudioMode::Auto,
         )
@@ -2527,6 +2654,7 @@ pub(crate) mod tests {
                     .map(|(name, entry)| (name.to_owned(), entry))
                     .collect(),
                 playback,
+                microphone: Default::default(),
             }))
         };
 
@@ -2840,6 +2968,227 @@ pub(crate) mod tests {
             path.exists() && !Settings::bad_path(&path).exists(),
             "nothing is moved aside"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_audio_input_the_self_test_resolves_is_the_settings_files_read_only() {
+        use crossfx_core::AudioInputMode;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("settings.toml");
+        let (mode, enabled, pc) = chosen_audio_input(&path);
+        assert_eq!(mode, AudioInputMode::Auto, "no file");
+        assert_eq!((enabled, pc), (Settings::default().input_enabled, false));
+        std::fs::write(
+            &path,
+            "audio_input_mode = \"apo\"\ninput_enabled = true\npc_sound_in_mic = true\n",
+        )
+        .expect("write");
+        assert_eq!(chosen_audio_input(&path), (AudioInputMode::Apo, true, true));
+        std::fs::write(&path, "power = \"yes\"\naudio_input_mode = \"cable\"\n").expect("write");
+        let (mode, _, _) = chosen_audio_input(&path);
+        assert_eq!(mode, AudioInputMode::Auto, "a file that does not parse");
+
+        // The check summarizes the chosen input on the probe's facts, in the status line's form.
+        use crossfx_core::audio_mode::{ApoFacts, ModeFacts};
+        let facts = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let microphone = crossfx_audio::MicrophoneProbe {
+            selected: crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false },
+            windows_11: true,
+            installed: true,
+            ..Default::default()
+        };
+        let mode = ModeCheck::of(
+            Some(Ok(crossfx_audio::ModeProbe {
+                facts,
+                devices: Vec::new(),
+                playback: Vec::new(),
+                microphone,
+            })),
+            &crossfx_core::AudioMode::Auto,
+        );
+        let check = check_audio_input(true, &mode, &AudioInputMode::Apo, true, false);
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+        assert_eq!(check.detail, "none (apo), state: not_set_up");
+        let win10 = ModeFacts {
+            apo: ApoFacts {
+                windows_11: false,
+                ..facts.apo
+            },
+            ..ModeFacts::default()
+        };
+        let win10 = ModeCheck::of(
+            Some(Ok(crossfx_audio::ModeProbe {
+                facts: win10,
+                devices: Vec::new(),
+                playback: Vec::new(),
+                microphone: Default::default(),
+            })),
+            &crossfx_core::AudioMode::Auto,
+        );
+        let check = check_audio_input(true, &win10, &AudioInputMode::Apo, true, false);
+        assert_eq!(check.status, Status::Ok);
+        assert!(
+            check.detail.contains("unavailable: apo windows_10"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(
+            check_audio_input(
+                true,
+                &ModeCheck::NotRead,
+                &AudioInputMode::Auto,
+                true,
+                false
+            )
+            .status,
+            Status::Skip
+        );
+        assert_eq!(
+            check_audio_input(
+                true,
+                &ModeCheck::Unreadable("no COM".to_owned()),
+                &AudioInputMode::Auto,
+                true,
+                false,
+            )
+            .status,
+            Status::Skip
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_audio_input_self_test_uses_capture_facts_and_frees_only_a_second_cable() {
+        use crossfx_core::AudioInputMode;
+        use crossfx_core::audio_mode::{ApoFacts, ModeFacts, SelectedMicrophone};
+        let make_mode = |facts: ModeFacts,
+                         chosen: &crossfx_core::AudioMode,
+                         microphone: crossfx_audio::MicrophoneProbe| {
+            ModeCheck::of(
+                Some(Ok(crossfx_audio::ModeProbe {
+                    facts,
+                    devices: Vec::new(),
+                    playback: Vec::new(),
+                    microphone,
+                })),
+                chosen,
+            )
+        };
+        let eligible = crossfx_audio::MicrophoneProbe {
+            selected: SelectedMicrophone::Eligible { registered: true },
+            capture_registered: true,
+            windows_11: true,
+            installed: true,
+            ..Default::default()
+        };
+        let apo = ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            default_on: true,
+            ..Default::default()
+        };
+        // One cable used by the output: auto input needs a second cable, not a free one.
+        let one_cable = ModeFacts {
+            apo,
+            cable: true,
+            microphone_cables: 1,
+            ..Default::default()
+        };
+        let mode = make_mode(one_cable, &crossfx_core::AudioMode::Auto, eligible.clone());
+        let check = check_audio_input(true, &mode, &AudioInputMode::Auto, true, false);
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+        assert!(
+            check.detail.contains("state: needs_second_cable"),
+            "{}",
+            check.detail
+        );
+        // Two cables: one stays free for the input even when the output runs on a cable.
+        let two_cables = ModeFacts {
+            apo,
+            cable: true,
+            microphone_cables: 2,
+            ..Default::default()
+        };
+        let mode = make_mode(two_cables, &crossfx_core::AudioMode::Auto, eligible.clone());
+        let check = check_audio_input(true, &mode, &AudioInputMode::Auto, true, false);
+        assert!(check.detail.contains("cable (auto)"), "{}", check.detail);
+        // No cable, non-APO output: auto does not choose the capture APO.
+        let no_cable = ModeFacts {
+            apo,
+            ..Default::default()
+        };
+        let mode = make_mode(no_cable, &crossfx_core::AudioMode::Auto, eligible.clone());
+        let check = check_audio_input(true, &mode, &AudioInputMode::Auto, true, false);
+        assert!(check.detail.contains("state: no_cable"), "{}", check.detail);
+
+        // A capture-only registration is reported as apo even when the render APO was removed.
+        let render_removed = ModeFacts {
+            apo: ApoFacts {
+                registered: false,
+                registration_present: true,
+                removed_by_user: true,
+                ..apo
+            },
+            ..Default::default()
+        };
+        let mode = make_mode(
+            render_removed,
+            &crossfx_core::AudioMode::Auto,
+            eligible.clone(),
+        );
+        let check = check_audio_input(true, &mode, &AudioInputMode::Apo, true, false);
+        assert_eq!(check.detail, "apo (apo)");
+
+        // A render registration without the capture APO is not reported as apo.
+        let render_registered = ModeFacts {
+            apo: ApoFacts {
+                registered: true,
+                registration_present: true,
+                ..apo
+            },
+            ..Default::default()
+        };
+        let unregistered_capture = crossfx_audio::MicrophoneProbe {
+            selected: SelectedMicrophone::Eligible { registered: false },
+            capture_registered: false,
+            windows_11: true,
+            installed: true,
+            ..Default::default()
+        };
+        let mode = make_mode(
+            render_registered,
+            &crossfx_core::AudioMode::Auto,
+            unregistered_capture,
+        );
+        let check = check_audio_input(true, &mode, &AudioInputMode::Apo, true, false);
+        assert_eq!(check.detail, "none (apo), state: not_set_up");
+
+        // Output APO chosen while its set-up is pending counts for auto input.
+        let chosen_pending = ModeFacts {
+            apo: ApoFacts {
+                registered: false,
+                registration_present: false,
+                removed_by_user: false,
+                ..apo
+            },
+            ..Default::default()
+        };
+        let mode = make_mode(chosen_pending, &crossfx_core::AudioMode::Apo, eligible);
+        let check = check_audio_input(true, &mode, &AudioInputMode::Auto, true, false);
+        assert!(check.detail.starts_with("apo (auto)"), "{}", check.detail);
     }
 
     #[cfg(windows)]

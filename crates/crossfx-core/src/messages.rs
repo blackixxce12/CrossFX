@@ -1165,6 +1165,12 @@ pub enum UiToAudio {
     /// message is sure to have arrived, so it comes with the engine
     /// (`crossfx_audio::StartOptions::audio_mode`).
     SetAudioMode(crate::AudioMode),
+    /// The microphone's audio input choice under Settings > Experimental > Audio input, or with
+    /// `--audio-input-mode` (Windows only; 1.2.1): `auto`, `apo` ("CrossFX microphone (APO)") or
+    /// `cable` (virtual cable), independent of the output sound mode. The engine resolves it on
+    /// its input facts ([`crate::audio_mode::resolve_input`]) and answers with
+    /// [`AudioToUi::AudioInput`] when the resolution changes. Linux takes it and ignores it.
+    SetAudioInputMode(crate::audio_mode::AudioInputMode),
     /// The user's answer to a probable other processor of the FxSound device (Windows only; the
     /// driver design §4.7, notice N10's "Step aside for `<name>`"): `name`, the executable
     /// [`AudioToUi::ProbableProcessor`] named, joins the engine's known-processors list — which only
@@ -1194,6 +1200,16 @@ pub enum UiToAudio {
     /// (or a fresh choice resolution), so the engine writes no engaged blob while the helper
     /// removes the registration and restarts Windows Audio. Linux takes it and ignores it.
     DisengageApo,
+    /// Leave only the render APO for its removal (Windows only; 1.2.1): disengage every
+    /// registered and listed playback endpoint and keep the render effect disengaged until the
+    /// next [`UiToAudio::RefreshApo`], leaving the capture APO ("CrossFX microphone") engaged and
+    /// untouched. Linux takes it and ignores it.
+    DisengageApoOutput,
+    /// Leave only the capture APO for its removal (Windows only; 1.2.1): disengage the capture
+    /// blob on every registered and listed microphone and keep it disengaged until the next
+    /// [`UiToAudio::RefreshApo`], leaving the render APO engaged and untouched. Linux takes it
+    /// and ignores it.
+    DisengageApoInput,
     /// The calibration wizard's hold on the capture APO blob (Windows only; plan §3.2):
     /// `hold = true` disengages the capture blob once and waits for a fresh non-processing
     /// acknowledgement with a new lock counter, answering [`AudioToUi::CaptureApoHold`];
@@ -1328,6 +1344,10 @@ pub enum AudioToUi {
     /// changes: the choice ([`UiToAudio::SetAudioMode`]) or the facts (a driver or a cable come or
     /// gone). Never sent on Linux.
     AudioMode(crate::audio_mode::Resolution),
+    /// How the microphone's audio input resolves now (Windows only; 1.2.1): the choice, the
+    /// effective path or honest reason, the set-up target, and both entries' availability.
+    /// Sent at the start and whenever it changes. Never sent on Linux.
+    AudioInput(crate::audio_mode::InputResolution),
     /// A process other than CrossFX plays both to the FxSound device the output lane captures and
     /// to the lane's real device, and may be processing that device's sound itself (Windows only;
     /// the driver design §4.7, notice N10): `name` is its executable, `device` the FxSound device's

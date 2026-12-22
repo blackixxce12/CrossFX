@@ -689,6 +689,9 @@ pub trait Os {
     /// current process is not in the active console session (e.g. the MSI's LocalSystem action in
     /// session 0 cannot see the console user's audio sessions).
     fn active_render_sessions(&mut self, guids: &[String]) -> bool;
+    /// Whether any capture endpoint `guids` has an active recording session or the check cannot
+    /// be made (fail closed: `true` blocks an Audiosrv restart); empty `guids` is fail-closed too.
+    fn active_capture_sessions(&mut self, guids: &[String]) -> bool;
     /// The fixed `HKLM\SOFTWARE\CrossFX` driver-outcome values as read (64-bit view):
     /// `(FxvadOutcome as u32, FxvadOutcomeTime as u64)`. Errors when a value exists with the wrong
     /// type or cannot be read (fail closed for `register --from-installer --run-start`); missing

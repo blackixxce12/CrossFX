@@ -12,6 +12,7 @@ use crossfx_hardening::Refusal;
 use crossfx_hardening::deadline::{Deadline, SystemClock};
 use crossfx_hardening::lock::LockError;
 
+use crate::capture::capture_endpoint_listed;
 use crate::cli::{self, Command};
 use crate::decide::{
     self, APO_DEFAULT_ON, CLSID, DriverOutcome, FromInstallerAction, FromInstallerInput,
@@ -23,7 +24,7 @@ use crate::fake::{FakeOs, bare_endpoint};
 use crate::os::{
     ComState, EndpointEntry, EngineState, FxValue, JOURNAL_SCHEMA, Journal, NativeArch,
     OUTCOME_FAILED, OUTCOME_NOTHING, OUTCOME_PARTIAL, OUTCOME_PENDING_REMOVAL, OUTCOME_REGISTERED,
-    OUTCOME_REMOVED, OUTCOME_ROLLED_BACK, Stage, com_matches, desired_com_state,
+    OUTCOME_REMOVED, OUTCOME_ROLLED_BACK, Stage, com_matches, com_present, desired_com_state,
 };
 
 const GUID_A: &str = "{11111111-1111-4111-8111-111111111111}";
@@ -3636,4 +3637,426 @@ fn random_cli_and_journal_inputs_never_panic() {
         }
         let _ = serde_json::from_str::<EngineState>(&json_like);
     }
+}
+
+// -------------------------------------------------------------------------------------------------
+// 1.2.1: capture-only register/repair and per-side removal
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn capture_only_register_and_repair_never_touch_render() {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    let render_before = fake.endpoints[0].clone();
+    let options = Options {
+        capture_only: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert!(com_present(&fake.capture_com));
+    assert_eq!(
+        fake.endpoints[0], render_before,
+        "render endpoint untouched"
+    );
+    assert_eq!(log_count(&fake, "set_composite"), 0);
+    assert_eq!(log_count(&fake, "write_com"), 0);
+    assert_eq!(log_count(&fake, "write_capture_com"), 1);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.registered);
+    assert!(state.capture_restart_pending);
+    assert!(!state.restart_pending);
+
+    // Repair with an empty render endpoint list must not fail closed on render: the capture
+    // restart rule looks only at capture endpoints and recording sessions.
+    fake.endpoints.clear();
+    fake.clear_log();
+    let repair_options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = repair(&mut fake, &repair_options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1001);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.capture_audiosrv_pid, 0);
+    assert_eq!(state.capture_boot_id, 0);
+    assert!(!state.registered);
+    assert!(!state.restart_pending);
+}
+
+#[test]
+fn capture_only_restart_waits_for_active_recording_and_keeps_render_pending() {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    let options = Options {
+        capture_only: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    assert_eq!(register(&mut fake, &options).exit, Exit::Changed);
+    {
+        let state = fake.state.as_mut().unwrap();
+        state.restart_pending = true;
+        state.audiosrv_pid = fake.audiosrv.pid;
+    }
+    fake.active_capture.insert(MIC_GUID.to_owned());
+    fake.clear_log();
+    let repair_options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = repair(&mut fake, &repair_options);
+    assert_ne!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(
+        fake.active_capture_check_calls
+            .iter()
+            .any(|call| call == &vec![MIC_GUID.to_owned()]),
+        "{:?}",
+        fake.active_capture_check_calls
+    );
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.capture_restart_pending);
+    assert!(state.restart_pending, "render pending untouched");
+    assert_eq!(
+        log_count(&fake, "active_render_sessions"),
+        0,
+        "capture-only restart never uses the render-session fail-closed check"
+    );
+}
+
+#[test]
+fn capture_only_refuses_tampered_journal_bad_hosts_and_foreign_dll_without_writes() {
+    let base = || {
+        let mut fake = one_endpoint_fake();
+        fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+        fake.mic_apo_due = Some(MIC_GUID.to_owned());
+        fake
+    };
+    let options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let mut fake = base();
+    fake.journal_tampered = true;
+    fake.clear_log();
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::JournalTampered, "{:?}", report.lines);
+    assert!(!mutated_system(&fake), "{:?}", fake.log);
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+
+    for edit in [
+        |fake: &mut FakeOs| fake.host.windows_build = Some(19045),
+        |fake: &mut FakeOs| fake.host.sac_enforcing = true,
+        |fake: &mut FakeOs| fake.host.console_user_sid = None,
+        |fake: &mut FakeOs| fake.host.native_arch = NativeArch::Arm64,
+    ] {
+        let mut fake = base();
+        edit(&mut fake);
+        fake.clear_log();
+        let report = register(&mut fake, &options);
+        assert_eq!(report.exit, Exit::Refused, "{:?}", report.lines);
+        assert!(!mutated_system(&fake), "{:?}", fake.log);
+        assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+    }
+
+    let mut fake = base();
+    fake.dll_final_present = false;
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = false;
+    fake.clear_log();
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::WrongArchOrDll, "{:?}", report.lines);
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+}
+
+fn register_render_and_capture() -> FakeOs {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert!(com_present(&fake.com));
+    assert!(com_present(&fake.capture_com));
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    fake
+}
+
+#[test]
+fn remove_capture_only_leaves_render_registration_intact() {
+    let mut fake = register_render_and_capture();
+    fake.clear_log();
+    let options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = remove(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert!(!com_present(&fake.capture_com));
+    assert!(com_present(&fake.com), "render COM stays");
+    assert!(
+        matches!(&fake.endpoints[0].composite_efx, FxValue::Present(list) if list.iter().any(|e| e.eq_ignore_ascii_case(CLSID)))
+    );
+    let journal = fake.journal.as_ref().expect("render journal kept");
+    assert!(journal.endpoints.iter().all(|entry| entry.flow == "render"));
+    assert!(journal.endpoints.iter().any(|entry| entry.guid == GUID_A));
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered, "render remains registered");
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.capture_audiosrv_pid, 0);
+}
+
+#[test]
+fn remove_render_only_leaves_capture_registration_and_journal_intact() {
+    let mut fake = register_render_and_capture();
+    fake.clear_log();
+    let options = Options {
+        render_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = remove(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.com, ComState::default(), "render COM removed");
+    assert!(
+        !matches!(&fake.endpoints[0].composite_efx, FxValue::Present(list) if list.iter().any(|e| e.eq_ignore_ascii_case(CLSID))),
+        "render lists cleared"
+    );
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert!(com_present(&fake.capture_com), "capture COM stays");
+    let journal = fake.journal.as_ref().expect("capture journal kept");
+    assert_eq!(journal.stage, Stage::Done);
+    assert_eq!(journal.endpoints.len(), 1);
+    assert!(
+        journal
+            .endpoints
+            .iter()
+            .all(|entry| entry.flow == "capture")
+    );
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.registered);
+    assert!(state.removed_by_user);
+    assert!(!state.pending_removal);
+}
+
+#[test]
+fn render_only_pending_finalizer_preserves_capture() {
+    let mut fake = register_render_and_capture();
+    fake.clear_log();
+    let options = Options {
+        render_only: true,
+        restart_audio: false,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = remove(&mut fake, &options);
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.finalize_task_present);
+    let journal = fake.journal.as_ref().expect("journal kept while pending");
+    assert!(
+        journal
+            .endpoints
+            .iter()
+            .any(|entry| entry.flow == "capture")
+    );
+    assert!(journal.endpoints.iter().any(|entry| entry.flow == "render"));
+
+    fake_after_reboot(&mut fake);
+    fake.clear_log();
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!fake.finalize_task_present);
+    assert_eq!(fake.com, ComState::default(), "render COM removed");
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert!(com_present(&fake.capture_com), "capture COM preserved");
+    let journal = fake.journal.as_ref().expect("capture journal preserved");
+    assert_eq!(journal.stage, Stage::Done);
+    assert_eq!(journal.endpoints.len(), 1);
+    assert!(
+        journal
+            .endpoints
+            .iter()
+            .all(|entry| entry.flow == "capture")
+    );
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.pending_removal);
+    assert!(!state.registered);
+    assert!(state.removed_by_user);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("microphone registration stays")),
+        "{:?}",
+        report.lines
+    );
+}
+
+fn settled_render_registration() -> FakeOs {
+    let mut fake = one_endpoint_fake();
+    // No capture registration: the microphone is not due in these tests.
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    assert!(fake.state.as_ref().is_some_and(|state| state.registered));
+    // Simulate a render registration that is already live (restart settled).
+    let report = repair(&mut fake, &opts_repair(true, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered);
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+    fake
+}
+
+#[test]
+fn capture_only_dll_replacement_records_and_restarts_live_render_registration() {
+    // Staged DLL, render registered, capture not registered, restart requested and allowed:
+    // the shared DLL replacement restarts Audiosrv, cleans .old and settles the pending state.
+    let mut fake = settled_render_registration();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!fake.dll_staged_present);
+    assert!(
+        !fake.dll_old_present,
+        ".old removed after the successful restart"
+    );
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert_eq!(fake.audiosrv.pid, 1002);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered, "render stays registered");
+    assert!(!state.restart_pending);
+    assert!(!state.capture_restart_pending);
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+    // The render journal and COM are untouched.
+    let journal = fake.journal.as_ref().expect("render journal kept");
+    assert!(journal.endpoints.iter().any(|entry| entry.flow == "render"));
+    assert!(com_present(&fake.com), "render COM stays");
+
+    // Blocked by an active render session: no restart, render RestartPending stays, .old kept.
+    let mut fake = settled_render_registration();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.active_sessions.insert(GUID_A.to_owned());
+    fake.clear_log();
+    fake.active_check_calls.clear();
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.dll_old_present);
+    assert_eq!(
+        fake.active_check_calls,
+        vec![vec![GUID_A.to_owned()]],
+        "the render session check runs for the shared DLL replacement"
+    );
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered);
+    assert!(state.restart_pending, "render restart pending is recorded");
+    assert!(!state.capture_restart_pending);
+
+    // No restart requested: pending is recorded and no Audiosrv restart runs.
+    let mut fake = settled_render_registration();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    let report = register(
+        &mut fake,
+        &Options {
+            capture_only: true,
+            restart_audio: false,
+            apo_default_on: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.dll_old_present);
+    assert!(fake.state.as_ref().expect("state").restart_pending);
+}
+
+#[test]
+fn capture_only_restart_keeps_an_older_render_restart_pending() {
+    let mut fake = register_render_and_capture();
+    {
+        let state = fake.state.as_mut().expect("state");
+        assert!(state.restart_pending);
+        assert!(state.capture_restart_pending);
+    }
+    fake.clear_log();
+    let report = repair(
+        &mut fake,
+        &Options {
+            capture_only: true,
+            restart_audio: true,
+            apo_default_on: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    let state = fake.state.as_ref().expect("state");
+    assert!(!state.capture_restart_pending);
+    assert_eq!(state.capture_audiosrv_pid, 0);
+    assert_eq!(state.capture_boot_id, 0);
+    assert!(
+        state.restart_pending,
+        "capture-only never clears an older render RestartPending"
+    );
+}
+
+#[test]
+fn failed_capture_sync_keeps_an_active_capture_restart_pending() {
+    let mut fake = settled_render_registration();
+    let aud_pid = fake.audiosrv.pid;
+    {
+        let state = fake.state.as_mut().expect("state");
+        state.capture_restart_pending = true;
+        state.capture_audiosrv_pid = aud_pid;
+        state.capture_boot_id = fake.host.boot_marker;
+    }
+    fake.mic_apo_due = Some(String::new());
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.fail_list_capture_endpoints = true;
+    fake.clear_log();
+    let options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    let state = fake.state.as_ref().expect("state");
+    assert!(
+        state.capture_restart_pending,
+        "a failed capture sync must not clear the active capture pending marker"
+    );
+    assert_eq!(state.capture_audiosrv_pid, aud_pid);
+    assert_eq!(state.capture_boot_id, fake.host.boot_marker);
 }

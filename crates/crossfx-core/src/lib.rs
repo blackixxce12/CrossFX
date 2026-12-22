@@ -41,7 +41,7 @@ pub mod test_support;
 
 pub use app_choice::{AppPlay, ChoiceInput, ChoiceRule, Chooser};
 pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
-pub use audio_mode::AudioMode;
+pub use audio_mode::{AudioInputMode, AudioMode};
 pub use customization::{ThemeCredit, ThemePreset, VisualizerStyle};
 pub use hotkeys::{HotkeyCommand, HotkeySettings};
 pub use messages::{

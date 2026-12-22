@@ -239,10 +239,6 @@ pub use devices::{
     MIN_CHANNELS, Preference, Selection, SelectionMemory,
 };
 pub use locale::{node_description, sink_description, source_description};
-/// The sound mode's facts as the Windows engine would read them, read only, for `--self-test`
-/// (`wasapi::probe::ModeProbe`).
-#[cfg(windows)]
-pub use wasapi::ModeProbe;
 /// The crash guard's APO duty (rev 4 R4-D40): write a disengaged blob to every active render
 /// endpoint that lists CrossFX's APO CLSID or has its context key, through the CAPX `User` store.
 /// Returns `true` when every write succeeded (and when there was nothing to write); joins COM on a
@@ -266,6 +262,10 @@ pub use wasapi::guard as wasapi_guard;
 /// original FxSound. Read only: nothing is changed (`wasapi::probe`).
 #[cfg(windows)]
 pub use wasapi::probe as wasapi_probe;
+/// The sound mode's facts as the Windows engine would read them, read only, for `--self-test`
+/// (`wasapi::probe::ModeProbe`).
+#[cfg(windows)]
+pub use wasapi::{MicrophoneProbe, ModeProbe};
 /// Every endpoint Windows remembers, with its state and roles, for "Save diagnostics…". Read only.
 #[cfg(windows)]
 pub use wasapi::{OutputLevels, device_effects, endpoint_list, output_levels, session_meters};
@@ -724,6 +724,9 @@ pub struct StartOptions {
     ///
     /// [`UiToAudio::SetAudioMode`]: crossfx_core::messages::UiToAudio::SetAudioMode
     pub audio_mode: crossfx_core::AudioMode,
+    /// The microphone's audio input choice (Windows only; 1.2.1): the settings'
+    /// `audio_input_mode`, as [`UiToAudio::SetAudioInputMode`] would send it. Linux ignores it.
+    pub audio_input_mode: crossfx_core::AudioInputMode,
     /// Mix the PC's sound into the processed microphone (Windows, 1.2): the settings'
     /// `pc_sound_in_mic`, as [`UiToAudio::SetPcSoundInMic`] would send it. Here so the first
     /// microphone stream already runs with it. Linux ignores it.
@@ -756,6 +759,7 @@ impl Default for StartOptions {
             want_default: true,
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
+            audio_input_mode: crossfx_core::AudioInputMode::Auto,
             pc_sound_in_mic: false,
             known_processors: Vec::new(),
             output_device: String::new(),
@@ -975,6 +979,7 @@ impl AudioEngine {
             output_enabled,
             // Linux has no sound modes, no FxSound device to share and no cables to tell apart.
             audio_mode: _,
+            audio_input_mode: _,
             pc_sound_in_mic: _,
             known_processors: _,
             output_device: _,

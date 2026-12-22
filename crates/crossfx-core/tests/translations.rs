@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crossfx_core::audio_mode::{Entry, Reason};
+use crossfx_core::audio_mode::{Entry, InputEntry, InputReason, Reason};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
@@ -646,6 +646,8 @@ fn core_labels() -> BTreeSet<&'static str> {
     );
     keys.extend(Entry::ALL.iter().map(|entry| entry.label()));
     keys.extend(Reason::ALL.iter().map(|reason| reason.label()));
+    keys.extend(InputEntry::ALL.iter().map(|entry| entry.label()));
+    keys.extend(InputReason::ALL.iter().map(|reason| reason.label()));
     keys
 }
 
@@ -1051,6 +1053,8 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "%s.%s×",
     // The sound mode's entry 1 (item 3.5): Windows' own term, written so in every language.
     "APO",
+    // Windows' own feature name on the microphone (1.2.1 Audio input tab), written so everywhere.
+    "Voice Clarity",
     "Ambience",
     "Applications",
     "Audio",
@@ -1347,8 +1351,6 @@ const MEAN_THE_ORIGINAL: &[&str] = &[
     "An FxSound LLC driver installed by another program, such as the original FxSound",
     "FxSound device, while processing",
     "The FxSound device while CrossFX processes, given back when it stops",
-    "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
-    "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
     "CrossFX's setup does not install the driver while the original FxSound is installed, and never removes a driver while the original FxSound is installed",
     "Often the original FxSound's own device; CrossFX steps aside while it runs",
     "FxSound driver",

@@ -2143,70 +2143,11 @@ impl Os for WindowsOs {
     }
 
     fn active_render_sessions(&mut self, guids: &[String]) -> bool {
-        // Fail closed: an empty affected set means "unknown" (pending removal, tampered journal):
-        // we cannot prove no active stream, so the restart waits. Likewise a process outside the
-        // active console session (the MSI's LocalSystem action runs in session 0) cannot see the
-        // console user's audio sessions through IAudioSessionManager2, so it must not restart
-        // Audiosrv under an active stream.
-        if guids.is_empty() {
-            return true;
-        }
-        let current = {
-            let mut session = 0_u32;
-            // SAFETY: a plain query with a local out-pointer.
-            match unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } {
-                Ok(()) => Some(session),
-                Err(_) => None,
-            }
-        };
-        let console = {
-            // SAFETY: a plain query.
-            let session = unsafe { WTSGetActiveConsoleSessionId() };
-            (session != u32::MAX).then_some(session)
-        };
-        if !sessions_can_observe(current, console) {
-            return true;
-        }
-        let enumerator: IMMDeviceEnumerator =
-            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-                Ok(enumerator) => enumerator,
-                Err(_) => return true,
-            };
-        for guid in guids {
-            if !decide::is_braced_guid(guid) {
-                return true;
-            }
-            let device_id = wide(&format!("{{0.0.0.00000000}}.{guid}"));
-            let device = match unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr())) } {
-                Ok(device) => device,
-                Err(_) => return true,
-            };
-            let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) }
-            {
-                Ok(manager) => manager,
-                Err(_) => return true,
-            };
-            let sessions = match unsafe { manager.GetSessionEnumerator() } {
-                Ok(sessions) => sessions,
-                Err(_) => return true,
-            };
-            let count = match unsafe { sessions.GetCount() } {
-                Ok(count) => count,
-                Err(_) => return true,
-            };
-            for index in 0..count {
-                let control = match unsafe { sessions.GetSession(index) } {
-                    Ok(control) => control,
-                    Err(_) => return true,
-                };
-                match unsafe { control.GetState() } {
-                    Ok(state) if state == AudioSessionStateActive => return true,
-                    Ok(_) => {}
-                    Err(_) => return true,
-                }
-            }
-        }
-        false
+        active_sessions_on(guids, "{0.0.0.00000000}")
+    }
+
+    fn active_capture_sessions(&mut self, guids: &[String]) -> bool {
+        active_sessions_on(guids, "{0.0.1.00000000}")
     }
 
     fn now_filetime(&mut self) -> u64 {
@@ -3084,6 +3025,69 @@ pub fn terminate_now(code: u32) -> ! {
 /// console session is a real user session (not 0/`0xFFFFFFFF`), and the current process is in
 /// that session. Anything else is fail-closed (the caller treats the restart as blocked).
 #[must_use]
+/// Whether any endpoint `guids` in `prefix` (`{0.0.0.00000000}` render or `{0.0.1.00000000}`
+/// capture) has an active session, or the check cannot be made (fail closed).
+fn active_sessions_on(guids: &[String], prefix: &str) -> bool {
+    if guids.is_empty() {
+        return true;
+    }
+    let current = {
+        let mut session = 0_u32;
+        // SAFETY: a plain query with a local out-pointer.
+        match unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) } {
+            Ok(()) => Some(session),
+            Err(_) => None,
+        }
+    };
+    let console = {
+        // SAFETY: a plain query.
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        (session != u32::MAX).then_some(session)
+    };
+    if !sessions_can_observe(current, console) {
+        return true;
+    }
+    let enumerator: IMMDeviceEnumerator =
+        match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(enumerator) => enumerator,
+            Err(_) => return true,
+        };
+    for guid in guids {
+        if !decide::is_braced_guid(guid) {
+            return true;
+        }
+        let device_id = wide(&format!("{prefix}.{guid}"));
+        let device = match unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr())) } {
+            Ok(device) => device,
+            Err(_) => return true,
+        };
+        let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+            Ok(manager) => manager,
+            Err(_) => return true,
+        };
+        let sessions = match unsafe { manager.GetSessionEnumerator() } {
+            Ok(sessions) => sessions,
+            Err(_) => return true,
+        };
+        let count = match unsafe { sessions.GetCount() } {
+            Ok(count) => count,
+            Err(_) => return true,
+        };
+        for index in 0..count {
+            let control = match unsafe { sessions.GetSession(index) } {
+                Ok(control) => control,
+                Err(_) => return true,
+            };
+            match unsafe { control.GetState() } {
+                Ok(state) if state == AudioSessionStateActive => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
 pub const fn sessions_can_observe(current: Option<u32>, console: Option<u32>) -> bool {
     match (current, console) {
         (Some(current), Some(console)) => console != 0 && console != u32::MAX && current == console,

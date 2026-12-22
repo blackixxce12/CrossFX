@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.2.0
+Version:        1.2.1
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Tue Dec 22 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.1-1
+- Update to 1.2.1: Audio output and Audio input as independent choices on Windows, capture-only
+  and render-only APO helper actions, honest Install driver and Remove driver, and the driver
+  package placed with driver-bearing installers
+
 * Tue Dec 22 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.0-1
 - Update to 1.2.0: APO mode on Windows 11 for speakers and eligible microphones, preset by
   application, PC sound with the microphone, driver actions, calibration, themes, reverbs and

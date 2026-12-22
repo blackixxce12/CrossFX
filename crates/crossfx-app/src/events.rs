@@ -141,6 +141,9 @@ pub enum AppEvent {
     /// the status, said when the choice, the effective entry, a reason or the original FxSound's
     /// stand-aside changed. Never on Linux.
     AudioMode(crate::commands::AudioModeStatus),
+    /// The microphone's audio input on Windows (1.2.1): the `audio_input` object of the status,
+    /// said when the choice, path, reason, set-up target, entries or capture registration change.
+    AudioInput(crate::commands::AudioInputStatus),
     /// The APO's status on Windows (rev 4 R4-D42): the `apo` object of the status, said when its
     /// fields other than the moving heartbeat frames, the renewal-only generation/timestamp and
     /// the exact budget change (and when the live snapshot's processing/engagement changes).
@@ -197,6 +200,7 @@ impl AppEvent {
             Self::SpeedMode { .. } => "speed_mode",
             Self::Browser { .. } => "browser",
             Self::AudioMode(_) => "audio_mode",
+            Self::AudioInput(_) => "audio_input",
             Self::Apo(_) => "apo",
             Self::Window { .. } => "window",
             Self::Quit => "quit",
@@ -434,6 +438,36 @@ impl AppEvent {
                     ),
                 ]
             }
+            Self::AudioInput(status) => {
+                let crate::commands::AudioInputStatus {
+                    chosen,
+                    path,
+                    effective,
+                    intended,
+                    state,
+                    unavailable,
+                    entries,
+                    capture_registered,
+                    capture_pending,
+                } = status;
+                vec![
+                    ("chosen", Value::from(chosen.as_str())),
+                    ("path", Value::from(*path)),
+                    ("effective", Value::from(*effective)),
+                    ("intended", Value::from(*intended)),
+                    ("state", Value::from(*state)),
+                    (
+                        "unavailable",
+                        serde_json::to_value(unavailable).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "entries",
+                        serde_json::to_value(entries).unwrap_or(Value::Null),
+                    ),
+                    ("capture_registered", Value::from(*capture_registered)),
+                    ("capture_pending", Value::from(*capture_pending)),
+                ]
+            }
             Self::Apo(status) => status.event_fields(),
             Self::Window { visible } => vec![("visible", Value::from(*visible))],
             Self::Quit => Vec::new(),
@@ -513,6 +547,8 @@ pub struct Published {
     windows_parity: WindowsParity,
     /// The sound mode (Windows), as the status says it; `None` before the engine said it.
     audio_mode: Option<crate::commands::AudioModeStatus>,
+    /// The audio input (Windows, 1.2.1), as the status says it.
+    audio_input: Option<crate::commands::AudioInputStatus>,
     /// The APO status's compared key (Windows): `None` on Linux and before the first snapshot.
     apo: Option<crate::commands::ApoWatchKey>,
 }
@@ -572,6 +608,7 @@ impl Published {
         ));
         said.extend(self.windows_parity(app.windows_parity()));
         said.extend(self.audio_mode(app.audio_mode_status()));
+        said.extend(self.audio_input(app.audio_input_status()));
         said.extend(self.apo(app.apo_watch_key(), app.apo_status()));
         said
     }
@@ -597,6 +634,19 @@ impl Published {
         }
         self.audio_mode.clone_from(&status);
         status.map(AppEvent::AudioMode)
+    }
+
+    /// The audio input (1.2.1): said when its status changes.
+    #[must_use = "the event is what tells the stream"]
+    pub(crate) fn audio_input(
+        &mut self,
+        status: Option<crate::commands::AudioInputStatus>,
+    ) -> Option<AppEvent> {
+        if self.audio_input == status {
+            return None;
+        }
+        self.audio_input.clone_from(&status);
+        status.map(AppEvent::AudioInput)
     }
 
     /// The APO status: only a changed compared key is news; a renewal's moving frames, generation

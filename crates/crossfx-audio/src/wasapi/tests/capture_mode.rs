@@ -15,6 +15,12 @@ use crossfx_core::audio_mode::{ApoFacts, SelectedMicrophone};
 
 const IN: DeviceDirection = DeviceDirection::Input;
 
+fn capture_is_cable(h: &Harness) -> bool {
+    h.engine.capture_path.as_ref().is_some_and(|decision| {
+        matches!(decision.path, crossfx_core::audio_mode::MicApoPath::Cable)
+    })
+}
+
 fn render_probe(registered: &[&str]) -> apo::ApoProbe {
     apo::ApoProbe {
         facts: ApoFacts {
@@ -155,7 +161,7 @@ fn capture_path_engages_the_selected_microphone_renews_and_reports_status() {
     );
     assert!(h.engine.lanes.input.virtual_device.is_none());
     assert!(h.engine.lanes.input.enabled);
-    assert!(!h.engine.capture_path_is_cable());
+    assert!(!capture_is_cable(&h));
     assert_eq!(h.engine.lanes.input.target, Some(microphone().id.clone()));
     let messages = h.messages();
     assert!(
@@ -281,8 +287,8 @@ fn capture_path_reasons_cover_no_cable_vendor_effects_windows_10_and_cable_wins(
         node_name: microphone().id.clone(),
         direction: IN,
     });
-    assert!(h.engine.capture_path_is_cable());
-    assert!(h.engine.capture_path_is_cable());
+    assert!(capture_is_cable(&h));
+    assert!(capture_is_cable(&h));
     assert!(h.fake().capture_writes.is_empty());
     let snapshot = h.engine.capture_status_snapshot();
     assert_eq!(snapshot.path, "cable");
@@ -377,7 +383,7 @@ fn capture_path_switches_to_cable_and_disengages_on_cable_arrival() {
     h.fake().endpoints.push(cable_out);
     h.send(UiToAudio::RescanDevices);
     h.tick(apo::APO_PROBE_PERIOD);
-    assert!(h.engine.capture_path_is_cable());
+    assert!(capture_is_cable(&h));
     let off = take_capture_writes(&mut h);
     assert!(
         off.iter()
@@ -1389,4 +1395,568 @@ fn capture_console_loss_disengages_and_sac_still_runs_broken_path_u() {
         h.engine.capture_status_snapshot().state,
         "smart_app_control"
     );
+}
+
+// ---- 1.2.1: input path independent of the output mode and cable plan -------------------------
+
+fn capture_harness_with_input(
+    endpoints: Vec<Endpoint>,
+    mode: AudioMode,
+    input_mode: crossfx_core::AudioInputMode,
+    probe: capture_apo::CaptureProbe,
+) -> Harness {
+    let mut h = harness_with(
+        endpoints,
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: mode,
+            audio_input_mode: input_mode,
+            ..StartOptions::default()
+        },
+    );
+    h.fake().apo_probe = render_probe(&[speakers().id.as_str()]);
+    h.fake().capture_probe = probe;
+    h
+}
+
+fn install_our_driver_scan(h: &mut Harness) {
+    use super::super::driver::tests::{our_devnode, setup_install};
+    h.fake().scan = super::super::driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: setup_install(),
+    };
+}
+
+fn select_microphone(h: &mut Harness) {
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+}
+
+#[test]
+fn explicit_apo_input_stays_engaged_across_output_apo_cable_and_driver_modes() {
+    use super::super::driver::tests::our_fxsound;
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with_input(
+        vec![speakers(), our_fxsound(), microphone(), cable_in, cable_out],
+        AudioMode::Apo,
+        crossfx_core::AudioInputMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    h.start();
+    select_microphone(&mut h);
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .last()
+            .is_some_and(|(id, blob)| id == &microphone().id && blob.engaged),
+        "{writes:?}"
+    );
+    assert!(h.engine.capture_session.engaged);
+    for (mode, expected) in [
+        (AudioMode::Cable, Entry::Cable),
+        (AudioMode::FxsoundCrossfx, Entry::FxsoundCrossfx),
+        (AudioMode::Apo, Entry::Apo),
+    ] {
+        h.send(UiToAudio::SetAudioMode(mode.clone()));
+        h.tick(apo::APO_PROBE_PERIOD);
+        let output = h.engine.mode.clone().expect("resolved");
+        assert_eq!(output.effective, Some(expected), "{mode:?}");
+        assert_eq!(
+            h.engine.capture_status_snapshot().path,
+            "apo",
+            "explicit APO input stays with output {mode:?}"
+        );
+        assert!(
+            h.engine.capture_session.engaged,
+            "capture stays engaged with output {mode:?}"
+        );
+        let writes = take_capture_writes(&mut h);
+        assert!(
+            !writes.iter().any(|(_, blob)| !blob.engaged),
+            "no capture disengage when output changes to {mode:?}: {writes:?}"
+        );
+        let input = h
+            .messages()
+            .into_iter()
+            .rev()
+            .find_map(|message| match message {
+                AudioToUi::AudioInput(resolution) => Some(resolution),
+                _ => None,
+            })
+            .expect("input resolution published");
+        assert_eq!(input.path, crossfx_core::audio_mode::InputPath::Apo);
+        assert_eq!(
+            input.effective,
+            Some(crossfx_core::audio_mode::InputEntry::Apo)
+        );
+    }
+    // The driver output did not take the microphone lane either.
+    assert!(h.engine.lanes.input.stream.is_none());
+}
+
+#[test]
+fn auto_input_runs_the_cable_and_turns_off_while_the_output_takes_the_only_cable() {
+    use super::super::driver::tests::our_fxsound;
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with_input(
+        vec![
+            speakers(),
+            our_fxsound(),
+            microphone(),
+            cable_in,
+            cable_out.clone(),
+        ],
+        AudioMode::Auto,
+        crossfx_core::AudioInputMode::Auto,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    h.start();
+    select_microphone(&mut h);
+    // Driver output (non-APO), cable free: auto runs the ordinary cable lane.
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    assert_eq!(
+        h.engine
+            .lanes
+            .input
+            .virtual_device
+            .as_ref()
+            .and_then(|device| device.capture.clone()),
+        Some(cable_out.id.clone())
+    );
+    // The microphone lane opens once something records from the cable.
+    h.record_from(&cable_out.id);
+    assert!(
+        h.engine.lanes.input.stream.is_some(),
+        "input cable stream runs"
+    );
+    assert!(take_capture_writes(&mut h).is_empty());
+    // Output APO frees the cable; auto still chooses the free cable (1.2.0 cable wins).
+    h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Apo)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    assert!(h.engine.lanes.input.stream.is_some());
+    assert!(take_capture_writes(&mut h).is_empty());
+    // Output cable takes the only cable: auto needs a second one and never turns to the APO.
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Cable)
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "needs_second_cable");
+    assert!(h.engine.lanes.input.virtual_device.is_none());
+    assert!(!h.engine.capture_session.engaged);
+    assert!(
+        take_capture_writes(&mut h).is_empty(),
+        "auto never engaged the APO"
+    );
+    // Output back on CrossFX's driver frees the cable: auto runs the cable again.
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundCrossfx));
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    assert_eq!(
+        h.engine
+            .lanes
+            .input
+            .virtual_device
+            .as_ref()
+            .and_then(|device| device.capture.clone()),
+        Some(cable_out.id.clone())
+    );
+    h.record_from(&cable_out.id);
+    assert!(h.engine.lanes.input.stream.is_some());
+    assert!(take_capture_writes(&mut h).is_empty());
+}
+
+#[test]
+fn auto_input_uses_capture_apo_only_with_an_apo_output_and_yields_to_the_original() {
+    use super::super::driver::tests::our_fxsound;
+    let mut h = capture_harness_with_input(
+        vec![speakers(), our_fxsound(), microphone()],
+        AudioMode::Auto,
+        crossfx_core::AudioInputMode::Auto,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    h.start();
+    select_microphone(&mut h);
+    // Driver output with no cable: auto does not choose the capture APO.
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "no_cable");
+    assert!(!h.engine.capture_session.engaged);
+    assert!(take_capture_writes(&mut h).is_empty());
+    // Output APO: auto now chooses the registered capture APO.
+    h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Apo)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    assert!(h.engine.capture_session.engaged);
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && blob.engaged),
+        "{writes:?}"
+    );
+    // The original FxSound running disengages the capture APO and warns with the APO wording.
+    h.forget();
+    h.fake().original = Some("FxSound.exe".to_owned());
+    h.tick(Duration::from_secs(2));
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "the original's start disengages the capture APO: {writes:?}"
+    );
+    assert!(!h.engine.capture_session.engaged);
+    assert!(h.messages().iter().any(|message| matches!(
+        message,
+        AudioToUi::Warning { message, .. }
+            if message == crate::APO_ORIGINAL_FXSOUND_RUNNING
+    )));
+    // When the original stops the capture APO engages again.
+    h.fake().original = None;
+    h.tick(Duration::from_secs(2));
+    assert!(h.engine.capture_session.engaged);
+    let _ = take_capture_writes(&mut h);
+    // Switching the output off APO takes auto's capture APO away (no cable, non-APO output).
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundCrossfx));
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "none");
+    assert_eq!(h.engine.capture_status_snapshot().state, "no_cable");
+    assert!(!h.engine.capture_session.engaged);
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "leaving APO output disengages auto's capture APO: {writes:?}"
+    );
+}
+
+#[test]
+fn explicit_apo_input_with_a_non_apo_output_warns_with_the_apo_original_text() {
+    use super::super::driver::tests::our_fxsound;
+    let mut h = capture_harness_with_input(
+        vec![speakers(), our_fxsound(), microphone()],
+        AudioMode::FxsoundCrossfx,
+        crossfx_core::AudioInputMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    h.start();
+    select_microphone(&mut h);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    assert!(h.engine.capture_session.engaged);
+    let _ = take_capture_writes(&mut h);
+    h.forget();
+    h.fake().original = Some("FxSound.exe".to_owned());
+    h.tick(Duration::from_secs(2));
+    assert!(!h.engine.capture_session.engaged);
+    let messages = h.messages();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            AudioToUi::Warning { message, .. }
+                if message == crate::APO_ORIGINAL_FXSOUND_RUNNING
+        )),
+        "non-APO output + APO input uses the APO wording: {messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|message| matches!(
+            message,
+            AudioToUi::Warning { message, .. }
+                if message == crate::ORIGINAL_FXSOUND_RUNNING
+        )),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn explicit_cable_needs_a_free_cable_and_uses_a_second_cable_or_takes_the_freed_one() {
+    use super::super::driver::tests::our_fxsound;
+    // One cable, footprint on its twin render endpoint: explicit cable cannot use it and never
+    // falls back to the capture APO.
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with_input(
+        vec![
+            speakers(),
+            our_fxsound(),
+            microphone(),
+            cable_in,
+            cable_16ch(),
+            cable_out,
+        ],
+        AudioMode::Cable,
+        crossfx_core::AudioInputMode::Cable,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    h.start();
+    select_microphone(&mut h);
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Cable)
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "needs_second_cable");
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert!(!h.engine.capture_session.engaged);
+    assert!(
+        take_capture_writes(&mut h).is_empty(),
+        "explicit cable never takes APO"
+    );
+    // A second cable is installed: explicit cable runs through the second one, not the output's.
+    let [cable2_in, cable2_out] = super::super::endpoints::tests::cable_2();
+    h.fake().endpoints.push(cable2_in);
+    h.fake().endpoints.push(cable2_out.clone());
+    h.send(UiToAudio::RescanDevices);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    let output_capture = h
+        .engine
+        .lanes
+        .output
+        .virtual_device
+        .as_ref()
+        .and_then(|device| device.capture.clone());
+    let input_capture = h
+        .engine
+        .lanes
+        .input
+        .virtual_device
+        .as_ref()
+        .and_then(|device| device.capture.clone());
+    assert!(
+        input_capture.is_some(),
+        "the input stands on the second cable"
+    );
+    assert_eq!(input_capture, Some(cable2_out.id.clone()));
+    assert_ne!(
+        input_capture, output_capture,
+        "output and input use different cables"
+    );
+    // The microphone lane opens once something records from the second cable.
+    h.record_from(&cable2_out.id);
+    assert!(h.engine.lanes.input.stream.is_some());
+    assert!(
+        take_capture_writes(&mut h).is_empty(),
+        "still never the APO"
+    );
+    // A new input choice from the UI message: Auto with the second cable still runs a cable;
+    // explicit cable keeps it; setting Apo explicitly with a free cable switches to the APO.
+    h.send(UiToAudio::SetAudioInputMode(
+        crossfx_core::AudioInputMode::Auto,
+    ));
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    assert!(take_capture_writes(&mut h).is_empty());
+    h.send(UiToAudio::SetAudioInputMode(
+        crossfx_core::AudioInputMode::Apo,
+    ));
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    assert!(h.engine.lanes.input.virtual_device.is_none());
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && blob.engaged),
+        "explicit APO wins over a free cable: {writes:?}"
+    );
+    // Back to explicit cable: the capture APO disengages and the cable lane runs again.
+    h.send(UiToAudio::SetAudioInputMode(
+        crossfx_core::AudioInputMode::Cable,
+    ));
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    assert_eq!(
+        h.engine
+            .lanes
+            .input
+            .virtual_device
+            .as_ref()
+            .and_then(|device| device.capture.clone()),
+        Some(cable2_out.id.clone())
+    );
+    h.record_from(&cable2_out.id);
+    assert!(h.engine.lanes.input.stream.is_some());
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "switching from explicit APO to explicit cable disengages the capture APO: {writes:?}"
+    );
+}
+
+#[test]
+fn side_specific_disengage_leaves_the_other_apo_engaged() {
+    let mut h = capture_harness_with_input(
+        vec![speakers(), microphone()],
+        AudioMode::Apo,
+        crossfx_core::AudioInputMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    h.start();
+    select_microphone(&mut h);
+    assert!(h.engine.apo_session.engaged, "render APO runs");
+    assert!(h.engine.capture_session.engaged, "capture APO runs");
+    let _ = take_capture_writes(&mut h);
+    let _ = std::mem::take(&mut h.fake().apo_writes);
+    // Removing the microphone side: capture disengages and stays suspended, render stays on.
+    h.send(UiToAudio::DisengageApoInput);
+    assert!(!h.engine.capture_session.engaged);
+    assert!(h.engine.capture_suspended);
+    assert!(
+        take_capture_writes(&mut h)
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged)
+    );
+    assert!(h.engine.apo_session.engaged, "render APO is untouched");
+    assert!(!h.engine.apo_suspended);
+    assert!(
+        !h.fake().apo_writes.iter().any(|(_, blob)| !blob.engaged),
+        "no render disengage blob: {:?}",
+        h.fake().apo_writes
+    );
+    // RefreshApo after the helper: capture returns; render never left.
+    h.send(UiToAudio::RefreshApo);
+    assert!(h.engine.capture_session.engaged);
+    assert!(h.engine.apo_session.engaged);
+    let _ = take_capture_writes(&mut h);
+    let _ = std::mem::take(&mut h.fake().apo_writes);
+    // Removing the output side: render disengages and stays suspended, capture stays on.
+    h.send(UiToAudio::DisengageApoOutput);
+    assert!(!h.engine.apo_session.engaged);
+    assert!(h.engine.apo_suspended);
+    assert!(h.engine.capture_session.engaged, "capture APO is untouched");
+    assert!(!h.engine.capture_suspended);
+    assert!(take_capture_writes(&mut h).is_empty());
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Apo)
+    );
+}
+
+#[test]
+fn auto_input_follows_only_effective_or_setting_up_output_apo() {
+    use super::super::driver::tests::our_fxsound;
+    let mut h = capture_harness_with_input(
+        vec![speakers(), our_fxsound(), microphone()],
+        AudioMode::Apo,
+        crossfx_core::AudioInputMode::Auto,
+        mic_probe(&microphone().id),
+    );
+    install_our_driver_scan(&mut h);
+    // Explicit output APO removed by the user: the output falls back to the driver. Auto input
+    // must not choose or keep the capture APO without an APO output or a free cable.
+    h.fake().apo_probe.facts.registered = false;
+    h.fake().apo_probe.facts.registration_present = false;
+    h.fake().apo_probe.facts.removed_by_user = true;
+    h.fake().apo_probe.registered.clear();
+    h.fake().apo_probe.listed.clear();
+    h.start();
+    select_microphone(&mut h);
+    let output = h.engine.mode.clone().expect("resolved");
+    assert_eq!(output.effective, Some(Entry::FxsoundCrossfx));
+    assert_eq!(
+        output.unavailable.map(|u| (u.entry, u.reason)),
+        Some((Entry::Apo, crossfx_core::audio_mode::Reason::ApoNotSetUp))
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "no_cable");
+    assert!(!h.engine.capture_session.engaged);
+    assert!(take_capture_writes(&mut h).is_empty());
+
+    // The explicit APO choice while its set-up is still pending counts as an APO output for
+    // auto input: the eligible microphone becomes the set-up target (never engaged directly).
+    h.fake().apo_probe.facts.removed_by_user = false;
+    let mut unregistered = mic_probe(&microphone().id);
+    unregistered.selected = Some(SelectedMicrophone::Eligible { registered: false });
+    unregistered.listed.clear();
+    unregistered.registered.clear();
+    h.fake().capture_probe = unregistered;
+    h.tick(apo::APO_PROBE_PERIOD);
+    let output = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        output.unavailable.map(|u| (u.entry, u.reason)),
+        Some((Entry::Apo, crossfx_core::audio_mode::Reason::ApoNotSetUp))
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "not_set_up");
+    assert!(!h.engine.capture_session.engaged);
+    assert!(take_capture_writes(&mut h).is_empty());
+
+    // Chosen APO waiting for its restart counts too (still the set-up target, never engaged).
+    h.fake().apo_probe.facts.registered = true;
+    h.fake().apo_probe.facts.registration_present = true;
+    h.fake().apo_probe.facts.restart_pending = true;
+    h.tick(apo::APO_PROBE_PERIOD);
+    let output = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        output.unavailable.map(|u| (u.entry, u.reason)),
+        Some((Entry::Apo, crossfx_core::audio_mode::Reason::RestartPending))
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "not_set_up");
+    assert!(!h.engine.capture_session.engaged);
+    assert!(take_capture_writes(&mut h).is_empty());
+
+    // An APO output that falls back for another reason (here enhancements off) is not an APO
+    // output for auto either, even when the microphone capture APO itself is registered.
+    h.fake().apo_probe.facts.restart_pending = false;
+    h.fake().apo_probe.facts.enhancements_off = true;
+    h.fake().capture_probe = mic_probe(&microphone().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    let output = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        output.unavailable.map(|u| (u.entry, u.reason)),
+        Some((
+            Entry::Apo,
+            crossfx_core::audio_mode::Reason::EnhancementsDisabled
+        ))
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "no_cable");
+    assert!(!h.engine.capture_session.engaged);
+    assert!(take_capture_writes(&mut h).is_empty());
 }

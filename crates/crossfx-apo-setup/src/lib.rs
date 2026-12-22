@@ -69,6 +69,7 @@ fn options_of(command: &Command) -> Option<Options> {
             record_id,
             restart_audio,
             no_restart,
+            capture_only,
         } => Some(Options {
             from_installer: *from_installer,
             driver_outcome: *driver_outcome,
@@ -76,25 +77,33 @@ fn options_of(command: &Command) -> Option<Options> {
             record_id: record_id.clone(),
             restart_audio: *restart_audio,
             no_restart: *no_restart,
+            capture_only: *capture_only,
             apo_default_on: decide::APO_DEFAULT_ON,
+            ..Options::default()
         }),
         Command::Repair {
             record_id,
             restart_audio,
             no_restart,
+            capture_only,
         } => Some(Options {
             record_id: record_id.clone(),
             restart_audio: *restart_audio,
             no_restart: *no_restart,
+            capture_only: *capture_only,
             apo_default_on: decide::APO_DEFAULT_ON,
             ..Options::default()
         }),
         Command::Remove {
             restart_audio,
             no_restart,
+            capture_only,
+            render_only,
         } => Some(Options {
             restart_audio: *restart_audio,
             no_restart: *no_restart,
+            capture_only: *capture_only,
+            render_only: *render_only,
             apo_default_on: decide::APO_DEFAULT_ON,
             ..Options::default()
         }),

@@ -27,8 +27,9 @@ pub const VB_CABLE_PAGE: &str = "https://vb-audio.com/Cable/";
 pub const GET_VB_CABLE: &str = "Get VB-CABLE…";
 /// Why no microphone can be picked ([`UiState::microphone_needs_cable`]): the notice of a click on a
 /// greyed one, with [`GET_VB_CABLE`], its tooltip, and the command line's answer.
-pub const MICROPHONE_NEEDS_CABLE: &str =
-    "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE.";
+pub const MICROPHONE_NEEDS_CABLE: &str = "Process the microphone through a virtual cable \
+                                          (VB-CABLE). Choose in Settings > Experimental > Audio \
+                                          input.";
 /// Beside it in Settings > Audio.
 pub const NO_CABLE: &str = "No virtual cable installed";
 /// Its tooltip: whose VB-CABLE is, and what
@@ -92,8 +93,16 @@ pub enum NoticeLink {
     /// Shown in place of the setup/releases link where the files are present locally, and as the
     /// button of the offer after the original FxSound is gone.
     InstallDriver,
+    /// "Audio input:": opens Settings > Experimental > Audio input (1.2.1), where the microphone
+    /// path is chosen between CrossFX microphone (APO) and a virtual cable.
+    AudioInput,
 }
 
+/// The button that opens Settings > Experimental > Audio input ([`NoticeLink::AudioInput`]).
+pub const AUDIO_INPUT_BUTTON: &str = "Audio input:";
+/// What that button does, on hover.
+pub const AUDIO_INPUT_NOTE: &str = "Choose how the microphone is processed: CrossFX microphone \
+                                    (APO) or a virtual cable.";
 /// The button that installs the FxSound driver CrossFX's setup carries ([`NoticeLink::InstallDriver`]).
 pub const INSTALL_DRIVER_BUTTON: &str = "Install driver";
 /// What it does, on hover.
@@ -325,6 +334,7 @@ impl NoticeLink {
             Self::WindowsSettings(_) | Self::LevelByHand(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
             Self::InstallDriver => tr(INSTALL_DRIVER_BUTTON),
+            Self::AudioInput => tr(AUDIO_INPUT_BUTTON),
             Self::Level(_) => tr(LEVEL_BUTTON),
             Self::LeaveQuiet(_) => tr(LEAVE_QUIET_BUTTON),
         }
@@ -354,6 +364,7 @@ impl NoticeLink {
             }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
             Self::InstallDriver => tr(INSTALL_DRIVER_NOTE),
+            Self::AudioInput => tr(AUDIO_INPUT_NOTE),
             Self::Level(_) => tr(LEVEL_NOTE),
             // N10's and N8's own sentences say what these do.
             Self::StepAside(_)
@@ -385,7 +396,8 @@ impl NoticeLink {
             | Self::LevelByHand(_)
             | Self::LeaveQuiet(_)
             | Self::DeviceEffects
-            | Self::InstallDriver => None,
+            | Self::InstallDriver
+            | Self::AudioInput => None,
         }
     }
 }

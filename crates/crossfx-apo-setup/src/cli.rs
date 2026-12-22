@@ -39,9 +39,11 @@ pub enum Command {
         restart_audio: bool,
         /// Never restart Audiosrv, even with `--restart-audio`.
         no_restart: bool,
+        /// `--capture-only` (1.2.1): only the microphone capture APO (no render registration).
+        capture_only: bool,
     },
     /// `repair [--record-id=<GUID>] [--restart-audio] [--no-restart]` (path E, «Восстановить» /
-    /// «Запустить сейчас…» with `--restart-audio`).
+    /// «Запустить сейчас…» with `--restart-audio`), optionally `--capture-only`.
     Repair {
         /// The run id to record.
         record_id: Option<String>,
@@ -49,13 +51,21 @@ pub enum Command {
         restart_audio: bool,
         /// Never restart Audiosrv, even with `--restart-audio`.
         no_restart: bool,
+        /// `--capture-only` (1.2.1): only the microphone capture APO.
+        capture_only: bool,
     },
-    /// `remove [--restart-audio] [--no-restart]` («Удалить APO…»).
+    /// `remove [--restart-audio] [--no-restart] [--capture-only | --render-only]`
+    /// («Удалить APO…»; 1.2.1 removes one side at a time from the two audio tabs, all without
+    /// flags).
     Remove {
         /// The user confirmed the brief sound stop.
         restart_audio: bool,
         /// Never restart Audiosrv, even with `--restart-audio`.
         no_restart: bool,
+        /// `--capture-only`: remove only the microphone capture registration.
+        capture_only: bool,
+        /// `--render-only`: remove only the render registration.
+        render_only: bool,
     },
     /// `unhook [--record-id=<GUID>] [--restart-audio] [--no-restart]` (installers' uninstall, or
     /// rollback of the run `--record-id`).
@@ -119,9 +129,9 @@ impl Command {
 /// The usage text.
 pub const USAGE: &str = "usage: crossfx-apo-setup plan [--json]
        crossfx-apo-setup status [--json]
-       crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart]
-       crossfx-apo-setup repair [--record-id=<GUID>] [--restart-audio] [--no-restart]
-       crossfx-apo-setup remove [--restart-audio] [--no-restart]
+       crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
+       crossfx-apo-setup repair [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
+       crossfx-apo-setup remove [--restart-audio] [--no-restart] [--capture-only | --render-only]
        crossfx-apo-setup unhook [--record-id=<GUID>] [--restart-audio] [--no-restart]
        crossfx-apo-setup --version";
 
@@ -226,8 +236,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     let allowed_flags: &[&str] = match verb.as_str() {
         "plan" | "status" => &["--json"],
-        "register" => &["--from-installer", "--restart-audio", "--no-restart"],
-        "repair" | "remove" | "unhook" => &["--restart-audio", "--no-restart"],
+        "register" => &[
+            "--from-installer",
+            "--restart-audio",
+            "--no-restart",
+            "--capture-only",
+        ],
+        "repair" => &["--restart-audio", "--no-restart", "--capture-only"],
+        "remove" => &[
+            "--restart-audio",
+            "--no-restart",
+            "--capture-only",
+            "--render-only",
+        ],
+        "unhook" => &["--restart-audio", "--no-restart"],
         "finalize" | "task-c" => &[],
         other => return Err(format!("unknown verb {other:?}")),
     };
@@ -307,7 +329,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     let restart_audio = switches.has("--restart-audio");
     let no_restart = switches.has("--no-restart");
+    let capture_only = switches.has("--capture-only");
+    let render_only = switches.has("--render-only");
     let json = switches.has("--json");
+    if capture_only && verb == "register" {
+        if from_installer {
+            return Err("--capture-only is not for register --from-installer".into());
+        }
+        if switches.value("--driver-outcome").is_some() || run_start.is_some() {
+            return Err("--capture-only does not take --driver-outcome or --run-start".into());
+        }
+    }
+    if capture_only && render_only {
+        return Err("--capture-only and --render-only are mutually exclusive".into());
+    }
     match verb.as_str() {
         "plan" => Ok(Command::Plan { json }),
         "status" => Ok(Command::Status { json }),
@@ -318,15 +353,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             record_id,
             restart_audio,
             no_restart,
+            capture_only,
         }),
         "repair" => Ok(Command::Repair {
             record_id,
             restart_audio,
             no_restart,
+            capture_only,
         }),
         "remove" => Ok(Command::Remove {
             restart_audio,
             no_restart,
+            capture_only,
+            render_only,
         }),
         "unhook" => Ok(Command::Unhook {
             record_id,
@@ -379,6 +418,7 @@ mod tests {
                 record_id: Some("2B1F0C7E-1111-4A2B-8C3D-000000000001".into()),
                 restart_audio: true,
                 no_restart: true,
+                capture_only: false,
             })
         );
         assert_eq!(
@@ -390,6 +430,46 @@ mod tests {
                 record_id: None,
                 restart_audio: false,
                 no_restart: false,
+                capture_only: false,
+            })
+        );
+        assert_eq!(
+            line("register --capture-only --restart-audio --record-id=abc123"),
+            Ok(Command::Register {
+                from_installer: false,
+                driver_outcome: DriverOutcome::NotRun,
+                run_start: None,
+                record_id: Some("abc123".into()),
+                restart_audio: true,
+                no_restart: false,
+                capture_only: true,
+            })
+        );
+        assert_eq!(
+            line("repair --capture-only --restart-audio"),
+            Ok(Command::Repair {
+                record_id: None,
+                restart_audio: true,
+                no_restart: false,
+                capture_only: true,
+            })
+        );
+        assert_eq!(
+            line("remove --capture-only --restart-audio"),
+            Ok(Command::Remove {
+                restart_audio: true,
+                no_restart: false,
+                capture_only: true,
+                render_only: false,
+            })
+        );
+        assert_eq!(
+            line("remove --render-only --restart-audio"),
+            Ok(Command::Remove {
+                restart_audio: true,
+                no_restart: false,
+                capture_only: false,
+                render_only: true,
             })
         );
         assert_eq!(
@@ -403,6 +483,7 @@ mod tests {
                 record_id: Some("2B1F0C7E-1111-4A2B-8C3D-000000000001".into()),
                 restart_audio: false,
                 no_restart: false,
+                capture_only: false,
             })
         );
         assert_eq!(line("finalize"), Ok(Command::Finalize));
@@ -413,6 +494,7 @@ mod tests {
                 record_id: Some("2B1F0C7E-1111-4A2B-8C3D-000000000001".into()),
                 restart_audio: true,
                 no_restart: false,
+                capture_only: false,
             })
         );
         assert_eq!(
@@ -420,6 +502,8 @@ mod tests {
             Ok(Command::Remove {
                 restart_audio: false,
                 no_restart: true,
+                capture_only: false,
+                render_only: false,
             })
         );
         assert_eq!(
@@ -475,6 +559,13 @@ mod tests {
             "register --record-id",
             "register --record-id=",
             "register --from-installer=yes",
+            "register --from-installer --capture-only",
+            "register --capture-only --driver-outcome=0",
+            "register --capture-only --run-start=1",
+            "unhook --capture-only",
+            "remove --capture-only --render-only",
+            "repair --render-only",
+            "register --render-only",
             "remove --record-id abc",
             "unhook --driver-outcome=0",
             "repair --json",

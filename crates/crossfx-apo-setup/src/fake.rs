@@ -56,6 +56,12 @@ pub struct FakeOs {
     pub active_check_error: bool,
     /// Every `active_render_sessions` call's GUID list.
     pub active_check_calls: Vec<Vec<String>>,
+    /// Capture endpoints with an active recording session.
+    pub active_capture: BTreeSet<String>,
+    /// If true, `active_capture_sessions` fails closed (`true`).
+    pub active_capture_check_error: bool,
+    /// Every `active_capture_sessions` call's GUID list.
+    pub active_capture_check_calls: Vec<Vec<String>>,
     /// The admin-only journal value.
     pub journal: Option<Journal>,
     /// The journal value is unreadable/malformed.
@@ -203,6 +209,9 @@ impl Default for FakeOs {
             active_sessions: BTreeSet::new(),
             active_check_error: false,
             active_check_calls: Vec::new(),
+            active_capture: BTreeSet::new(),
+            active_capture_check_error: false,
+            active_capture_check_calls: Vec::new(),
             journal: None,
             journal_tampered: false,
             state: None,
@@ -430,6 +439,15 @@ impl Os for FakeOs {
             return true;
         }
         guids.iter().any(|guid| self.active_sessions.contains(guid))
+    }
+
+    fn active_capture_sessions(&mut self, guids: &[String]) -> bool {
+        self.log("active_capture_sessions");
+        self.active_capture_check_calls.push(guids.to_vec());
+        if self.active_capture_check_error || guids.is_empty() {
+            return true;
+        }
+        guids.iter().any(|guid| self.active_capture.contains(guid))
     }
 
     fn fxvad_outcome(&mut self) -> Result<(Option<u32>, Option<u64>), OsError> {

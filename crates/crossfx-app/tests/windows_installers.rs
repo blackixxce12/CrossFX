@@ -1259,7 +1259,7 @@ fn the_setup_programs_texts_are_1_2_0s() {
         "a [Run] row runs the APO helper"
     );
     assert!(texts.contains(
-        &"english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio mode."
+        &"english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio output."
     ));
     assert!(
         texts

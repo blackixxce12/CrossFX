@@ -393,8 +393,8 @@ english.FxvadWhyHelper=The setup's driver helper could not run (blocked by secur
 russian.FxvadWhyHelper=Не удалось запустить помощник установки драйвера (его заблокировала программа защиты или интеллектуальное управление приложениями).
 english.FxvadWhyUnknown=The setup could not check this computer's FxSound drivers, so it does not offer one (the setup log has the details).
 russian.FxvadWhyUnknown=Программе установки не удалось проверить драйверы FxSound на этом компьютере, поэтому она не предлагает установить драйвер (подробности — в журнале установки).
-english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio mode.
-russian.FxvadCable=Тогда CrossFX работает через виртуальный кабель: «Настройки > Экспериментальное > Режим звука».
+english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio output.
+russian.FxvadCable=Тогда CrossFX работает через виртуальный кабель: «Настройки > Экспериментальное > Аудиовыход».
 ; The driver's licence page, after the tasks, while the task is chosen: no terms of its own (A5).
 english.FxvadPageCaption=FxSound LLC's driver: licences
 russian.FxvadPageCaption=Драйвер FxSound LLC: лицензии

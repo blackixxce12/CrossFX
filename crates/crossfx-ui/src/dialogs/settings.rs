@@ -1102,6 +1102,12 @@ pub struct SettingsState {
     /// [`SettingsAction::ShowModeDetails`] and [`SettingsAction::CloseModeDetails`], a state of the
     /// window alone.
     pub mode_details: Option<Entry>,
+    /// The engine's audio input resolution (Windows, 1.2.1): independent of the output.
+    pub audio_input: Option<crossfx_core::audio_mode::InputResolution>,
+    /// Which sub-tab of the Experimental audio selector is showing (UI state only).
+    pub experimental_audio_tab: AudioTab,
+    /// The open Audio input child entry's Details dialog, if any.
+    pub input_mode_details: Option<crossfx_core::audio_mode::InputEntry>,
     /// The dialog "Device effects" (Windows, [`Platform::device_effects`]): what it says. Live
     /// state, as [`SettingsState::modes`] is.
     pub device_effects: DeviceEffectsPane,
@@ -1119,6 +1125,16 @@ pub struct SettingsState {
 
 /// What Settings ▸ Help says under "Check for updates once a day". The switch itself is
 /// `settings.update_check`.
+/// The two sub-tabs of Experimental's audio selector (1.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioTab {
+    /// "Audio output": the sound mode selector.
+    #[default]
+    Output,
+    /// "Audio input": the microphone input selector.
+    Input,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdatesPane {
     /// A check runs: "Check now" waits for it.
@@ -1225,24 +1241,35 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
-    /// Whether APO mode is chosen or effective for the microphone path.
+    /// Whether the audio input choice names or uses the capture APO (1.2.1, independent of the
+    /// output mode).
     #[must_use]
     pub fn capture_apo_mode(&self) -> bool {
-        self.settings.audio_mode == AudioMode::Apo
-            || self
-                .modes
-                .resolution
-                .as_ref()
-                .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+        use crossfx_core::audio_mode::{InputEntry, InputPath, InputReason};
+        self.settings.audio_input_mode.chosen() == crossfx_core::AudioInputMode::Apo
+            || self.audio_input.as_ref().is_some_and(|resolution| {
+                matches!(resolution.path, InputPath::Apo)
+                    || resolution.intended == Some(InputEntry::Apo)
+                    || matches!(
+                        resolution.path,
+                        InputPath::None(
+                            InputReason::NotSetUp
+                                | InputReason::RestartPending
+                                | InputReason::NotLoaded
+                        )
+                    )
+            })
     }
 
-    /// Whether the host facts in the sound mode allow the capture APO at all (Windows 11
-    /// x64, installed copy, Smart App Control not enforcing, build ships it). No assumption
-    /// before the engine's resolution arrives.
+    /// Whether the host facts in the input resolution allow the capture APO at all (Windows 11
+    /// x64, installed copy, Smart App Control not enforcing, build ships it).
     #[must_use]
     pub fn capture_system_supported(&self) -> bool {
         if !crossfx_core::apo::MIC_APO.shipped() {
             return false;
+        }
+        if let Some(input) = &self.audio_input {
+            return crossfx_core::audio_mode::input_capture_system_supported(&input.facts);
         }
         self.modes.resolution.as_ref().is_some_and(|resolution| {
             let apo = resolution.facts.apo;
@@ -1251,7 +1278,8 @@ impl SettingsState {
     }
 
     /// Whether a microphone may be picked without a virtual cable: the host supports the capture
-    /// APO, APO mode is chosen/effective and the engine has reported the capture snapshot.
+    /// APO, the input can use or set up the capture APO, and the engine has reported the capture
+    /// snapshot.
     #[must_use]
     pub fn capture_can_pick_microphone(&self) -> bool {
         self.capture_microphone.is_some()
@@ -1290,20 +1318,26 @@ impl SettingsState {
                 "not_registered" => tr(MIC_CAPTURE_NOT_REGISTERED),
                 "restart_pending" => tr("Starts after Windows restarts"),
                 "not_loaded" => tr("Windows did not load CrossFX's effect"),
-                "needs_cable" | "input_off" | "lane_mode" => tr(MIC_CAPTURE_NOT_PROCESSED),
-                // PC-sound-in-mic needs the cable/lane path: the capture APO cannot mix it, so
-                // the "needs a virtual cable" line is the honest reason (integration owns the
-                // real setting; the capture APO path reports it as not processed).
-                "pc_sound_in_mic" => tr(MIC_CAPTURE_NOT_PROCESSED),
+                "needs_cable" | "lane_mode" => tr(MIC_CAPTURE_NOT_PROCESSED),
+                "input_off" => tr("Microphone processing is off"),
+                "no_microphone" => tr("No microphone is selected."),
+                "no_cable" => tr("No virtual cable installed"),
+                "needs_second_cable" => tr("Needs a second cable"),
+                "cable_in_use" => tr("The virtual cable is in use by another program"),
+                "pc_sound_in_mic" => {
+                    tr("PC's sound with the microphone is on; it needs a virtual cable")
+                }
                 "vendor_effects" => tr(MIC_CAPTURE_VENDOR_EFFECTS),
                 "enhancements_off" => tr(MIC_CAPTURE_ENHANCEMENTS_OFF),
                 "effect_pack" => tr("An effect pack of Windows is in use"),
-                "ineligible" => tr(MIC_CAPTURE_INELIGIBLE),
+                "ineligible" | "malformed_fx" => tr(MIC_CAPTURE_INELIGIBLE),
                 "device_format" | "unsupported_format" => tr(MIC_CAPTURE_FORMAT),
                 "out_of_memory" => tr(MIC_CAPTURE_OUT_OF_MEMORY),
                 "windows_10" => tr("Windows 11 only"),
                 "arm64" => tr("Not available on ARM64 in this version"),
                 "smart_app_control" => tr("Blocked by Windows security"),
+                "other_session" => tr("In use by CrossFX in another user's session"),
+                "mic_apo_none" => tr("Not in this version"),
                 "not_installed" => tr("Only with CrossFX's setup or .msi"),
                 _ => tr(MIC_CAPTURE_NOT_PROCESSED),
             };
@@ -1322,8 +1356,10 @@ impl SettingsState {
             return None;
         }
         match snapshot.state.as_str() {
-            "not_set_up" => Some(SettingsAction::ApoSetUp),
-            "not_registered" | "not_loaded" | "restart_pending" => Some(SettingsAction::ApoRepair),
+            "not_set_up" => Some(SettingsAction::InputApoSetUp),
+            "not_registered" | "not_loaded" | "restart_pending" => {
+                Some(SettingsAction::InputApoRepair)
+            }
             _ => None,
         }
     }
@@ -1433,6 +1469,9 @@ impl SettingsState {
             mcp_copied_at: None,
             modes: ModesPane::default(),
             mode_details: None,
+            audio_input: None,
+            experimental_audio_tab: AudioTab::Output,
+            input_mode_details: None,
             device_effects: DeviceEffectsPane::default(),
             device_effects_open: false,
             hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
@@ -1788,6 +1827,21 @@ pub enum SettingsAction {
     /// Entry 1's secondary «Удалить APO…»: the window asks its confirmation, then the engine is
     /// told to disengage and the elevated helper removes the registration.
     ApoRemove,
+    /// The audio sub-tab was pressed (Audio output / Audio input).
+    SetAudioTab(AudioTab),
+    /// Audio input: the microphone's input mode was chosen (`audio_input_mode`), saved and sent
+    /// to the engine; independent of the output mode.
+    SetAudioInputMode(crossfx_core::AudioInputMode),
+    /// Audio input: its primary set-up action (confirmation, helper `--capture-only`).
+    InputApoSetUp,
+    /// Audio input: its restore/start-now action (confirmation, helper `--capture-only`).
+    InputApoRepair,
+    /// Audio input: the capture-only Remove APO action.
+    InputApoRemove,
+    /// Audio input: open the Details dialog of `entry`.
+    ShowInputDetails(crossfx_core::audio_mode::InputEntry),
+    /// The Audio input Details dialog's close button or Escape.
+    CloseInputModeDetails,
     /// Entry 3's «Удалить драйвер»: the window asks its confirmation, then the helper's dry run
     /// decides whether a question about another program's driver is needed before the elevated
     /// removal.
@@ -1907,8 +1961,9 @@ impl<'a> SettingsDialog<'a> {
         // A Details dialog open over the pane (item 3.5) has the Escape: it takes it when it is
         // drawn, below, and closes alone.
         let details = self.state.mode_details;
+        let input_details = self.state.input_mode_details;
         let effects = self.state.device_effects_open;
-        let covered = details.is_some() || effects;
+        let covered = details.is_some() || input_details.is_some() || effects;
 
         // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
         // disabled, at full strength, since the dialog's own backdrop dims it.
@@ -1958,6 +2013,28 @@ impl<'a> SettingsDialog<'a> {
                         SettingsAction::OpenUrl(url)
                     }
                     super::mode_details::ModeDetailsAction::RemoveApo => SettingsAction::ApoRemove,
+                });
+            }
+        } else if let Some(entry) = input_details {
+            let view = crate::modes::input_details(entry, &self.state.modes);
+            let shown = super::mode_details::ModeDetailsPane::new(&view).show(
+                ui,
+                outer,
+                palette,
+                assets,
+                id.with("input-mode-details"),
+            );
+            for action in shown.actions {
+                response.push(match action {
+                    super::mode_details::ModeDetailsAction::Close => {
+                        SettingsAction::CloseInputModeDetails
+                    }
+                    super::mode_details::ModeDetailsAction::OpenUrl(url) => {
+                        SettingsAction::OpenUrl(url)
+                    }
+                    super::mode_details::ModeDetailsAction::RemoveApo => {
+                        SettingsAction::InputApoRemove
+                    }
                 });
             }
         }
@@ -4038,9 +4115,9 @@ pub const MIC_CAPTURE_RAW_HINT_NO_BROWSER: &str =
     "Apps that open the microphone in RAW mode get it unprocessed.";
 /// The no-cable notice where the capture APO is supported: APO mode processes the microphone
 /// without a cable.
-pub const MICROPHONE_NEEDS_CABLE_APO: &str = "CrossFX can process the microphone without a \
-                                               virtual cable in APO mode. Choose APO in Settings \
-                                               > Experimental > Audio mode.";
+pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone through a virtual cable \
+                                               (VB-CABLE) or with CrossFX microphone (APO). \
+                                               Choose in Settings > Experimental > Audio input.";
 
 /// Whether no cable can be chosen for the microphone, preferring the capture APO wording where
 /// `capture_apo_supported`.
@@ -5690,7 +5767,7 @@ fn experimental_pane(
         microphone_processing(ui, pane, state, palette, id, response);
     }
     // Where CrossFX can reach the sound in more than one way, the way is the user's to choose.
-    if state.platform.audio_modes {
+    if state.platform.audio_modes && state.platform.microphone_by_default {
         super::mode_pane::show(ui, pane, state, palette, id, response);
     }
 }
@@ -10293,6 +10370,7 @@ mod tests {
         state.has_microphone = true;
         state.settings.hide_help_tooltips = true;
         state.settings.audio_mode = AudioMode::Apo;
+        state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
         state.settings.input_enabled = true;
         state.modes = ModesPane {
             resolution: Some(resolve(&AudioMode::Apo, &facts)),

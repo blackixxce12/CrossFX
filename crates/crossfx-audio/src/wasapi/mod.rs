@@ -310,7 +310,8 @@ use crate::{
 
 pub use apo::{disengage_apo_all_registered, disengage_capture_all_registered};
 pub use probe::{
-    ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe, session_meters,
+    MicrophoneProbe, ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe,
+    session_meters,
 };
 
 use deadline::Waited;
@@ -2159,6 +2160,9 @@ pub(crate) struct Engine<S: System> {
     /// How it resolves on the facts as last read ([`Self::resolve_mode`]); `None` before the first
     /// read of the endpoints.
     mode: Option<Resolution>,
+    /// The microphone's audio input choice (`UiToAudio::SetAudioInputMode`,
+    /// `StartOptions::audio_input_mode`, 1.2.1), kept as chosen.
+    audio_input_mode: crossfx_core::AudioInputMode,
     /// The playback endpoints of the FxSound devnode CrossFX owns while it works (entry 3's lane
     /// stands on them). Found again at every read by provenance ([`driver::facts`]), never kept by
     /// id.
@@ -2451,6 +2455,7 @@ impl<S: System> Engine<S> {
             pc_sound_told: None,
             audio_mode: options.audio_mode.clone(),
             mode: None,
+            audio_input_mode: options.audio_input_mode.clone(),
             crossfx_owned: Vec::new(),
             crossfx_ours: Vec::new(),
             seen_left: None,
@@ -3045,7 +3050,8 @@ impl<S: System> Engine<S> {
     fn check_original(&mut self, now: Instant) {
         // In APO mode the original's check is always armed (R4-D40): its device need not be listed
         // (the effect runs on the real endpoint), and starting FxSound.exe must disengage at once.
-        let running = if self.driver_seen || self.apo_effective() {
+        let capture_apo = self.input_uses_capture_rules();
+        let running = if self.driver_seen || self.apo_effective() || capture_apo {
             // Whatever has the list read — the beat a session waits for, the fallback's, a default
             // moved onto the driver — answers a session that waits: it is that session's look, and
             // the next one opened waits a beat from it (`Event::Session`).
@@ -3061,7 +3067,7 @@ impl<S: System> Engine<S> {
                 && !self.sessions_watched.contains(&stream.plan().capture)
         });
         self.next_original_check = now
-            + if running.is_some() || unwatched || self.apo_effective() {
+            + if running.is_some() || unwatched || self.apo_effective() || capture_apo {
                 ORIGINAL_EVERY
             } else {
                 ORIGINAL_FALLBACK
@@ -3079,7 +3085,7 @@ impl<S: System> Engine<S> {
                 // Whatever this run saw left on an FxSound endpoint before is the original's
                 // now: a default it takes there is its own (K8, review N2).
                 self.seen_left = None;
-                let message = if self.apo_effective() {
+                let message = if self.apo_effective() || capture_apo {
                     crossfx_core::i18n::tr(APO_ORIGINAL_FXSOUND_RUNNING)
                 } else {
                     crossfx_core::i18n::tr(ORIGINAL_FXSOUND_RUNNING)
@@ -3296,6 +3302,7 @@ impl<S: System> Engine<S> {
                 self.interrupt_measure(now);
                 self.set_audio_mode(mode);
             }
+            UiToAudio::SetAudioInputMode(mode) => self.set_audio_input_mode(mode, now),
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
             UiToAudio::ProcessAgain => self.process_again(),
             UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
@@ -3304,6 +3311,8 @@ impl<S: System> Engine<S> {
             UiToAudio::StopLevelling(device) => self.stop_levelling(&device, now),
             UiToAudio::RefreshApo => self.refresh_apo(now),
             UiToAudio::DisengageApo => self.suspend_apo(now),
+            UiToAudio::DisengageApoOutput => self.suspend_apo_output(now),
+            UiToAudio::DisengageApoInput => self.suspend_capture_apo(now),
             UiToAudio::HoldCaptureApo { token, hold } => {
                 if hold {
                     self.start_capture_hold(token, now);
@@ -3344,6 +3353,25 @@ impl<S: System> Engine<S> {
         if self.mode.is_some() {
             // Resolved on the endpoints as last read; before the first read the read resolves it.
             self.resolve_mode();
+        }
+    }
+
+    /// The user chose another audio input mode (1.2.1): kept, the input path resolved again and
+    /// the input lane moved now; the output lane, its mode and the APO render effect are not
+    /// touched.
+    fn set_audio_input_mode(&mut self, mode: crossfx_core::AudioInputMode, now: Instant) {
+        if mode == self.audio_input_mode {
+            return;
+        }
+        log::info!("audio input: {mode} chosen");
+        self.audio_input_mode = mode;
+        if self.capture_path.is_some() {
+            self.resolve_capture_path(now);
+            if self.lanes.input.needs_rules && self.lanes.input.enabled {
+                self.apply_rules(DeviceDirection::Input, now);
+            }
+            self.sync_capture(now);
+            self.publish_attachment(DeviceDirection::Input);
         }
     }
 
@@ -3564,13 +3592,10 @@ impl<S: System> Engine<S> {
             if before == Some(audio_mode::Entry::Apo) && after != Some(audio_mode::Entry::Apo) {
                 // Leaving APO for a lane waits until the output effect acknowledges the disengaged
                 // blob (TECH-11), so the virtual output lane does not start beside a still-
-                // processing effect. The capture side is disengaged once with a new generation
-                // (kept in `disengage_generation`): the input lane through the cable is a
-                // separate virtual endpoint and does not need the render-style wait; a calibration
-                // hold is aborted and its `Released` acknowledgement lets the wizard stop.
+                // processing effect. The microphone's capture path is independent (1.2.1): its
+                // path resolution below decides whether it stays on the capture APO or moves to
+                // the cable; leaving the output APO never disengages the capture effect by itself.
                 self.leave_apo(after.is_some(), self.last_now);
-                self.abort_capture_measurement_and_hold(self.last_now, "leaving APO");
-                self.disengage_capture(self.last_now, "leaving APO");
             }
             if after == Some(audio_mode::Entry::Apo) {
                 // The original FxSound's check is always armed in APO mode (R4-D40).
@@ -3583,6 +3608,12 @@ impl<S: System> Engine<S> {
         self.mode = Some(resolution);
         if before != after {
             self.publish_apo_status(self.last_now, true);
+            // The output mode decides the cable the input lane may take and whether `auto`
+            // chooses the capture APO: resolve the input path now, and let the input lane's
+            // rules run after the output's (settle applies them).
+            self.resolve_capture_path(self.last_now);
+            let input = &mut self.lanes.input;
+            input.needs_rules |= input.enabled;
         }
     }
 
@@ -3590,6 +3621,28 @@ impl<S: System> Engine<S> {
 
     fn apo_effective(&self) -> bool {
         self.mode.as_ref().and_then(|mode| mode.effective) == Some(audio_mode::Entry::Apo)
+    }
+
+    /// Whether the output path counts as APO for the `auto` input rule (1.2.1, decisions 2.2):
+    /// effective APO, or the explicit APO choice while it is being set up or waits for a restart.
+    /// A chosen APO that fell back to a lane because the user removed it or because it is
+    /// unavailable for another reason (not loaded, enhancements off, no eligible device, ...)
+    /// is not an APO output.
+    fn output_apo_for_capture(&self) -> bool {
+        if self.apo_effective() {
+            return true;
+        }
+        let Some(resolution) = self.mode.as_ref() else {
+            return false;
+        };
+        if resolution.chosen.chosen() != AudioMode::Apo {
+            return false;
+        }
+        match resolution.facts.apo.reason() {
+            Some(audio_mode::Reason::RestartPending) => true,
+            Some(audio_mode::Reason::ApoNotSetUp) => !resolution.facts.apo.removed_by_user,
+            _ => false,
+        }
     }
 
     /// Whether the control loop should wake on the 33 ms APO beat: the APO is effective or still
@@ -3612,6 +3665,15 @@ impl<S: System> Engine<S> {
         self.apo_suspended = true;
         self.disengage_apo(now, "the APO is being removed");
         self.suspend_capture_apo(now);
+        self.publish_apo_status(now, true);
+    }
+
+    /// [`UiToAudio::DisengageApoOutput`]: leave only the render effect for its removal, the
+    /// capture effect stays engaged and is not disengaged or suspended.
+    fn suspend_apo_output(&mut self, now: Instant) {
+        self.last_now = now;
+        self.apo_suspended = true;
+        self.disengage_apo(now, "the render APO is being removed");
         self.publish_apo_status(now, true);
     }
 
@@ -4432,16 +4494,19 @@ impl<S: System> Engine<S> {
             }
             return;
         }
-        if direction == DeviceDirection::Input && self.apo_effective() {
-            // APO mode: the pick is recorded and enables microphone processing; with no cable
-            // the capture APO path keeps the input lane off (no stream, no error).
+        if direction == DeviceDirection::Input {
+            // The pick is recorded and enables microphone processing; resolve the input path on
+            // the newly selected microphone. When the capture path (or its set-up target) is in
+            // force, the input lane stays off (no stream, no error) and the capture writer
+            // engages; otherwise the ordinary cable lane rules below apply (also beside an output
+            // APO, 1.2.1).
             self.memory
                 .get_mut(DeviceDirection::Input)
                 .user_selected
                 .clone_from(&node_name);
             self.lanes.input.enabled = true;
             self.reprobe_capture_facts(now);
-            if !self.capture_path_is_cable() {
+            if self.input_uses_capture_rules() {
                 let preference = self.preference.get_mut(DeviceDirection::Input);
                 preference.picked(&node_name);
                 preference.fresh_pick = true;
@@ -4567,7 +4632,7 @@ impl<S: System> Engine<S> {
             // than stand aside for whatever runs under that name by then (§4.7, `coexist`).
             self.drop_step_aside("the output lane is off");
         }
-        if direction == DeviceDirection::Input && self.apo_effective() {
+        if direction == DeviceDirection::Input {
             self.abort_capture_measurement_and_hold(
                 self.last_now,
                 "the microphone lane is detached",
@@ -5499,6 +5564,16 @@ impl<S: System> Engine<S> {
                 self.apply_rules(direction, now);
             }
         }
+        // The input path depends on the cable the output lane has just taken or freed and on the
+        // output's effective mode (1.2.1): resolve it after the output rules and move the input
+        // lane once if its path changed (never the other way around).
+        if self.endpoint_retry.is_none() && self.asleep_since.is_none() {
+            self.resolve_capture_path(now);
+            let input = &self.lanes.input;
+            if input.needs_rules && input.enabled && now >= input.next_attempt {
+                self.apply_rules(DeviceDirection::Input, now);
+            }
+        }
         // Windows' defaults on the cables, against the lanes as their rules have left them: a claim
         // made just now has looked at them already.
         if std::mem::take(&mut self.placements_due) && self.endpoint_retry.is_none() {
@@ -5896,13 +5971,10 @@ impl<S: System> Engine<S> {
             self.apply_apo_output_rules(now);
             return;
         }
-        if direction == DeviceDirection::Input
-            && self.apo_effective()
-            && !self.capture_path_is_cable()
-        {
-            // APO mode with the capture microphone path (or no path): no virtual input lane, no
-            // stream and no error; the capture writer engages in `sync_capture`. The cable path
-            // falls through to the lane rules below.
+        if direction == DeviceDirection::Input && self.input_uses_capture_rules() {
+            // The capture microphone path (or its set-up target): no virtual input lane, no
+            // stream and no error, whatever the output mode; the capture writer engages in
+            // `sync_capture`. The cable path falls through to the lane rules below.
             self.apply_apo_input_rules(now);
             return;
         }
@@ -6588,6 +6660,9 @@ impl<S: System> Engine<S> {
         }
         self.pc_sound_in_mic = want;
         self.resolve_capture_path(now);
+        if self.lanes.input.needs_rules && self.lanes.input.enabled {
+            self.apply_rules(DeviceDirection::Input, now);
+        }
         self.sync_capture(now);
         let wanted = self.pc_mix_plan();
         if self
@@ -7517,9 +7592,8 @@ impl<S: System> Engine<S> {
                 None
             }
         } else if direction == DeviceDirection::Input
-            && self.apo_effective()
+            && self.input_uses_capture_rules()
             && self.lanes.input.enabled
-            && !self.capture_path_is_cable()
         {
             self.capture_probe.selected_id.clone()
         } else {

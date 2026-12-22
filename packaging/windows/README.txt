@@ -14,8 +14,10 @@ SOUND MODES
 
 CrossFX normally processes the sound that reaches a virtual playback device; the sound mode decides
 how. In APO mode (Windows 11) there is no virtual playback device for the sound output: CrossFX's
-own effect runs inside Windows' audio engine on the speakers or headphones you use. Choose the mode
-in Settings > Experimental > Audio mode, which has four entries, in this order.
+own effect runs inside Windows' audio engine on the speakers or headphones you use. Settings >
+Experimental has two tabs: Audio output chooses how the speakers are processed, and Audio input
+chooses how the microphone is processed, independently of it. The Audio output tab has four
+entries, in this order.
 
   APO                  CrossFX's own render effect in Windows' audio engine (Windows 11 x64; the
                        x64 setup program and .msi carry it). See "THE APO (WINDOWS 11)" below.
@@ -46,10 +48,13 @@ CrossFX processes; while something else plays, only the application whose window
 switch the preset. The sound mode selector's line reads "One at a time" and its Details form
 "The application's preset applies to all the sound". APO mode has no application presets.
 
-In APO mode without a virtual cable, CrossFX can also process one selected eligible hardware
-microphone inside Windows' audio engine with its capture effect ("CrossFX microphone"); with a
-virtual cable installed the microphone keeps its ordinary cable lane. See "THE APO (WINDOWS 11)"
-and "THE MICROPHONE".
+The Audio input tab chooses the microphone path independently of the output mode: **CrossFX
+microphone (APO)** or **Virtual cable**, with **Choose automatically** as the saved default.
+Explicit CrossFX microphone (APO) runs the capture effect on Windows 11 x64 whatever output mode
+runs and even when a virtual cable is installed; explicit Virtual cable needs a free virtual
+cable (a second one when the output claims the only one) and never falls back to the APO; Choose
+automatically keeps 1.2.0's rule (a free cable first, the capture APO only with an APO output and
+no free cable). See "THE APO (WINDOWS 11)" and "THE MICROPHONE".
 
 APPEARANCE
 
@@ -87,19 +92,21 @@ selected eligible hardware microphone; see "THE MICROPHONE".
   no active Windows effect pack other than the default Voice Clarity pack, enhancements on and a
   1-2 channel format in 16-192 kHz.
 
-  Setting up and removing. Open Settings > Experimental > Audio mode. Entry APO says why it cannot
-  run when it cannot. "Set up..." (or clicking the entry when it is not set up yet) asks for
-  confirmation and then administrator rights; Windows may restart its audio service once for both
-  effects and sound stops for a moment. It registers or repairs the render effect and, when the
-  capture path is due for the selected microphone, the capture effect in one combined step.
-  "Restore" and "Start now..." repair the registration when Windows did not load the effect or
-  waits for an audio-service restart (shown as pending). "Remove APO..." asks for confirmation,
-  stops CrossFX's processing and removes both CrossFX effect registrations from your devices;
-  sound may stop briefly and some applications may need restarting. If Windows Audio is busy, the
-  removal finishes after Windows restarts. Uninstalling CrossFX removes the effects as well.
-  CrossFX never registers the render effect while the original FxSound is installed or a working
-  FxSound driver is set up as the chosen mode; the FxSound driver stays the first choice where it
-  is installed.
+  Setting up and removing. Open Settings > Experimental > Audio output for the render effect and
+  Audio input for the microphone effect; each entry says why it cannot run when it cannot. "Set
+  up..." (or clicking the entry when it is not set up yet) asks for confirmation and then
+  administrator rights; Windows may restart its audio service and sound stops for a moment. In
+  Audio output, "Set up..." registers the render effect and, when the capture effect is due for
+  the selected microphone, CrossFX's microphone effect too in the same helper run; in Audio
+  input, "Set up..." registers only the microphone effect. "Restore" and "Start now..." repair
+  the registration when Windows did not load the effect or waits for an audio-service restart
+  (shown as pending). "Remove APO..." in Audio output removes only the render registration;
+  "Remove APO..." in Audio input removes only the microphone registration; each asks for
+  confirmation first, and sound may stop briefly and some applications may need restarting. If
+  Windows Audio is busy, the removal finishes after Windows restarts. Uninstalling CrossFX
+  removes both effects as well. CrossFX never registers the render effect while the original
+  FxSound is installed or a working FxSound driver is set up as the chosen mode; the FxSound
+  driver stays the first choice where it is installed.
 
   While it runs. The effect processes with the presets and effects you choose in CrossFX. When
   CrossFX exits, turns processing off or crashes, its lease runs out (at most a few seconds,
@@ -107,36 +114,39 @@ selected eligible hardware microphone; see "THE MICROPHONE".
   pass-through is bit-exact delayed pass-through with no hidden gain. If the effect does not load,
   CrossFX removes its own entry from the device and falls back to the next mode, showing the reason.
 
-  Microphone in APO mode. With a virtual cable installed, the microphone goes through CrossFX's
-  ordinary microphone lane as in every other mode (one cable, or a second one when the speakers
-  also use a cable); a virtual cable installed wins. Without a cable, on an eligible hardware
-  microphone without its maker's own effects (no vendor effect lists, no active Windows effect
-  pack other than the default Voice Clarity pack, enhancements on, format 1-2 channels in
-  16-192 kHz), the selected microphone is processed in Windows by CrossFX's microphone effect:
-  the voice chain with echo cancellation on the reference Windows chooses. Settings > Microphone
-  shows "Processed in Windows by CrossFX's effect" (or "Processed in Windows for call apps" in a
-  communications-only build), "Chosen by Windows: ..." read-only for Echo reference (if the echo
-  is heard, make the device the call app plays to the default, or the default communications
-  device), the RAW hint where RAW is supported (the RAW hint itself names only RAW; the selector's
-  Details carries the Voice Clarity note), and Set up.../Restore/Start now... for an eligible
-  microphone that is not set up, not registered, not loaded or waits for restart. Windows'
-  Voice Clarity is likely off on that microphone while the effect is set up there and comes back
-  when it is removed. Apps that open the microphone in RAW mode (browsers) get it unprocessed where
-  supported; exclusive-mode streams bypass the effect; a wrong-format reference reports
-  reference_format and runs the voice chain without echo cancellation; the effect takes its
-  latency per lock (held while engaged, 0 when disengaged); there is no live microphone meter in
-  this path. The capture effect is registered only by set-up/restore on the selected due
-  microphone, never by an installer and never in the background, and a hidden SYSTEM task
-  "CrossFX Engine Repair" removes it within about a minute once the microphone is no longer due
-  (another microphone selected, a cable installed, microphone processing off, leaving APO mode),
-  restoring Voice Clarity; Remove APO..., Restore and uninstalling CrossFX remove it too. A
-  registration waiting for the audio service restart is marked pending restart_pending with Start
-  now.../Restore and is never removed as broken. The calibration wizard in this path uses a
-  temporary capture-only stream: RAW where supported, otherwise the effect is disengaged and a new
-  unprocessed lock is awaited up to two seconds, with "Another program is using the microphone..."
-  or "CrossFX could not confirm that the microphone's sound is unprocessed..." on failure; the
-  effect comes back once when measuring ends or fails. The capture release-gate rows M1, M4, M7,
-  M8 and M9 passed the product live check on the owner's PC on 2026-12-21.
+  Microphone in APO mode. The microphone path is chosen in Audio input, independently of the
+  output. Explicit CrossFX microphone (APO) needs an eligible hardware microphone without its
+  maker's own effects (no vendor effect lists, no active Windows effect pack other than the
+  default Voice Clarity pack, enhancements on, format 1-2 channels in 16-192 kHz); the selected
+  microphone is then processed in Windows by CrossFX's microphone effect even when the output
+  runs on the driver or a cable or a virtual cable is installed: the voice chain with echo
+  cancellation on the reference Windows chooses. With the output on a driver or a cable the echo
+  reference can be a virtual device; if calls hear echo, choose Virtual cable as the audio input.
+  Settings > Microphone shows "Processed in Windows by CrossFX's effect" (or "Processed in
+  Windows for call apps" in a communications-only build), "Chosen by Windows: ..." read-only for
+  Echo reference (if the echo is heard, make the device the call app plays to the default, or the
+  default communications device), the RAW hint where RAW is supported (the RAW hint itself names
+  only RAW; the Audio input tab's Details carries the Voice Clarity note), and
+  Set up.../Restore/Start now... for an eligible microphone that is not set up, not registered,
+  not loaded or waits for restart. Windows' Voice Clarity is likely off on that microphone while
+  the effect is set up there and comes back when it is removed. Apps that open the microphone in
+  RAW mode (browsers) get it unprocessed where supported; exclusive-mode streams bypass the
+  effect; a wrong-format reference reports reference_format and runs the voice chain without echo
+  cancellation; the effect takes its latency per lock (held while engaged, 0 when disengaged);
+  there is no live microphone meter in this path. The capture effect is registered only by
+  set-up/restore or the Audio input tab's Set up... on the selected due microphone, never by an
+  installer and never in the background, and a hidden SYSTEM task "CrossFX Engine Repair" removes
+  it within about a minute once the microphone is no longer due (another microphone selected, the
+  input set to Virtual cable with a free cable, microphone processing off, or the APO input no
+  longer chosen), restoring Voice Clarity; Remove APO... in Audio input, Restore and uninstalling
+  CrossFX remove it too. A registration waiting for the audio service restart is marked pending
+  restart_pending with Start now.../Restore and is never removed as broken. The calibration wizard
+  in this path uses a temporary capture-only stream: RAW where supported, otherwise the effect is
+  disengaged and a new unprocessed lock is awaited up to two seconds, with "Another program is
+  using the microphone..." or "CrossFX could not confirm that the microphone's sound is
+  unprocessed..." on failure; the effect comes back once when measuring ends or fails. The
+  capture release-gate rows M1, M4, M7, M8 and M9 passed the product live check on the owner's PC
+  on 2026-12-21.
 
   What it does not do in 1.2. Speaker and headphone calibration, the channel check, speaker
   delays, room bass cuts, microphone measurement of speaker level and delay and the soft stop are
@@ -242,13 +252,14 @@ replaces a newer one. CrossFX removes the driver only if CrossFX installed it, a
 original FxSound is installed. Please report problems with the driver as CrossFX installed it to
 CrossFX, not to FxSound LLC.
 
-In Settings > Experimental > Audio mode, entry 3 ("FxSound driver (installed by CrossFX)") offers
+In Settings > Experimental > Audio output, entry 3 ("FxSound driver (installed by CrossFX)") offers
 "Install driver" and "Remove driver" when the installed setup or .msi carries the helper. Each
 asks for confirmation and one administrator prompt, disables the buttons while busy, and reports
 every outcome and failure code. "Install driver" installs the bundled driver when no FxSound
 driver is installed; it is refused while the original FxSound is installed or running, while
 another program's FxSound driver is present, and on ARM64. "Remove driver" is shown only for the
-driver CrossFX installed: a read-only check first asks a second question (default No, leave the
+driver CrossFX installed, and neither action is shown while the original FxSound runs (a reliable
+FxSound.exe process check): a read-only check first asks a second question (default No, leave the
 device) if another program has installed a driver on CrossFX's device; it leaves the driver
 untouched while the original FxSound is installed or running, in another user's session, or when
 CrossFX cannot hand the playback default back first, and may ask for a Windows restart. CrossFX
@@ -269,7 +280,7 @@ runs. Calls keep your own device.
 If the driver could not be installed, CrossFX still works with a virtual cable. The setup program
 writes a log, a "Setup Log" text file in your Temp folder; the .msi writes one only when asked:
 uninstall CrossFX, then install it again with
-msiexec /i crossfx-1.2.0-windows-x64.msi /l*v crossfx-install.log
+msiexec /i crossfx-1.2.1-windows-x64.msi /l*v crossfx-install.log
 The README at https://github.com/blackixxce12/CrossFX explains the codes the setup reports (12, 13,
 20 and 21) and what to do.
 
@@ -319,21 +330,23 @@ The x64 setup program and .msi also carry the APO files (crossfx-apo-setup.exe a
 crossfx_apo.dll); the .zip does not, and no installer uses them on ARM64. After the driver step the
 installer registers the effect on Windows 11 only when it is needed and allowed (a saved APO
 choice, or no working FxSound driver with APO chosen by default); otherwise you can set it up at
-any time from Settings > Experimental > Audio mode.
+any time from Settings > Experimental > Audio output (or Audio input for the microphone effect).
 
 THE MICROPHONE
 
-The microphone has a lane of its own, which needs a virtual cable: CrossFX writes the processed
-voice to its playback side, and call and recording applications record from its recording side (with
+The microphone has a lane of its own through a virtual cable: CrossFX writes the processed voice
+to its playback side, and call and recording applications record from its recording side (with
 VB-CABLE, "CABLE Output"), which is the default microphone while the lane runs. The FxSound driver
-has no recording side, so the microphone lane needs a cable in every mode except the APO's capture
-path below; with the speakers on a cable, it needs a second one. The lane is off until you pick a
-microphone. Until a cable is installed the microphones are grey: a click on one says that CrossFX
-needs a virtual cable and offers "Get VB-CABLE…", and they are ordinary again as soon as one is
-installed. In 1.2, in APO mode where the capture effect is supported on the host and the selected
-microphone is eligible, the microphones are selectable without a cable and the notice says APO mode
-can process the microphone without one instead; a virtual cable installed wins and keeps the
-ordinary lane. In front of its voice chain an
+has no recording side, so the ordinary microphone lane needs a cable; with the speakers on the only
+cable, it needs a second one. Settings > Experimental > Audio input chooses between **CrossFX
+microphone (APO)** and **Virtual cable**, with Choose automatically as the saved default: an
+explicit APO path runs the capture effect even beside a virtual cable and whatever output mode,
+explicit Virtual cable never falls back to the APO, and auto uses a free cable first and the
+capture APO only with an APO output and no free cable. The lane is off until you pick a
+microphone. Until a usable path exists (a free cable, or the capture APO where the host and
+selected microphone support it) the microphones are grey: a click on one opens Settings >
+Experimental > Audio input and says why, and they are ordinary again as soon as a path is
+usable. In front of its voice chain an
 echo canceller takes the sound you hear out of the microphone, so that the other side of a call does
 not hear themselves, even with headphones. It is on until you switch it off in
 Settings > Microphone > Echo cancellation, and it takes the echo from the playback device you hear,
@@ -389,9 +402,10 @@ older Windows or when recording programs, processes, render endpoints or capture
 saying why. --status --json adds pc_sound_in_mic (on, running, detail; detail may be empty,
 microphone_off, starting, idle, no_output, old_windows, capture_unknown, process_unknown,
 render_unknown or unavailable), the text status has a pc_sound_in_mic: line while on or blocked,
-and --watch emits a pc_sound_in_mic event. In the capture APO path (APO mode without a cable)
-there is no output mix point, so the feature is unavailable while the microphone effect runs:
-the path resolves to none with reason pc_sound_in_mic, and the cable/lane path is required.
+and --watch emits a pc_sound_in_mic event. In the capture APO path (Audio input: CrossFX
+microphone (APO) effective or the set-up target) there is no output mix point, so the feature is
+unavailable while the microphone effect runs: the path resolves to none with reason
+pc_sound_in_mic, and the cable/lane path is required.
 
 SPEED MODES IN THE BROWSER
 
@@ -701,7 +715,8 @@ FxSound уже установлен и вы хотите от него отка�
 Обычно CrossFX обрабатывает звук, который попадает на виртуальное устройство воспроизведения;
 режим звука определяет, как именно. В режиме APO (Windows 11) виртуального устройства для вывода
 звука нет: собственный эффект CrossFX работает внутри звукового движка Windows на ваших колонках
-или наушниках. Режим выбирается в «Настройки > Экспериментальное > Режим звука»; в списке четыре
+или наушниках. В «Настройки > Экспериментальное» две вкладки: «Аудиовыход» выбирает обработку
+динамиков, а «Аудиовход» — обработку микрофона независимо от неё. На вкладке «Аудиовыход» четыре
 пункта в таком порядке.
 
   APO                  Собственный эффект обработки звука CrossFX в звуковом движке Windows
@@ -736,10 +751,13 @@ CrossFX; пока играет что-то ещё, сменить шаблон �
 в списке режимов звука называется «По одному», а в окне «Подробнее…» написано «Шаблон приложения
 действует на весь звук». В режиме APO шаблонов по приложению нет.
 
-В режиме APO без виртуального кабеля CrossFX может также обрабатывать один выбранный подходящий
-аппаратный микрофон внутри звукового движка Windows своим микрофонным эффектом («CrossFX
-microphone»); с установленным виртуальным кабелем микрофон идёт обычным кабельным трактом. См.
-«APO (WINDOWS 11)» и «МИКРОФОН».
+Вкладка «Аудиовход» выбирает путь микрофона независимо от режима вывода: «Микрофон CrossFX (APO)»
+или «Виртуальный кабель», по умолчанию сохранено «Выбирать автоматически». Явный «Микрофон CrossFX
+(APO)» запускает микрофонный эффект в Windows 11 x64 при любом режиме вывода и даже при
+установленном виртуальном кабеле; явному «Виртуальному кабелю» нужен свободный кабель (второй, если
+вывод занимает единственный), и он никогда не переходит на APO; «Выбирать автоматически» сохраняет
+правило 1.2.0 (сначала свободный кабель, микрофонный APO только при выводе APO и без свободного
+кабеля). См. «APO (WINDOWS 11)» и «МИКРОФОН».
 
 ОФОРМЛЕНИЕ
 
@@ -775,19 +793,22 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   FxSound или кабель. Виртуальные устройства, отключённые устройства и устройства на других шинах
   работать с ним не могут.
 
-  Настройка и удаление. Откройте «Настройки > Экспериментальное > Режим звука». Пункт APO пишет,
-  почему он не может работать, когда не может. «Настроить…» (или щелчок по пункту, пока он не
-  настроен) спрашивает подтверждение, а затем права администратора; Windows может один раз
-  перезапустить свою звуковую службу для обоих эффектов, и звук на мгновение пропадёт. Он
-  регистрирует или исправляет эффект вывода и, когда для выбранного микрофона нужен микрофонный
-  путь, микрофонный эффект за один общий шаг. «Восстановить» и «Запустить сейчас…» исправляют
-  регистрацию, если Windows не загрузила эффект или ждёт перезапуска звуковой службы (показывается
-  как ожидающая). «Удалить APO…» после подтверждения останавливает обработку CrossFX и убирает
-  регистрацию обоих эффектов с устройств; звук может кратко пропасть, некоторым программам может
-  понадобиться перезапуск. Если звуковая служба Windows занята, удаление завершится после
-  перезагрузки Windows. Удаление CrossFX тоже убирает эффекты. CrossFX никогда не регистрирует
-  эффект вывода, пока установлен оригинальный FxSound или выбранным режимом работает драйвер
-  FxSound, установленный CrossFX; драйвер FxSound остаётся первым выбором там, где он установлен.
+  Настройка и удаление. Откройте «Настройки > Экспериментальное > Аудиовыход» для эффекта вывода и
+  «Аудиовход» для микрофонного эффекта; каждый пункт пишет, почему он не может работать, когда не
+  может. «Настроить…» (или щелчок по пункту, пока он не настроен) спрашивает подтверждение, а затем
+  права администратора; Windows может перезапустить свою звуковую службу, и звук на мгновение
+  пропадёт. На вкладке «Аудиовыход» кнопка «Настроить…» регистрирует эффект вывода и, когда для
+  выбранного микрофона нужен микрофонный путь, заодно микрофонный эффект CrossFX в том же запуске
+  помощника; на вкладке «Аудиовход» «Настроить…» регистрирует только микрофонный эффект.
+  «Восстановить» и «Запустить сейчас…» исправляют регистрацию, если Windows не загрузила эффект или
+  ждёт перезапуска звуковой службы (показывается как ожидающая). «Удалить APO…» на вкладке
+  «Аудиовыход» убирает только регистрацию эффекта вывода, а «Удалить APO…» на вкладке «Аудиовход» —
+  только регистрацию микрофонного эффекта; каждая кнопка сначала спрашивает подтверждение, звук
+  может кратко пропасть, некоторым программам может понадобиться перезапуск. Если звуковая служба
+  Windows занята, удаление завершится после перезагрузки Windows. Удаление CrossFX тоже убирает оба
+  эффекта. CrossFX никогда не регистрирует эффект вывода, пока установлен оригинальный FxSound или
+  выбранным режимом работает драйвер FxSound, установленный CrossFX; драйвер FxSound остаётся первым
+  выбором там, где он установлен.
   Эффект не подписан: при включённом Smart App Control режим APO недоступен, и CrossFX использует
   драйвер FxSound или кабель. У микрофонного эффекта те же ограничения: Windows 11 x64, установка из
   setup.exe или .msi (не .zip), не ARM64, Smart App Control выключен; подходящий микрофон — аппаратный,
@@ -801,20 +822,21 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   усиления. Если эффект не загрузился, CrossFX убирает свою запись с устройства и переходит к
   следующему режиму, показав причину.
 
-  Микрофон в режиме APO. С установленным виртуальным кабелем микрофон идёт обычным трактом
-  микрофона CrossFX, как и в любом другом режиме (один кабель или второй, если динамики тоже на
-  кабеле); установленный виртуальный кабель важнее, микрофон остаётся на обычном тракте. Без кабеля
-  на подходящем аппаратном микрофоне Windows 11 без собственных эффектов производителя (нет списков
-  чужих эффектов, нет активного набора эффектов Windows кроме стандартного набора Voice Clarity,
-  улучшения звука включены, 1–2 канала в диапазоне 16–192 кГц) выбранный микрофон обрабатывает
-  микрофонный эффект CrossFX («CrossFX microphone») в звуковом движке Windows: голосовая цепочка и
-  эхоподавление по источнику, который выбирает Windows. «Настройки > Микрофон» показывают
+  Микрофон в режиме APO. Путь микрофона выбирается на вкладке «Аудиовход» независимо от вывода.
+  Для явного «Микрофона CrossFX (APO)» нужен подходящий аппаратный микрофон без собственных эффектов
+  производителя (нет списков чужих эффектов, нет активного набора эффектов Windows кроме стандартного
+  набора Voice Clarity, улучшения звука включены, 1–2 канала в диапазоне 16–192 кГц); тогда
+  выбранный микрофон обрабатывается микрофонным эффектом CrossFX в звуковом движке Windows даже при
+  выводе через драйвер или кабель и при установленном виртуальном кабеле: голосовая цепочка и
+  эхоподавление по источнику, который выбирает Windows. При выводе через драйвер или кабель источник
+  эха может быть виртуальным устройством; если в звонках слышно эхо, выберите «Виртуальный кабель»
+  как аудиовход. «Настройки > Микрофон» показывают
   «Обрабатывается в Windows эффектом CrossFX» (или «для программ звонков» в сборке только для
   звонков), недоступный для изменения пункт «Выбирает Windows: …» как «Источник эха» (если слышно
   эхо, сделайте устройством по умолчанию — или устройством связи по умолчанию — то, куда играет
   программа звонка; неизвестная роль читается как устройство вывода по умолчанию), подсказку о RAW
   там, где он поддерживается (сама подсказка говорит только о RAW, примечание о Voice Clarity — в
-  «Подробнее…» списка режимов), и кнопки «Настроить…»/«Восстановить»/«Запустить сейчас…» для
+  «Подробнее…» вкладки «Аудиовход»), и кнопки «Настроить…»/«Восстановить»/«Запустить сейчас…» для
   подходящего микрофона, который не настроен, не зарегистрирован, не загружен или ждёт перезапуска.
   Voice Clarity на этом микрофоне, скорее всего, выключена, пока там настроен эффект, и возвращается
   после его удаления. Программы, открывающие микрофон в режиме RAW (браузеры), получают его без
@@ -824,8 +846,9 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   микрофона в этом пути нет. Микрофонный эффект регистрируется только при настройке/восстановлении
   на одном выбранном нужном микрофоне, никогда установщиком и никогда фоновой задачей, а скрытая
   системная задача «CrossFX Engine Repair» удаляет его примерно за минуту, когда микрофон больше не
-  нужен (выбран другой микрофон, установлен кабель, обработка микрофона выключена, выход из режима
-  APO), возвращая Voice Clarity; «Удалить APO…», «Восстановить» и удаление CrossFX тоже его убирают.
+  нужен (выбран другой микрофон, на «Аудиовходе» выбран «Виртуальный кабель» со свободным кабелем,
+  обработка микрофона выключена или микрофонный APO больше не выбран), возвращая Voice Clarity;
+  «Удалить APO…» на вкладке «Аудиовход», «Восстановить» и удаление CrossFX тоже его убирают.
   Регистрация, ждущая перезапуска звуковой службы, помечается restart_pending с кнопками «Запустить
   сейчас…»/«Восстановить» и не удаляется как сломанная; общий шаг регистрации принимает одно
   решение о перезапуске звуковой службы для вывода и микрофона. Мастер калибровки в этом пути
@@ -948,13 +971,14 @@ https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC написал�
 оригинальный FxSound. О проблемах с драйвером, который установил CrossFX, сообщайте в проект
 CrossFX, а не в FxSound LLC.
 
-В «Настройки > Экспериментальное > Режим звука» пункт 3 («Драйвер FxSound (установлен CrossFX)»)
+В «Настройки > Экспериментальное > Аудиовыход» пункт 3 («Драйвер FxSound (установлен CrossFX)»)
 предлагает «Установить драйвер» и «Удалить драйвер», когда установка из setup.exe или .msi несёт
 помощник. Каждое действие спрашивает подтверждение и один запрос прав администратора, блокирует
 кнопки на время работы и сообщает об итоге и коде ошибки. «Установить драйвер» ставит поставляемый
 драйвер, когда драйвера FxSound нет; отказ, если установлен или запущен оригинальный FxSound,
 если есть драйвер FxSound другой программы, а также на ARM64. «Удалить драйвер» показывается
-только для драйвера, установленного CrossFX: сначала выполняется проверка только на чтение, и
+только для драйвера, установленного CrossFX, и ни одно из действий не показывается, пока запущен
+оригинальный FxSound (это надёжно проверяет процесс FxSound.exe): сначала выполняется проверка только на чтение, и
 если другая программа установила драйвер на устройство CrossFX, задаётся второй вопрос (по
 умолчанию «Нет» — оставить устройство); драйвер не трогается, пока установлен или запущен
 оригинальный FxSound, в сеансе другого пользователя или если CrossFX не смог вернуть устройство
@@ -976,7 +1000,7 @@ Windows при скрытом запуске (никогда не открыва
 Если драйвер не удалось установить, CrossFX всё равно работает с виртуальным кабелем. Программа
 установки пишет журнал — текстовый файл «Setup Log» в вашей папке Temp; .msi пишет журнал только
 по запросу: удалите CrossFX и установите его заново командой
-msiexec /i crossfx-1.2.0-windows-x64.msi /l*v crossfx-install.log
+msiexec /i crossfx-1.2.1-windows-x64.msi /l*v crossfx-install.log
 Что означают коды установки (12, 13, 20 и 21) и что делать, объясняет README на странице
 https://github.com/blackixxce12/CrossFX.
 
@@ -1029,21 +1053,23 @@ Windows» > «Управление приложениями и браузеро�
 архиве .zip их нет, и на ARM64 установщики их не используют. После установки драйвера установщик
 регистрирует эффект в Windows 11, только когда это нужно и разрешено (выбран режим APO или драйвер
 FxSound не работает, а APO выбран по умолчанию); иначе его можно настроить в любой момент в
-«Настройки > Экспериментальное > Режим звука».
+«Настройки > Экспериментальное > Аудиовыход» (или «Аудиовход» для микрофонного эффекта).
 
 МИКРОФОН
 
-У микрофона свой тракт, и ему нужен виртуальный кабель: CrossFX выводит обработанный голос на его
-сторону воспроизведения, а программы для звонков и записи берут звук с его стороны записи (у
-VB-CABLE это «CABLE Output»); пока тракт работает, эта сторона служит микрофоном по умолчанию. У
-драйвера FxSound нет стороны записи, поэтому в любом режиме, кроме микрофонного пути APO ниже,
-микрофонному тракту нужен кабель, а если динамики работают через кабель, то второй. Тракт выключен, пока вы не
-выберете микрофон. Пока кабель не установлен, микрофоны серые: щелчок по одному из них сообщает,
-что CrossFX нужен виртуальный кабель, и предлагает кнопку «Получить VB-CABLE…»; как только кабель
-появится, микрофоны снова станут обычными. В 1.2 в режиме APO, где микрофонный эффект поддерживается
-на этом компьютере и выбранный микрофон подходит, микрофоны можно выбирать без кабеля, а сообщение
-вместо этого говорит, что APO может обработать микрофон без него; установленный виртуальный кабель
-важнее и оставляет микрофон на обычном тракте. Перед голосовой цепочкой стоит
+У микрофона свой тракт через виртуальный кабель: CrossFX выводит обработанный голос на его сторону
+воспроизведения, а программы для звонков и записи берут звук с его стороны записи (у VB-CABLE это
+«CABLE Output»); пока тракт работает, эта сторона служит микрофоном по умолчанию. У драйвера
+FxSound нет стороны записи, поэтому обычному микрофонному тракту нужен кабель, а если динамики
+занимают единственный кабель, то второй. Вкладка «Настройки > Экспериментальное > Аудиовход»
+выбирает между «Микрофоном CrossFX (APO)» и «Виртуальным кабелем», по умолчанию сохранено «Выбирать
+автоматически»: явный APO запускает микрофонный эффект даже при установленном виртуальном кабеле и
+при любом режиме вывода, явный «Виртуальный кабель» никогда не переходит на APO, а «авто» сначала
+берёт свободный кабель и выбирает микрофонный APO только при выводе APO и без свободного кабеля.
+Тракт выключен, пока вы не выберете микрофон. Пока нет пригодного пути (свободного кабеля или
+микрофонного APO там, где его поддерживают компьютер и выбранный микрофон), микрофоны серые: щелчок
+по одному из них открывает «Настройки > Экспериментальное > Аудиовход» и объясняет почему; как
+только путь появится, микрофоны снова станут обычными. Перед голосовой цепочкой стоит
 эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы собеседник не слышал
 самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не выключите его в разделе
 «Настройки > Микрофон > Эхоподавление», и берёт эхо с того устройства воспроизведения, которое вы
@@ -1100,9 +1126,10 @@ Windows, как в калибровке 1.0), или его уровень в Wi
 добавляет pc_sound_in_mic (on, running, detail: пусто, microphone_off, starting, idle, no_output,
 old_windows, capture_unknown, process_unknown, render_unknown или unavailable), в текстовом статусе
 есть строка pc_sound_in_mic: пока функция включена или заблокирована, а --watch выдаёт событие
-pc_sound_in_mic. В микрофонном пути APO (режим APO без кабеля) точки подмешивания в выводе нет,
-поэтому пока работает микрофонный эффект, функция недоступна: путь становится none с причиной
-pc_sound_in_mic, нужен путь с кабелем/трактом.
+pc_sound_in_mic. В микрофонном пути APO (на вкладке «Аудиовход»
+выбран или настраивается «Микрофон CrossFX (APO)») точки подмешивания в выводе нет, поэтому пока
+работает микрофонный эффект, функция недоступна: путь становится none с причиной pc_sound_in_mic,
+нужен путь с кабелем/трактом.
 
 РЕЖИМЫ СКОРОСТИ В БРАУЗЕРЕ
 

@@ -343,6 +343,13 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
                 outcome.stderr = note;
             }
         }
+        Command::AudioInputMode(mode) => {
+            let note = app.audio_input_note(mode);
+            app.set_audio_input_mode(mode.clone());
+            if let Some(note) = note {
+                outcome.stderr = note;
+            }
+        }
 
         Command::WindowsParity { level, force } => {
             if let Err(refusal) = app.set_windows_parity(*level, *force) {
@@ -1264,6 +1271,10 @@ pub struct StatusDocument {
     /// the choice, the entry CrossFX runs and why, and the four entries. `null` on Linux, which has
     /// no sound modes, and on Windows until the engine has first read the endpoints.
     pub audio_mode: Option<AudioModeStatus>,
+    /// The microphone's audio input (Windows, 1.2.1), additive under schema 1: choice, path,
+    /// honest reason, set-up target, entries and capture registration flags. `null` on Linux and
+    /// before the engine's first input resolution.
+    pub audio_input: Option<AudioInputStatus>,
     /// CrossFX's own effect in Windows' audio engine (APO), additive under schema 1 (rev 4
     /// R4-D42): `{ "shipped": false }` in a build without it, otherwise the registration, state,
     /// record, heartbeat and freshness fields. `null` on Linux.
@@ -1632,6 +1643,104 @@ impl AudioModeStatus {
         if let Some(waiting) = self.waiting {
             line.push_str(", waiting: ");
             line.push_str(waiting);
+        }
+        line
+    }
+}
+
+/// The `audio_input` object of `--status --json` and `--watch` (1.2.1): the microphone's
+/// independent choice and path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioInputStatus {
+    /// The saved choice: `auto`, `apo`, `cable`, or a later version's value verbatim.
+    pub chosen: String,
+    /// `apo`, `cable` or `none`.
+    pub path: &'static str,
+    /// The entry actually used (`apo`/`cable`), or `null` for a `none` path.
+    pub effective: Option<&'static str>,
+    /// The set-up target (`apo` while the capture APO is being set up), or `null`.
+    pub intended: Option<&'static str>,
+    /// The honest reason code of a `none` path, or `null`.
+    pub state: Option<&'static str>,
+    /// The explicit choice that fell back to `auto` without it, with its reason; `null` otherwise.
+    pub unavailable: Option<AudioInputUnavailableStatus>,
+    /// Both entries in the selector's order.
+    pub entries: Vec<AudioInputEntryStatus>,
+    /// A capture APO registration (COM/list/pending) exists.
+    pub capture_registered: bool,
+    /// A capture registration waits for its Audiosrv restart.
+    pub capture_pending: bool,
+}
+
+/// An explicit input choice that cannot run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioInputUnavailableStatus {
+    /// `apo` or `cable`.
+    pub id: &'static str,
+    /// The reason code.
+    pub reason: &'static str,
+}
+
+/// One input entry in [`AudioInputStatus::entries`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioInputEntryStatus {
+    /// `apo` or `cable`.
+    pub id: &'static str,
+    pub available: bool,
+    pub reason: Option<&'static str>,
+}
+
+impl AudioInputStatus {
+    /// `resolution` as status/JSON says it.
+    #[must_use]
+    pub fn of(resolution: &crossfx_core::audio_mode::InputResolution) -> Self {
+        use crossfx_core::audio_mode::{InputEntry, InputPath};
+        let path = resolution.path;
+        let effective = match path {
+            InputPath::Apo => Some(InputEntry::Apo.key()),
+            InputPath::Cable => Some(InputEntry::Cable.key()),
+            InputPath::None(_) => None,
+        };
+        Self {
+            chosen: resolution.chosen.key().to_owned(),
+            path: path.key(),
+            effective,
+            intended: resolution.intended.map(InputEntry::key),
+            state: path.reason().map(|reason| reason.code()),
+            unavailable: resolution
+                .unavailable
+                .map(|unavailable| AudioInputUnavailableStatus {
+                    id: unavailable.entry.key(),
+                    reason: unavailable.reason.code(),
+                }),
+            entries: resolution
+                .entries
+                .iter()
+                .map(|status| AudioInputEntryStatus {
+                    id: status.entry.key(),
+                    available: status.available(),
+                    reason: status.reason.map(|reason| reason.code()),
+                })
+                .collect(),
+            capture_registered: resolution.facts.capture_registered,
+            capture_pending: resolution.facts.capture_pending,
+        }
+    }
+
+    /// The text `--status` line's value: `apo (auto)`, `none (apo), state: not_set_up`, with
+    /// `, unavailable: <id> <reason>` when an explicit choice fell back.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut line = format!("{} ({})", self.path, self.chosen);
+        if let Some(state) = self.state {
+            line.push_str(", state: ");
+            line.push_str(state);
+        }
+        if let Some(unavailable) = &self.unavailable {
+            line.push_str(&format!(
+                ", unavailable: {} {}",
+                unavailable.id, unavailable.reason
+            ));
         }
         line
     }
@@ -3000,6 +3109,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         apps_hidden: parity.changes(ParityClass::Full),
         speed_mode: SpeedModeStatus::of(app),
         audio_mode: app.audio_mode_status(),
+        audio_input: app.audio_input_status(),
         apo: crossfx_core::PLATFORM
             .audio_modes
             .then(|| ApoStatus::of(app)),
@@ -3232,6 +3342,9 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
             AudioModeStatus::line,
         );
         let _ = writeln!(out, "audio_mode: {mode}");
+        if let Some(input) = &doc.audio_input {
+            let _ = writeln!(out, "audio_input: {}", input.line());
+        }
         let _ = writeln!(out, "apo: {}", apo.state());
         if let Some(microphone) = apo
             .details
@@ -6130,8 +6243,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 20.
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(20));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 21.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(21));
     }
 
     #[cfg(target_os = "linux")]

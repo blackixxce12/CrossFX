@@ -531,7 +531,9 @@ impl App {
                 return;
             }
             if cf.devnode.is_some() {
-                log::info!("the FxSound driver installed by CrossFX is present already; not installing");
+                log::info!(
+                    "the FxSound driver installed by CrossFX is present already; not installing"
+                );
                 return;
             }
             if cf.restart_pending {
@@ -539,7 +541,9 @@ impl App {
                 return;
             }
             if !matches!(cf.edition, Edition::Setup | Edition::Msi) || !cf.bundled {
-                log::info!("this copy carries no FxSound driver package to install; not installing");
+                log::info!(
+                    "this copy carries no FxSound driver package to install; not installing"
+                );
                 return;
             }
         }
