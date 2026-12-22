@@ -2415,6 +2415,81 @@ fn capture_due_is_kept_during_input_setup_and_cleared_on_switch_or_ineligible() 
 }
 
 #[test]
+fn a_transient_microphone_loss_during_an_apo_helper_keeps_the_stored_due() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mic_id = "{0.0.1.00000000}.{22222222-2222-4222-8222-222222222222}";
+    let mic_guid = "{22222222-2222-4222-8222-222222222222}";
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Auto;
+    a.settings.audio_input_mode = AudioInputMode::Apo;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    tell(&mut a, resolved(&AudioMode::Auto, ModeFacts::default()));
+    let needs_setup = InputFacts {
+        selected: SelectedMicrophone::Eligible { registered: false },
+        ..base_input_facts()
+    };
+    tell_input(&mut a, &AudioInputMode::Apo, needs_setup);
+    let mut snap = capture_snapshot("none", "lane_mode", None);
+    snap.endpoint = Some(mic_id.to_owned());
+    a.receive(AudioToUi::ApoMicrophone(Some(snap)));
+    a.apo_busy = true;
+    a.apo_input_setup = true;
+    a.note_mode_record();
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    let wakes = DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    // The helper restarts Audiosrv and the engine briefly reports no microphone: the stored
+    // due must survive so task C does not remove the registration just made.
+    tell_input(
+        &mut a,
+        &AudioInputMode::Apo,
+        InputFacts {
+            selected: SelectedMicrophone::None,
+            ..base_input_facts()
+        },
+    );
+    assert_eq!(a.mic_apo_due(), None);
+    assert_eq!(
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.as_str()),
+        Some(mic_guid)
+    );
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), wakes);
+    // The same holds while the helper's successful completion awaits resolution.
+    a.apo_busy = false;
+    a.apo_input_setup = false;
+    a.apo_completion_pending = true;
+    a.apo_input_completion = true;
+    a.note_mode_record();
+    assert_eq!(a.mic_apo_due(), None);
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), wakes);
+    // An explicit cable still clears the due during a run.
+    a.settings.audio_input_mode = AudioInputMode::Cable;
+    let cable = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..base_input_facts()
+    };
+    tell_input(&mut a, &AudioInputMode::Cable, cable);
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(
+        DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+        wakes + 1
+    );
+}
+
+#[test]
 fn apo_completion_pending_survives_audio_mode_before_new_capture_snapshot() {
     let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
     if !PLATFORM.audio_modes {

@@ -2254,9 +2254,7 @@ impl Os for WindowsOs {
                 return Ok(DllFinalize::WrongPe);
             }
             if file_exists(path) {
-                if file_exists(&old) {
-                    let _ = std::fs::remove_file(&old);
-                }
+                clear_old_dll(&old)?;
                 std::fs::rename(path, &old).map_err(|error| {
                     OsError::new(
                         "rename(old)",
@@ -2679,14 +2677,21 @@ impl Os for WindowsOs {
 
     fn remove_old_dll(&mut self, dll_path: &Path) -> Result<bool, OsError> {
         let old = PathBuf::from(format!("{}.old", dll_path.to_string_lossy()));
-        match std::fs::remove_file(&old) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(OsError::new(
-                "remove(old)",
-                error.raw_os_error().unwrap_or(5).cast_unsigned(),
-            )),
+        let previous = PathBuf::from(format!("{}.prev", old.to_string_lossy()));
+        let mut removed = false;
+        for (path, what) in [(&old, "remove(old)"), (&previous, "remove(old.prev)")] {
+            match std::fs::remove_file(path) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(OsError::new(
+                        what,
+                        error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                    ));
+                }
+            }
         }
+        Ok(removed)
     }
 
     fn schedule_finalize_task(&mut self) -> Result<(), OsError> {
@@ -2939,10 +2944,50 @@ fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
     Ok(format!("\"{text}\" finalize"))
 }
 
+fn clear_old_dll(old: &Path) -> Result<(), OsError> {
+    clear_old_dll_with(old, &|path| std::fs::remove_file(path))
+}
+
+fn clear_old_dll_with(
+    old: &Path,
+    remove: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), OsError> {
+    if !file_exists(old) {
+        return Ok(());
+    }
+    match remove(old) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    // A previous DLL still mapped in audiodg cannot be deleted, but Windows allows it to be
+    // renamed; free the `.old` name so the replacement can keep its normal backup name. After
+    // the Audiosrv restart both are unlocked; an earlier `.prev` is removed before reusing it.
+    let previous = PathBuf::from(format!("{}.prev", old.to_string_lossy()));
+    if file_exists(&previous) {
+        match remove(&previous) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(OsError::new(
+                    "remove(old.prev)",
+                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                ));
+            }
+        }
+    }
+    std::fs::rename(old, &previous).map_err(|error| {
+        OsError::new(
+            "rename(old.prev)",
+            error.raw_os_error().unwrap_or(5).cast_unsigned(),
+        )
+    })
+}
+
 /// The fixed `cmd.exe` raw command for the post-exit file cleanup: wait briefly with `ping.exe`
-/// from System32, then `del /f /q` the four compiled-in APO files in `folder` (helper, DLL, staged
-/// `.new`, previous `.old`). The folder is known-folder + compiled-in name; quotes and cmd
-/// metacharacters are refused so the fixed wrapper cannot be injected into.
+/// from System32, then `del /f /q` the fixed APO files in `folder` (helper, DLL, staged `.new`,
+/// previous `.old` and `.old.prev`). The folder is known-folder + compiled-in name; quotes and
+/// cmd metacharacters are refused so the fixed wrapper cannot be injected into.
 fn file_cleanup_raw_command(folder: &Path) -> Result<String, OsError> {
     let text = folder.to_string_lossy();
     if text.is_empty()
@@ -2960,6 +3005,7 @@ fn file_cleanup_raw_command(folder: &Path) -> Result<String, OsError> {
         folder.join(APO_DLL_NAME),
         folder.join("crossfx_apo.dll.new"),
         folder.join("crossfx_apo.dll.old"),
+        folder.join("crossfx_apo.dll.old.prev"),
     ];
     let quoted: Vec<String> = files
         .iter()
@@ -3118,7 +3164,10 @@ impl Drop for Apartment {
 mod tests {
     use std::path::Path;
 
-    use super::{file_cleanup_raw_command, finalize_task_action, sessions_can_observe};
+    use super::{
+        clear_old_dll, clear_old_dll_with, file_cleanup_raw_command, finalize_task_action,
+        sessions_can_observe,
+    };
     use crate::os::{BOOT_MARKER_TOLERANCE, boot_marker_matches};
 
     #[test]
@@ -3144,6 +3193,7 @@ mod tests {
             "crossfx_apo.dll",
             "crossfx_apo.dll.new",
             "crossfx_apo.dll.old",
+            "crossfx_apo.dll.old.prev",
         ] {
             assert!(
                 raw.contains(&format!("\"C:\\Program Files\\CrossFX\\{name}\"")),
@@ -3163,6 +3213,37 @@ mod tests {
         ] {
             assert!(file_cleanup_raw_command(Path::new(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_locked_previous_dll_is_moved_aside_before_its_name_is_reused() {
+        let dir =
+            std::env::temp_dir().join(format!("crossfx-apo-clear-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old = dir.join("crossfx_apo.dll.old");
+        let previous = dir.join("crossfx_apo.dll.old.prev");
+        let locked_remove = |path: &Path| -> std::io::Result<()> {
+            if path == old {
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                std::fs::remove_file(path)
+            }
+        };
+        std::fs::write(&old, b"previous").expect("old");
+        clear_old_dll_with(&old, &locked_remove).expect("moves the locked old aside");
+        assert!(!old.exists(), "the .old name is free");
+        assert_eq!(std::fs::read(&previous).expect("moved old"), b"previous");
+        // An earlier `.prev` is removed before the name is reused.
+        std::fs::write(&old, b"next").expect("next old");
+        clear_old_dll_with(&old, &locked_remove).expect("reuses .prev");
+        assert_eq!(std::fs::read(&previous).expect("new moved old"), b"next");
+        // A normal removable `.old` is deleted and no `.prev` is created.
+        std::fs::remove_file(&previous).expect("clear prev");
+        std::fs::write(&old, b"plain").expect("plain old");
+        clear_old_dll(&old).expect("deletes plain old");
+        assert!(!old.exists() && !previous.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

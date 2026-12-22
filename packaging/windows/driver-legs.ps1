@@ -418,6 +418,7 @@ function Assert-SetupInstalled([string]$what, [string]$edition = 'setup') {
 # driver-bearing installer lays them down whether or not the driver itself is installed.
 function Assert-NoDriver([string]$what) {
     Assert-NoDriverOnSystem $what
+    Assert ($null -eq (Get-HklmValue $crossFxKey 'FxvadDriverFeature')) "$what left the FxvadDriver feature marker"
 }
 
 # No devnode, package or record.
@@ -428,7 +429,7 @@ function Assert-NoDriverOnSystem([string]$what) {
 }
 
 function Assert-Uninstalled([string]$what) {
-    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime', 'FxvadDeclined')) {
+    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime', 'FxvadDeclined', 'FxvadDriverFeature')) {
         Assert ($null -eq (Get-HklmValue $crossFxKey $name)) "$what left HKLM\$crossFxKey $name behind"
     }
     Assert-NoDriver $what

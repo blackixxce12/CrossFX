@@ -450,9 +450,11 @@ fn outside_wix_fxvad(wxs: &str) -> String {
 /// The .msi's driver (driver design rev 3, section 3.5; 1.2.1): the child feature FxvadDriver
 /// chooses whether the driver itself is installed and has no files of its own; the package's
 /// three files are in the main feature CrossFX, only in the driver-bearing form and not on ARM64,
-/// so a copy installed without the driver can install it later with "Install driver". Its levels
+/// so a copy installed without the driver can install it later with "Install driver". The feature
+/// carries one registry-only marker component (FxvadDriverState) so Windows Installer publishes
+/// its state and keeps it across maintenance runs. Its levels
 /// (the silent opt-in, and not offered while the original FxSound is installed, on a server, on
-/// ARM64 — never for memory integrity, OD23); its description, whole in the wizard's box; no
+/// ARM64 - never for memory integrity, OD23); its description, whole in the wizard's box; no
 /// ConfigurableDirectory; the edition values and the record read under crossfx-core's names; the
 /// record never deleted.
 #[test]
@@ -460,6 +462,31 @@ fn the_packages_driver_feature_is_1_1_0s() {
     use crossfx_core::fxvad;
     let wxs = text("crossfx.wxs");
     let feature = tag_with(&wxs, "Feature", "Id", "FxvadDriver");
+    let feature_block = &wxs[wxs
+        .find("<Feature Id=\"FxvadDriver\"")
+        .expect("FxvadDriver start")..];
+    let feature_block =
+        &feature_block[..feature_block.find("</Feature>").expect("FxvadDriver end")];
+    assert!(
+        feature_block.contains("<ComponentRef Id=\"FxvadDriverState\" />"),
+        "FxvadDriver has no state marker component"
+    );
+    let marker = tag_with(&wxs, "Component", "Id", "FxvadDriverState");
+    assert_eq!(attribute(marker, "Directory"), Some("INSTALLFOLDER"));
+    let marker_block = &wxs[wxs
+        .find("<Component Id=\"FxvadDriverState\"")
+        .expect("marker start")..];
+    let marker_block = &marker_block[..marker_block.find("</Component>").expect("marker end")];
+    assert!(
+        marker_block.contains("Name=\"FxvadDriverFeature\""),
+        "FxvadDriverState carries no state marker value"
+    );
+    let marker_value = tag_with(&wxs, "RegistryValue", "Name", "FxvadDriverFeature");
+    assert_eq!(attribute(marker_value, "Root"), Some("HKLM"));
+    assert_eq!(attribute(marker_value, "Key"), Some(fxvad::INSTALL_KEY));
+    assert_eq!(attribute(marker_value, "Type"), Some("integer"));
+    assert_eq!(attribute(marker_value, "Value"), Some("1"));
+    assert_eq!(attribute(marker_value, "KeyPath"), Some("yes"));
     assert_eq!(
         attribute(feature, "Title"),
         Some("FxSound Audio Enhancer driver (by FxSound LLC)")
@@ -668,6 +695,8 @@ fn the_packages_driver_feature_is_1_1_0s() {
         );
     }
     assert!(!common.contains("<Feature Id=\"FxvadDriver\""));
+    assert!(!common.contains("FxvadDriverState"));
+    assert!(!common.contains("FxvadDriverFeature"));
     assert!(!common.contains("<ui:WixUI Id=\"WixUI_FeatureTree\""));
 }
 
@@ -1331,6 +1360,7 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.new'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.old'));",
+        "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.old.prev'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx-apo-setup.exe'));",
     ] {
         assert!(iss.contains(wanted), "crossfx.iss lacks {wanted}");

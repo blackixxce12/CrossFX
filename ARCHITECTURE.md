@@ -712,11 +712,14 @@ the capture APO (`path = apo`), is the APO set-up target (`not_set_up`, `restart
 (`setup_for_input` before `note_mode_record`); `""` for explicit `cable`, ineligible microphone,
 `pc_sound_in_mic` or unavailable APO. During the start-up `input_off` before the input lane is
 attached (settings lane on, engine facts `input_enabled = false`) the due stays unknown and the
-stored record is preserved. After a failed/cancelled helper it is recomputed (cleared when no APO
-target remains; an explicit `apo` choice keeps the eligible microphone GUID as its set-up target),
-and cleared when the input switches to a cable or becomes ineligible; kept through a successful
-input set-up until both the new input resolution and capture snapshot confirm it, and wakes task C
-on change. A hidden SYSTEM task `CrossFX Engine
+stored record is preserved; likewise, while an APO helper runs or its successful completion awaits
+the new resolution, a transient loss of the microphone or audio service leaves the stored due
+untouched (explicit `cable` still clears it) so task C is not woken with an empty due. After a
+failed/cancelled helper it is recomputed (cleared when no APO target remains; an explicit `apo`
+choice keeps the eligible microphone GUID as its set-up target), and cleared when the input
+switches to a cable or becomes ineligible; kept through a successful input set-up until both the
+new input resolution and capture snapshot confirm it, and wakes task C on change. A hidden SYSTEM
+task `CrossFX Engine
 Repair` (registered through Task Scheduler COM/XML with fixed action `<ProgramFiles>\CrossFX\
 crossfx-apo-setup.exe task-c`, SYSTEM principal, logon + one-minute repetition + on-demand,
 IgnoreNew, PT2M, SDDL granting the console user's SID Run only; app wake via COM
@@ -1123,7 +1126,7 @@ carry it; that run's driver legs pack it into CI-only installers, which are neve
 | Artefact | The driver package | `LICENSE`, `license.rtf`, `NOTICE.txt` of the driver | `crossfx-driver-setup.exe` |
 |---|---|---|---|
 | setup program, `bundle = true` | inside; installed with the main program on non-ARM64 machines whether or not the task is chosen | inside; installed always | always |
-| `.msi`, `bundle = true` | inside, the main feature `CrossFX` (not on ARM64); the `FxvadDriver` feature only chooses whether the driver itself is installed | inside, the main feature | always |
+| `.msi`, `bundle = true` | inside, the main feature `CrossFX` (not on ARM64); the `FxvadDriver` feature only chooses whether the driver itself is installed (a registry-only marker component, `FxvadDriverFeature` = 1, keeps its state published to Windows Installer across maintenance runs) | inside, the main feature | always |
 | either, `bundle = false` | none | none, except what an earlier version installed while its record exists | always |
 | `.zip`, Linux packages | none | none | none |
 
@@ -1295,8 +1298,11 @@ blocked COM class behind. When not due on a supported host it may ensure `Engine
 `remove`/`unhook` never need it.
 
 **What registration writes.** The DLL is checked first (PE machine is native x64; if a staged
-`crossfx_apo.dll.new` exists it is verified, any old final renamed to `.old`, `.new` renamed into
-place and verified; missing or wrong PE exits 11 with no registry writes). Then COM class
+`crossfx_apo.dll.new` exists it is verified, any old final renamed to `.old` (a previous `.old`
+is deleted; if it cannot be deleted because an older audiodg still maps it, it is moved to
+`.old.prev` so the name is free, and cleanup after the restart removes both `.old` and
+`.old.prev`), `.new` renamed into place and verified; missing or wrong PE exits 11 with no
+registry writes). Then COM class
 `HKLM\SOFTWARE\Classes\CLSID\{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}` (`InprocServer32`, version,
 threading) and `HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{…}`; the context keys
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\<guid>\FxProperties\{context}`
@@ -1352,7 +1358,7 @@ carry neither APO file:
 | File | Built with | Driver |
 |---|---|---|
 | `crossfx-<version>-windows-x64-setup.exe` | Inno Setup 6.3 or later (`crossfx.iss`) | task `fxvad`: ticked by default in the wizard; a silent install installs it only with `/MERGETASKS="fxvad"` (or `/TASKS`); never offered where the original FxSound is installed, on ARM64 or on Windows Server |
-| `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it. The package files are in the main feature `CrossFX` (not on ARM64), so they remain when `FxvadDriver` is removed and `Install driver` can install it later |
+| `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it. The package files are in the main feature `CrossFX` (not on ARM64), so they remain when `FxvadDriver` is removed and `Install driver` can install it later; the feature carries a registry-only marker component (`FxvadDriverFeature` = 1) so Windows Installer keeps its state across maintenance runs |
 | `crossfx-<version>-windows-x64.zip` | the stage | none: portable; no APO files |
 
 Both x64 edition installers run `crossfx-apo-setup.exe register --from-installer
@@ -1364,11 +1370,12 @@ and its `.msi` components for the helper and DLL are `Permanent="yes"` so a majo
 remove them before the new registration repoints the CLSID. On a real uninstall, before the driver
 step and before any file is removed (`ApoUninstallStep` in `crossfx.iss`; `ApoUnhook` before
 `FxvadRemove` in the `.msi`, never during a major upgrade's old-version removal), the installer
-runs `unhook --restart-audio`; only exit 0 or 2 lets it remove the helper and the final, `.new`
-and `.old` DLL files with restart-delete for a mapped DLL, while any other outcome leaves them
-loadable and the uninstaller says so. `crossfx-apo-setup.exe` and `crossfx_apo.dll.new` are never
-staged in the tree the `.zip` packs; both installers give the APO helper and DLL the same
-hardened folder ACL as the driver helper, check the helper's manifest (`asInvoker`), delay-load
+runs `unhook --restart-audio`; only exit 0 or 2 lets it remove the helper and the final, `.new`,
+`.old` and `.old.prev` DLL files with restart-delete for a mapped DLL, while any other outcome
+leaves them loadable and the uninstaller says so. `crossfx-apo-setup.exe` and
+`crossfx_apo.dll.new` are never staged in the tree the `.zip` packs; both installers give the APO
+helper and DLL the same hardened folder ACL as the driver helper, check the helper's manifest
+(`asInvoker`), delay-load
 list and static imports, verify the DLL's PE machine and `apo/.cargo/config.toml` flags, ensure the
 helper's `--version` matches CrossFX's version, and prove that `plan --dll` is refused by name and
 that no installer script passes `--dll`. A local build (`build-windows.ps1`) builds the helper from

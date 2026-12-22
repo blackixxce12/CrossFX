@@ -403,6 +403,7 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
         APO_DLL_NAME,
         "crossfx_apo.dll.new",
         "crossfx_apo.dll.old",
+        "crossfx_apo.dll.old.prev",
         APO_SETUP_EXE,
     ] {
         let path = folder.join(name);

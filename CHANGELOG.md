@@ -114,7 +114,12 @@ Presets and their sound are unchanged; settings files of 1.2.0 and earlier read 
   APO DLL while the render effect is registered, the helper records the render restart pending and
   its safe restart gate checks active render sessions too (an older render pending is preserved);
   the restarted audio service makes the new DLL live for both effects. A failed capture sync keeps
-  an active capture pending marker instead of clearing it.
+  an active capture pending marker instead of clearing it. On an upgrade, an older `.old` DLL that
+  an audiodg still holds mapped is moved aside to `.old.prev` so the replacement can proceed; the
+  restart cleanup and uninstallers remove both backup names. While an APO helper runs or its
+  completion awaits the new resolution, a transient loss of the microphone during the Audiosrv
+  restart no longer clears `mic_apo_due` or wakes task C to remove the capture registration the
+  helper just made.
 - **Input reasons and UI states.** Input reasons use their own stable codes and labels
   (`input_off`, `no_microphone`, `no_cable`, `needs_second_cable`, `cable_in_use`,
   `pc_sound_in_mic`, ...); an explicit choice that is unavailable does not raise N7 when no
@@ -129,7 +134,11 @@ Presets and their sound are unchanged; settings files of 1.2.0 and earlier read 
   count instead of the render facts.
 - **Driver package and removal checks.** The ARM64 exclusion and CRLF/catalog checks cover the
   always-installed package files; the driver helper's reliable process check is covered by tests
-  for install, remove and the original's start/stop.
+  for install, remove and the original's start/stop. The `.msi`'s `FxvadDriver` feature carries a
+  registry-only marker component (`FxvadDriverFeature` = 1) so Windows Installer publishes its
+  installed state: an empty feature read back as `Null` in a maintenance run, which skipped
+  `FxvadInstall`; the marker is removed with the feature and uninstall and is never read by
+  CrossFX.
 
 ## [1.2.0] - 2026-12-22
 

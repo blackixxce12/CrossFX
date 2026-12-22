@@ -243,6 +243,22 @@ impl App {
         let chosen_apo = self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
             || resolution.chosen.chosen() == AudioInputMode::Apo;
         let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
+        // While an APO helper runs or waits for its resolution, the engine can briefly lose
+        // the audio service, microphone or eligibility; do not clear the stored due then,
+        // since waking task C on that transient would remove the registration the helper just
+        // made. An explicit cable still clears it.
+        let preserve_during_run = (self.apo_busy
+            || self.apo_input_setup
+            || self.apo_completion_pending
+            || self.apo_input_completion)
+            && self.settings.audio_input_mode.chosen() != AudioInputMode::Cable;
+        let cleared = || {
+            if preserve_during_run {
+                None
+            } else {
+                Some(String::new())
+            }
+        };
         // While an input set-up runs (or waits for its resolution to confirm), the helper must
         // find the selected microphone GUID even if the path before the helper was a cable (for
         // example setting up the APO from Audio input while auto or explicit cable is running).
@@ -252,11 +268,10 @@ impl App {
                 SelectedMicrophone::Eligible { .. }
             )
         {
-            return Some(
-                selected
-                    .and_then(crossfx_core::apo::canonical_endpoint_guid)
-                    .unwrap_or_default(),
-            );
+            return match selected.and_then(crossfx_core::apo::canonical_endpoint_guid) {
+                Some(guid) => Some(guid),
+                None => cleared(),
+            };
         }
         let eligible_due = match resolution.path {
             InputPath::Apo => true,
@@ -272,16 +287,19 @@ impl App {
             InputPath::None(InputReason::InputOff) | InputPath::Cable | InputPath::None(_) => false,
         };
         if !eligible_due {
-            return Some(String::new());
+            return cleared();
         }
         if resolution.chosen.chosen() == AudioInputMode::Cable && resolution.unavailable.is_some() {
             // Explicit cable: never the capture APO, even while no free cable exists.
-            return Some(String::new());
+            return cleared();
         }
         let Some(endpoint) = selected else {
-            return Some(String::new());
+            return cleared();
         };
-        Some(crossfx_core::apo::canonical_endpoint_guid(endpoint).unwrap_or_default())
+        match crossfx_core::apo::canonical_endpoint_guid(endpoint) {
+            Some(guid) => Some(guid),
+            None => cleared(),
+        }
     }
 
     /// Whether this copy's host and install can use the capture APO at all (resolution facts:

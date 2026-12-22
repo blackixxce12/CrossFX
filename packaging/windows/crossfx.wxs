@@ -239,7 +239,10 @@
 <?ifdef Fxvad?>
       <!-- FxSound LLC's driver (driver design rev 3, section 3.5): this feature chooses whether
            the driver itself is installed, updated or removed, and has no files of its own since
-           1.2.1 (the package and licences are the main feature's above).
+           1.2.1 (the package and licences are the main feature's above). The registry-only
+           state marker below keeps the feature published to Windows Installer: a feature with
+           no components has no persisted state, so a maintenance run would see it as Null and
+           skip FxvadInstall (T-C4m).
            No ConfigurableDirectory: the folder is CrossFX's, which never changes (DEFAULTFOLDER).
 
            Levels (Windows Installer evaluates them at CostFinalize, and not at all when ADDLOCAL,
@@ -276,6 +279,7 @@
         <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED)))" />
         <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED))" />
   <?endif?>
+        <ComponentRef Id="FxvadDriverState" />
       </Feature>
 <?endif?>
     </Feature>
@@ -339,6 +343,16 @@
         <File Id="FxvadCat" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvadntamd64.cat" KeyPath="yes" />
       </Component>
     </ComponentGroup>
+
+    <!-- A feature with no components is not published to Windows Installer's state: after an
+         install, a maintenance run saw FxvadDriver as Installed: Null and skipped FxvadInstall.
+         This marker value belongs to FxvadDriver (so the feature is tracked, migrated and
+         removed with it) and is not read by CrossFX or by the helper. The driver package files
+         belong to CrossFX above and stay whether or not this feature is selected. -->
+    <Component Id="FxvadDriverState" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\CrossFX" Name="FxvadDriverFeature" Type="integer"
+                     Value="1" KeyPath="yes" />
+    </Component>
 
     <!-- The original FxSound, by its Windows Installer upgrade code (crossfx_core::fxvad::
          FXSOUND_UPGRADE_CODE), detected only: FindRelatedProducts puts the product code of any

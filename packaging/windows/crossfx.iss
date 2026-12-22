@@ -2357,6 +2357,7 @@ begin
     RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll'));
     RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll.new'));
     RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll.old'));
+    RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll.old.prev'));
     RemoveApoFile(ExpandConstant('{app}\crossfx-apo-setup.exe'));
   end;
 end;
