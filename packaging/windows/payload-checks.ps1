@@ -863,8 +863,9 @@ function Assert-MsiDriverDecline([string]$name, [hashtable]$facts) {
 }
 
 # T-B2, T-B4m and T-B7 over a .msi's facts (Read-MsiFacts, or a test's made-up ones):
-#   T-B2   exactly $expected's files, each in its feature; the features CrossFX, and FxvadDriver
-#          only in a build with the driver; no FxSound LLC installer tool;
+#   T-B2   exactly $expected's files, each in its feature (the package files in CrossFX since
+#          1.2.1); the features CrossFX, and FxvadDriver only in a build with the driver; no
+#          FxSound LLC installer tool;
 #   T-B4m  crossfx_msi_actions.dll (Binary CrossFxMsiActions) in every form (the APO actions need
 #          it), WiX's Util actions once; CI-only actions (Ci*) in CI's server build and nowhere
 #          else; FxvadBundled #1 with the driver, #0 without (D18);

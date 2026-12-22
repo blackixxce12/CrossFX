@@ -26,7 +26,7 @@
   and, only in a build with FxSound LLC's driver (manifest.toml's bundle = true, or CI's opt-in;
   driver design rev 3, section 3.5):
 
-    Fxvad=1             the driver-bearing form: the feature FxvadDriver and the driver's licences
+    Fxvad=1             the driver-bearing form: the feature FxvadDriver, the driver's licences and its package
     DriverStageDir      the driver tree, staged apart from StageDir (which never holds drivers\):
                         <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt} and
                         <dir>\drivers\fxvad\x64\{fxvad.inf,fxvad.sys,fxvadntamd64.cat}, the INF
@@ -53,8 +53,11 @@
   A build with the driver offers FxSound LLC's FxSound Audio Enhancer driver, unmodified, as the
   feature FxvadDriver: selected in the wizard, installed by a silent install only when ADDLOCAL
   names it, never offered while the original FxSound is installed, and installed and removed only
-  by the helper crossfx-driver-setup.exe, never by Windows Installer itself. Without the driver,
-  CrossFX plays through VB-CABLE, another virtual cable or the original FxSound's driver.
+  by the helper crossfx-driver-setup.exe, never by Windows Installer itself. The package's three
+  files belong to the main feature CrossFX and are placed on every non-ARM64 machine whether or
+  not FxvadDriver is chosen (1.2.1), so "Install driver" in Settings can install the driver later.
+  Without the driver, CrossFX plays through VB-CABLE, another virtual cable or the original
+  FxSound's driver.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
@@ -226,9 +229,17 @@
       <ComponentGroupRef Id="FxvadLicences" />
 <?endif?>
 <?ifdef Fxvad?>
-      <!-- FxSound LLC's driver (driver design rev 3, section 3.5): only the package, the three
-           placed and catalog-checked files, whose bytes the helper installs; its licences are
-           the main feature's (above), so they are there whether or not the driver is chosen.
+      <!-- FxSound LLC's driver package (1.2.1): the three placed and catalog-checked files,
+           whose bytes the helper installs. They are the main feature's, like the licences, so
+           that a copy installed without the driver can still install it later with "Install
+           driver" in Settings > Experimental. Not on ARM64 (WIX_NATIVE_MACHINE 0xAA64 = 43620),
+           where this version never installs the driver. -->
+      <ComponentGroupRef Id="FxvadPackage" />
+<?endif?>
+<?ifdef Fxvad?>
+      <!-- FxSound LLC's driver (driver design rev 3, section 3.5): this feature chooses whether
+           the driver itself is installed, updated or removed, and has no files of its own since
+           1.2.1 (the package and licences are the main feature's above).
            No ConfigurableDirectory: the folder is CrossFX's, which never changes (DEFAULTFOLDER).
 
            Levels (Windows Installer evaluates them at CostFinalize, and not at all when ADDLOCAL,
@@ -265,7 +276,6 @@
         <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED)))" />
         <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = &quot;#1&quot; AND WIX_UPGRADE_DETECTED))" />
   <?endif?>
-        <ComponentGroupRef Id="FxvadPackage" />
       </Feature>
 <?endif?>
     </Feature>
@@ -316,15 +326,16 @@
 
 <?ifdef Fxvad?>
     <!-- The package, by name and nothing else from the driver tree (F1), one file to a
-         component: the helper installs from these three bytes-as-signed files. -->
+         component: the helper installs from these three bytes-as-signed files. Installed with
+         the main feature, not on ARM64. -->
     <ComponentGroup Id="FxvadPackage" Directory="FxvadPackageFolder">
-      <Component Id="FxvadInf">
+      <Component Id="FxvadInf" Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620">
         <File Id="FxvadInf" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvad.inf" KeyPath="yes" />
       </Component>
-      <Component Id="FxvadSys">
+      <Component Id="FxvadSys" Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620">
         <File Id="FxvadSys" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvad.sys" KeyPath="yes" />
       </Component>
-      <Component Id="FxvadCat">
+      <Component Id="FxvadCat" Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620">
         <File Id="FxvadCat" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvadntamd64.cat" KeyPath="yes" />
       </Component>
     </ComponentGroup>

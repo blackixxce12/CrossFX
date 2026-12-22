@@ -400,19 +400,27 @@ function Assert-SetupInstalled([string]$what, [string]$edition = 'setup') {
             Assert (-not $present) "$what carries no driver but installed $relative"
         }
     }
+    # Since 1.2.1 the package files are in CrossFX's folder in every driver-bearing installer,
+    # chosen or not (so "Install driver" in Settings can install them later).
+    foreach ($relative in $packageFiles) {
+        $present = Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf
+        if ($bundled -eq 1) {
+            Assert $present "$what carries the driver but installed no $relative"
+        } else {
+            Assert (-not $present) "$what carries no driver but installed $relative"
+        }
+    }
     return $bundled
 }
 
-# Nothing of the driver: no package files in CrossFX's folder, then nothing on the system.
+# No driver on the system (devnode, package in the driver store, record). The package files in
+# CrossFX's folder are the installer's business (Assert-SetupInstalled): since 1.2.1 a
+# driver-bearing installer lays them down whether or not the driver itself is installed.
 function Assert-NoDriver([string]$what) {
-    foreach ($relative in $packageFiles) {
-        Assert (-not (Test-Path -LiteralPath (Join-Path $installDir $relative))) "$what installed $relative"
-    }
     Assert-NoDriverOnSystem $what
 }
 
-# No devnode, package or record (the package files in CrossFX's folder aside: a chosen task
-# installs them before the helper runs, and they go with the uninstall).
+# No devnode, package or record.
 function Assert-NoDriverOnSystem([string]$what) {
     Assert (@(Get-FxvadDevnodes).Count -eq 0) "$what left a $hardwareId devnode: $(@(Get-FxvadDevnodes) -join ', ')"
     Assert (@(Get-FxvadPackages).Count -eq 0) "$what left an fxvad.inf package: $(@(Get-FxvadPackages) -join ', ')"
@@ -806,8 +814,9 @@ if ($Leg -contains 'T-C4m') {
             Assert ((Get-HklmValue $recordKey 'DeviceInstanceId') -eq $instance) "$name's $($pass[0]) changed the devnode"
         }
         # Modify removes the driver feature: FxvadRemove's dry run says 0 and "remove" takes the
-        # devnode, the package and the record; Windows Installer takes the package files; the
-        # licences stay with CrossFX (the main feature's).
+        # devnode, the package from the driver store and the record; the package files and the
+        # licences stay with CrossFX (the main feature's since 1.2.1), so it can be installed
+        # again with "Install driver".
         $modifyLog = Join-Path $LogDir "$name-modify-remove.log"
         $code = Install-Msi $CiServerMsi 'REMOVE=FxvadDriver' $modifyLog
         Assert ($code -eq 0 -or $code -eq 3010) "$name's Modify (REMOVE=FxvadDriver) exited with $code"
@@ -815,13 +824,13 @@ if ($Leg -contains 'T-C4m') {
         Assert (Test-ActionRan $modifyText 'FxvadRemove') "$name's Modify did not run FxvadRemove"
         Assert (-not (Test-ActionRan $modifyText 'FxvadInstall')) "$name's Modify ran FxvadInstall"
         Assert-NoDriver "$name's Modify"
-        foreach ($relative in $driverLicences) {
+        foreach ($relative in $driverLicences + $packageFiles) {
             Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name's Modify removed $relative"
         }
         Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'msi') "$name's Modify removed the edition"
         # The removal records FxvadDeclined = 1. A same-version upgrade to the first package after
         # it must keep the feature absent (FxvadDeclinedState and the quoted Level condition), run
-        # no FxvadInstall, leave no package files, and keep the marker for the app and installers.
+        # no FxvadInstall, keep the package files and the marker for the app and installers.
         Assert ((Get-HklmValue $crossFxKey 'FxvadDeclined') -eq 1) "$name's Modify did not record the declined marker"
         $declinedLog = Join-Path $LogDir "$name-upgrade-after-removal.log"
         $code = Install-Msi $firstCiServerMsi '' $declinedLog
@@ -829,6 +838,9 @@ if ($Leg -contains 'T-C4m') {
         $declinedText = Get-LogText $declinedLog
         Assert (-not (Test-ActionRan $declinedText 'FxvadInstall')) "$name's upgrade after the removal restored the driver"
         Assert-NoDriver "$name's upgrade after the removal"
+        foreach ($relative in $packageFiles) {
+            Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name's upgrade after the removal lost $relative"
+        }
         Assert ((Get-HklmValue $crossFxKey 'FxvadDeclined') -eq 1) "$name's upgrade after the removal lost the declined marker"
         $CiServerMsi = $firstCiServerMsi
     }

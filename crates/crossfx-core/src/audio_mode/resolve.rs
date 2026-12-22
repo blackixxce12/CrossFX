@@ -199,12 +199,15 @@ pub enum Reason {
     OtherSession,
     /// Entry 4: no FxSound driver from another program is present.
     NoDriver,
+    /// Entry 3: another program's FxSound driver is present, so CrossFX does not install its own
+    /// beside it (and has none of its own installed).
+    OtherDriverPresent,
 }
 
 impl Reason {
     /// Every reason, the two that carry a number with 0 in its place: what the translation audit
     /// reads the labels of.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::InDevelopment,
         Self::NotInThisVersion,
         Self::Windows10,
@@ -230,6 +233,7 @@ impl Reason {
         Self::ProblemCode(0),
         Self::OtherSession,
         Self::NoDriver,
+        Self::OtherDriverPresent,
     ];
 
     /// The reason's label, the translation key: one line of the selector's status line, and the
@@ -265,6 +269,7 @@ impl Reason {
             Self::ProblemCode(_) => "Not working (code %s)",
             Self::OtherSession => "In use by CrossFX in another user's session",
             Self::NoDriver => "No FxSound driver from another program",
+            Self::OtherDriverPresent => "Another program's FxSound driver is present",
         }
     }
 
@@ -297,6 +302,7 @@ impl Reason {
             Self::ProblemCode(_) => "problem_code",
             Self::OtherSession => "other_session",
             Self::NoDriver => "no_driver",
+            Self::OtherDriverPresent => "other_driver_present",
         }
     }
 
@@ -644,7 +650,19 @@ impl ModeFacts {
             Entry::Apo => self.apo.reason(),
             Entry::Cable if self.cable => None,
             Entry::Cable => Some(Reason::NoCable),
-            Entry::FxsoundCrossfx => self.crossfx_driver.reason(),
+            Entry::FxsoundCrossfx => {
+                let c = &self.crossfx_driver;
+                if c.devnode.is_none()
+                    && self.other_driver.is_some()
+                    && !c.restart_pending
+                    && !c.original_installed
+                    && !c.arm64
+                {
+                    Some(Reason::OtherDriverPresent)
+                } else {
+                    c.reason()
+                }
+            }
             Entry::FxsoundOther => match self.other_driver {
                 Some(state) => state.reason(),
                 None => Some(Reason::NoDriver),

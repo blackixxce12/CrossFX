@@ -305,13 +305,14 @@ impl App {
             self.driver_setup.availability.helper_present
                 && cf.devnode.is_some()
                 && !cf.original_installed
+                && !self.driver_original_running()
                 && !resolution.facts.outside_console
                 && resolution.status(Entry::FxsoundCrossfx).reason != Some(Reason::OtherSession)
         });
         ModesPane {
             resolution,
             halt: self.modes_halt(),
-            original_running: self.original_fxsound_running(),
+            original_running: self.driver_original_running(),
             apo_busy: self.apo_busy,
             apo_pending_removal: self.apo_record.pending_removal,
             apo: self.apo_status.clone(),
@@ -467,7 +468,7 @@ impl App {
     pub(super) fn e3_driver_link(&self, message: &str) -> Option<NoticeLink> {
         let resolution = self.audio_mode.as_ref()?;
         (message == crossfx_audio::AudioError::NoVirtualDevice.to_string()
-            && modes::e3_offers_the_driver(&resolution.facts))
+            && modes::e3_offers_the_driver(&resolution.facts, self.driver_original_running()))
         .then(|| self.driver_install_link(resolution.facts.crossfx_driver.edition))
     }
 

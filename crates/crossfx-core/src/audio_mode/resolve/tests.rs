@@ -882,6 +882,66 @@ fn a_driver_waiting_for_its_restart_or_without_an_endpoint_is_never_removed_or_n
 }
 
 #[test]
+fn another_programs_driver_is_entry_threes_reason_after_the_protective_ones() {
+    let base = without_crossfx_driver(everything());
+    assert_eq!(
+        base.reason(Entry::FxsoundCrossfx),
+        Some(Reason::OtherDriverPresent)
+    );
+    // Before install_failed and edition reasons (1.2.1).
+    for change in [
+        (|f: &mut ModeFacts| f.crossfx_driver.install_failed = Some(12)) as fn(&mut ModeFacts),
+        |f: &mut ModeFacts| f.crossfx_driver.edition = Edition::Zip,
+        |f: &mut ModeFacts| f.crossfx_driver.recorded = true,
+        |f: &mut ModeFacts| f.crossfx_driver.bundled = false,
+    ] {
+        let mut facts = base;
+        change(&mut facts);
+        assert_eq!(
+            facts.reason(Entry::FxsoundCrossfx),
+            Some(Reason::OtherDriverPresent)
+        );
+    }
+    // After original_installed, arm64 and restart_pending.
+    let mut original = base;
+    original.crossfx_driver.original_installed = true;
+    assert_eq!(
+        original.reason(Entry::FxsoundCrossfx),
+        Some(Reason::OriginalInstalled)
+    );
+    let mut arm64 = base;
+    arm64.crossfx_driver.arm64 = true;
+    assert_eq!(
+        arm64.reason(Entry::FxsoundCrossfx),
+        Some(Reason::Arm64)
+    );
+    let mut pending = base;
+    pending.crossfx_driver.restart_pending = true;
+    assert_eq!(
+        pending.reason(Entry::FxsoundCrossfx),
+        Some(Reason::RestartPending)
+    );
+    // Own devnode present: its own state, not the other driver.
+    let mut own = everything();
+    own.crossfx_driver.devnode = Some(DriverState::DisabledDevice);
+    assert_eq!(
+        own.reason(Entry::FxsoundCrossfx),
+        Some(Reason::DisabledDevice)
+    );
+    // No other driver: the ordinary edition reason returns.
+    let mut plain = without_other_driver(base);
+    assert_eq!(
+        plain.reason(Entry::FxsoundCrossfx),
+        Some(Reason::NotInstalled)
+    );
+    plain.crossfx_driver.edition = Edition::Zip;
+    assert_eq!(
+        plain.reason(Entry::FxsoundCrossfx),
+        Some(Reason::ZipEdition)
+    );
+}
+
+#[test]
 fn the_reason_codes_are_the_designs() {
     let codes = [
         (Reason::InDevelopment, "in_development"),
@@ -909,6 +969,7 @@ fn the_reason_codes_are_the_designs() {
         (Reason::ProblemCode(52), "problem_code"),
         (Reason::OtherSession, "other_session"),
         (Reason::NoDriver, "no_driver"),
+        (Reason::OtherDriverPresent, "other_driver_present"),
     ];
     for (reason, code) in codes {
         assert_eq!(reason.code(), code);
@@ -918,7 +979,7 @@ fn the_reason_codes_are_the_designs() {
     assert_eq!(Reason::ProblemCode(52).number(), Some(52));
     assert_eq!(Reason::NoCable.number(), None);
     // Every variant is in ALL once, with its label non-empty.
-    assert_eq!(Reason::ALL.len(), 25);
+    assert_eq!(Reason::ALL.len(), 26);
     for reason in Reason::ALL {
         assert!(!reason.label().is_empty(), "{reason:?}");
         assert!(!reason.code().is_empty(), "{reason:?}");

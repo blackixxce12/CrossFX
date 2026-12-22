@@ -235,25 +235,30 @@ The driver is installed when you choose it: its box is ticked by default in the 
 setup program and of the .msi, and a silent install installs it only when asked
 (/MERGETASKS="fxvad" for the setup program, ADDLOCAL=ALL for the .msi). Only the setup program and
 the .msi contain it; the portable .zip does not, and no installer offers it on ARM64 in this
-version. It is installed only when no FxSound driver is there already, and never replaces a newer
-one. CrossFX removes the driver only if CrossFX installed it, and never while the original FxSound
-is installed. Please report problems with the driver as CrossFX installed it to CrossFX, not to
-FxSound LLC.
+version. On every non-ARM64 copy installed by those x64 installers, the package files are placed
+in drivers\fxvad\x64 even when the driver itself is not installed, so "Install driver" in Settings
+can install it later. It is installed only when no FxSound driver is there already, and never
+replaces a newer one. CrossFX removes the driver only if CrossFX installed it, and never while the
+original FxSound is installed. Please report problems with the driver as CrossFX installed it to
+CrossFX, not to FxSound LLC.
 
 In Settings > Experimental > Audio mode, entry 3 ("FxSound driver (installed by CrossFX)") offers
-"Install driver" and "Remove driver" when the installed setup or .msi carries the helper and
-package. Each asks for confirmation and one administrator prompt, disables the buttons while busy,
-and reports every outcome and failure code. "Remove driver" removes only the driver CrossFX
-installed: a read-only check first asks a second question (default No, leave the device) if another
-program has installed a driver on CrossFX's device; it leaves the driver untouched while the
-original FxSound is installed or running, in another user's session, or when CrossFX cannot hand
-the playback default back first, and may ask for a Windows restart. CrossFX remembers a driver you
-removed or declined in the installer (FxvadDeclined under HKLM\SOFTWARE\CrossFX): an update
-through setup.exe or the .msi does not bring it back unless you explicitly choose the driver
-task/feature again, and uninstall clears it. When another program's FxSound driver was seen and is
-gone, no FxSound driver is installed and you have not declined or removed it, CrossFX offers once
-to install the bundled driver with an "Install driver" button, in the window or as a desktop
-notification at a hidden start (never a startup window). The manual buttons remain available.
+"Install driver" and "Remove driver" when the installed setup or .msi carries the helper. Each
+asks for confirmation and one administrator prompt, disables the buttons while busy, and reports
+every outcome and failure code. "Install driver" installs the bundled driver when no FxSound
+driver is installed; it is refused while the original FxSound is installed or running, while
+another program's FxSound driver is present, and on ARM64. "Remove driver" is shown only for the
+driver CrossFX installed: a read-only check first asks a second question (default No, leave the
+device) if another program has installed a driver on CrossFX's device; it leaves the driver
+untouched while the original FxSound is installed or running, in another user's session, or when
+CrossFX cannot hand the playback default back first, and may ask for a Windows restart. CrossFX
+remembers a driver you removed or declined in the installer (FxvadDeclined under
+HKLM\SOFTWARE\CrossFX): an update through setup.exe or the .msi does not bring it back unless you
+explicitly choose the driver task/feature again, and uninstall clears it. When another program's
+FxSound driver was seen and is gone, no FxSound driver is installed and you have not declined or
+removed it, CrossFX offers once to install the bundled driver with an "Install driver" button, in
+the window or as a desktop notification at a hidden start (never a startup window). The manual
+buttons remain available.
 
 When the setup installs the driver, Windows makes the new FxSound device your default for
 everything. The setup program puts your previous defaults back; the .msi leaves that to CrossFX's
@@ -622,8 +627,8 @@ WHAT IS IN THIS FOLDER
                     for Windows 11 (the x64 setup program and .msi only; not in the .zip)
   presets\          the factory presets: Factsoft and BonusPresets (.fac), Input (.toml)
   drivers\fxvad\    FxSound LLC's driver: its licences (LICENSE, license.rtf) and NOTICE.txt, and
-                    in x64\ the driver package if you chose it (the setup program and the .msi
-                    only)
+                    in x64\ the driver package, installed on every non-ARM64 copy of the x64
+                    setup program and .msi whether or not you chose to install the driver
   LICENSE           CrossFX's licence, the GNU Affero General Public License 3 or later
   NOTICE.txt        the credits, the third-party components and FxSound LLC's driver
   COPYING.rnnoise   BSD-3-Clause, for the RNNoise noise suppression built into crossfx.exe
@@ -935,18 +940,23 @@ https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC написал�
 установки и пакета .msi, а при тихой установке драйвер ставится, только если это указано в
 командной строке (/MERGETASKS="fxvad" для программы установки, ADDLOCAL=ALL для .msi). Драйвер
 есть только в программе установки и в пакете .msi; в переносном архиве .zip его нет, и ни один
-установщик не предлагает его на ARM64 в этой версии. Драйвер устанавливается, только если драйвера
-FxSound ещё нет, и никогда не заменяет более новый. CrossFX удаляет драйвер, только если сам его
-установил, и никогда не удаляет, пока установлен оригинальный FxSound. О проблемах с драйвером,
-который установил CrossFX, сообщайте в проект CrossFX, а не в FxSound LLC.
+установщик не предлагает его на ARM64 в этой версии. В каждой копии для не-ARM64, установленной
+этими установщиками x64, файлы пакета кладутся в drivers\fxvad\x64, даже если сам драйвер не
+выбран, — чтобы «Установить драйвер» в настройках мог поставить его позже. Драйвер
+устанавливается, только если драйвера FxSound ещё нет, и никогда не заменяет более новый. CrossFX
+удаляет драйвер, только если сам его установил, и никогда не удаляет, пока установлен
+оригинальный FxSound. О проблемах с драйвером, который установил CrossFX, сообщайте в проект
+CrossFX, а не в FxSound LLC.
 
 В «Настройки > Экспериментальное > Режим звука» пункт 3 («Драйвер FxSound (установлен CrossFX)»)
 предлагает «Установить драйвер» и «Удалить драйвер», когда установка из setup.exe или .msi несёт
-помощник и пакет драйвера. Каждое действие спрашивает подтверждение и один запрос прав
-администратора, блокирует кнопки на время работы и сообщает об итоге и коде ошибки. «Удалить
-драйвер» удаляет только драйвер, установленный CrossFX: сначала выполняется проверка только на
-чтение, и если другая программа установила драйвер на устройство CrossFX, задаётся второй вопрос
-(по умолчанию «Нет» — оставить устройство); драйвер не трогается, пока установлен или запущен
+помощник. Каждое действие спрашивает подтверждение и один запрос прав администратора, блокирует
+кнопки на время работы и сообщает об итоге и коде ошибки. «Установить драйвер» ставит поставляемый
+драйвер, когда драйвера FxSound нет; отказ, если установлен или запущен оригинальный FxSound,
+если есть драйвер FxSound другой программы, а также на ARM64. «Удалить драйвер» показывается
+только для драйвера, установленного CrossFX: сначала выполняется проверка только на чтение, и
+если другая программа установила драйвер на устройство CrossFX, задаётся второй вопрос (по
+умолчанию «Нет» — оставить устройство); драйвер не трогается, пока установлен или запущен
 оригинальный FxSound, в сеансе другого пользователя или если CrossFX не смог вернуть устройство
 воспроизведения по умолчанию, и может попросить перезапуск Windows. CrossFX помнит удалённый или
 отклонённый в установщике драйвер (FxvadDeclined в HKLM\SOFTWARE\CrossFX): обновление через
@@ -1345,8 +1355,8 @@ CrossFX («Настройки > Аудио > Эффекты устройств�
                     микрофона в Windows 11 (только в установщике и .msi для x64; в архиве .zip их нет)
   presets\          заводские шаблоны: Factsoft и BonusPresets (.fac), Input (.toml)
   drivers\fxvad\    драйвер FxSound LLC: его лицензии (LICENSE, license.rtf) и NOTICE.txt, а в
-                    x64\ — пакет драйвера, если вы его выбрали (только в программе установки и
-                    в пакете .msi)
+                    x64\ — пакет драйвера; он ставится в каждой копии для не-ARM64 из программы
+                    установки и пакета .msi для x64, независимо от выбора установки драйвера
   LICENSE           лицензия CrossFX — GNU Affero General Public License версии 3 или более
                     поздней
   NOTICE.txt        благодарности, сторонние компоненты и драйвер FxSound LLC

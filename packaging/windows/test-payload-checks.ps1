@@ -104,26 +104,26 @@ $goodFeatures = @(
     , @('CrossFX', 'cApoHelper')
     , @('CrossFX', 'cApoDll')
     , @('CrossFX', 'cFxLicence')
-    , @('FxvadDriver', 'cInf')
+    , @('CrossFX', 'cInf')
 )
 $goodExpected = @{
     'crossfx.exe' = 'CrossFX'; 'license' = 'CrossFX'; 'presets\factsoft\1.fac' = 'CrossFX'
     'crossfx-driver-setup.exe' = 'CrossFX'; 'crossfx-apo-setup.exe' = 'CrossFX'; 'crossfx_apo.dll.new' = 'CrossFX'
-    'drivers\fxvad\license' = 'CrossFX'; 'drivers\fxvad\x64\fxvad.inf' = 'FxvadDriver'
+    'drivers\fxvad\license' = 'CrossFX'; 'drivers\fxvad\x64\fxvad.inf' = 'CrossFX'
 }
 
 Test-Case 'T-B2 .msi: files by folder, name and feature pass' {
     $payload = ConvertTo-MsiPayload (New-Tables $goodFiles $goodFeatures)
     if ($payload.Count -ne 8) { throw "payload has $($payload.Count) files" }
-    if ($payload['drivers\fxvad\x64\fxvad.inf'].Feature -ne 'FxvadDriver') { throw 'the INF is not in FxvadDriver' }
+    if ($payload['drivers\fxvad\x64\fxvad.inf'].Feature -ne 'CrossFX') { throw 'the INF is not in CrossFX' }
     if ($payload['crossfx-apo-setup.exe'].Feature -ne 'CrossFX') { throw 'the APO helper is not in CrossFX' }
     if ($payload['crossfx_apo.dll.new'].Feature -ne 'CrossFX') { throw 'the APO DLL is not in CrossFX' }
     if ($payload['presets\factsoft\1.fac'].Directory -ne 'dirFactsoft') { throw 'the preset is not in dirFactsoft' }
     Assert-MsiPayload 'fixture.msi' $payload $goodExpected
 }
-Test-Case 'T-B2 .msi: a package file in the main feature fails' {
-    $features = @($goodFeatures | ForEach-Object { if ($_[1] -eq 'cInf') { , @('CrossFX', 'cInf') } else { , $_ } })
-    Assert-Throws { Assert-MsiPayload 'fixture.msi' (ConvertTo-MsiPayload (New-Tables $goodFiles $features)) $goodExpected } 'T-B2:' 'in the feature CrossFX, not FxvadDriver'
+Test-Case 'T-B2 .msi: a package file in the driver-only feature fails' {
+    $features = @($goodFeatures | ForEach-Object { if ($_[1] -eq 'cInf') { , @('FxvadDriver', 'cInf') } else { , $_ } })
+    Assert-Throws { Assert-MsiPayload 'fixture.msi' (ConvertTo-MsiPayload (New-Tables $goodFiles $features)) $goodExpected } 'T-B2:' 'in the feature FxvadDriver, not CrossFX'
 }
 Test-Case 'T-B2 .msi: the driver licence in the package folder fails (a name-only check would pass it)' {
     $files = @($goodFiles | ForEach-Object { if ($_[0] -eq 'FxvadLicence') { , @('FxvadLicence', 'cFxLicence', 'LICENSE', 'FxvadPackageFolder') } else { , $_ } })
@@ -206,7 +206,7 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     }
 }
 $noDriverExpected = @{}
-foreach ($k in $goodExpected.Keys) { if ($goodExpected[$k] -eq 'CrossFX') { $noDriverExpected[$k] = 'CrossFX' } }
+foreach ($k in $goodExpected.Keys) { if ($goodExpected[$k] -eq 'CrossFX' -and -not $k.StartsWith('drivers\fxvad\x64\')) { $noDriverExpected[$k] = 'CrossFX' } }
 
 Test-Case 'T-B4m: the three forms pass (with the driver, CI''s server build, without the driver)' {
     Assert-MsiForm 'driver.msi' (New-Facts -Driver) $goodExpected -WithDriver
@@ -676,7 +676,8 @@ function New-Image([string]$name, [hashtable]$expected) {
     [System.IO.File]::WriteAllText((Join-Path $dir 'crossfx-0.0.0-windows-x64.msi'), 'made-up admin package')
     return $dir
 }
-# The tables of a .msi that installs $expected's files (CrossFX, or FxvadDriver for the package).
+# The tables of a .msi that installs $expected's files (all in CrossFX since 1.2.1; the package
+# files are the main feature's whether or not the driver itself is chosen).
 function New-ImageTables([hashtable]$expected) {
     $dirFor = @{ '' = 'INSTALLFOLDER'; 'presets\factsoft' = 'dirFactsoft'; 'drivers\fxvad' = 'FxvadFolder'; 'drivers\fxvad\x64' = 'FxvadPackageFolder' }
     $files = @()
@@ -685,7 +686,7 @@ function New-ImageTables([hashtable]$expected) {
     foreach ($key in $expected.Keys) {
         $folder = if ($key.Contains('\')) { $key.Substring(0, $key.LastIndexOf('\')) } else { '' }
         $files += , @("f$i", "c$i", ($key -split '\\')[-1], $dirFor[$folder])
-        $features += , @($(if ($folder -eq 'drivers\fxvad\x64') { 'FxvadDriver' } else { 'CrossFX' }), "c$i")
+        $features += , @('CrossFX', "c$i")
         $i++
     }
     return @{

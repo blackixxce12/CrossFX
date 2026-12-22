@@ -79,9 +79,12 @@ CrossFX follows these conditions. CrossFX is not affiliated with FxSound LLC.
 What CrossFX does with the driver. The installers install it when you choose it. It is chosen by
 default in their wizards; a silent install installs it only when asked (setup program:
 /MERGETASKS="fxvad"; .msi: ADDLOCAL=ALL). Neither installs anything when an FxSound driver is
-installed already, and neither replaces a newer one. CrossFX removes the driver only if CrossFX
-installed it, and never while the original FxSound is installed. The package files are FxSound
-LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line endings that its signature
+installed already, and neither replaces a newer one. On non-ARM64 machines the x64 installers place
+the driver package files in drivers\fxvad\x64 whether or not the driver itself is chosen, so that
+Settings can install it later; the driver is still installed only when chosen and allowed. CrossFX
+removes the driver only if CrossFX installed it, and never while the original FxSound is installed.
+The package files are FxSound LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line
+endings that its signature
 covers, which the fxsound-app repository stores as LF. FxSound's name only identifies the driver
 and its maker: Windows shows the device under FxSound's own names, and CrossFX never renames it.
 Please report problems with the driver as CrossFX installed it to CrossFX, not to FxSound LLC.

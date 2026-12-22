@@ -1318,6 +1318,9 @@ const MEAN_THE_ORIGINAL: &[&str] = &[
     "Not installed beside the original FxSound",
     "Removed, perhaps with the original FxSound",
     "No FxSound driver from another program",
+    "Another program's FxSound driver is present",
+    "Another program's FxSound driver is installed. CrossFX does not install its own driver \
+     beside it. Use “%s” if it works, or remove that program's driver.",
     "No playback device: add the FxSound driver",
     // FxSound LLC's driver and the original FxSound in the driver's notices N4–N6, N8 and the
     // status words (item 3.4, W7, `crossfx-ui/src/modes.rs`).

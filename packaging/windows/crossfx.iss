@@ -493,11 +493,13 @@ Source: "{#ApoDllFile}"; DestDir: "{app}"; DestName: "crossfx_apo.dll.new"; Chec
 Source: "{#FxvadDir}\LICENSE"; DestDir: "{app}\drivers\fxvad"; Flags: ignoreversion uninsrestartdelete
 Source: "{#FxvadDir}\license.rtf"; DestDir: "{app}\drivers\fxvad"; Flags: ignoreversion uninsrestartdelete
 Source: "{#FxvadDir}\NOTICE.txt"; DestDir: "{app}\drivers\fxvad"; Flags: ignoreversion uninsrestartdelete
-; The package, by name and nothing else from the driver tree (F1): when the task is chosen or
-; CrossFX's record says its device is installed (an upgrade repairs or updates it from these).
-Source: "{#FxvadDir}\x64\fxvad.inf"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverFilesWanted; Flags: ignoreversion uninsrestartdelete
-Source: "{#FxvadDir}\x64\fxvad.sys"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverFilesWanted; Flags: ignoreversion uninsrestartdelete
-Source: "{#FxvadDir}\x64\fxvadntamd64.cat"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverFilesWanted; Flags: ignoreversion uninsrestartdelete
+; The package, by name and nothing else from the driver tree (F1): installed with CrossFX on
+; every non-ARM64 machine this installer with the driver runs on, chosen or not, so that
+; "Install driver" in Settings can install the driver later; the task decides only whether the
+; driver itself is installed now (DriverStep).
+Source: "{#FxvadDir}\x64\fxvad.inf"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverPackageWanted; Flags: ignoreversion uninsrestartdelete
+Source: "{#FxvadDir}\x64\fxvad.sys"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverPackageWanted; Flags: ignoreversion uninsrestartdelete
+Source: "{#FxvadDir}\x64\fxvadntamd64.cat"; DestDir: "{app}\drivers\fxvad\x64"; Check: DriverPackageWanted; Flags: ignoreversion uninsrestartdelete
 #endif
 
 [Registry]
@@ -1162,11 +1164,12 @@ begin
     (PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)));
 end;
 
-// The package's Check: the task is chosen, or CrossFX's device or record is there, which the
-// step updates or repairs from these files (rev 2 section 3.4.4).
-function DriverFilesWanted: Boolean;
+// The package's Check (1.2.1): installed with CrossFX on every non-ARM64 machine, chosen or
+// not, so that "Install driver" in Settings can install the driver later; the task decides only
+// whether the driver itself is installed now (DriverStep).
+function DriverPackageWanted: Boolean;
 begin
-  Result := WizardIsTaskSelected('fxvad') or OwnedOnlyWanted;
+  Result := not IsArm64;
 end;
 
 // Text as RTF: the three special characters escaped, everything outside ASCII as \uN? (RTF's

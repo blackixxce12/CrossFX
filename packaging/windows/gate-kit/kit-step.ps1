@@ -740,7 +740,7 @@ function Invoke-A1SetupInstall {
     # same words for every other code that keeps the driver out (wave 5 fix round 1, pb8).
     Add-KitCheck 'the driver is not offered because the original FxSound is installed (plan exit code 3)' ($text.Contains('The driver is not offered: plan exit code 3')) 'log: "The driver is not offered: plan exit code 3"'
     Add-KitCheck 'the helper''s install never ran' (-not $text.Contains('The driver step: crossfx-driver-setup.exe install'))
-    Add-KitCheck 'no driver package files in CrossFX''s folder' (-not (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys')))
+    Add-KitCheck 'the driver package files are in CrossFX''s folder, for Install driver' ((Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.inf') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvadntamd64.cat') -PathType Leaf))
     Test-PhaseAUntouched $a0 $before $after
 }
 
@@ -814,7 +814,7 @@ function Invoke-A2Msi([string]$kind) {
     Add-KitCheck 'CrossFX is installed by the .msi' (@($after.crossfx_entries).Count -eq 1 -and [string]$after.edition -eq 'msi')
     Add-KitCheck 'the driver feature is not installed (Level 0 beside the original)' (-not ($text -match 'Feature: FxvadDriver; Installed: \w+;\s+Request: Local'))
     Add-KitCheck 'FxvadInstall did not run' (-not (Test-MsiActionRan $text 'FxvadInstall'))
-    Add-KitCheck 'no driver package files in CrossFX''s folder' (-not (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys')))
+    Add-KitCheck 'the driver package files are in CrossFX''s folder, for Install driver' ((Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.inf') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvadntamd64.cat') -PathType Leaf))
     Test-PhaseAUntouched $a0 $before $after
 }
 
@@ -1372,7 +1372,7 @@ function Invoke-C4Install([string]$kind) {
         Add-KitCheck 'CrossFX is installed by the .msi' (@($after.crossfx_entries).Count -eq 1 -and [string]$after.edition -eq 'msi')
         Add-KitCheck 'FxvadInstall did not run' (-not (Test-MsiActionRan $text 'FxvadInstall'))
         Add-KitCheck "no $FxvadHardwareId devnode, no record" (@($after.devnodes).Count -eq 0 -and $null -eq $after.record)
-        Add-KitCheck 'no driver package files in CrossFX''s folder' (-not (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys')))
+        Add-KitCheck 'the driver package files are in CrossFX''s folder, for Install driver' ((Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.inf') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvadntamd64.cat') -PathType Leaf))
         $differ = @(Compare-KitDefaults $before.defaults $after.defaults)
         Add-KitCheck 'the defaults are the ones before the install' ($differ.Count -eq 0) "differ: $($differ -join ', ')"
         Save-C4Last 'plain' ''

@@ -173,6 +173,13 @@ pub struct DriverTools {
     /// Waiting for the engine's [`AudioToUi::DefaultHandedBack`] before starting an elevated
     /// removal: when the request went out.
     pub(super) awaiting_handback: Option<Instant>,
+    /// Whether a process named `FxSound.exe` runs, read independently of the power switch and
+    /// of the output lane's warning (1.2.1): cached at most once a second.
+    pub(super) original_process_running: bool,
+    /// When `original_process_running` was last read.
+    pub(super) original_process_checked: Option<Instant>,
+    /// Tests' value for `original_process_running` (`None` in the program).
+    pub(super) original_process_override: Option<bool>,
 }
 
 /// The one helper run in progress.
@@ -204,6 +211,9 @@ impl DriverTools {
             quiet_loss: false,
             offer_offered: false,
             awaiting_handback: None,
+            original_process_running: false,
+            original_process_checked: None,
+            original_process_override: None,
         }
     }
 }
@@ -231,7 +241,56 @@ impl App {
         self.driver_setup.armed = true;
         self.driver_setup.availability = availability;
         self.driver_setup.waker = Some(waker);
+        self.refresh_original_process(Instant::now());
         let _ = self.maybe_offer_driver_install();
+    }
+
+    /// Whether a process named `FxSound.exe` runs now, independent of the power switch and the
+    /// output lane's warning: cached, refreshed by `poll_driver_setup` at most once a second.
+    #[must_use]
+    pub(crate) fn original_fxsound_process_running(&self) -> bool {
+        self.driver_setup
+            .original_process_override
+            .unwrap_or(self.driver_setup.original_process_running)
+    }
+
+    /// Refresh the cached process check when it is older than a second.
+    pub(super) fn refresh_original_process(&mut self, now: Instant) {
+        if self.driver_setup.original_process_override.is_some() {
+            return;
+        }
+        if self
+            .driver_setup
+            .original_process_checked
+            .is_some_and(|checked| now.saturating_duration_since(checked) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.driver_setup.original_process_checked = Some(now);
+        #[cfg(windows)]
+        {
+            self.driver_setup.original_process_running =
+                crossfx_audio::wasapi_guard::original_fxsound_running();
+        }
+        #[cfg(not(windows))]
+        {
+            self.driver_setup.original_process_running = false;
+        }
+    }
+
+    /// Tests only: set whether a process named `FxSound.exe` is taken to run.
+    #[doc(hidden)]
+    pub fn set_fxsound_process_running_for_tests(&mut self, running: bool) {
+        self.driver_setup.original_process_override = Some(running);
+        self.driver_setup.original_process_running = running;
+        self.driver_setup.original_process_checked = Some(Instant::now());
+    }
+
+    /// Whether the original FxSound runs for the driver actions and the selector: the lane's own
+    /// detection (power on) or the independent process check.
+    #[must_use]
+    pub(crate) fn driver_original_running(&self) -> bool {
+        self.original_fxsound_running() || self.original_fxsound_process_running()
     }
 
     /// Replace the helper runner with `runner` (tests only: never an elevated process).
@@ -274,6 +333,7 @@ impl App {
             && cf.bundled
             && !cf.arm64
             && !cf.original_installed
+            && !self.driver_original_running()
             && !cf.restart_pending
             && cf.devnode.is_none()
             && facts.other_driver.is_none()
@@ -324,7 +384,7 @@ impl App {
         if !self.driver_setup.availability.can_install() {
             return false;
         }
-        if self.original_fxsound_running() || self.driver_setup.running.is_some() {
+        if self.driver_original_running() || self.driver_setup.running.is_some() {
             return false;
         }
         true
@@ -458,7 +518,7 @@ impl App {
         if let Some(resolution) = self.audio_mode.as_ref() {
             let facts = &resolution.facts;
             let cf = facts.crossfx_driver;
-            if cf.original_installed || self.original_fxsound_running() {
+            if cf.original_installed || self.driver_original_running() {
                 self.raise_notice(Words::new(|| tr(DRIVER_ORIGINAL_PROTECTED_NOTICE)));
                 return;
             }
@@ -468,6 +528,18 @@ impl App {
             }
             if cf.arm64 {
                 log::info!("the FxSound driver is not offered on ARM64; not installing");
+                return;
+            }
+            if cf.devnode.is_some() {
+                log::info!("the FxSound driver installed by CrossFX is present already; not installing");
+                return;
+            }
+            if cf.restart_pending {
+                log::info!("the FxSound driver waits for a Windows restart; not installing");
+                return;
+            }
+            if !matches!(cf.edition, Edition::Setup | Edition::Msi) || !cf.bundled {
+                log::info!("this copy carries no FxSound driver package to install; not installing");
                 return;
             }
         }
@@ -508,7 +580,7 @@ impl App {
             self.raise_notice(Words::new(|| tr(DRIVER_UNATTENDED_LEFT_NOTICE)));
             return;
         }
-        if cf.original_installed || self.original_fxsound_running() {
+        if cf.original_installed || self.driver_original_running() {
             self.raise_notice(Words::new(|| tr(DRIVER_ORIGINAL_PROTECTED_NOTICE)));
             return;
         }
@@ -672,6 +744,7 @@ impl App {
     /// stays handed back until the process actually ends: never a second concurrent helper and
     /// never the default put back under a helper that may still be removing the device.
     pub(super) fn poll_driver_setup(&mut self, now: Instant) -> bool {
+        self.refresh_original_process(now);
         if let Some(started) = self.driver_setup.awaiting_handback
             && now.saturating_duration_since(started) >= DRIVER_HANDBACK_TIMEOUT
         {
@@ -1356,6 +1429,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
     enum DriverSetupVerbForTest {
         Install,
         Remove,
@@ -1403,6 +1477,55 @@ mod tests {
                 requests.lock().expect("requests").is_empty(),
                 "the original running must block before any helper request"
             );
+        }
+    }
+
+    #[test]
+    fn a_running_original_process_blocks_actions_with_power_off_and_without_its_product() {
+        if !PLATFORM.audio_modes {
+            return;
+        }
+        // Power is off and the output lane has no warning: the process check alone must block
+        // both install and removal, and hide the pane's Install driver action (1.2.1).
+        for (facts, verb) in [
+            (
+                facts_with(None, false, None),
+                DriverSetupVerbForTest::Install,
+            ),
+            (
+                facts_with(Some(DriverState::Working), false, None),
+                DriverSetupVerbForTest::Remove,
+            ),
+        ] {
+            let (runner, requests) = fake_runner(vec![DriverRunResult::Exited(0)]);
+            let mut app = start_with(facts, both(), runner);
+            app.state.power = false;
+            assert!(!app.original_fxsound_running());
+            app.set_fxsound_process_running_for_tests(true);
+            app.state.dismiss_notification();
+            assert!(app.driver_original_running());
+            let pane = app.modes_pane();
+            assert!(pane.original_running);
+            assert!(!pane.driver_install_available);
+            assert!(!pane.driver_remove_available);
+            assert_eq!(pane.action(Entry::FxsoundCrossfx, false), None);
+            let expects_install = matches!(verb, DriverSetupVerbForTest::Install);
+            match verb {
+                DriverSetupVerbForTest::Install => app.start_driver_install(),
+                DriverSetupVerbForTest::Remove => app.start_driver_remove(),
+            }
+            wait_idle(&mut app);
+            assert_eq!(
+                app.state.notification.as_deref(),
+                Some(tr(DRIVER_ORIGINAL_PROTECTED_NOTICE).as_str())
+            );
+            assert!(requests.lock().expect("requests").is_empty());
+            // Stopping the process clears the block.
+            app.set_fxsound_process_running_for_tests(false);
+            assert!(!app.driver_original_running());
+            let pane = app.modes_pane();
+            assert!(!pane.original_running);
+            assert_eq!(pane.driver_install_available, expects_install);
         }
     }
 

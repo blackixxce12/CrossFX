@@ -2,8 +2,10 @@ FxSound Audio Enhancer virtual audio driver (fxvad) — notice
 
 This folder belongs to CrossFX's Windows installers, its setup program and its .msi. It holds the
 licences and notices of FxSound LLC's FxSound Audio Enhancer virtual audio driver, and in x64\ the
-driver package itself, if you chose to install the driver. The package is exactly as FxSound LLC
-publishes it: unmodified, and attestation-signed through Microsoft (Microsoft Windows Hardware
+driver package itself (installed by the x64 installers on non-ARM64 machines whether or not you
+chose to install the driver, so that Settings can install it later). The package is exactly as
+FxSound LLC publishes it: unmodified, and attestation-signed through Microsoft (Microsoft Windows
+Hardware
 Compatibility Publisher). Attestation signing does not mean that Microsoft tested or endorses the
 driver.
 
@@ -46,7 +48,9 @@ CrossFX (https://github.com/blackixxce12/CrossFX/issues), not to FxSound LLC.
 What CrossFX does with it. CrossFX's setup program and its .msi install the driver when you choose
 it. It is chosen by default in their wizards; a silent install installs it only when asked
 (setup program: /MERGETASKS="fxvad"; .msi: ADDLOCAL=ALL). Neither installs anything when an
-FxSound driver is installed already, and neither replaces a newer one. CrossFX removes the
-driver only if CrossFX installed it, and never while the original FxSound is installed. The
-files are FxSound LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line endings
-that its signature covers, which the fxsound-app repository stores as LF.
+FxSound driver is installed already, and neither replaces a newer one. On non-ARM64 machines the
+x64 installers place the driver package files here whether or not the driver itself is chosen;
+the driver is still installed only when chosen and allowed. CrossFX removes the driver only if
+CrossFX installed it, and never while the original FxSound is installed. The files are FxSound
+LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line endings that its signature
+covers, which the fxsound-app repository stores as LF.

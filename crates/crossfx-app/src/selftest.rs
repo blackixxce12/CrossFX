@@ -569,7 +569,13 @@ fn check_virtual_device(probed: bool, mode: &ModeCheck) -> Check {
                 } else {
                     playback.join(", ")
                 };
-                let remedy = if crossfx_ui::modes::e3_offers_the_driver(&resolution.facts) {
+                // FxSound.exe running is checked directly, as the window does (1.2.1).
+                let original_running =
+                    crossfx_audio::wasapi_guard::original_fxsound_running();
+                let remedy = if crossfx_ui::modes::e3_offers_the_driver(
+                    &resolution.facts,
+                    original_running,
+                ) {
                     format!(
                         "add the FxSound driver with CrossFX's setup ({}), or install VB-CABLE \
                          ({}) or another virtual cable",

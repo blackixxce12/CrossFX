@@ -65,8 +65,9 @@
              OutputManifestFile) and the .msi's File, Component, Directory and FeatureComponents
              tables, by folder and name: the stage and the helper in the feature CrossFX, the
              APO helper and crossfx_apo.dll.new in CrossFX (R4-D43), the driver's licences and
-             notice in CrossFX, the package files only in FxvadDriver; each file's SHA-256 the
-             staged one's; no fxdevcon*, DfxInstall* or DfxSetupDrv*.
+             notice in CrossFX, the package files in CrossFX too (1.2.1: installed with the main
+             feature, chosen or not, not on ARM64); each file's SHA-256 the staged one's; no
+             fxdevcon*, DfxInstall* or DfxSetupDrv*.
       T-B4   the .zip: the stage and nothing else, no driver file, no licence of the driver, no
              helper, no custom-action DLL, no APO file; the published setup program built
              without CiServerDriverTest (its version information says so); the packed helper is
@@ -1129,7 +1130,7 @@ function Assert-BuiltMsi([string]$msi, [switch]$WithDriver, [string]$LicenceDir,
     }
     if ($WithDriver) {
         foreach ($package in $packageNames) {
-            $expected["drivers\fxvad\x64\$package"] = 'FxvadDriver'
+            $expected["drivers\fxvad\x64\$package"] = 'CrossFX'
         }
     }
     Assert-MsiForm (Split-Path -Leaf $msi) (Read-MsiFacts $msi) $expected -WithDriver:$WithDriver -CiServer:$CiServer

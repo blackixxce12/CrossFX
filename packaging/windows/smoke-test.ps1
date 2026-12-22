@@ -17,7 +17,8 @@
 
       * installed silently, per machine;
       * the setup program only: its edition values under HKLM\SOFTWARE\CrossFX, written at
-        install and gone after the uninstall, and no driver package without /MERGETASKS="fxvad";
+        install and gone after the uninstall, the driver package's files present in every driver-bearing
+  x64 install (chosen or not; 1.2.1) and no driver itself without /MERGETASKS="fxvad";
       * neither installer makes a desktop shortcut or an automatic start that was not asked for;
       * the installed tree checked as the .zip's is (the setup program adds its uninstaller and
         the driver helper, and with the driver its licences), and
@@ -509,6 +510,7 @@ function Assert-Uninstalled([string]$what, [switch]$Kept) {
 # Read through the 64-bit view, as the installers write them.
 $crossFxKey = 'SOFTWARE\CrossFX'
 $driverLicences = @('drivers\fxvad\LICENSE', 'drivers\fxvad\license.rtf', 'drivers\fxvad\NOTICE.txt')
+$driverPackage = @('drivers\fxvad\x64\fxvad.inf', 'drivers\fxvad\x64\fxvad.sys', 'drivers\fxvad\x64\fxvadntamd64.cat')
 function Get-CrossFxValue([string]$name) {
     $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
     try {
@@ -580,11 +582,10 @@ Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-inst
 $msiFiles = @('crossfx-driver-setup.exe', 'crossfx-apo-setup.exe', 'crossfx_apo.dll', 'crossfx_apo.dll.new', 'crossfx_apo.dll.old')
 $msiBundled = Assert-EditionValues 'the .msi' 'msi'
 if ($msiBundled -eq 1) {
-    $msiFiles += $driverLicences
+    $msiFiles += $driverLicences + $driverPackage
 }
 Assert-Installed 'the .msi' $msiFiles $numeric
 Assert-Extras 'the .msi' $false $false
-Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent .msi install without ADDLOCAL installed the driver package'
 # Each installer refuses to go over the other's installation (two entries, one folder).
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-over-msi.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the setup program installed over the .msi'
@@ -603,11 +604,10 @@ $setupFiles = @('unins000.exe', 'unins000.dat', 'unins000.msg', 'crossfx-driver-
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-install.log`""
 $bundled = Assert-EditionValues 'the setup program' 'setup'
 if ($bundled -eq 1) {
-    $setupFiles += $driverLicences
+    $setupFiles += $driverLicences + $driverPackage
 }
 Assert-Installed 'the setup program' $setupFiles $treeVersion
 Assert-Extras 'a silent install' $false $false
-Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent install without /MERGETASKS="fxvad" installed the driver package'
 Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-over-setup.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the .msi installed over the setup program'
 Write-Host '  the .msi refuses to install over it'
@@ -679,7 +679,6 @@ Remove-ItemProperty -LiteralPath $runKey -Name $product
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-choices-off.log`""
 Assert-Extras 'the upgrade after the automatic start was switched off' $true $false
 Assert-Installed 'the upgrade with the choices kept' $setupFiles $treeVersion
-Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'the other choices installed the driver package'
 
 # An upgrade that fails part-way, here on a preset another program holds open, which Setup cannot
 # replace: silent, it gives up (exit 5, Abort at the Retry box) and rolls back, deleting every file

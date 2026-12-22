@@ -1063,25 +1063,29 @@ redistributing it on those terms. CrossFX is not affiliated with FxSound LLC.
 
 The setup installs the driver when its box is ticked: ticked by default in the wizard, and a silent
 install installs it only with `/MERGETASKS="fxvad"` (setup program) or `ADDLOCAL=ALL` (`.msi`). It
-installs it only when no FxSound driver is there already, and never replaces a newer one. The
-`.zip` contains no driver, and nothing installs one on ARM64 in this version. CrossFX removes the
-driver only if CrossFX installed it, and never while the original FxSound is installed. While the
-original FxSound runs, CrossFX steps aside. When another program holds the device in exclusive
-mode, CrossFX stops and gives the sound back without retrying. Please report problems with the
-driver as CrossFX installed it here, not to FxSound LLC.
+installs it only when no FxSound driver is there already, and never replaces a newer one. On every
+non-ARM64 copy installed by a driver-bearing x64 setup program or `.msi`, the driver's package
+files are placed in `drivers\fxvad\x64` even when the driver itself is not chosen or is declined, so
+that **Install driver** in Settings can install it later. The `.zip` contains no driver, and nothing
+installs one on ARM64 in this version. CrossFX removes the driver only if CrossFX installed it, and
+never while the original FxSound is installed. While the original FxSound runs, CrossFX steps
+aside. When another program holds the device in exclusive mode, CrossFX stops and gives the sound
+back without retrying. Please report problems with the driver as CrossFX installed it here, not to
+FxSound LLC.
 
 **Install and remove the driver in Settings.** In Settings > Experimental > Audio mode, entry 3
 (**FxSound driver (installed by CrossFX)**) offers **Install driver** and **Remove driver** when
-the installed copy is the x64 setup program or `.msi` that carried the driver's helper and
-package. Each asks for confirmation and then for administrator rights, one action at a time, and
-the buttons are disabled while it runs. **Install driver** installs the bundled FxSound driver
-again (it is refused while the original FxSound is installed or running, or while another
-program's FxSound driver is present, and on ARM64). **Remove driver** removes only the driver
-CrossFX installed: it first runs a read-only check, and if another program has installed a driver
-on CrossFX's device it asks a second question with **No** (leave the device) as the default; it
-also leaves the driver untouched while the original FxSound is installed or running, when another
-user's session holds CrossFX, or when CrossFX cannot hand the playback default back first. A
-removal can ask for a Windows restart. Notices name every outcome and failure code.
+the installed copy is the x64 setup program or `.msi` that carried the driver's helper. Each asks
+for confirmation and then for administrator rights, one action at a time, and the buttons are
+disabled while it runs. **Install driver** installs the bundled FxSound driver when CrossFX's own
+driver is absent and no other program's FxSound driver is present; it is refused while the
+original FxSound is installed or running, and on ARM64. **Remove driver** is offered only for the
+driver CrossFX itself installed: it first runs a read-only check, and if another program has
+installed a driver on CrossFX's device it asks a second question with **No** (leave the device) as
+the default; it also leaves the driver untouched while the original FxSound is installed or
+running, when another user's session holds CrossFX, or when CrossFX cannot hand the playback
+default back first. A removal can ask for a Windows restart. Notices name every outcome and failure
+code.
 
 CrossFX also remembers when you removed the driver, declined it in the installer, or the
 installer left it out (`FxvadDeclined` in `HKLM\SOFTWARE\CrossFX`): an update through `setup.exe`

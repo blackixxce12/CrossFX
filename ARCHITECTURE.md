@@ -1029,8 +1029,8 @@ carry it; that run's driver legs pack it into CI-only installers, which are neve
 
 | Artefact | The driver package | `LICENSE`, `license.rtf`, `NOTICE.txt` of the driver | `crossfx-driver-setup.exe` |
 |---|---|---|---|
-| setup program, `bundle = true` | inside; installed when the task is chosen or CrossFX's record exists | inside; installed always | always |
-| `.msi`, `bundle = true` | inside, feature `FxvadDriver` only | inside, the main feature | always |
+| setup program, `bundle = true` | inside; installed with the main program on non-ARM64 machines whether or not the task is chosen | inside; installed always | always |
+| `.msi`, `bundle = true` | inside, the main feature `CrossFX` (not on ARM64); the `FxvadDriver` feature only chooses whether the driver itself is installed | inside, the main feature | always |
 | either, `bundle = false` | none | none, except what an earlier version installed while its record exists | always |
 | `.zip`, Linux packages | none | none | none |
 
@@ -1252,7 +1252,7 @@ carry neither APO file:
 | File | Built with | Driver |
 |---|---|---|
 | `crossfx-<version>-windows-x64-setup.exe` | Inno Setup 6.3 or later (`crossfx.iss`) | task `fxvad`: ticked by default in the wizard; a silent install installs it only with `/MERGETASKS="fxvad"` (or `/TASKS`); never offered where the original FxSound is installed, on ARM64 or on Windows Server |
-| `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it |
+| `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it. The package files are in the main feature `CrossFX` (not on ARM64), so they remain when `FxvadDriver` is removed and `Install driver` can install it later |
 | `crossfx-<version>-windows-x64.zip` | the stage | none: portable; no APO files |
 
 Both x64 edition installers run `crossfx-apo-setup.exe register --from-installer

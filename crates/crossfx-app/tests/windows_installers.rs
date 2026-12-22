@@ -447,11 +447,14 @@ fn outside_wix_fxvad(wxs: &str) -> String {
     kept
 }
 
-/// The .msi's driver (driver design rev 3, section 3.5): the child feature FxvadDriver with only
-/// the package's three files, only in the driver-bearing form; its levels (the silent opt-in, and
-/// not offered while the original FxSound is installed, on a server, on ARM64 — never for memory
-/// integrity, OD23); its description, whole in the wizard's box; no ConfigurableDirectory;
-/// the edition values and the record read under crossfx-core's names; the record never deleted.
+/// The .msi's driver (driver design rev 3, section 3.5; 1.2.1): the child feature FxvadDriver
+/// chooses whether the driver itself is installed and has no files of its own; the package's
+/// three files are in the main feature CrossFX, only in the driver-bearing form and not on ARM64,
+/// so a copy installed without the driver can install it later with "Install driver". Its levels
+/// (the silent opt-in, and not offered while the original FxSound is installed, on a server, on
+/// ARM64 — never for memory integrity, OD23); its description, whole in the wizard's box; no
+/// ConfigurableDirectory; the edition values and the record read under crossfx-core's names; the
+/// record never deleted.
 #[test]
 fn the_packages_driver_feature_is_1_1_0s() {
     use crossfx_core::fxvad;
@@ -1395,8 +1398,9 @@ fn the_installers_carry_the_apo_files_and_actions() {
     }
     assert!(!wxs.contains("ApoOutcomeInit"));
     assert!(!wxs.contains("APODRIVEROUTCOME"));
-    // The APO components/actions plus FxvadDeclineNote's client-Windows condition (1.2.0).
-    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 15);
+    // The APO components/actions, FxvadDeclineNote's client-Windows condition (1.2.0), and the
+    // three driver package components (1.2.1: never installed on ARM64).
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 18);
     // The deferred ApoRegister runs after the deferred FxvadOutcomeEnsure in the execution script,
     // not only after a SetProperty (SEC-A1); its SetProperty is before the action.
     let deferred_register = tags(&wxs, "Custom")
@@ -1549,8 +1553,9 @@ fn the_setup_programs_driver_step_holds() {
         "(PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)))"
     ));
     assert!(owned.contains("CrossFxRecordExists"));
-    let files = routine(&iss, "function DriverFilesWanted: Boolean;");
-    assert!(files.contains("WizardIsTaskSelected('fxvad') or OwnedOnlyWanted"));
+    let files = routine(&iss, "function DriverPackageWanted: Boolean;");
+    assert!(files.contains("Result := not IsArm64;"));
+    assert!(!iss.contains("DriverFilesWanted"));
     let step = routine(&iss, "procedure DriverStep;");
     assert!(step.contains("else if OwnedOnlyWanted then"));
     // R2: a helper that left no outcome for its run (never started, or refused before its place
