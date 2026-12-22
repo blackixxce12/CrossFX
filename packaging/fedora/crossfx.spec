@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.2.1
+Version:        1.2.2
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,10 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Tue Dec 22 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.2-1
+- Update to 1.2.2: the chosen APO's action button stays reachable when the pointer moves
+  below the rows, and pending APO rows are selectable
+
 * Tue Dec 22 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.2.1-1
 - Update to 1.2.1: Audio output and Audio input as independent choices on Windows, capture-only
   and render-only APO helper actions, honest Install driver and Remove driver, and the driver

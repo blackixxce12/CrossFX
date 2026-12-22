@@ -5,6 +5,22 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-12-22
+
+CrossFX 1.2.2 fixes the APO actions in Settings > Experimental on Windows: a chosen APO that
+needs setting up, restoring or restarting keeps its panel and its primary button while the
+pointer moves down to the buttons, so crossing the rows in between no longer changes the panel
+and hides the action. Rows waiting for an audio-service restart or reload are selectable as
+well. Settings, presets and their sound are unchanged.
+
+### Fixed
+- **APO action buttons reachable below the rows (Windows).** On both the Audio output and
+  Audio input tabs the panel and the primary action (Set up, Restore, Start now) of the chosen
+  APO stay while the pointer is below the rows; moving the mouse from the first APO row to the
+  button no longer replaces it with another entry's panel. On the Audio output tab an APO row
+  waiting for a restart or reload can be chosen like the one not set up yet. The buttons open
+  the same confirmation dialogs and helper actions as before.
+
 ## [1.2.1] - 2026-12-22
 
 CrossFX 1.2.1 makes the Windows sound modes and microphone independent choices and makes

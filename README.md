@@ -95,9 +95,9 @@ has three Windows files:
 
 | File | What it is |
 |---|---|
-| `crossfx-1.2.1-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, asks about shortcuts and starting with Windows (below), and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard. On Windows 11 x64 it also carries CrossFX's own audio effect ([APO mode](#apo-mode-windows-11)) |
-| `crossfx-1.2.1-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. It makes the Start menu shortcut, and its driver is a feature, selected in the wizard. On Windows 11 x64 it also carries CrossFX's audio effect |
-| `crossfx-1.2.1-windows-x64.zip` | portable, with no driver and no APO files: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
+| `crossfx-1.2.2-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, asks about shortcuts and starting with Windows (below), and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard. On Windows 11 x64 it also carries CrossFX's own audio effect ([APO mode](#apo-mode-windows-11)) |
+| `crossfx-1.2.2-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. It makes the Start menu shortcut, and its driver is a feature, selected in the wizard. On Windows 11 x64 it also carries CrossFX's audio effect |
+| `crossfx-1.2.2-windows-x64.zip` | portable, with no driver and no APO files: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
 
 **The setup program's choices.** Its tasks page has a group, **Shortcuts and start-up**, with
 three boxes:
@@ -176,20 +176,20 @@ Building from source, and every package's contents, are in [ARCHITECTURE.md](ARC
 #### Arch Linux and derivatives
 
 ```bash
-sudo pacman -U crossfx-1.2.1-1-x86_64.pkg.tar.zst
+sudo pacman -U crossfx-1.2.2-1-x86_64.pkg.tar.zst
 ```
 
 #### Debian and Ubuntu
 
 ```bash
-sudo apt install ./crossfx_1.2.1-1_amd64.trixie.deb    # Debian 13
-sudo apt install ./crossfx_1.2.1-1_amd64.noble.deb     # Ubuntu 24.04
+sudo apt install ./crossfx_1.2.2-1_amd64.trixie.deb    # Debian 13
+sudo apt install ./crossfx_1.2.2-1_amd64.noble.deb     # Ubuntu 24.04
 ```
 
 #### Fedora
 
 ```bash
-sudo dnf install ./crossfx-1.2.1-1.fc*.x86_64.rpm
+sudo dnf install ./crossfx-1.2.2-1.fc*.x86_64.rpm
 ```
 
 #### Any other distribution: the tarball
@@ -198,8 +198,8 @@ It was built on Debian 12, so its binary runs on anything with glibc 2.36 or new
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-tar xf crossfx-1.2.1-x86_64.tar.gz
-sudo ./crossfx-1.2.1-x86_64/install.sh        # /usr/local unless you name another prefix
+tar xf crossfx-1.2.2-x86_64.tar.gz
+sudo ./crossfx-1.2.2-x86_64/install.sh        # /usr/local unless you name another prefix
 ```
 
 ## First steps
@@ -925,7 +925,7 @@ The setup program writes a log, a `Setup Log` text file in your Temp folder (ope
 newest `Setup Log … .txt`), with the helper's lines in it. A silent run of the setup program ends
 with 100 (the driver step failed and left nothing), 101 (the undo is incomplete) or 102 (it did
 not finish). The `.msi` writes a log only when asked: uninstall CrossFX, then install again from a
-command prompt with `msiexec /i crossfx-1.2.1-windows-x64.msi /l*v crossfx-install.log`. CrossFX
+command prompt with `msiexec /i crossfx-1.2.2-windows-x64.msi /l*v crossfx-install.log`. CrossFX
 stays installed whatever happens to the driver, and a virtual cable works meanwhile.
 
 </details>
@@ -1119,7 +1119,7 @@ shows a startup window for it. The manual buttons above stay available either wa
   driver, scripting and status bars, and the differences from the original.
 - `man crossfx` ([`packaging/crossfx.1`](packaging/crossfx.1)) is the reference: every option, the
   `--status --json` document key by key, the `--watch` events, the files CrossFX reads and writes.
-- [ROADMAP.md](ROADMAP.md) says what shipped in 1.2.1 and 1.2.0 and what may come later.
+- [ROADMAP.md](ROADMAP.md) says what shipped in 1.2.2, 1.2.1 and 1.2.0 and what may come later.
 - [docs/1.1.1-comparison.md](docs/1.1.1-comparison.md) measures CrossFX 1.1.1 and FxSound 1.2.18.0
   side by side: start, load, added delay and sound.
 - [docs/1.1.0-windows-modes.md](docs/1.1.0-windows-modes.md) is what each Windows sound mode is, how

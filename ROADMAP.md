@@ -1,9 +1,19 @@
 # Roadmap
 
-What has shipped in CrossFX 1.2.1 and 1.2.0, and what may come after them. It is a plan, not a
+What has shipped in CrossFX 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a plan, not a
 promise: there are no dates, and something that turns out not to work well is changed or left out.
 What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.2.2
+
+### APO action buttons reachable below the rows (Windows)
+
+Shipped in CrossFX 1.2.2: the chosen APO's panel and its primary action (Set up, Restore, Start now)
+stay on the Audio output and Audio input tabs while the pointer moves below the rows, so moving
+from the APO row to its button no longer replaces the button with another entry's panel. An APO
+row waiting for a restart or reload is selectable on the Audio output tab as well. Presets and
+their sound are unchanged.
 
 ## CrossFX 1.2.1
 

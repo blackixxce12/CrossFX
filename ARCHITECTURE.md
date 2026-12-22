@@ -355,11 +355,14 @@ row is kept per tab and dropped when the tab changes. On **Audio output** the pa
 rows in this order, a status line (In use, Chosen automatically, Waiting: the original FxSound is
 running, Stopped: the device is in exclusive use, Stopped: another user's CrossFX uses it), seven
 detail lines for the entry under the pointer or selected, and one button row with "Details…" and
-the entry's action buttons. Entry 1 is focusable always and selectable when it is usable or
-`not_set_up`; its buttons are «Set up…» (English "Set up…"), «Restore» / «Start now…» for
-`not_loaded` and `restart_pending`, and the secondary **«Remove APO…»** ("Remove APO…") whenever
-the APO is registered or its removal is pending. The actions open a confirmation dialog; the
-application then runs the elevated helper `crossfx-apo-setup.exe` in the background (bounded time,
+the entry's action buttons. Entry 1 is focusable always and selectable when it is usable,
+`not_set_up`, `not_loaded` or `restart_pending`; its buttons are <Set up:> (English "Set up:"),
+<Restore> / <Start now:> for `not_loaded` and `restart_pending`, and the secondary
+**<Remove APO:>** ("Remove APO:") whenever the APO is registered or its removal is pending.
+A chosen APO with one of those primary actions keeps its panel and button while the pointer is
+below the rows (1.2.2), so the rows crossed on the way to the button cannot hide it.
+The actions open a confirmation dialog; the application then runs the elevated helper
+`crossfx-apo-setup.exe` in the background (bounded time,
 UAC cancel and exit codes turned into notices), sends `UiToAudio::RefreshApo` and re-reads the
 facts. «Restore» and «Start now…» are disabled with a hover tooltip while the original FxSound
 runs. Removing asks the engine first to disengage the side being removed: `UiToAudio::DisengageApoOutput`
@@ -376,7 +379,8 @@ seven detail lines (Needs, Windows 10, Echo reference, PC sound, Voice Clarity, 
 The original FxSound), and one button row: Details, the primary action (Set up… / Restore / Start
 now… for the capture effect's state, or **Get VB-CABLE…** for a missing cable), and a
 capture-only **Remove APO…**. An unavailable APO row is greyed, focusable and reports why; a row
-waiting for an audio-service restart or reload is selectable with its repair action; while
+waiting for an audio-service restart or reload is selectable with its repair action, and its
+panel and primary button stay while the pointer is below the rows (1.2.2); while
 microphone processing is off both rows are selectable to save a choice for later and no primary
 setup action is enabled. Entries 3 and 4 on the output tab open a "FxSound driver" dialog that
 says whose driver it is (FxSound LLC's, unmodified, and that CrossFX is not affiliated with FxSound

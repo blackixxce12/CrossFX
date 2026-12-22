@@ -67,6 +67,18 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.2.2" date="2026-12-22">
+      <description>
+        <p>
+          Settings &gt; Experimental fixes the APO actions on Windows: a chosen APO that needs
+          setting up, restoring or restarting keeps its panel and its primary button while the
+          pointer moves below the rows, so crossing the rows in between no longer hides the
+          button. Rows waiting for a restart or reload are selectable as well. Settings,
+          presets and their sound are unchanged.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.2.1" date="2026-12-22">
       <description>
         <p>

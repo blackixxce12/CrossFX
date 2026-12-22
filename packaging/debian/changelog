@@ -1,3 +1,11 @@
+crossfx (1.2.2-1) unstable; urgency=medium
+
+  * New upstream release: the chosen APO's action button (Set up, Restore, Start now)
+    stays under the pointer when the mouse crosses the rows below it, and rows waiting
+    for a restart or reload are selectable. See the CHANGELOG.
+
+ -- CrossFX contributors <blackixxce12@users.noreply.github.com>  Tue, 22 Dec 2026 12:00:00 +0400
+
 crossfx (1.2.1-1) unstable; urgency=medium
 
   * New upstream release: Audio output and Audio input as independent choices

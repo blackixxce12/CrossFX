@@ -436,7 +436,12 @@ pub fn show(
     let remembered: Option<Entry> = ui
         .data(|data| data.get_temp::<Option<Entry>>(remembered_id))
         .flatten();
-    let looked_at = attention.of().or(remembered);
+    let hovered = attention.of();
+    let base = modes_pane.panel_entry(chosen, None);
+    let base_has_action = modes_pane.primary_action(base).is_some();
+    let looked_at = hovered
+        .or_else(|| base_has_action.then_some(base))
+        .or(remembered);
     let shown = modes_pane.panel_entry(chosen, looked_at);
 
     // The status line, and under it the link that gives the choice back to `auto`.
@@ -828,7 +833,11 @@ fn draw_input_pane(
     let remembered: Option<InputEntry> = ui
         .data(|data| data.get_temp::<Option<InputEntry>>(remembered_id))
         .flatten();
-    let looked_at = attention.or(remembered);
+    let base = modes_pane.input_panel_entry(chosen, None);
+    let base_has_action = base == InputEntry::Apo && modes_pane.input_primary_action().is_some();
+    let looked_at = attention
+        .or_else(|| base_has_action.then_some(base))
+        .or(remembered);
     let shown = modes_pane.input_panel_entry(chosen, looked_at);
 
     if let Some(status) = modes_pane.input_status_line(chosen, looked_at) {
@@ -1503,6 +1512,60 @@ mod tests {
                 PointerButton::Primary
             ),
             [SettingsAction::ApoRepair]
+        );
+    }
+
+    #[test]
+    fn a_pending_output_apo_action_is_reachable_without_hovering_its_row() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut pending_facts = facts(true, true);
+        pending_facts.apo.restart_pending = true;
+        let pending = state(AudioMode::Apo, Some(pending_facts));
+        assert_eq!(
+            pending.modes.selected(&AudioMode::Apo),
+            Some(Entry::FxsoundCrossfx)
+        );
+        assert_eq!(pending.modes.panel_entry(&AudioMode::Apo, None), Entry::Apo);
+        // At rest the panel is APO's and its action button is there.
+        let label = ApoPrimary::StartNow.label();
+        let frame = harness.frame(&pending, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        let (_, action) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let action = action.expect("start now button");
+        // The pointer passes over the rows below (which remember the last row) and then moves
+        // to the button: APO's panel and its "Start now:" button are there again under the
+        // pointer, so the click reaches the repair action.
+        let _ = harness.point(&pending, rects.rows[3].center());
+        let _ = harness.point(&pending, action.center());
+        let frame = harness.frame(&pending, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        assert_eq!(
+            harness.click(&pending, action.center(), PointerButton::Primary),
+            [SettingsAction::ApoRepair]
+        );
+    }
+
+    #[test]
+    fn a_pending_input_apo_action_is_reachable_without_hovering_its_row() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut pending_facts = input_facts();
+        pending_facts.output_apo = true;
+        pending_facts.restart_pending = true;
+        let pending = input_state(AudioInputMode::Apo, pending_facts);
+        let label = ApoPrimary::StartNow.label();
+        let frame = harness.frame(&pending, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        let (_, action) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let action = action.expect("start now button");
+        let _ = harness.point(&pending, rects.input_rows[1].center());
+        let _ = harness.point(&pending, action.center());
+        let frame = harness.frame(&pending, vec![]);
+        assert!(frame.texts.iter().any(|t| t == &label), "{:?}", frame.texts);
+        assert_eq!(
+            harness.click(&pending, action.center(), PointerButton::Primary),
+            [SettingsAction::InputApoRepair]
         );
     }
 

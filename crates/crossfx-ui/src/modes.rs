@@ -1102,7 +1102,11 @@ impl ModesPane {
     pub fn selectable(&self, entry: Entry) -> bool {
         entry == Entry::Cable
             || self.reason(entry).is_none()
-            || (entry == Entry::Apo && self.reason(entry) == Some(Reason::ApoNotSetUp))
+            || (entry == Entry::Apo
+                && matches!(
+                    self.reason(entry),
+                    Some(Reason::ApoNotSetUp | Reason::RestartPending | Reason::ApoNotLoaded)
+                ))
     }
 
     /// Entry 1's primary action for its reason, if it has one.
@@ -1183,7 +1187,16 @@ impl ModesPane {
     /// разработке» would offer no way to processed sound.
     #[must_use]
     pub fn panel_entry(&self, chosen: &AudioMode, hovered: Option<Entry>) -> Entry {
-        if let Some(entry) = hovered.or_else(|| self.selected(chosen)) {
+        if let Some(entry) = hovered {
+            return entry;
+        }
+        // A chosen APO that needs its primary action (set up, restore or restart) keeps its
+        // panel and button at rest: the pointer cannot reach the buttons from the top row
+        // without crossing the rows below it, which would otherwise hide the action.
+        if chosen.chosen() == AudioMode::Apo && self.primary_action(Entry::Apo).is_some() {
+            return Entry::Apo;
+        }
+        if let Some(entry) = self.selected(chosen) {
             return entry;
         }
         // Nothing runs and nothing of the user's own picked another entry: with a driver that
