@@ -1246,6 +1246,8 @@ fn delete_backup_key(path: &str) -> Result<(), OsError> {
 // Services
 // -------------------------------------------------------------------------------------------------
 
+const AUDIOSRV: &str = "Audiosrv";
+
 struct Scm(SC_HANDLE);
 impl Drop for Scm {
     fn drop(&mut self) {
@@ -1267,7 +1269,7 @@ fn open_audio_service(access: u32) -> Result<(Scm, Svc), OsError> {
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(|error| os_error("OpenSCManagerW", &error))?;
     let scm = Scm(scm);
-    let name = wide("Audiosrv");
+    let name = wide(AUDIOSRV);
     let svc = unsafe { OpenServiceW(scm.0, PCWSTR(name.as_ptr()), access) }
         .map_err(|error| os_error("OpenServiceW(Audiosrv)", &error))?;
     Ok((scm, Svc(svc)))
@@ -1310,7 +1312,7 @@ fn wait_service(svc: SC_HANDLE, target: u32, timeout: Duration) -> Result<(), Os
     }
 }
 
-fn stop_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
+fn request_stop(handle: SC_HANDLE) -> Result<(), OsError> {
     let mut status = SERVICE_STATUS::default();
     match unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) } {
         Ok(()) => {}
@@ -1322,7 +1324,7 @@ fn stop_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
             }
         }
     }
-    wait_service(handle, SERVICE_STOPPED.0, timeout)
+    Ok(())
 }
 
 fn start_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
@@ -1337,6 +1339,115 @@ fn start_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
         }
     }
     wait_service(handle, SERVICE_RUNNING.0, timeout)
+}
+
+/// The service control calls of the Audiosrv restart, by service name (a trait so that the order
+/// and the recovery of [`restart_services`] are tested without touching a service).
+trait ServiceControl {
+    /// Send STOP. `Ok` means the service is stopping or stopped.
+    fn request_stop(&mut self, name: &str) -> Result<(), OsError>;
+    /// Wait until it is stopped, within the normal limit.
+    fn wait_stopped(&mut self, name: &str) -> Result<(), OsError>;
+    /// After a failure: wait longer for a service that is still stopping, so that it can be
+    /// started again (a start while it is stopping is refused).
+    fn settle(&mut self, name: &str);
+    /// Start it and wait until it runs; one that runs already is no error.
+    fn start(&mut self, name: &str) -> Result<(), OsError>;
+}
+
+/// Stop `dependents`, then `main`, and start them all again in the opposite order. A failure must
+/// never leave the computer without sound: once a STOP was sent, every way out first tries to
+/// start `main` and each service that was told to stop, going on past one that does not start.
+/// The first error is returned after that.
+fn restart_services<C: ServiceControl>(
+    control: &mut C,
+    main: &str,
+    dependents: &[String],
+) -> Result<(), OsError> {
+    let mut told_to_stop: Vec<&str> = Vec::new();
+    let mut result = Ok(());
+    for name in dependents
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(main))
+    {
+        result = control.request_stop(name).and_then(|()| {
+            told_to_stop.push(name);
+            control.wait_stopped(name)
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+    if told_to_stop.is_empty() {
+        return result;
+    }
+    if result.is_err() {
+        for name in &told_to_stop {
+            control.settle(name);
+        }
+        if !told_to_stop.contains(&main) {
+            // Not stopped by us, but the dependents need it running.
+            told_to_stop.push(main);
+        }
+    }
+    for name in told_to_stop.iter().rev() {
+        let started = control.start(name);
+        result = result.and(started);
+    }
+    result
+}
+
+/// [`ServiceControl`] on the real service manager. A handle opened to stop a service stays open
+/// for its start, so the right to start it is known before it is stopped.
+struct ScmControl<'a> {
+    scm: &'a Scm,
+    open: Vec<(String, Svc)>,
+}
+
+impl ScmControl<'_> {
+    fn handle(&mut self, name: &str) -> Result<SC_HANDLE, OsError> {
+        if let Some((_, svc)) = self.open.iter().find(|(open, _)| open == name) {
+            return Ok(svc.0);
+        }
+        let name_w = wide(name);
+        let svc = unsafe {
+            OpenServiceW(
+                self.scm.0,
+                PCWSTR(name_w.as_ptr()),
+                SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+            )
+        }
+        .map_err(|error| os_error("OpenServiceW(restart)", &error))?;
+        self.open.push((name.to_owned(), Svc(svc)));
+        Ok(svc)
+    }
+}
+
+impl ServiceControl for ScmControl<'_> {
+    fn request_stop(&mut self, name: &str) -> Result<(), OsError> {
+        request_stop(self.handle(name)?)
+    }
+
+    fn wait_stopped(&mut self, name: &str) -> Result<(), OsError> {
+        let limit = if name == AUDIOSRV { 15 } else { 10 };
+        wait_service(
+            self.handle(name)?,
+            SERVICE_STOPPED.0,
+            Duration::from_secs(limit),
+        )
+    }
+
+    fn settle(&mut self, name: &str) {
+        if let Ok(handle) = self.handle(name) {
+            let _ = wait_service(handle, SERVICE_STOPPED.0, Duration::from_secs(20));
+        }
+    }
+
+    fn start(&mut self, name: &str) -> Result<(), OsError> {
+        let limit = if name == AUDIOSRV { 15 } else { 10 };
+        start_service(self.handle(name)?, Duration::from_secs(limit))
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2605,35 +2716,12 @@ impl Os for WindowsOs {
                 }
             }
         }
-        // Stop active dependents first (remember them to restore).
-        for name in &dependents {
-            let name_w = wide(name);
-            let dep = unsafe {
-                OpenServiceW(
-                    scm.0,
-                    PCWSTR(name_w.as_ptr()),
-                    SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
-                )
-            }
-            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
-            let dep = Svc(dep);
-            stop_service(dep.0, Duration::from_secs(10))?;
-        }
-        stop_service(svc.0, Duration::from_secs(15))?;
-        start_service(svc.0, Duration::from_secs(15))?;
-        for name in dependents.iter().rev() {
-            let name_w = wide(name);
-            let dep = unsafe {
-                OpenServiceW(
-                    scm.0,
-                    PCWSTR(name_w.as_ptr()),
-                    SERVICE_START | SERVICE_QUERY_STATUS,
-                )
-            }
-            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
-            let dep = Svc(dep);
-            start_service(dep.0, Duration::from_secs(10))?;
-        }
+        // Active dependents stop first and start last; a failure restores what was stopped.
+        let mut control = ScmControl {
+            scm: &scm,
+            open: Vec::new(),
+        };
+        restart_services(&mut control, AUDIOSRV, &dependents)?;
         let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
         let mut needed_status = 0_u32;
         unsafe {
@@ -3193,10 +3281,10 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        clear_old_dll, clear_old_dll_with, endpoint_may_be_in_use, file_cleanup_raw_command,
-        finalize_task_action, sessions_can_observe,
+        ServiceControl, clear_old_dll, clear_old_dll_with, endpoint_may_be_in_use,
+        file_cleanup_raw_command, finalize_task_action, restart_services, sessions_can_observe,
     };
-    use crate::os::{BOOT_MARKER_TOLERANCE, boot_marker_matches};
+    use crate::os::{BOOT_MARKER_TOLERANCE, OsError, boot_marker_matches};
 
     #[test]
     fn the_finalizer_task_and_file_cleanup_strings_are_fixed_and_uninjectable() {
@@ -3283,6 +3371,115 @@ mod tests {
         assert!(boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE));
         assert!(!boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE + 1));
         assert!(!boot_marker_matches(boot, boot + 10_000_000_000));
+    }
+
+    /// Services in memory: which run, which calls fail, and the calls made.
+    #[derive(Default)]
+    struct FakeServices {
+        running: Vec<&'static str>,
+        fail: Vec<&'static str>,
+        calls: Vec<String>,
+    }
+
+    impl FakeServices {
+        fn call(&mut self, call: &str, name: &str) -> Result<(), OsError> {
+            let call = format!("{call} {name}");
+            let failed = self.fail.contains(&call.as_str());
+            self.calls.push(call);
+            if failed {
+                Err(OsError::new("fake", 1460))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl ServiceControl for FakeServices {
+        fn request_stop(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("stop", name)?;
+            self.running.retain(|running| *running != name);
+            Ok(())
+        }
+        fn wait_stopped(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("wait", name)
+        }
+        fn settle(&mut self, name: &str) {
+            let _ = self.call("settle", name);
+        }
+        fn start(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("start", name)?;
+            let name = ["Audiosrv", "A", "B"]
+                .into_iter()
+                .find(|known| *known == name)
+                .expect("a known service");
+            if !self.running.contains(&name) {
+                self.running.push(name);
+            }
+            Ok(())
+        }
+    }
+
+    fn restart(fail: &[&'static str]) -> (FakeServices, Result<(), OsError>) {
+        let mut services = FakeServices {
+            running: vec!["Audiosrv", "A", "B"],
+            fail: fail.to_vec(),
+            ..FakeServices::default()
+        };
+        let result = restart_services(&mut services, "Audiosrv", &["A".to_owned(), "B".to_owned()]);
+        services.running.sort_unstable();
+        (services, result)
+    }
+
+    #[test]
+    fn an_interrupted_audiosrv_restart_starts_every_stopped_service_again() {
+        let all = ["A", "Audiosrv", "B"];
+        let (services, result) = restart(&[]);
+        assert!(result.is_ok());
+        assert_eq!(services.running, all);
+        assert_eq!(
+            services.calls,
+            [
+                "stop A",
+                "wait A",
+                "stop B",
+                "wait B",
+                "stop Audiosrv",
+                "wait Audiosrv",
+                "start Audiosrv",
+                "start B",
+                "start A"
+            ]
+        );
+        // STOP accepted but too slow, or refused, at every service: everything runs again, the
+        // still stopping one was waited for, and the first error is reported.
+        for fail in [
+            "wait A",
+            "stop B",
+            "wait B",
+            "stop Audiosrv",
+            "wait Audiosrv",
+        ] {
+            let (services, result) = restart(&[fail]);
+            assert_eq!(result.unwrap_err().code, 1460, "{fail}");
+            assert_eq!(services.running, all, "{fail}: {:?}", services.calls);
+            let settled = services
+                .calls
+                .iter()
+                .position(|call| call.starts_with("settle"));
+            let started = services
+                .calls
+                .iter()
+                .position(|call| call == "start Audiosrv");
+            assert!(settled.is_some() && settled < started, "{fail}");
+        }
+        // Nothing was stopped: nothing is started either.
+        let (services, result) = restart(&["stop A"]);
+        assert!(result.is_err());
+        assert_eq!(services.calls, ["stop A"]);
+        // One dependent that does not start does not keep the others down.
+        let (services, result) = restart(&["start B"]);
+        assert!(result.is_err());
+        assert_eq!(services.running, ["A", "Audiosrv"]);
     }
 
     #[test]
