@@ -4001,7 +4001,7 @@ fn capture_only_dll_replacement_records_and_restarts_live_render_registration() 
 }
 
 #[test]
-fn capture_only_restart_keeps_an_older_render_restart_pending() {
+fn capture_only_restart_settles_an_older_render_restart_pending() {
     let mut fake = register_render_and_capture();
     {
         let state = fake.state.as_mut().expect("state");
@@ -4025,9 +4025,58 @@ fn capture_only_restart_keeps_an_older_render_restart_pending() {
     assert_eq!(state.capture_audiosrv_pid, 0);
     assert_eq!(state.capture_boot_id, 0);
     assert!(
-        state.restart_pending,
-        "capture-only never clears an older render RestartPending"
+        !state.restart_pending,
+        "the restarted Audiosrv loaded the render registration too"
     );
+}
+
+#[test]
+fn capture_only_never_revives_a_render_restart_pending_of_an_earlier_boot() {
+    let options = Options {
+        capture_only: true,
+        restart_audio: true,
+        apo_default_on: true,
+        ..Options::default()
+    };
+    // Render registered without a restart, then Windows restarted: the flag is still 1, but its
+    // boot marker says it is over. The microphone is set up afterwards.
+    let after_reboot = || {
+        let mut fake = one_endpoint_fake();
+        fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+        assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+        assert!(fake.state.as_ref().unwrap().restart_pending);
+        fake_after_reboot(&mut fake);
+        fake.mic_apo_due = Some(MIC_GUID.to_owned());
+        fake
+    };
+    let mut fake = after_reboot();
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+    assert!(!fake.state.as_ref().unwrap().restart_pending);
+
+    // A failed restart keeps the old marker, so the old flag stays over.
+    let mut fake = after_reboot();
+    let before = fake.state.clone().unwrap();
+    fake.fail_restart_audio = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    let state = fake.state.as_ref().unwrap();
+    assert_eq!(state.boot_id, before.boot_id);
+    assert_eq!(state.audiosrv_pid, before.audiosrv_pid);
+    assert!(state.capture_restart_pending);
+
+    // A DLL replaced now makes the render restart really pending: with this boot's marker.
+    let mut fake = after_reboot();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.active_sessions.insert(GUID_A.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.restart_pending);
+    assert_eq!(state.boot_id, fake.host.boot_marker);
 }
 
 #[test]

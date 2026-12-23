@@ -1733,7 +1733,6 @@ fn capture_only_path_e<O: Os>(
         existing.capture_boot_id = 0;
         state_changed = true;
     }
-    let render_was_pending = state.as_ref().is_some_and(|state| state.restart_pending);
     if dll_replaced && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
         report
@@ -1743,8 +1742,8 @@ fn capture_only_path_e<O: Os>(
     // The DLL is shared with the render APO. If the final DLL was replaced while a render
     // registration is present (state record, render journal entries or a listed render
     // endpoint), the old DLL may still be mapped in audiodg for playback: record the render
-    // restart pending like path E does (never clear an existing render RestartPending here) and
-    // let the restart gate below take the render side into account.
+    // restart pending like path E does and let the restart gate below take the render side into
+    // account.
     let render_registered = if dll_replaced {
         let state_registered = state.as_ref().is_some_and(|state| state.registered);
         let journal_render = match load_journal(os) {
@@ -1765,8 +1764,15 @@ fn capture_only_path_e<O: Os>(
         let state = state.get_or_insert_with(|| {
             EngineState::fresh(VERSION, os.now_filetime(), aud.pid, host.boot_marker)
         });
-        if !state.restart_pending {
+        if !state.restart_pending
+            || state.audiosrv_pid != aud.pid
+            || state.boot_id != host.boot_marker
+        {
+            // Also over a flag left from an earlier boot: with that boot's marker this run's
+            // real pending restart would read as long done.
             state.restart_pending = true;
+            state.audiosrv_pid = aud.pid;
+            state.boot_id = host.boot_marker;
             state_changed = true;
         }
     }
@@ -1885,9 +1891,12 @@ fn capture_only_path_e<O: Os>(
                         state.capture_restart_pending = false;
                         state.capture_audiosrv_pid = 0;
                         state.capture_boot_id = 0;
-                        // Only the render pending raised by this run's DLL replacement is
-                        // cleared; an older render pending stays as the decision requires.
-                        if render_dll_pending && !render_was_pending {
+                        // The restarted Audiosrv has loaded the render registration as well, so
+                        // no render restart is pending any more, whoever asked for it and
+                        // whenever; keeping an old flag next to the new boot marker would even
+                        // revive one from before the last reboot. A pending removal still needs
+                        // its own phase 2.
+                        if !state.pending_removal {
                             state.restart_pending = false;
                         }
                         state.version = VERSION.to_owned();
@@ -1906,12 +1915,12 @@ fn capture_only_path_e<O: Os>(
                         .lines
                         .push(format!("failed: Audiosrv restart ({error})"));
                     if let Some(state) = state.as_mut() {
+                        // `AudiosrvPid`/`BootId` stay: they say when the render restart became
+                        // pending, and this run set them above if it was the one.
                         state.version = VERSION.to_owned();
                         state.at = os.now_filetime();
                         state.last_outcome = OUTCOME_PARTIAL.to_owned();
                         state.last_error = "audiosrv_restart".to_owned();
-                        state.audiosrv_pid = aud.pid;
-                        state.boot_id = host.boot_marker;
                         state_changed = true;
                     }
                 }
