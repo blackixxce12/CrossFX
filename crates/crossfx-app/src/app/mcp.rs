@@ -622,7 +622,10 @@ impl App {
         let before = self.output_param_values();
         let candidate = candidate_values(&before, &controls);
         self.governor
-            .check_candidate(&before, &candidate)
+            .check_candidate(
+                &audible(&before, self.output_snapshot().eq_on),
+                &audible(&candidate, controls.eq_on),
+            )
             .map_err(|violation| {
                 violation_error(format!("Preset \"{display_name}\""), violation)
             })?;
@@ -726,7 +729,10 @@ impl App {
             let before = self.output_param_values();
             let candidate = candidate_values(&before, &controls);
             self.governor
-                .check_candidate(&before, &candidate)
+                .check_candidate(
+                    &audible(&before, self.output_snapshot().eq_on),
+                    &audible(&candidate, controls.eq_on),
+                )
                 .map_err(|violation| {
                     violation_error(
                         format!(
@@ -796,6 +802,17 @@ fn output_device_labels(devices: &[AudioDevice]) -> Vec<String> {
         labels[index] = label;
     }
     labels
+}
+
+/// `values` as they are heard: an equalizer that is off keeps its gains, and plays flat. For the
+/// check of a whole preset only, which is about the step the listener hears; what the tools report
+/// and the user's ceilings stay the gains as set.
+fn audible(values: &ParamValues, eq_on: bool) -> ParamValues {
+    let mut heard = values.clone();
+    if !eq_on {
+        heard.eq.fill(0.0);
+    }
+    heard
 }
 
 fn candidate_values(
