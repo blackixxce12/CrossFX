@@ -1402,11 +1402,13 @@ pub fn analyse_room(positions: &[BassPosition], rate: f64) -> Result<RoomAnalysi
         *slot = 10.0 * power.max(1e-30).log10();
     }
     // Baseline: one-octave arithmetic moving average in dB (±48 points), clamped at the ends.
-    let octave = BASS_GRID_STEPS_PER_OCTAVE;
+    // Half an octave to either side: a wider one stands well under the knee of a speaker's own
+    // roll-off, and a sound speaker would be cut there.
+    let half = BASS_GRID_STEPS_PER_OCTAVE / 2;
     let mut baseline = vec![0.0_f64; count];
     for (i, slot) in baseline.iter_mut().enumerate() {
-        let from = i.saturating_sub(octave);
-        let to = (i + octave + 1).min(count);
+        let from = i.saturating_sub(half);
+        let to = (i + half + 1).min(count);
         *slot = average_db[from..to].iter().sum::<f64>() / (to - from) as f64;
     }
     let excess: Vec<f64> = average_db
@@ -2304,8 +2306,26 @@ mod tests {
     }
 
     #[test]
+    fn a_speaker_s_own_roll_off_is_no_room_peak() {
+        // A sound bass-reflex speaker: a fourth-order Butterworth high-pass, nothing resonating.
+        for corner in [30.0, 45.0, 55.0, 65.0, 80.0, 100.0, 150.0] {
+            let response_db = bass_grid()
+                .iter()
+                .map(|&f| (-10.0 * (1.0 + (corner / f).powi(8)).log10()) as f32)
+                .collect();
+            let position = BassPosition {
+                response_db,
+                snr_db: 35.0,
+                marker_db: 0.0,
+            };
+            let analysis = analyse_room(&vec![position; 5], 48_000.0).expect("comparable curves");
+            assert!(analysis.cuts.is_empty(), "{corner} Hz: {:?}", analysis.cuts);
+        }
+    }
+
+    #[test]
     fn the_room_analyser_power_averages_positions_ignores_dips_and_spaces_cuts() {
-        // Synthetic curves directly on the grid: one position has a +9 dB peak at 55 Hz, the
+        // Synthetic curves directly on the grid: one position has a +11 dB peak at 55 Hz, the
         // others a flat response; a dip at 110 Hz must be ignored, and two peaks closer than
         // 1/3 octave keep only the stronger.
         let grid = bass_grid();
@@ -2326,7 +2346,7 @@ mod tests {
                 marker_db: 0.0,
             }
         };
-        let strong = curve(&[(55.0, 9.0, 0.10)]);
+        let strong = curve(&[(55.0, 11.0, 0.10)]);
         let flat = curve(&[]);
         let positions = vec![strong, flat.clone(), flat.clone(), flat.clone(), flat];
         let analysis = analyse_room(&positions, 48_000.0).expect("comparable room curves");
@@ -2337,12 +2357,12 @@ mod tests {
             analysis.cuts
         );
         assert!(analysis.cuts[0].gain_db <= -4.0 && analysis.cuts[0].gain_db >= -12.0);
-        // Power average, not dB average: at the peak, 10·log10((10^0.9 + 4)/5) dB above flat.
+        // Power average, not dB average: at the peak, 10·log10((10^1.1 + 4)/5) dB above flat.
         let index = grid
             .iter()
             .position(|&f| (f - 55.0).abs() < 0.2)
             .expect("grid has 55 Hz");
-        let expected = 10.0 * ((10.0_f64.powf(0.9) + 4.0) / 5.0).log10();
+        let expected = 10.0 * ((10.0_f64.powf(1.1) + 4.0) / 5.0).log10();
         assert!(
             (f64::from(analysis.before_db[index]) - expected).abs() < 0.15,
             "{} vs {expected}",
