@@ -2212,10 +2212,7 @@ fn the_setup_programs_apo_task_is_the_helpers_to_offer() {
         .expect("the item");
     assert!(empty < grey);
     let page = routine(&common, "procedure ShowTasksPage;");
-    assert!(
-        page.ends_with("  end;\n  ShowApoTask;"),
-        "{page}"
-    );
+    assert!(page.ends_with("  end;\n  ShowApoTask;"), "{page}");
     assert!(
         routine(&common, "procedure CurPageChanged(")
             .contains("    SetTaskDefaults;\n    if not WizardSilent then\n      ShowTasksPage;\n")
