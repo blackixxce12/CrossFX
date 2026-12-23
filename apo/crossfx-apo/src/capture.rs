@@ -16,8 +16,9 @@
 //! * One non-RT watcher thread runs per locked processing-mode object (same hardened lifecycle as
 //!   the render object): `RegNotifyChangeKeyValue` on the endpoint's `User` key, 250 ms poll when
 //!   the key is absent, 1 s tick, re-read through CAPX, fail-closed decode, publish through a
-//!   wait-free triple buffer, write the `CFXJ` capture heartbeat to the `Volatile` store. No
-//!   meters value is written by the capture object.
+//!   wait-free triple buffer, write the `CFXJ` capture heartbeat to the `Volatile` store. While
+//!   the blob asks for them, the same thread wakes some thirty times a second and writes the
+//!   `CFXN` live meters, which `APOProcess` hands it through a triple buffer of their own.
 //! * `AcceptInput` (render-side thread, not synchronised with `APOProcess`) copies the packet,
 //!   the `BUFFER_SILENT` flag and the QPC time stamp (only when the property signature is
 //!   `'ACP2'`) into a preallocated wait-free SPSC packet ring. `APOProcess` drains it into the
@@ -35,11 +36,12 @@ use std::sync::{Arc, Mutex};
 
 use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128,
-    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_MODE_RAW, APO_CAPTURE_PARAMS_PID,
-    APO_CAPTURE_RAW_HEARTBEAT_PID, APO_CAPTURE_REFERENCE_ID_MAX, APO_CONTEXT_GUID,
-    APO_CONTEXT_GUID_U128, ApoAckState, ApoCaptureBlob, ApoCaptureHeartbeat,
-    CLSID_CAPTURE_APO_U128, EchoVerdict, MIC_APO, capture_channels_in_scope, decode_capture_blob,
-    encode_capture_heartbeat, mic_apo_processes,
+    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_METERS_PID, APO_CAPTURE_MODE_RAW,
+    APO_CAPTURE_PARAMS_PID, APO_CAPTURE_RAW_HEARTBEAT_PID, APO_CAPTURE_RAW_METERS_PID,
+    APO_CAPTURE_REFERENCE_ID_MAX, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, ApoAckState,
+    ApoCaptureBlob, ApoCaptureHeartbeat, ApoCaptureMeters, CLSID_CAPTURE_APO_U128, EchoVerdict,
+    MIC_APO, capture_channels_in_scope, decode_capture_blob, encode_capture_heartbeat,
+    encode_capture_meters, mic_apo_processes,
 };
 use triple_buffer::TripleBuffer;
 use windows::Win32::Foundation::{
@@ -94,6 +96,14 @@ static PARAMS_KEY: PROPERTYKEY = PROPERTYKEY {
 static HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: PARAMS_FMTID,
     pid: APO_CAPTURE_HEARTBEAT_PID,
+};
+static METERS_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_METERS_PID,
+};
+static RAW_METERS_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_RAW_METERS_PID,
 };
 static RAW_HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: PARAMS_FMTID,
@@ -386,6 +396,11 @@ struct CaptureShared {
     qpc_freq: AtomicU64,
     tb_in: UnsafeCell<triple_buffer::Input<ApoCaptureBlob>>,
     tb_out: UnsafeCell<triple_buffer::Output<ApoCaptureBlob>>,
+    /// Written by `APOProcess` alone, read by the watcher with `non_rt` held.
+    meters_in: UnsafeCell<triple_buffer::Input<ApoCaptureMeters>>,
+    meters_out: UnsafeCell<triple_buffer::Output<ApoCaptureMeters>>,
+    /// How often `meters_in` was written: what the watcher tells new meters by.
+    meters_count: AtomicU64,
     shell: UnsafeCell<Option<CaptureShell>>,
     ref_ring: UnsafeCell<Option<RefRing>>,
 }
@@ -400,6 +415,7 @@ unsafe impl Sync for CaptureShared {}
 impl CaptureShared {
     fn new() -> Arc<Self> {
         let (tb_in, tb_out) = TripleBuffer::new(&ApoCaptureBlob::default()).split();
+        let (meters_in, meters_out) = TripleBuffer::new(&ApoCaptureMeters::default()).split();
         let mut freq: i64 = 0;
         // SAFETY: plain out-pointer query; user-mode.
         let ok = unsafe { QueryPerformanceFrequency(&raw mut freq) }.is_ok() && freq > 0;
@@ -430,6 +446,9 @@ impl CaptureShared {
             qpc_freq: AtomicU64::new(if ok { freq as u64 } else { 10_000_000 }),
             tb_in: UnsafeCell::new(tb_in),
             tb_out: UnsafeCell::new(tb_out),
+            meters_in: UnsafeCell::new(meters_in),
+            meters_out: UnsafeCell::new(meters_out),
+            meters_count: AtomicU64::new(0),
             shell: UnsafeCell::new(None),
             ref_ring: UnsafeCell::new(None),
         })
@@ -816,9 +835,23 @@ fn put_heartbeat(nonrt: &CaptureNonRt, heartbeat: &ApoCaptureHeartbeat) -> bool 
 
 // ---- watcher (non-RT thread) -------------------------------------------------------------------
 
-#[derive(Default)]
 struct WatchLocal {
     last_heartbeat: Option<ApoCaptureHeartbeat>,
+    /// [`CaptureShared::meters_count`] of the meters last seen.
+    meters_seen: u64,
+}
+
+/// What of a heartbeat is worth writing at once: all but the clock and the counters, which move
+/// with every look and are written once a second.
+fn heartbeat_news(heartbeat: &ApoCaptureHeartbeat) -> ApoCaptureHeartbeat {
+    ApoCaptureHeartbeat {
+        written_at: 0,
+        frames_total: 0,
+        processed_frames: 0,
+        ref_packets: 0,
+        budget_left_frames: u64::from(heartbeat.budget_left_frames != 0),
+        ..*heartbeat
+    }
 }
 
 fn on_watcher_wake(
@@ -827,25 +860,55 @@ fn on_watcher_wake(
     wake: crate::watcher::Wake,
     epoch: u64,
 ) -> crate::watcher::WakeMode {
-    let mode = crate::watcher::WakeMode::Idle;
+    let idle = crate::watcher::WakeMode::Idle;
     let Ok(mut nonrt) = shared.non_rt.lock() else {
-        return mode;
+        return idle;
     };
     if shared.watcher_epoch.load(Ordering::Acquire) != epoch {
-        return mode;
+        return idle;
     }
     if !shared.locked.load(Ordering::Acquire) || nonrt.discovery_only || nonrt.device.is_null() {
-        return mode;
+        return idle;
     }
     if wake.refresh {
         refresh_from_device(shared, &mut nonrt);
     }
     let hb = build_heartbeat(shared, &nonrt);
-    if wake.refresh || wake.heartbeat || local.last_heartbeat != Some(hb) {
+    let news = Some(heartbeat_news(&hb)) != local.last_heartbeat.as_ref().map(heartbeat_news);
+    if wake.refresh || wake.heartbeat || news {
         put_heartbeat(&nonrt, &hb);
         local.last_heartbeat = Some(hb);
     }
-    mode
+    if !nonrt.last_published.is_some_and(|blob| blob.meters) {
+        return idle;
+    }
+    let count = shared.meters_count.load(Ordering::Acquire);
+    if count == local.meters_seen {
+        return crate::watcher::WakeMode::WatchFrames;
+    }
+    if wake.meters {
+        local.meters_seen = count;
+        // SAFETY: the buffer's one reader is a watcher that holds `non_rt`.
+        let meters = unsafe { *(*shared.meters_out.get()).read() };
+        put_meters(shared, &nonrt, meters);
+    }
+    crate::watcher::WakeMode::FastMeters
+}
+
+/// Write `meters` where the object's mode has its place.
+fn put_meters(shared: &CaptureShared, nonrt: &CaptureNonRt, meters: ApoCaptureMeters) {
+    let key = if nonrt.mode_code == APO_CAPTURE_MODE_RAW {
+        &RAW_METERS_KEY
+    } else {
+        &METERS_KEY
+    };
+    let mut bytes = encode_capture_meters(&ApoCaptureMeters {
+        pid: std::process::id(),
+        lock_serial: shared.lock_serial.load(Ordering::Relaxed),
+        written_at: now_filetime(),
+        ..meters
+    });
+    unsafe { crate::write_blob_property(nonrt.device, true, key, &mut bytes) };
 }
 
 fn start_watcher(
@@ -859,7 +922,11 @@ fn start_watcher(
     let key = crate::watcher::user_key_path(endpoint_id, APO_CONTEXT_GUID)?;
     let epoch = shared.watcher_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let cb_shared = Arc::clone(shared);
-    let mut local = WatchLocal::default();
+    let mut local = WatchLocal {
+        last_heartbeat: None,
+        // Whatever an earlier lock left behind is old.
+        meters_seen: shared.meters_count.load(Ordering::Acquire),
+    };
     crate::watcher::Watcher::spawn(Some(key), move |wake| {
         on_watcher_wake(&cb_shared, &mut local, wake, epoch)
     })
@@ -1695,6 +1762,13 @@ unsafe fn process_body(
             shared.cap_held.store(shell.cap_held(), Ordering::Relaxed);
         }
         done += chunk;
+    }
+    if blob.meters
+        && let Some(meters) = unsafe { (*shared.shell.get()).as_ref() }.and_then(|s| s.meters())
+    {
+        // SAFETY: `APOProcess` is the buffer's one writer. A swap: no allocation, no lock.
+        unsafe { (*shared.meters_in.get()).write(meters) };
+        shared.meters_count.fetch_add(1, Ordering::Release);
     }
     if silent_in {
         output.u32BufferFlags = if any_nonzero {

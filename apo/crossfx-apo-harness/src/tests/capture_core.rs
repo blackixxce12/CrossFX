@@ -193,6 +193,7 @@ fn with_an_unusable_reference(ep: &'static str, echo_cancel: bool) -> (ApoAckSta
             ..InputDspParams::default()
         },
         minor: 0,
+        meters: false,
         budget_frames: 0,
     });
     let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));

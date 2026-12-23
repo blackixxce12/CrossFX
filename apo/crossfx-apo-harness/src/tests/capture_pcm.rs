@@ -146,6 +146,7 @@ fn hash_of(ep: &'static str, channels: usize, params: InputDspParams, echo_cance
         echo_cancel,
         params,
         minor: 0,
+        meters: false,
         budget_frames: 0,
     });
     let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));

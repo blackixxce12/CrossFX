@@ -30,7 +30,8 @@ use crossfx_aec::lane::presence::{Presence, Verdict};
 use crossfx_aec::{AecConfig, EchoCanceller};
 use crossfx_core::apo::{
     APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_MAX_CHANNELS,
-    APO_CAPTURE_MAX_RATE, APO_CAPTURE_MIN_RATE, ApoCaptureBlob, EchoVerdict,
+    APO_CAPTURE_MAX_RATE, APO_CAPTURE_MIN_RATE, ApoCaptureBlob, ApoCaptureMeters, CaptureAlignment,
+    EchoVerdict,
 };
 use crossfx_core::messages::{ECHO_GAIN_POLICY, InputDspParams};
 use crossfx_dsp::input::InputEngine;
@@ -980,6 +981,37 @@ impl CaptureShell {
         }
     }
 
+    /// What the voice chain measures, or `None` while it is not heard (RT). `pid`, `lock_serial`
+    /// and `written_at` are the writer's.
+    pub(crate) fn meters(&self) -> Option<ApoCaptureMeters> {
+        let engine = self.engine.as_ref()?;
+        if !self.locked_engaged || self.current == Source::Bypass {
+            return None;
+        }
+        let mut meters = engine.meters();
+        // The delay of the whole effect, not of the voice chain alone, at the rate they are in.
+        let latency = self.locked_latency as f64 * f64::from(CORE_RATE);
+        meters.latency_frames = (latency / f64::from(self.sample_rate)).round() as u32;
+        let far = self.far_diagnostics();
+        let micros = |age: Option<f64>| (age.unwrap_or(0.0) * 1e6) as i32;
+        Some(ApoCaptureMeters {
+            echo_verdict: self.echo_verdict,
+            echo_cancel: self.echo_cancel_on,
+            meters,
+            alignment: CaptureAlignment {
+                stamps_used: far.stamps_used,
+                mic_age_us: micros(far.mic_age),
+                reference_age_us: micros(far.far_age),
+                packets: far.stats.packets,
+                gap_frames: far.stats.gap_frames,
+                late_frames: far.stats.late_frames,
+                dropped_frames: far.stats.dropped_frames,
+                jumps: far.stats.jumps,
+            },
+            ..ApoCaptureMeters::default()
+        })
+    }
+
     /// Clear per-lock state at unlock; the canceller and engine stay for the next lock.
     pub(crate) fn note_unlocked(&mut self) {
         self.frames_total = 0;
@@ -1113,6 +1145,7 @@ mod tests {
                 ..InputDspParams::default()
             },
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         }
     }

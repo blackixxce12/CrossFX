@@ -322,7 +322,7 @@ impl<S: System> Engine<S> {
     }
 
     /// Whether the capture blob should be engaged now.
-    fn should_engage_capture(&self) -> bool {
+    pub(super) fn should_engage_capture(&self) -> bool {
         !self.capture_suspended
             && !self.capture_probe.restart_pending
             && self.capture_hold.is_none()
@@ -428,9 +428,9 @@ impl<S: System> Engine<S> {
 
     /// Whether the temporary capture-only calibration stream should run now: capture APO path
     /// effective, the calibration wizard asked for its measurement stream
-    /// (`CaptureMeasurement`, deliberately not `KeepInputAwake`: the meters' keep-awake must
-    /// never open a microphone in this path), a registered target exists, and вЂ” when the
-    /// microphone is not RAW-capable вЂ” the hold has disengaged the blob (the wizard's own shared
+    /// (`CaptureMeasurement`, deliberately not `KeepInputAwake`: that one is for the live meters,
+    /// `super::capture_meters`, and hears the processed microphone), a registered target exists, and — when the
+    /// microphone is not RAW-capable — the hold has disengaged the blob (the wizard's own shared
     /// capture stream then creates the new lock the hold waits for).
     fn capture_measurement_wanted(&self) -> Option<String> {
         if !self.capture_measurement
@@ -630,10 +630,12 @@ impl<S: System> Engine<S> {
         params: &InputDspParams,
         now: Instant,
     ) -> u32 {
+        // Whatever has the effect let go of this microphone, the live meters' own stream goes too.
+        self.leave_capture_meters("the effect is disengaged");
         let now_ft = self.system.now_filetime();
         let blob = self
             .capture_session
-            .next_blob(false, *params, self.echo_cancel, now_ft);
+            .next_blob(false, *params, self.echo_cancel, false, now_ft);
         let bytes = crossfx_core::apo::encode_capture_blob(&blob);
         for id in endpoints {
             match self.system.write_capture_blob(id, &bytes) {
@@ -700,6 +702,7 @@ impl<S: System> Engine<S> {
     /// active, registered and listed microphone.
     pub(crate) fn disengage_capture(&mut self, now: Instant, why: &str) -> Option<u32> {
         self.last_now = now;
+        self.leave_capture_meters(why);
         if !self.capture_session.engaged
             && self.capture_session.active_endpoint.is_none()
             && self.capture_disengage_retry.is_empty()
@@ -736,6 +739,7 @@ impl<S: System> Engine<S> {
         self.capture_restart_verified = false;
         self.capture_watchdog.reset();
         self.capture_retry_at = None;
+        self.forget_old_capture_effect();
         self.stop_capture_measurement("the APO facts were refreshed");
         if let Some(hold) = self.capture_hold.take() {
             self.notify(AudioToUi::CaptureApoHold {
@@ -767,6 +771,8 @@ impl<S: System> Engine<S> {
         // A new hold is a new wizard run (Retry/start): clear a previous measurement-open
         // failure so it can try again instead of failing immediately as CouldNotConfirm.
         self.capture_measurement_failed = false;
+        // Closed before the locks are counted: the graph it kept running is not the wizard's.
+        self.leave_capture_meters("the calibration needs the microphone");
         let now_ft = self.system.now_filetime();
         let target = self.capture_probe.selected_id.clone();
         let baseline = target
@@ -805,13 +811,14 @@ impl<S: System> Engine<S> {
     }
 
     /// The calibration wizard asked for the capture-only measurement stream (`on = true`) or
-    /// stopped measuring (`on = false`). Kept apart from [`UiToAudio::KeepInputAwake`] so the
-    /// microphone meters never open a stream in the capture APO path. A fresh request clears a
-    /// previous open failure so Retry/start can run again.
+    /// stopped measuring (`on = false`). Kept apart from [`UiToAudio::KeepInputAwake`], which is
+    /// for the live meters of the processed microphone (`super::capture_meters`): those give way
+    /// to it. A fresh request clears a previous open failure so Retry/start can run again.
     pub(crate) fn set_capture_measurement(&mut self, on: bool, now: Instant) {
         self.last_now = now;
         if on {
             self.capture_measurement_failed = false;
+            self.leave_capture_meters("the calibration measures the microphone");
         }
         self.capture_measurement = on;
         log::info!(
@@ -1027,6 +1034,7 @@ impl<S: System> Engine<S> {
             None
         };
         let hold_active = self.capture_hold.is_some();
+        let meters = self.capture_meters_wanted();
         let desired =
             self.should_engage_capture() && params.power && target.is_some() && !hold_active;
         let mut disengaged_now: Vec<String> = Vec::new();
@@ -1059,9 +1067,13 @@ impl<S: System> Engine<S> {
                 let mut others = self.capture_disengage_endpoints(None);
                 others.retain(|id| id != &target && !disengaged_now.contains(id));
                 if !others.is_empty() {
-                    let off =
-                        self.capture_session
-                            .next_blob(false, params, self.echo_cancel, now_ft);
+                    let off = self.capture_session.next_blob(
+                        false,
+                        params,
+                        self.echo_cancel,
+                        false,
+                        now_ft,
+                    );
                     let bytes = crossfx_core::apo::encode_capture_blob(&off);
                     for id in &others {
                         if let Err(error) = self.system.write_capture_blob(id, &bytes) {
@@ -1070,9 +1082,9 @@ impl<S: System> Engine<S> {
                     }
                     self.capture_session.generation = off.generation;
                 }
-                let blob = self
-                    .capture_session
-                    .next_blob(true, params, self.echo_cancel, now_ft);
+                let blob =
+                    self.capture_session
+                        .next_blob(true, params, self.echo_cancel, meters, now_ft);
                 let bytes = crossfx_core::apo::encode_capture_blob(&blob);
                 match self.system.write_capture_blob(&target, &bytes) {
                     Ok(()) => {
@@ -1101,14 +1113,23 @@ impl<S: System> Engine<S> {
                 if self.capture_session.engaged
                     && self.capture_session.active_endpoint.as_deref() == Some(target.as_str())
                     && self.capture_retry_at.is_none_or(|at| now >= at)
-                    && self
-                        .capture_session
-                        .write_due(&target, true, &params, self.echo_cancel, now)
+                    && self.capture_session.write_due(
+                        &target,
+                        true,
+                        &params,
+                        self.echo_cancel,
+                        meters,
+                        now,
+                    )
                 {
                     let now_ft = self.system.now_filetime();
-                    let blob =
-                        self.capture_session
-                            .next_blob(true, params, self.echo_cancel, now_ft);
+                    let blob = self.capture_session.next_blob(
+                        true,
+                        params,
+                        self.echo_cancel,
+                        meters,
+                        now_ft,
+                    );
                     let bytes = crossfx_core::apo::encode_capture_blob(&blob);
                     match self.system.write_capture_blob(&target, &bytes) {
                         Ok(()) => {
@@ -1135,6 +1156,7 @@ impl<S: System> Engine<S> {
         {
             self.capture_hb_view = CaptureHeartbeatView::default();
         }
+        self.tend_capture_meters(now);
         self.publish_capture_status(now, false);
     }
 
@@ -1189,6 +1211,8 @@ impl<S: System> Engine<S> {
         {
             snapshot.state = "not_registered".to_owned();
         }
+        snapshot.meters = self.capture_meters.state;
+        snapshot.alignment = self.capture_meters.live().map(|meters| meters.alignment);
         snapshot
     }
 
@@ -1232,6 +1256,7 @@ impl<S: System> Engine<S> {
             && a.load_failed == b.load_failed
             && a.reason == b.reason
             && a.pc_sound_in_mic_blocked == b.pc_sound_in_mic_blocked
+            && a.meters == b.meters
             && Self::capture_heartbeat_meaningful_eq(a.heartbeat.as_ref(), b.heartbeat.as_ref())
     }
 

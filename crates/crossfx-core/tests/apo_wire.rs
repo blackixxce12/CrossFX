@@ -237,8 +237,105 @@ fn capture_blob_sample() -> ApoCaptureBlob {
         echo_cancel: true,
         params,
         minor: 0,
+        meters: false,
         budget_frames: 0,
     }
+}
+
+/// What an effect of 1.2 and one of 1.3 make of the request for meters, and the reverse.
+#[test]
+fn a_blob_that_asks_for_meters_is_the_old_one_with_a_tail() {
+    let plain = capture_blob_sample();
+    let asking = ApoCaptureBlob {
+        meters: true,
+        ..plain
+    };
+    let (old, new) = (encode_capture_blob(&plain), encode_capture_blob(&asking));
+    // Not asked for: the bytes of 1.2, minor and all.
+    assert_eq!((old.len(), &old[6..8]), (390, &[0_u8, 0][..]));
+    assert_eq!((new.len(), &new[6..8]), (394, &[1_u8, 0][..]));
+    assert_eq!(new[8..12], 378_u32.to_le_bytes());
+    // An effect of 1.2 stops reading after the first 374 bytes of the body.
+    assert_eq!(new[16..390], old[16..390]);
+    let decoded = decode_capture_blob(&new).expect("decodes");
+    assert_eq!(decoded, ApoCaptureBlob { minor: 1, ..asking });
+    // A tail that is cut off, or that an older minor does not have, asks for nothing.
+    let mut cut = new.clone();
+    cut.truncate(392);
+    cut[8..12].copy_from_slice(&376_u32.to_le_bytes());
+    assert!(!decode_capture_blob(&cut).expect("decodes").meters);
+    let mut older = new.clone();
+    older[6] = 0;
+    assert!(!decode_capture_blob(&older).expect("decodes").meters);
+    // Bits of a later version do not count as ours.
+    let mut later = new;
+    later[390] = 0b10;
+    assert!(!decode_capture_blob(&later).expect("decodes").meters);
+}
+
+#[test]
+fn capture_meters_round_trip_and_hold_foreign_values_in_range() {
+    let sent = ApoCaptureMeters {
+        pid: 7,
+        lock_serial: 9,
+        written_at: 1_000,
+        echo_verdict: EchoVerdict::Removed,
+        echo_cancel: true,
+        meters: crossfx_core::messages::Meters {
+            spectrum: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            peak_left: 0.5,
+            peak_right: 0.25,
+            processed_samples: 480_000,
+            sample_rate: 48_000,
+            active: true,
+            gate_reduction_db: 1.0,
+            compressor_reduction_db: 2.0,
+            deesser_reduction_db: 3.0,
+            deesser_running: true,
+            denoiser_running: true,
+            voice_probability: 0.75,
+            input_peak: 0.625,
+            input_rms_db: -30.0,
+            noise_floor_db: -60.0,
+            denoise_reduction_db: 12.0,
+            deesser_hz: 5_500.0,
+            dereverb_reduction_db: 4.0,
+            latency_frames: 1_440,
+            ..crossfx_core::messages::Meters::default()
+        },
+        alignment: CaptureAlignment {
+            stamps_used: true,
+            mic_age_us: 10_500,
+            reference_age_us: -200,
+            packets: 1,
+            gap_frames: 2,
+            late_frames: 3,
+            dropped_frames: 4,
+            jumps: 5,
+        },
+    };
+    let bytes = encode_capture_meters(&sent);
+    assert_eq!(decode_capture_meters(&bytes), Some(sent));
+
+    assert!(decode_capture_meters(&bytes[..APO_CAPTURE_METERS_LEN - 1]).is_none());
+    for at in [0, 4] {
+        let mut foreign = bytes;
+        foreign[at] ^= 0xFF;
+        assert!(decode_capture_meters(&foreign).is_none());
+    }
+    // Whatever stands in the store, no reading is infinite or not a number.
+    for fill in [0xFF_u8, 0x7F] {
+        let mut wild = bytes;
+        wild[8..].fill(fill);
+        let read = decode_capture_meters(&wild).expect("decodes").meters;
+        assert!((0.0..=1.0).contains(&read.peak_left) && read.noise_floor_db.is_finite());
+        assert!(read.spectrum.iter().all(|band| (0.0..=1.0).contains(band)));
+    }
+
+    let age = APO_CAPTURE_METERS_MAX_AGE_TICKS;
+    assert!(sent.fresh_at(1_000) && sent.fresh_at(1_000 + age));
+    assert!(!sent.fresh_at(999) && !sent.fresh_at(1_001 + age));
+    assert!(!ApoCaptureMeters::default().fresh_at(0));
 }
 
 #[test]

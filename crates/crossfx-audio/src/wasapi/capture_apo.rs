@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MINOR, APO_CAPTURE_MODE_RAW, APO_LEASE_MS, APO_RENEW_MS, ApoAckState,
-    ApoCaptureBlob, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo,
-    REF_ROLE,
+    ApoCaptureBlob, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, CaptureMetersState,
+    MIC_APO, MicApo, REF_ROLE,
 };
 use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
 use crossfx_core::messages::InputDspParams;
@@ -87,12 +87,14 @@ pub(crate) struct CaptureApoSession {
 }
 
 impl CaptureApoSession {
-    /// Next engaged/disengaged blob: generation bumped, lease stamped, params sanitised.
+    /// Next engaged/disengaged blob: generation bumped, lease stamped, params sanitised. `meters`
+    /// asks an engaged effect for its live meters.
     pub(crate) fn next_blob(
         &self,
         engaged: bool,
         mut params: InputDspParams,
         echo_cancel: bool,
+        meters: bool,
         now_ft: u64,
     ) -> ApoCaptureBlob {
         params.sanitise();
@@ -105,12 +107,14 @@ impl CaptureApoSession {
             echo_cancel: engaged && echo_cancel,
             params,
             minor: APO_CAPTURE_BLOB_MINOR,
+            meters: engaged && meters,
             budget_frames: 0,
         }
     }
 
-    /// Whether another blob must be written now for `target`: a transition, a parameter or
-    /// `echo_cancel` change (at most every 33 ms), or the 2 s lease renewal. A disengaged session
+    /// Whether another blob must be written now for `target`: a transition, the live meters asked
+    /// for or no longer, a parameter or `echo_cancel` change (at most every 33 ms), or the 2 s
+    /// lease renewal. A disengaged session
     /// writes nothing periodically.
     pub(crate) fn write_due(
         &self,
@@ -118,6 +122,7 @@ impl CaptureApoSession {
         desired_engaged: bool,
         params: &InputDspParams,
         echo_cancel: bool,
+        meters: bool,
         now: Instant,
     ) -> bool {
         if self.engaged != desired_engaged {
@@ -132,6 +137,9 @@ impl CaptureApoSession {
         let Some(last) = self.last_blob else {
             return true;
         };
+        if last.meters != meters {
+            return true;
+        }
         let mut current = *params;
         current.sanitise();
         if last.params != current || last.echo_cancel != echo_cancel {
@@ -492,6 +500,9 @@ pub(crate) fn status_snapshot(
         load_failed,
         reason: decision.reason.map(str::to_owned),
         pc_sound_in_mic_blocked: decision.pc_sound_unavailable,
+        // The engine's, which has them ([`super::capture_meters`]).
+        meters: CaptureMetersState::Off,
+        alignment: None,
     }
 }
 
@@ -514,6 +525,7 @@ pub(crate) fn disengage_capture_blob(now_ft: u64) -> ApoCaptureBlob {
         echo_cancel: false,
         params: InputDspParams::default(),
         minor: APO_CAPTURE_BLOB_MINOR,
+        meters: false,
         budget_frames: 0,
     }
 }
@@ -631,8 +643,8 @@ mod tests {
         let params = InputDspParams::default();
         let t0 = Instant::now();
         let ft = 134_000_000_000_000_000_u64;
-        assert!(s.write_due("mic", true, &params, true, t0));
-        let blob = s.next_blob(true, params, true, ft);
+        assert!(s.write_due("mic", true, &params, true, false, t0));
+        let blob = s.next_blob(true, params, true, false, ft);
         assert_eq!(blob.generation, 1);
         assert!(blob.engaged && blob.echo_cancel);
         assert_eq!(blob.lease_ms, APO_LEASE_MS);
@@ -640,21 +652,58 @@ mod tests {
         s.record_write(Some("mic".into()), decode_capture_blob(&bytes).unwrap(), t0);
         assert!(s.engaged);
         assert_eq!(s.active_endpoint.as_deref(), Some("mic"));
-        assert!(!s.write_due("mic", true, &params, true, t0 + Duration::from_secs(1)));
-        assert!(s.write_due("mic", true, &params, true, t0 + Duration::from_secs(2)));
+        assert!(!s.write_due(
+            "mic",
+            true,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(s.write_due(
+            "mic",
+            true,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(2)
+        ));
         // Parameter change coalesced to 33 ms.
         let mut changed = params;
         changed.makeup_db = 3.0;
-        assert!(s.write_due("mic", true, &changed, true, t0 + Duration::from_millis(40)));
+        assert!(s.write_due(
+            "mic",
+            true,
+            &changed,
+            true,
+            false,
+            t0 + Duration::from_millis(40)
+        ));
         // Target switch / disengage immediate.
-        assert!(s.write_due("other", true, &params, true, t0));
-        assert!(s.write_due("mic", false, &params, true, t0));
-        let off = s.next_blob(false, params, true, ft + 1);
+        assert!(s.write_due("other", true, &params, true, false, t0));
+        // The live meters are asked for, and no longer, at once.
+        assert!(s.write_due("mic", true, &params, true, true, t0));
+        let asking = s.next_blob(true, params, true, true, ft);
+        assert!(asking.meters);
+        let mut asked = s.clone();
+        asked.record_write(Some("mic".to_owned()), asking, t0);
+        assert!(!asked.write_due("mic", true, &params, true, true, t0));
+        assert!(asked.write_due("mic", true, &params, true, false, t0));
+        assert!(!s.next_blob(false, params, true, true, ft).meters);
+        assert!(s.write_due("mic", false, &params, true, false, t0));
+        let off = s.next_blob(false, params, true, false, ft + 1);
         assert!(!off.engaged && !off.echo_cancel);
         assert!(off.generation >= 2);
         s.record_write(Some("mic".into()), off, t0);
         assert!(!s.engaged);
-        assert!(!s.write_due("mic", false, &params, true, t0 + Duration::from_secs(10)));
+        assert!(!s.write_due(
+            "mic",
+            false,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(10)
+        ));
         assert_eq!(s.disengage_generation, Some(off.generation));
         let guarded =
             decode_capture_blob(&encode_capture_blob(&disengage_capture_blob(ft))).unwrap();

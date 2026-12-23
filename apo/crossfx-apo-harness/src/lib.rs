@@ -60,6 +60,7 @@ mod tests {
 
     mod capture_core;
     mod capture_formats;
+    mod capture_meters;
     mod capture_pcm;
     mod capture_rates;
     mod capture_raw;
@@ -177,6 +178,7 @@ mod tests {
         /// Runs on the user blob just before it is read: CrossFX writing at that very moment.
         before_user_read: Option<fn(&mut Vec<u8>)>,
         volatile_heartbeat: Option<Vec<u8>>,
+        heartbeats_written: u32,
         volatile_meters: Option<Vec<u8>>,
         /// The other volatile values of the capture object, by PID.
         volatile_capture: std::collections::HashMap<u32, Vec<u8>>,
@@ -269,6 +271,7 @@ mod tests {
                 let params_fmt = key.fmtid == PARAMS_FMTID || key.fmtid == CAPTURE_PARAMS_FMTID;
                 if self.volatile && params_fmt && key.pid == APO_HEARTBEAT_PID {
                     state.volatile_heartbeat = Some(slice.to_vec());
+                    state.heartbeats_written += 1;
                 } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                     state.volatile_meters = Some(slice.to_vec());
                 } else if self.volatile && key.fmtid == CAPTURE_PARAMS_FMTID {
@@ -890,6 +893,7 @@ mod tests {
             echo_cancel,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         })
     }
@@ -2255,6 +2259,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 0,
         };
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(encode_capture_blob(&blob)));
@@ -2710,6 +2715,7 @@ mod tests {
             echo_cancel: true,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 2_000_000,
         });
         let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));
@@ -2961,6 +2967,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&changed));
@@ -3027,6 +3034,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&next));

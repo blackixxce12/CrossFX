@@ -3,7 +3,7 @@
 //! machine's audio — no default is written, no stream opened.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::Receiver;
 
@@ -207,6 +207,14 @@ struct Fake {
     /// Capture heartbeats the capture CAPX `Volatile` store answers per endpoint.
     capture_heartbeats: HashMap<String, crossfx_core::apo::ApoCaptureHeartbeat>,
     capture_raw_heartbeats: HashMap<String, crossfx_core::apo::ApoCaptureHeartbeat>,
+    /// The live meters of the ordinary capture object, and of the RAW one.
+    capture_meters: Option<crossfx_core::apo::ApoCaptureMeters>,
+    capture_raw_meters: Option<crossfx_core::apo::ApoCaptureMeters>,
+    /// The microphones opened for the live meters, in order, and where each stands.
+    capture_listened: Vec<String>,
+    capture_listening: Arc<std::sync::Mutex<super::capture_meters::Listening>>,
+    /// How many of them are open now.
+    capture_listeners: Arc<AtomicU64>,
     /// Capture path U removals asked of the fake.
     capture_removed_clsid: Vec<String>,
     /// Whether capture path U removals succeed.
@@ -282,6 +290,24 @@ enum FakeLock {
 enum LockDid {
     Taken(String),
     Released(String),
+}
+
+/// A microphone held open for the live meters.
+struct FakeListener {
+    at: Arc<std::sync::Mutex<super::capture_meters::Listening>>,
+    open: Arc<AtomicU64>,
+}
+
+impl super::capture_meters::CaptureListener for FakeListener {
+    fn listening(&self) -> super::capture_meters::Listening {
+        *self.at.lock().unwrap()
+    }
+}
+
+impl Drop for FakeListener {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A fake hand-over mutex: says when it is let go of.
@@ -896,6 +922,30 @@ impl System for Fake {
         }
     }
 
+    fn read_capture_meters(
+        &mut self,
+        _: &str,
+        raw: bool,
+    ) -> Option<crossfx_core::apo::ApoCaptureMeters> {
+        if raw {
+            self.capture_raw_meters
+        } else {
+            self.capture_meters
+        }
+    }
+
+    fn listen_to_capture(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<Box<dyn super::capture_meters::CaptureListener>> {
+        self.capture_listened.push(endpoint_id.to_owned());
+        self.capture_listeners.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(FakeListener {
+            at: Arc::clone(&self.capture_listening),
+            open: Arc::clone(&self.capture_listeners),
+        }))
+    }
+
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
         self.capture_removed_clsid.push(endpoint_id.to_owned());
         if !self.capture_remove_succeeds {
@@ -1098,6 +1148,13 @@ fn harness_kept(
         capture_writes: Vec::new(),
         capture_heartbeats: HashMap::new(),
         capture_raw_heartbeats: HashMap::new(),
+        capture_meters: None,
+        capture_raw_meters: None,
+        capture_listened: Vec::new(),
+        capture_listening: Arc::new(std::sync::Mutex::new(
+            super::capture_meters::Listening::Open,
+        )),
+        capture_listeners: Arc::new(AtomicU64::new(0)),
         capture_removed_clsid: Vec::new(),
         capture_remove_succeeds: true,
         capture_write_error: None,

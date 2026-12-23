@@ -1,0 +1,466 @@
+//! The live meters of the microphone in the capture APO path: the spectrum, the levels and the
+//! voice chain's readings, which the effect measures inside Windows' audio engine and writes next
+//! to its heartbeat while the control blob asks for them
+//! ([`crossfx_core::apo::ApoCaptureMeters`]).
+//!
+//! They are asked for only while somebody looks at them — the app's
+//! [`UiToAudio::KeepInputAwake`], which is the microphone's page in sight — and go to the input
+//! lane's own meters, so that the window draws them as it draws a lane's.
+//!
+//! # The microphone nobody records
+//!
+//! Windows runs the effect only while some program records from the microphone. With nobody
+//! recording there is nothing to show, so after [`LISTEN_AFTER`] without meters CrossFX opens the
+//! microphone itself: an ordinary shared stream that is started and never read ([`Listener`]). No
+//! sound comes out of it, none is kept, and Windows shows its microphone icon meanwhile, which the
+//! page says. It is open only while the page is in sight, the session is the console's and not
+//! locked, and the computer is awake, and it is closed before anything that needs the microphone's
+//! graph to itself: the calibration's hold and its measurement.
+//!
+//! A refusal (Windows' microphone privacy setting, another program's exclusive hold) is said as it
+//! is and tried again every [`LISTEN_RETRY`]. A microphone that is open and brings no meters is
+//! closed after [`ANSWER_WITHIN`] until the page is opened again; one on which Windows still runs
+//! the effect of CrossFX 1.2, which has no meters to give, is closed as soon as its heartbeat says
+//! so.
+//!
+//! [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use crossfx_core::AudioStatus;
+use crossfx_core::apo::{APO_CAPTURE_BLOB_MINOR_METERS, ApoCaptureMeters, CaptureMetersState};
+use crossfx_core::messages::Meters;
+
+use super::{Engine, System, com};
+
+/// How often the meters are read: every beat of the control loop's 33 ms, whose wakes may come a
+/// little early.
+const METERS_POLL: Duration = Duration::from_millis(30);
+/// How long the page stays without meters before CrossFX opens the microphone itself: longer than
+/// an effect that runs already needs to hear the request and answer.
+const LISTEN_AFTER: Duration = Duration::from_millis(700);
+/// How long after a refusal the microphone is tried again.
+const LISTEN_RETRY: Duration = Duration::from_secs(5);
+/// How long an open microphone may bring no meters before it is closed.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// How long the word of an effect without meters is taken for true while nobody records: Windows
+/// may load the new one before it is restarted, when its audio engine has nothing to do.
+const OLD_EFFECT_FOR: Duration = Duration::from_secs(300);
+/// How often the open microphone is looked at for having been taken away.
+const LISTENER_LOOK: Duration = Duration::from_millis(500);
+/// How long closing it is waited for: a Bluetooth headset may be switching its profile, and the
+/// thread that opens it closes it by itself afterwards.
+const LISTENER_CLOSES_WITHIN: Duration = Duration::from_millis(500);
+
+/// Why the microphone could not be opened, or did not stay open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenRefusal {
+    /// Windows' privacy setting keeps programs from the microphone.
+    Denied,
+    /// Another program holds it in exclusive mode.
+    InUse,
+    /// Anything else: unplugged, the audio service away.
+    Failed,
+}
+
+impl ListenRefusal {
+    fn of(error: &windows_core::Error) -> Self {
+        if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+            Self::Denied
+        } else if com::is_device_in_use(error) {
+            Self::InUse
+        } else {
+            Self::Failed
+        }
+    }
+
+    const fn state(self) -> CaptureMetersState {
+        match self {
+            Self::Denied => CaptureMetersState::Denied,
+            Self::InUse => CaptureMetersState::InUse,
+            Self::Failed => CaptureMetersState::NoMicrophone,
+        }
+    }
+}
+
+/// Where a microphone opened for the meters stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listening {
+    Opening,
+    Open,
+    Refused(ListenRefusal),
+}
+
+/// A microphone kept open for the meters ([`System::listen_to_capture`]); dropping it closes it.
+pub(crate) trait CaptureListener {
+    fn listening(&self) -> Listening;
+}
+
+/// The microphone kept open by a thread of its own: opening one may take seconds (a Bluetooth
+/// headset), which the control thread does not have.
+pub(crate) struct Listener {
+    /// Dropped to have the thread end.
+    stop: Option<Sender<()>>,
+    /// Disconnected once the stream is closed.
+    closed: Receiver<()>,
+    opened: Arc<OnceLock<()>>,
+    refused: Arc<OnceLock<ListenRefusal>>,
+}
+
+impl Listener {
+    /// Open the microphone `id` on a thread of its own; `None` when there is no thread to be had.
+    pub(crate) fn start(id: &str) -> Option<Self> {
+        let (stop, stopped) = channel();
+        let (closing, closed) = channel::<()>();
+        let opened = Arc::new(OnceLock::new());
+        let refused = Arc::new(OnceLock::new());
+        let id = id.to_owned();
+        let (is_open, is_refused) = (Arc::clone(&opened), Arc::clone(&refused));
+        std::thread::Builder::new()
+            .name("crossfx-mic-meters".to_owned())
+            .spawn(move || {
+                // Gone when the thread ends, after the stream.
+                let _closing = closing;
+                if let Err(error) = listen(&id, &stopped, &is_open) {
+                    log::info!("capture APO: the microphone for the live meters: {error}");
+                    let _ = is_refused.set(ListenRefusal::of(&error));
+                }
+            })
+            .map_err(|error| log::warn!("capture APO: no thread for the live meters: {error}"))
+            .ok()?;
+        Some(Self {
+            stop: Some(stop),
+            closed,
+            opened,
+            refused,
+        })
+    }
+}
+
+impl CaptureListener for Listener {
+    fn listening(&self) -> Listening {
+        match (self.refused.get(), self.opened.get()) {
+            (Some(&refusal), _) => Listening::Refused(refusal),
+            (None, Some(())) => Listening::Open,
+            (None, None) => Listening::Opening,
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop = None;
+        if self.closed.recv_timeout(LISTENER_CLOSES_WITHIN) == Err(RecvTimeoutError::Timeout) {
+            log::info!(
+                "capture APO: the microphone for the live meters is still opening; it closes when it has"
+            );
+        }
+    }
+}
+
+/// The thread of a [`Listener`]: the stream, open until `stop` goes or Windows takes it away.
+fn listen(id: &str, stop: &Receiver<()>, opened: &OnceLock<()>) -> windows_core::Result<()> {
+    let _apartment = com::Apartment::join()?;
+    let device = com::Enumerator::new()?.device(id)?;
+    let stopped = |wait| stop.recv_timeout(wait) != Err(RecvTimeoutError::Timeout);
+    let stream = device.open_unread_capture()?;
+    // Let go of while it was opening: never started.
+    if stopped(Duration::ZERO) {
+        return Ok(());
+    }
+    stream.start()?;
+    let _ = opened.set(());
+    while !stopped(LISTENER_LOOK) {
+        stream.check()?;
+    }
+    Ok(())
+}
+
+/// The live meters as the engine has them ([`Engine::tend_capture_meters`]).
+#[derive(Default)]
+pub(crate) struct CaptureMetersView {
+    pub(crate) state: CaptureMetersState,
+    /// The newest reading that is still true.
+    latest: Option<ApoCaptureMeters>,
+    last_read: Option<Instant>,
+    /// Since when the page has been without meters.
+    quiet_since: Option<Instant>,
+    listener: Option<Box<dyn CaptureListener>>,
+    /// When the listener was first seen open.
+    open_since: Option<Instant>,
+    /// The last refusal, and when.
+    refused: Option<(ListenRefusal, Instant)>,
+    /// The microphone was open and brought no meters.
+    no_answer: bool,
+    /// When an effect without meters last spoke.
+    old_effect: Option<Instant>,
+}
+
+impl CaptureMetersView {
+    /// Whether the readings are the microphone's now.
+    pub(crate) const fn live(&self) -> Option<&ApoCaptureMeters> {
+        self.latest.as_ref()
+    }
+
+    /// Close the microphone, if CrossFX has it open for the meters.
+    fn close_listener(&mut self, why: &str) {
+        self.open_since = None;
+        if let Some(listener) = self.listener.take() {
+            drop(listener);
+            log::info!("capture APO: the microphone for the live meters is closed ({why})");
+        }
+    }
+
+    /// What is to be done with no meters to show, at `now`: the state to report, and whether the
+    /// microphone is to be opened.
+    fn without_meters(&mut self, now: Instant) -> (CaptureMetersState, bool) {
+        let quiet_since = *self.quiet_since.get_or_insert(now);
+        let passed = |since: Instant, time| now.saturating_duration_since(since) >= time;
+        if self
+            .old_effect
+            .is_some_and(|since| !passed(since, OLD_EFFECT_FOR))
+        {
+            self.close_listener("Windows still runs the effect of an earlier version");
+            return (CaptureMetersState::OldEffect, false);
+        }
+        self.old_effect = None;
+        if self.no_answer {
+            return (CaptureMetersState::NoAnswer, false);
+        }
+        let before = self.refused.map(|(refusal, _)| refusal.state());
+        let waiting = before.unwrap_or(CaptureMetersState::Waiting);
+        match self.listener.as_ref().map(|listener| listener.listening()) {
+            Some(Listening::Refused(refusal)) => {
+                self.close_listener("it was refused or taken away");
+                self.refused = Some((refusal, now));
+                (refusal.state(), false)
+            }
+            Some(Listening::Opening) => (waiting, false),
+            Some(Listening::Open) => {
+                self.refused = None;
+                let since = (*self.open_since.get_or_insert(now)).max(quiet_since);
+                if passed(since, ANSWER_WITHIN) {
+                    self.close_listener("no meters came");
+                    self.no_answer = true;
+                    return (CaptureMetersState::NoAnswer, false);
+                }
+                (CaptureMetersState::Waiting, false)
+            }
+            None => {
+                let retry = self.refused.is_none_or(|(_, at)| passed(at, LISTEN_RETRY));
+                (waiting, retry && passed(quiet_since, LISTEN_AFTER))
+            }
+        }
+    }
+}
+
+impl<S: System> Engine<S> {
+    /// Whether the effect is asked for its live meters, and CrossFX may open the microphone for
+    /// them: somebody looks at them, and the effect is what processes the microphone.
+    pub(super) fn capture_meters_wanted(&self) -> bool {
+        self.recorders.awake
+            && !self.locked
+            && !self.capture_measurement
+            && self.lanes.input.stream.is_none()
+            && self.should_engage_capture()
+    }
+
+    /// The control loop's beat for the meters: read them, show them, and open or close the
+    /// microphone for them (module docs). After the blob was written, so that a request is out.
+    pub(super) fn tend_capture_meters(&mut self, now: Instant) {
+        let target = self
+            .capture_session
+            .active_endpoint
+            .clone()
+            .filter(|_| self.capture_session.engaged && self.capture_meters_wanted());
+        let Some(target) = target else {
+            self.leave_capture_meters("nobody looks at them, or the effect does not process");
+            return;
+        };
+        let view = &self.capture_meters;
+        if view
+            .last_read
+            .is_some_and(|at| now.saturating_duration_since(at) < METERS_POLL)
+        {
+            return;
+        }
+        self.capture_meters.last_read = Some(now);
+        let now_ft = self.system.now_filetime();
+        // The ordinary object's first: what a RAW stream gets is another program's own choice.
+        let meters = [false, true].into_iter().find_map(|raw| {
+            self.system
+                .read_capture_meters(&target, raw)
+                .filter(|meters| meters.fresh_at(now_ft))
+        });
+        if let Some(meters) = meters {
+            let view = &mut self.capture_meters;
+            view.latest = Some(meters);
+            view.quiet_since = None;
+            view.refused = None;
+            view.old_effect = None;
+            view.no_answer = false;
+            view.state = if view.listener.is_some() {
+                CaptureMetersState::Listening
+            } else {
+                CaptureMetersState::Live
+            };
+            if let Some(dsp) = self.lanes.input.dsp.as_mut() {
+                dsp.write_synthetic_meters(meters.meters);
+            }
+            return;
+        }
+        self.silence_capture_meters();
+        // An effect that has read a blob says which version of it it knows.
+        let mut fresh = self
+            .capture_heartbeats
+            .fresh(now_ft)
+            .filter(|heartbeat| heartbeat.applied_generation != 0)
+            .peekable();
+        if fresh.peek().is_some() {
+            let old = fresh.all(|beat| beat.applied_minor < APO_CAPTURE_BLOB_MINOR_METERS);
+            self.capture_meters.old_effect = old.then_some(now);
+        }
+        let (state, open) = self.capture_meters.without_meters(now);
+        self.capture_meters.state = state;
+        if open {
+            log::info!(
+                "capture APO: nobody records from {}; it is opened, unread, for the live meters",
+                self.friendly_name(&target)
+            );
+            self.capture_meters.listener = self.system.listen_to_capture(&target);
+            if self.capture_meters.listener.is_none() {
+                self.capture_meters.refused = Some((ListenRefusal::Failed, now));
+            }
+        }
+    }
+
+    /// The microphone is let go of and the meters fall silent. What was learnt of an effect
+    /// without meters is kept.
+    pub(super) fn leave_capture_meters(&mut self, why: &str) {
+        self.capture_meters.close_listener(why);
+        self.silence_capture_meters();
+        self.capture_meters = CaptureMetersView {
+            old_effect: self.capture_meters.old_effect,
+            ..CaptureMetersView::default()
+        };
+    }
+
+    /// Forget what was learnt of the effect that Windows has loaded: it may be another now.
+    pub(super) fn forget_old_capture_effect(&mut self) {
+        self.capture_meters.old_effect = None;
+    }
+
+    /// The last reading is no longer true: silence, once.
+    fn silence_capture_meters(&mut self) {
+        if self.capture_meters.latest.take().is_some()
+            && let Some(dsp) = self.lanes.input.dsp.as_mut()
+        {
+            dsp.write_synthetic_meters(Meters {
+                sample_rate: crate::DEFAULT_SAMPLE_RATE,
+                ..Meters::default()
+            });
+        }
+    }
+
+    /// The input lane's status while the effect's live meters stand in for a stream of its own;
+    /// `None` when they do not. `capture_raw` stays `None`: CrossFX has captured nothing.
+    pub(super) fn capture_lane_status(&self) -> Option<AudioStatus> {
+        let meters = self.capture_meters.live()?;
+        let heartbeat = self.capture_last_heartbeat.as_ref();
+        let rate = heartbeat
+            .map(|heartbeat| heartbeat.sample_rate)
+            .filter(|&rate| rate > 0)
+            .unwrap_or(meters.meters.sample_rate);
+        let channels = heartbeat
+            .and_then(|heartbeat| u16::try_from(heartbeat.channels).ok())
+            .filter(|&channels| channels > 0)
+            .unwrap_or(1);
+        let frames = heartbeat.map_or(0, |heartbeat| heartbeat.processed_frames);
+        Some(AudioStatus {
+            processing: true,
+            sample_rate: rate,
+            channels,
+            processed_secs: frames / u64::from(rate.max(1)),
+            ..AudioStatus::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake(Listening);
+
+    impl CaptureListener for Fake {
+        fn listening(&self) -> Listening {
+            self.0
+        }
+    }
+
+    fn view(listening: Option<Listening>) -> CaptureMetersView {
+        CaptureMetersView {
+            listener: listening.map(|at| Box::new(Fake(at)) as Box<dyn CaptureListener>),
+            ..CaptureMetersView::default()
+        }
+    }
+
+    #[test]
+    fn the_microphone_is_opened_after_a_moment_without_meters() {
+        let start = Instant::now();
+        let mut view = view(None);
+        let waiting = CaptureMetersState::Waiting;
+        assert_eq!(view.without_meters(start), (waiting, false));
+        let almost = LISTEN_AFTER.saturating_sub(Duration::from_millis(1));
+        assert_eq!(view.without_meters(start + almost), (waiting, false));
+        assert_eq!(view.without_meters(start + LISTEN_AFTER), (waiting, true));
+    }
+
+    #[test]
+    fn a_refusal_says_why_and_is_not_repeated_before_its_time() {
+        for (refusal, state) in [
+            (ListenRefusal::Denied, CaptureMetersState::Denied),
+            (ListenRefusal::InUse, CaptureMetersState::InUse),
+            (ListenRefusal::Failed, CaptureMetersState::NoMicrophone),
+        ] {
+            let start = Instant::now();
+            let mut view = view(Some(Listening::Refused(refusal)));
+            assert_eq!(view.without_meters(start), (state, false));
+            assert!(view.listener.is_none());
+            let almost = LISTEN_RETRY.saturating_sub(Duration::from_millis(1));
+            assert_eq!(view.without_meters(start + almost), (state, false));
+            assert_eq!(view.without_meters(start + LISTEN_RETRY), (state, true));
+            // Still said while it is tried again.
+            view.listener = Some(Box::new(Fake(Listening::Opening)));
+            assert_eq!(view.without_meters(start + LISTEN_RETRY), (state, false));
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_brings_no_meters_is_closed_for_good() {
+        let start = Instant::now();
+        let mut view = view(Some(Listening::Open));
+        let waiting = CaptureMetersState::Waiting;
+        assert_eq!(view.without_meters(start), (waiting, false));
+        let later = start + ANSWER_WITHIN;
+        let no_answer = (CaptureMetersState::NoAnswer, false);
+        assert_eq!(view.without_meters(later), no_answer);
+        assert!(view.listener.is_none());
+        assert_eq!(view.without_meters(later + LISTEN_RETRY * 9), no_answer);
+    }
+
+    #[test]
+    fn an_effect_without_meters_closes_it_and_is_believed_for_a_while() {
+        let start = Instant::now();
+        let mut view = view(Some(Listening::Open));
+        view.old_effect = Some(start);
+        let old = (CaptureMetersState::OldEffect, false);
+        assert_eq!(view.without_meters(start), old);
+        assert!(view.listener.is_none());
+        let almost = OLD_EFFECT_FOR.saturating_sub(Duration::from_millis(1));
+        assert_eq!(view.without_meters(start + almost), old);
+        assert!(view.without_meters(start + OLD_EFFECT_FOR).1);
+    }
+}

@@ -115,6 +115,7 @@ fn chain_without_denoiser() -> Vec<u8> {
             ..InputDspParams::default()
         },
         minor: 0,
+        meters: false,
         budget_frames: 0,
     })
 }
