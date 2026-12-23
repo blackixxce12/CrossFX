@@ -1528,7 +1528,7 @@ impl App {
         }
     }
 
-    /// Refuse Overwrite and Undo, with the words for it, while the user's own preset is due back.
+    /// Refuse Overwrite, with the words for it, while the user's own preset is due back.
     pub(super) fn refused_while_own_preset_due(&mut self) -> bool {
         if !self.own_preset_due_here() {
             return false;
@@ -1827,8 +1827,8 @@ impl App {
             self.apps.rule_stash_failed = false;
         }
         if self.apps.own_preset_due && self.apps.rule_stash_failed && self.autosave_due.is_none() {
-            // Saving and undoing are refused until the own preset is back, so the stash that
-            // holds it up is tried again without waiting for another edit.
+            // Overwriting is refused until the own preset is back, so the stash that holds it up
+            // is tried again without waiting for another edit.
             self.autosave_due = Some(now + super::AUTOSAVE_INTERVAL);
         }
         if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {

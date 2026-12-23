@@ -3118,7 +3118,7 @@ mod windows_rule_tests {
     }
 
     #[test]
-    fn save_and_undo_leave_the_applications_preset_alone_until_the_own_one_is_back() {
+    fn overwriting_leaves_the_applications_preset_alone_until_the_own_one_is_back() {
         let (mut app, _engine, dir) = started();
         select_output(&mut app, "Gaming");
         app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
@@ -3137,30 +3137,19 @@ mod windows_rule_tests {
         let words = tr_args(RULE_BY_APP_JUST_CHANGED, &["RulePreset"]);
 
         let menu = app.preset_menu();
-        assert!(!menu.overwrite && !menu.undo);
+        assert!(!menu.overwrite);
         assert!(menu.save_new, "the edits can still go under a new name");
-        for action in [
-            UiAction::SavePreset,
-            UiAction::UndoPresetChanges,
-            UiAction::UndoPresetChangesFor {
-                direction: OUT,
-                name: "RulePreset".to_owned(),
-            },
-        ] {
-            app.state.dismiss_notification();
-            app.handle(std::slice::from_ref(&action));
-            assert_eq!(
-                app.state.notification.as_deref(),
-                Some(words.as_str()),
-                "{action:?}"
-            );
-            assert!(app.state.preset().is_some_and(|p| p.modified), "{action:?}");
-            assert_eq!(app.settings().output_preset, "Music", "{action:?}");
-        }
+        app.state.dismiss_notification();
+        app.handle(&[UiAction::SavePreset]);
+        assert_eq!(app.state.notification.as_deref(), Some(words.as_str()));
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
         assert!(!app.overwrite_preset_opened_for(OUT, "RulePreset"));
-        for flag in ["--overwrite_preset", "--undo_preset"] {
-            assert_eq!(run_line(&mut app, &[flag]).stderr, words, "{flag}");
-        }
+        assert_eq!(
+            run_line(&mut app, &["--overwrite_preset"]).stderr,
+            words,
+            "the command line too"
+        );
         assert_eq!(std::fs::read(&file).expect("still there"), saved);
 
         // An autosave that fails is tried again by itself, and then the own preset is back and
@@ -3178,6 +3167,64 @@ mod windows_rule_tests {
         app.handle(&[UiAction::UndoPresetChanges]);
         assert!(app.state.preset().is_some_and(|p| !p.modified));
         assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn undo_gives_the_own_preset_back_while_the_preset_folder_cannot_be_written() {
+        #[derive(Clone, Copy, Debug)]
+        enum Undo {
+            Button,
+            Menu,
+            CommandLine,
+        }
+        for (undo, power) in [
+            (Undo::Button, true),
+            (Undo::Button, false),
+            (Undo::Menu, true),
+            (Undo::CommandLine, true),
+        ] {
+            let (mut app, _engine, dir) = started();
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "Gaming");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            // A file where the user presets' folder is to be: nothing of theirs can be written.
+            let user = dir.path().join("user");
+            let _ = std::fs::remove_dir_all(&user);
+            std::fs::write(&user, b"in the way").expect("block the folder");
+            if power {
+                force(&mut app, None, t + Duration::from_millis(100));
+            } else {
+                app.end_rule_on_power_off(t + Duration::from_millis(100));
+                app.state.power = false;
+            }
+            assert!(app.apps.own_preset_due, "{undo:?} {power}");
+            select_output(&mut app, "Volume Boost");
+            assert_eq!(heard(&app), Some("Gaming"), "a pick cannot stash the edits");
+            assert!(app.preset_menu().undo, "{undo:?} {power}");
+            match undo {
+                Undo::Button => app.handle(&[UiAction::UndoPresetChanges]),
+                Undo::Menu => app.handle(&[UiAction::UndoPresetChangesFor {
+                    direction: OUT,
+                    name: "Gaming".to_owned(),
+                }]),
+                Undo::CommandLine => {
+                    assert_eq!(run_line(&mut app, &["--undo_preset"]).stderr, "");
+                }
+            }
+            app.poll_audio_at(t + Duration::from_secs(5));
+            app.poll_audio_at(t + Duration::from_secs(10));
+            assert_eq!(heard(&app), Some("Music"), "{undo:?} {power}");
+            assert!(app.state.preset().is_some_and(|p| !p.modified));
+            assert_eq!(app.settings().output_preset, "Music", "{undo:?} {power}");
+            assert!(!app.apps.own_preset_due, "{undo:?} {power}");
+            // And presets can be picked again.
+            select_output(&mut app, "Volume Boost");
+            assert_eq!(heard(&app), Some("Volume Boost"), "{undo:?} {power}");
+        }
     }
 
     #[test]

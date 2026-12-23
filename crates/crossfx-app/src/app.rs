@@ -2960,9 +2960,6 @@ impl App {
     /// Drop the selected preset's unsaved edits and load it as saved, on either lane
     /// (`FxController.cpp:1317-1332`).
     fn undo_preset_changes(&mut self) {
-        if self.refused_while_own_preset_due() {
-            return;
-        }
         let Some(index) = self.state.selected_preset else {
             return;
         };
@@ -2970,8 +2967,12 @@ impl App {
             return;
         };
         let lane = self.state.direction;
-        if lane == DeviceDirection::Output && self.apps.rule_in_force.is_some() {
-            // Under a rule the preset heard is acted on and adopted by nobody.
+        if lane == DeviceDirection::Output
+            && (self.apps.rule_in_force.is_some() || self.own_preset_due_here())
+        {
+            // Under a rule the preset heard is acted on and adopted by nobody. Nor is it once the
+            // rule has ended on edits that could not be stashed: with them given up the user's own
+            // preset comes back, the one way out while the preset folder cannot be written (V-B-3).
             self.store_mut(lane).clear_autosave(&name);
             match self.load_preset(index) {
                 Ok(_) => {
@@ -2999,9 +3000,6 @@ impl App {
     /// The menu's or preset box's Undo Preset Changes, bound to the lane and preset it was
     /// offered for: a switch between the offer and the click refuses it (design S §4.1).
     pub fn undo_preset_changes_opened_for(&mut self, lane: DeviceDirection, name: &str) -> bool {
-        if self.refused_while_own_preset_due() {
-            return false;
-        }
         let still_offered = self.state.direction == lane
             && self.state.preset().is_some_and(|p| p.name == name)
             && self.preset_command_allowed(&PresetCommand::Undo).is_ok();
@@ -4927,7 +4925,7 @@ impl App {
             PresetCommand::Undo => {
                 let preset = selected()?;
                 if preset.modified {
-                    self.own_preset_not_due(&preset.name)
+                    Ok(())
                 } else {
                     Err(Refusal::NothingToUndo {
                         preset: preset.name.clone(),
@@ -5027,7 +5025,7 @@ impl App {
         PresetMenu {
             save_new: offered(PresetCommand::SaveAs(String::new())),
             overwrite: offered(PresetCommand::Overwrite),
-            undo: self.state.undo_offered() && !self.own_preset_due_here(),
+            undo: self.state.undo_offered(),
             rename: offered(PresetCommand::Rename(String::new())),
             delete: offered(PresetCommand::Delete),
             export: transfer,
