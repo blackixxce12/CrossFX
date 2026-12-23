@@ -1808,6 +1808,43 @@ pub struct ApoMicrophoneStatus {
     pub heartbeat: Option<ApoCaptureHeartbeatStatus>,
     /// Whether the heartbeat is fresh.
     pub fresh: bool,
+    /// Where the live meters come from while the microphone's page is in sight: `off`, `waiting`,
+    /// `live` (another program records), `listening` (CrossFX keeps the microphone open for them),
+    /// `old_effect`, `denied`, `in_use`, `no_microphone` or `no_answer`; `null` outside
+    /// `path = "apo"`.
+    pub meters: Option<&'static str>,
+    /// How the echo reference meets the microphone, or `null` without live meters.
+    pub alignment: Option<ApoAlignmentStatus>,
+}
+
+/// How the packets of the echo reference and of the microphone meet in the capture effect
+/// ([`crossfx_core::apo::CaptureAlignment`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApoAlignmentStatus {
+    /// Whether Windows' time stamps of both streams are used, rather than the time of arrival.
+    pub stamps_used: bool,
+    pub mic_age_us: i32,
+    pub reference_age_us: i32,
+    pub packets: u64,
+    pub gap_frames: u64,
+    pub late_frames: u64,
+    pub dropped_frames: u64,
+    pub jumps: u64,
+}
+
+impl ApoAlignmentStatus {
+    fn of(alignment: &crossfx_core::apo::CaptureAlignment) -> Self {
+        Self {
+            stamps_used: alignment.stamps_used,
+            mic_age_us: alignment.mic_age_us,
+            reference_age_us: alignment.reference_age_us,
+            packets: alignment.packets,
+            gap_frames: alignment.gap_frames,
+            late_frames: alignment.late_frames,
+            dropped_frames: alignment.dropped_frames,
+            jumps: alignment.jumps,
+        }
+    }
 }
 
 /// The capture heartbeat fields of the status (plan 3.2), named as the 620-byte `CFXJ` carries
@@ -1909,6 +1946,12 @@ impl ApoMicrophoneStatus {
                 })
                 .flatten(),
             fresh: apo && snapshot.fresh,
+            meters: apo.then(|| snapshot.meters.label()),
+            alignment: snapshot
+                .alignment
+                .as_ref()
+                .filter(|_| apo)
+                .map(ApoAlignmentStatus::of),
         }
     }
 }
@@ -2097,6 +2140,7 @@ impl ApoStatus {
                     cap_held: microphone.cap_held,
                     raw_supported: microphone.raw_supported,
                     fresh: microphone.fresh,
+                    meters: microphone.meters,
                     heartbeat: microphone.heartbeat.as_ref().map(|heartbeat| {
                         ApoWatchCaptureHeartbeat {
                             pid: heartbeat.pid,
@@ -2210,7 +2254,7 @@ pub(crate) struct ApoWatchDetails {
 }
 
 /// The compared fields of `apo.microphone`: path, endpoint, state, reference, echo, cap, RAW
-/// support and freshness (exactly the changes `--watch` must emit on); the heartbeat's identity
+/// support, freshness and the live meters' state (exactly the changes `--watch` must emit on); the heartbeat's identity
 /// and state, not the moving frames, renewal generation, timestamp or packet count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApoWatchMicrophone {
@@ -2222,6 +2266,7 @@ pub(crate) struct ApoWatchMicrophone {
     cap_held: Option<bool>,
     raw_supported: Option<bool>,
     fresh: bool,
+    meters: Option<&'static str>,
     heartbeat: Option<ApoWatchCaptureHeartbeat>,
 }
 

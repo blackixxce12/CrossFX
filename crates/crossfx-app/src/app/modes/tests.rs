@@ -1676,6 +1676,17 @@ fn capture_snapshot(
         load_failed: false,
         reason: None,
         pc_sound_in_mic_blocked: false,
+        meters: crossfx_core::apo::CaptureMetersState::Listening,
+        alignment: Some(crossfx_core::apo::CaptureAlignment {
+            stamps_used: true,
+            mic_age_us: 10_000,
+            reference_age_us: -20_000,
+            packets: 600,
+            gap_frames: 1,
+            late_frames: 2,
+            dropped_frames: 3,
+            jumps: 4,
+        }),
     }
 }
 
@@ -1715,6 +1726,21 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
     assert_eq!(mic["heartbeat"]["reference_packets"], 600);
     assert_eq!(mic["heartbeat"]["frames_total"], 48_000);
     assert_eq!(mic["heartbeat"]["processed_frames"], 24_000);
+    assert_eq!(mic["meters"], "listening");
+    let keys: Vec<&String> = mic["alignment"]
+        .as_object()
+        .expect("object")
+        .keys()
+        .collect();
+    assert_eq!(keys.len(), 8, "{keys:?}");
+    assert_eq!(mic["alignment"]["stamps_used"], true);
+    assert_eq!(mic["alignment"]["reference_age_us"], -20_000);
+    assert_eq!(mic["alignment"]["jumps"], 4);
+    assert_eq!(
+        a.state.capture_meters,
+        crossfx_core::apo::CaptureMetersState::Listening,
+        "the window is told as well"
+    );
     let text = status_text(&mut a);
     assert!(
         text.contains(
@@ -1758,6 +1784,12 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
         assert!(mic["raw_supported"].is_null(), "{mic}");
         assert!(mic["heartbeat"].is_null(), "{mic}");
         assert_eq!(mic["fresh"], false, "{mic}");
+        assert!(mic["meters"].is_null(), "{mic}");
+        assert!(mic["alignment"].is_null(), "{mic}");
+        assert_eq!(
+            a.state.capture_meters,
+            crossfx_core::apo::CaptureMetersState::Off
+        );
     }
     // Build without the capture APO (`mic_apo = none`) has `apo.microphone: null`.
     assert!(

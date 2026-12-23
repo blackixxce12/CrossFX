@@ -44,6 +44,7 @@ struct Run {
 
 /// Lock a one-channel microphone at `rate` with the reference format the object asks for, and
 /// run `seconds` of `microphone(time)` through it in packets of 10 ms.
+#[allow(clippy::too_many_arguments)]
 fn run(
     ep: &'static str,
     rate: u32,

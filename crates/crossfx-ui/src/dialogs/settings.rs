@@ -1421,6 +1421,18 @@ impl SettingsState {
         })
     }
 
+    /// The hover of the path line: what there is to say of the live meters, and the RAW hint.
+    #[must_use]
+    pub fn capture_path_hover(&self) -> Option<String> {
+        let meters = self
+            .capture_microphone
+            .as_ref()
+            .filter(|snapshot| snapshot.path == "apo")
+            .and_then(|snapshot| capture_meters_note(snapshot.meters));
+        let lines: Vec<String> = meters.into_iter().chain(self.capture_raw_hint()).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
     /// The no-cable hover/notice text, preferring the capture APO wording where supported.
     #[must_use]
     pub fn microphone_needs_cable_hint(&self) -> String {
@@ -4113,6 +4125,38 @@ pub const MIC_CAPTURE_RAW_HINT: &str =
 /// The RAW hint without the browser example (`browser_raw = "false"`).
 pub const MIC_CAPTURE_RAW_HINT_NO_BROWSER: &str =
     "Apps that open the microphone in RAW mode get it unprocessed.";
+/// The live meters of the capture APO while nobody records: CrossFX keeps the microphone open for
+/// them, which Windows shows.
+pub const MIC_METERS_LISTENING: &str = "Windows shows the microphone icon while this page is open";
+/// No live meters: Windows still runs the effect of an earlier version.
+pub const MIC_METERS_OLD_EFFECT: &str = "The live meter starts after Windows restarts";
+/// No live meters: Windows' microphone privacy setting is off for programs.
+pub const MIC_METERS_DENIED: &str =
+    "Windows' privacy settings do not let CrossFX use the microphone";
+/// No live meters: a program records in exclusive mode, past every effect.
+pub const MIC_METERS_IN_USE: &str = "Another program holds the microphone in exclusive mode";
+/// No live meters: the microphone could not be opened for them.
+pub const MIC_METERS_NO_MICROPHONE: &str = "The microphone could not be opened for the live meter";
+/// No live meters: the microphone was open, and the effect gave none.
+pub const MIC_METERS_NO_ANSWER: &str =
+    "Windows does not run CrossFX's effect on the microphone now";
+
+/// What is to be said of the live meters of the capture APO, translated: nothing while they simply
+/// work or are not looked at.
+#[must_use]
+pub fn capture_meters_note(meters: crossfx_core::apo::CaptureMetersState) -> Option<String> {
+    use crossfx_core::apo::CaptureMetersState as Meters;
+    match meters {
+        Meters::Off | Meters::Waiting | Meters::Live => None,
+        Meters::Listening => Some(tr(MIC_METERS_LISTENING)),
+        Meters::OldEffect => Some(tr(MIC_METERS_OLD_EFFECT)),
+        Meters::Denied => Some(tr(MIC_METERS_DENIED)),
+        Meters::InUse => Some(tr(MIC_METERS_IN_USE)),
+        Meters::NoMicrophone => Some(tr(MIC_METERS_NO_MICROPHONE)),
+        Meters::NoAnswer => Some(tr(MIC_METERS_NO_ANSWER)),
+    }
+}
+
 /// The no-cable notice where the capture APO is supported: APO mode processes the microphone
 /// without a cable.
 pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone through a virtual cable \
@@ -4582,7 +4626,7 @@ fn microphone_pane(
                     Align2::LEFT_CENTER,
                 );
                 let over = ui.interact(status_rect, id.with("capture-path"), Sense::hover());
-                if let Some(hover) = state.capture_raw_hint() {
+                if let Some(hover) = state.capture_path_hover() {
                     over.on_hover_text(hover);
                 }
             }
@@ -10344,6 +10388,29 @@ mod tests {
             let asked = window.click(&state, calibrate.center());
             assert_eq!(asked.is_empty(), grey, "{asked:?}");
         }
+    }
+
+    #[test]
+    fn the_path_lines_hover_says_where_the_live_meters_stand() {
+        use crossfx_core::apo::{ApoMicrophoneSnapshot, CaptureMetersState};
+        let mut state = microphone_state();
+        let mut hover = |path: &str, meters, raw_supported| {
+            state.capture_microphone = Some(ApoMicrophoneSnapshot {
+                path: path.to_owned(),
+                meters,
+                raw_supported,
+                ..ApoMicrophoneSnapshot::default()
+            });
+            state.capture_path_hover()
+        };
+        assert_eq!(hover("apo", CaptureMetersState::Live, Some(false)), None);
+        let listening = hover("apo", CaptureMetersState::Listening, Some(true));
+        let listening = listening.expect("two lines");
+        assert_eq!(listening.lines().count(), 2, "{listening}");
+        assert!(listening.starts_with(MIC_METERS_LISTENING));
+        let old = hover("apo", CaptureMetersState::OldEffect, None);
+        assert_eq!(old.as_deref(), Some(MIC_METERS_OLD_EFFECT));
+        assert_eq!(hover("cable", CaptureMetersState::Listening, None), None);
     }
 
     #[test]

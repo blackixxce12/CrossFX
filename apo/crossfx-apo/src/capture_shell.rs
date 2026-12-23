@@ -1590,7 +1590,7 @@ mod tests {
                 }
                 if block < 30 {
                     let frames = output.chunks_exact(channels);
-                    for (frame, pair) in frames.zip(expected.chunks_exact(2)) {
+                    for (frame, pair) in frames.zip(expected.as_chunks::<2>().0) {
                         assert_eq!(&frame[..2], pair, "{channels} channels, block {block}");
                         let middle = (pair[0] + pair[1]) * 0.5;
                         assert!(frame[2..].iter().all(|sample| *sample == middle));

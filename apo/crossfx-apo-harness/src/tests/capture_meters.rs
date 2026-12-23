@@ -81,6 +81,12 @@ fn meters_are_written_only_while_they_are_asked_for() {
             "{heard:?}"
         );
         assert!(heard.denoise_reduction_db > 1.0, "{heard:?}");
+        assert!(
+            heard.spectrum.iter().all(|band| (0.0..=1.0).contains(band))
+                && heard.spectrum.iter().any(|&band| band > 0.01),
+            "the spectrum of what is heard: {:?}",
+            heard.spectrum
+        );
         assert_eq!(heard.sample_rate, 48_000);
         let latency = unsafe { f.apo.GetLatency() }.expect("latency");
         assert_eq!(i64::from(heard.latency_frames) * 10_000 / 48, latency);
