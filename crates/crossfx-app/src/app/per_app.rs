@@ -238,9 +238,10 @@ pub(super) fn glide_params(start: &DspParams, target: &DspParams, t: f32) -> Dsp
                 0.0
             }
         };
-        for i in 0..usize::from(target.num_bands) {
+        let bands = usize::from(target.num_bands);
+        for (i, slot) in out.band_boost_db.iter_mut().enumerate().take(bands) {
             let from = heard(start, i);
-            out.band_boost_db[i] = from + (heard(target, i) - from) * t;
+            *slot = from + (heard(target, i) - from) * t;
         }
         return out;
     }
