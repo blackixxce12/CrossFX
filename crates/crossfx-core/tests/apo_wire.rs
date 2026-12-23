@@ -119,6 +119,108 @@ fn fixed_372_byte_blob_decodes_and_re_encodes_to_the_same_wire() {
     assert_eq!(reencoded, bytes, "frozen field order must not change");
 }
 
+/// The complete 952-byte v1.2 blob, written by hand in the frozen field order.
+#[test]
+fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
+    use crossfx_core::calibration::{
+        FilterKind, Listening, MeasureKind, Position, ProbeSound, ProfileFilter, ProfileSpec,
+        RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+    };
+    let mut out = fixed_blob_bytes();
+    out[6..8].copy_from_slice(&2_u16.to_le_bytes());
+    out[8..12].copy_from_slice(&936_u32.to_le_bytes());
+    out.extend_from_slice(&[0; 32]); // the reverb slot, unused by the Hall
+    // Flags: soft stop, profile, speakers, timing, room, preview, swap, test sound.
+    put_u32(&mut out, 0b1_1101_1111);
+    out.extend_from_slice(&[2, 0, 0, 0]);
+    put_f32(&mut out, -5.5);
+    for index in 0..20 {
+        let (kind, fc, gain, q) = match index {
+            0 => (1, 90.0, 4.5, 0.7),
+            1 => (2, 9_000.0, -2.0, 0.75),
+            _ => (0, 1_000.0, 0.0, 1.0),
+        };
+        out.extend_from_slice(&[kind, 0, 0, 0]);
+        put_f32(&mut out, fc);
+        put_f32(&mut out, gain);
+        put_f32(&mut out, q);
+    }
+    put_u32(&mut out, 1 << 2); // FR inverted
+    for index in 0..13 {
+        put_f32(&mut out, if index == 1 { -1.5 } else { 0.0 });
+    }
+    for index in 0..13 {
+        put_f32(&mut out, if index == 4 { 2.5 } else { 0.0 });
+    }
+    out.extend_from_slice(&[1, 0, 0, 0]);
+    for index in 0..6 {
+        let cut = if index == 0 {
+            [63.0, -4.5, 5.0]
+        } else {
+            [100.0, 0.0, 1.0]
+        };
+        for value in cut {
+            put_f32(&mut out, value);
+        }
+    }
+    put_u32(&mut out, 17); // the window's generation
+    put_u64(&mut out, 0x01DC_0102_0304_0506); // id
+    out.extend_from_slice(&[4, 0, 0, 1, 3, 2, 3, 0]);
+    out.extend_from_slice(&[0; 12]);
+    assert_eq!(out.len(), 952);
+
+    let decoded = decode_apo_blob(&out).expect("fixed vector decodes");
+    let filter = |kind, fc, gain_db, q| ProfileFilter {
+        kind,
+        fc,
+        gain_db,
+        q,
+    };
+    let calibration = decoded.stages.calibration;
+    assert!(decoded.stages.soft_stop && calibration.preview && !calibration.compare);
+    assert_eq!(
+        calibration.profile,
+        ProfileSpec::new(
+            &[
+                filter(FilterKind::LowShelf, 90.0, 4.5, 0.7),
+                filter(FilterKind::HighShelf, 9_000.0, -2.0, 0.75),
+            ],
+            -5.5
+        )
+    );
+    let mut speakers = SpeakerSpec {
+        swap_front: true,
+        ..SpeakerSpec::NEUTRAL
+    };
+    speakers.invert[Position::FrontRight.index()] = true;
+    speakers.levels_db[Position::FrontLeft.index()] = -1.5;
+    assert_eq!(calibration.speakers, Some(speakers));
+    let mut timing = TimingSpec::NEUTRAL;
+    timing.delays_ms[Position::Lfe.index()] = 2.5;
+    assert_eq!(calibration.timing, Some(timing));
+    assert_eq!(
+        calibration.room,
+        RoomSpec::new(&[RoomCut {
+            fc: 63.0,
+            gain_db: -4.5,
+            q: 5.0
+        }])
+    );
+    assert_eq!(
+        decoded.stages.probe,
+        Some(ApoProbeArm {
+            id: 0x01DC_0102_0304_0506,
+            generation: 17,
+            sound: ProbeSound::Measure(MeasureKind::Timing {
+                channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None]
+            }),
+            listening: Listening::Speakers,
+            step: 3,
+        })
+    );
+    assert_eq!(encode_apo_blob(&decoded), out);
+}
+
 #[test]
 fn fixed_80_byte_heartbeat_and_meters_decode_at_their_documented_offsets() {
     let mut heartbeat = Vec::with_capacity(80);
@@ -133,12 +235,13 @@ fn fixed_80_byte_heartbeat_and_meters_decode_at_their_documented_offsets() {
     put_u32(&mut heartbeat, 1); // state = Processing
     put_u32(&mut heartbeat, 48_000);
     put_u32(&mut heartbeat, 2);
-    put_u32(&mut heartbeat, 0); // reserved
+    put_u16(&mut heartbeat, 0); // known_minor: zero before 1.3.0
+    put_u16(&mut heartbeat, 0); // reserved
     put_u64(&mut heartbeat, 960_000); // frames_total
     put_u64(&mut heartbeat, 480_000); // processed_frames
     put_u64(&mut heartbeat, 134_000_000_000_000_000); // written_at
     put_u64(&mut heartbeat, 432_000); // budget_left_frames
-    put_u32(&mut heartbeat, 0); // reserved
+    put_u32(&mut heartbeat, 0); // channel_mask: zero before 1.3.0
     assert_eq!(heartbeat.len(), 80);
     let hb = decode_apo_heartbeat(&heartbeat).expect("heartbeat decodes");
     assert_eq!(hb.pid, 0x1234);
@@ -154,7 +257,16 @@ fn fixed_80_byte_heartbeat_and_meters_decode_at_their_documented_offsets() {
     assert_eq!(hb.processed_frames, 480_000);
     assert_eq!(hb.written_at, 134_000_000_000_000_000);
     assert_eq!(hb.budget_left_frames, 432_000);
+    assert_eq!((hb.known_minor, hb.channel_mask), (0, 0));
     assert_eq!(encode_apo_heartbeat(&hb).as_slice(), heartbeat.as_slice());
+    heartbeat[40] = 2;
+    heartbeat[76..80].copy_from_slice(&0x3F_u32.to_le_bytes());
+    let newer = decode_apo_heartbeat(&heartbeat).expect("heartbeat decodes");
+    assert_eq!((newer.known_minor, newer.channel_mask), (2, 0x3F));
+    assert_eq!(
+        encode_apo_heartbeat(&newer).as_slice(),
+        heartbeat.as_slice()
+    );
 
     let mut meters = Vec::with_capacity(80);
     meters.extend_from_slice(b"CFXM");
