@@ -2063,28 +2063,34 @@ fn run_task_c(console_sid: &str) -> Result<(), OsError> {
         .map_err(|error| OsError::new("engine repair task xml", error.code))?;
     let sddl = crate::capture::engine_repair_task_sddl(console_sid)
         .map_err(|error| OsError::new("engine repair task sddl", error.code))?;
+    register_task(ENGINE_REPAIR_TASK_NAME, &xml, &sddl)
+}
+
+/// Create or replace the SYSTEM task `name` in the scheduler's root folder with the definition
+/// `xml` and the security descriptor `sddl` (both made of compiled-in text and known folders).
+fn register_task(name: &str, xml: &str, sddl: &str) -> Result<(), OsError> {
     let _apartment = Apartment::enter();
     let (_service, folder) = task_service()?;
-    let path = windows_core::BSTR::from(format!("\\{ENGINE_REPAIR_TASK_NAME}"));
-    let xml_bstr = windows_core::BSTR::from(xml);
+    let path = windows_core::BSTR::from(format!("\\{name}"));
+    let xml = windows_core::BSTR::from(xml);
     let empty = VARIANT::default();
-    let sddl_variant = bstr_variant(&sddl);
+    let sddl = bstr_variant(sddl);
     // SAFETY: all BSTRs and variants are live for the call; RegisterTask copies what it needs.
     let registered: windows_core::Result<IRegisteredTask> = unsafe {
         folder.RegisterTask(
             &path,
-            &xml_bstr,
+            &xml,
             TASK_CREATE_OR_UPDATE.0,
             &empty,
             &empty,
             TASK_LOGON_SERVICE_ACCOUNT,
-            &sddl_variant,
+            &sddl,
         )
     };
-    clear_variant(sddl_variant);
-    let _ = registered
-        .map_err(|error| OsError::new("RegisterTask(CrossFX Engine Repair)", code_of(&error)))?;
-    Ok(())
+    clear_variant(sddl);
+    registered
+        .map(|_| ())
+        .map_err(|error| OsError::new("RegisterTask", code_of(&error)))
 }
 
 fn wake_task_c_registered() -> bool {
@@ -2793,39 +2799,11 @@ impl Os for WindowsOs {
 
     fn schedule_finalize_task(&mut self) -> Result<(), OsError> {
         let exe = apo_folder()?.join(APO_SETUP_EXE);
-        let action = finalize_task_action(&exe)?;
-        let schtasks = system32_dir()?.join("schtasks.exe");
-        let status = Command::new(&schtasks)
-            .args([
-                "/Create",
-                "/TN",
-                FINALIZE_TASK_NAME,
-                "/TR",
-                action.as_str(),
-                "/SC",
-                "ONSTART",
-                "/RU",
-                "SYSTEM",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|error| {
-                OsError::new(
-                    "schtasks /Create",
-                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
-                )
-            })?;
-        if status.status.success() {
-            Ok(())
-        } else {
-            Err(OsError::new(
-                "schtasks /Create",
-                status.status.code().unwrap_or(5).cast_unsigned(),
-            ))
-        }
+        register_task(
+            FINALIZE_TASK_NAME,
+            &finalize_task_xml(&exe)?,
+            FINALIZE_TASK_SDDL,
+        )
     }
 
     fn delete_finalize_task(&mut self) -> Result<(), OsError> {
@@ -3026,10 +3004,15 @@ impl Os for WindowsOs {
     }
 }
 
-/// The fixed task action for the scheduled finalizer: the compiled-in helper path, quoted, then
-/// the literal verb `finalize`. The path comes only from the known-folder API plus compiled-in
-/// names; quotes, CR and LF are refused (no command-line injection).
-fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
+/// The finalizer task's security descriptor: SYSTEM and Administrators, nobody else.
+const FINALIZE_TASK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// The definition of the scheduled finalizer: at Windows start, as SYSTEM, the compiled-in helper
+/// path with the literal verb `finalize`. The path comes only from the known-folder API plus
+/// compiled-in names; quotes, CR and LF are refused (no command-line injection). Defined in XML
+/// because `schtasks /Create` cannot say that it also runs on battery: its default would put the
+/// end of a removal off until a start with the charger connected.
+fn finalize_task_xml(exe: &Path) -> Result<String, OsError> {
     let text = exe.to_string_lossy();
     if text.is_empty()
         || text
@@ -3038,7 +3021,42 @@ fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
     {
         return Err(OsError::new("finalize task path", 87));
     }
-    Ok(format!("\"{text}\" finalize"))
+    let exe = crate::capture::xml_escape(&text);
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>CrossFX</Author>
+    <Description>Finishes the removal of the CrossFX audio effect after a Windows restart.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>finalize</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#
+    ))
 }
 
 fn clear_old_dll(old: &Path) -> Result<(), OsError> {
@@ -3288,25 +3306,37 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ServiceControl, clear_old_dll, clear_old_dll_with, endpoint_may_be_in_use,
-        file_cleanup_raw_command, finalize_task_action, restart_services, sessions_can_observe,
+        FINALIZE_TASK_SDDL, ServiceControl, clear_old_dll, clear_old_dll_with,
+        endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml, restart_services,
+        sessions_can_observe,
     };
     use crate::os::{BOOT_MARKER_TOLERANCE, OsError, boot_marker_matches};
 
     #[test]
     fn the_finalizer_task_and_file_cleanup_strings_are_fixed_and_uninjectable() {
         let exe = Path::new(r"C:\Program Files\CrossFX\crossfx-apo-setup.exe");
-        assert_eq!(
-            finalize_task_action(exe).expect("action"),
-            r#""C:\Program Files\CrossFX\crossfx-apo-setup.exe" finalize"#
-        );
+        let xml = finalize_task_xml(exe).expect("definition");
+        for part in [
+            r"<Command>C:\Program Files\CrossFX\crossfx-apo-setup.exe</Command>",
+            "<Arguments>finalize</Arguments>",
+            "<BootTrigger>",
+            "<UserId>S-1-5-18</UserId>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            // A laptop started on battery finishes the removal as well.
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<StartWhenAvailable>true</StartWhenAvailable>",
+        ] {
+            assert_eq!(xml.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(FINALIZE_TASK_SDDL, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
         for bad in [
             "C:\\Program Files\\CrossFX\\x\"y.exe",
             "C:\\bad\ncrossfx-apo-setup.exe",
             "C:\\bad\rcrossfx-apo-setup.exe",
             "",
         ] {
-            assert!(finalize_task_action(Path::new(bad)).is_err(), "{bad:?}");
+            assert!(finalize_task_xml(Path::new(bad)).is_err(), "{bad:?}");
         }
         let folder = Path::new(r"C:\Program Files\CrossFX");
         let raw = file_cleanup_raw_command(folder).expect("raw command");

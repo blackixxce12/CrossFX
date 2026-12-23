@@ -843,7 +843,7 @@ pub trait Os {
     fn remove_old_dll(&mut self, dll_path: &Path) -> Result<bool, OsError>;
     /// Create/replace the one-time startup task that runs `crossfx-apo-setup.exe finalize` as
     /// SYSTEM (fixed task name, fixed compiled helper path, no arguments; no arbitrary paths or
-    /// command line). Existing task is replaced (`/F`).
+    /// command line), on battery as well. An existing task is replaced.
     ///
     /// # Errors
     /// The task scheduler call failed.

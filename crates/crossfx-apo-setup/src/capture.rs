@@ -238,7 +238,7 @@ fn valid_sid(sid: &str) -> bool {
         })
 }
 
-fn xml_escape(text: &str) -> String {
+pub(crate) fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
