@@ -33,7 +33,7 @@
 //! Real-time rules: fixed arrays, no allocation; [`Probe::set_rate`] computes the generator's
 //! normalisation, a bounded loop, when the format changes.
 
-use crossfx_core::calibration::{MEASURE_LONGEST, MeasureKind, Position, TIMING_GROUP};
+use crossfx_core::calibration::{MEASURE_LONGEST, MeasureKind, Position, ProbeSound, TIMING_GROUP};
 
 use crate::biquad::MAX_CHANNELS;
 use crate::measure;
@@ -203,6 +203,42 @@ impl ProbeKind {
     #[must_use]
     pub const fn is_measure(self) -> bool {
         matches!(self, Self::Measure(_))
+    }
+
+    /// What `sound` plays on the channels at `positions`; `None` for a channel, a front pair or a
+    /// position they do not have. Real-time safe.
+    #[must_use]
+    pub fn of(sound: ProbeSound, positions: &[Option<Position>]) -> Option<Self> {
+        let index = |wanted: Position| positions.iter().position(|&at| at == Some(wanted));
+        let front = index(Position::FrontLeft).zip(index(Position::FrontRight));
+        match sound {
+            ProbeSound::Channel(channel) => {
+                let channel = usize::from(channel);
+                (channel < positions.len()).then_some(Self::Channel(channel))
+            }
+            ProbeSound::Front => front.map(|_| Self::Front),
+            ProbeSound::Phase {
+                invert,
+                inverted_first,
+            } => {
+                let invert = usize::from(invert);
+                front
+                    .filter(|&(left, right)| invert == left || invert == right)
+                    .map(|_| Self::Phase {
+                        invert,
+                        inverted_first,
+                    })
+            }
+            ProbeSound::Measure(kind) => match kind {
+                MeasureKind::Timing { channels } => {
+                    channels.iter().any(Option::is_some)
+                        && (channels.iter().flatten()).all(|&named| index(named).is_some())
+                }
+                MeasureKind::Bass => (positions.iter().flatten())
+                    .any(|&position| measure::is_bass_position(position)),
+            }
+            .then_some(Self::Measure(kind)),
+        }
     }
 }
 
@@ -927,6 +963,37 @@ mod tests {
             probe.process(chunk, channels);
         }
         out
+    }
+
+    #[test]
+    fn a_request_plays_only_on_channels_that_are_there() {
+        use Position as P;
+        let stereo = [Some(P::FrontLeft), Some(P::FrontRight)];
+        let rear = [Some(P::RearLeft), None];
+        assert_eq!(
+            ProbeKind::of(ProbeSound::Channel(1), &stereo),
+            Some(ProbeKind::Channel(1))
+        );
+        assert_eq!(ProbeKind::of(ProbeSound::Channel(2), &stereo), None);
+        assert_eq!(
+            ProbeKind::of(ProbeSound::Front, &stereo),
+            Some(ProbeKind::Front)
+        );
+        assert_eq!(ProbeKind::of(ProbeSound::Front, &rear), None);
+        let phase = |invert| ProbeSound::Phase {
+            invert,
+            inverted_first: true,
+        };
+        assert!(ProbeKind::of(phase(0), &stereo).is_some());
+        assert_eq!(ProbeKind::of(phase(5), &stereo), None);
+        let timing = |channels| ProbeSound::Measure(MeasureKind::Timing { channels });
+        let both = [Some(P::FrontLeft), Some(P::FrontRight), None];
+        assert!(ProbeKind::of(timing(both), &stereo).is_some_and(ProbeKind::is_measure));
+        assert_eq!(ProbeKind::of(timing([None; TIMING_GROUP]), &stereo), None);
+        assert_eq!(ProbeKind::of(timing(both), &rear), None);
+        let bass = ProbeSound::Measure(MeasureKind::Bass);
+        assert!(ProbeKind::of(bass, &stereo).is_some());
+        assert_eq!(ProbeKind::of(bass, &rear), None);
     }
 
     #[test]
