@@ -381,7 +381,13 @@ fn reg_value_present(root: HKEY, subkey: &str, name: &str) -> Result<bool, u32> 
 }
 
 fn reg_key_exists(root: HKEY, subkey: &str) -> Result<bool, u32> {
-    Ok(reg_open(root, subkey, KEY_QUERY_VALUE)?.is_some())
+    let Some(handle) = reg_open(root, subkey, KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    Ok(true)
 }
 
 fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, u32> {
@@ -1230,7 +1236,12 @@ fn delete_backup_key(path: &str) -> Result<(), OsError> {
         index += 1;
     }
     for child in children {
-        delete_backup_key(&format!(r"{path}\{child}"))?;
+        if let Err(error) = delete_backup_key(&format!(r"{path}\{child}")) {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return Err(error);
+        }
     }
     let nt = unsafe { NtDeleteKey(handle) };
     unsafe {
@@ -2300,8 +2311,8 @@ impl Os for WindowsOs {
     fn journal_present(&mut self) -> bool {
         // Never reads the admin-only value; a standard user's access denied simply answers false.
         matches!(
-            reg_open(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY, KEY_QUERY_VALUE),
-            Ok(Some(_))
+            reg_key_exists(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY),
+            Ok(true)
         )
     }
 
