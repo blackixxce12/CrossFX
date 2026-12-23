@@ -318,13 +318,12 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Place,
-        17,
-        "the read-only check that %ProgramFiles%\\FxSound LLC exists (D18), the helper's own \
-         fixed one-time CrossFXApoFinalize startup task scheduled with schtasks.exe from System32 \
-         (/SC ONSTART /RU SYSTEM, action only the compiled-in helper `finalize`), and the \
-         `CrossFX Engine Repair` task's delete/query with schtasks.exe (the task itself is \
-         registered through Task Scheduler COM/XML with a fixed action; never FxSound's task or \
-         any path from the command line)",
+        14,
+        "the read-only check that %ProgramFiles%\\FxSound LLC exists (D18), and the delete/query \
+         with schtasks.exe from System32 of the helper's own two tasks, CrossFXApoFinalize and \
+         `CrossFX Engine Repair` (both are registered through Task Scheduler COM/XML with a fixed \
+         action of the compiled-in helper, `finalize` and `task-c`; a doc comment says why not \
+         with schtasks; never FxSound's task or any path from the command line)",
     ),
     (
         "crates/crossfx-core/src/apo.rs",
