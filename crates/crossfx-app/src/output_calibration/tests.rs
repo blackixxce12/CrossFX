@@ -413,6 +413,13 @@ fn a_sound_not_started_within_three_seconds_is_given_up_and_said_so() {
         .expect("asked");
     wizard.refused(request.generation, ProbeRefusal::AboveFull);
     assert_eq!(wizard.view().message.as_deref(), Some(ABOVE_FULL));
+    // An effect of an older CrossFX: what to do about it.
+    let request = requests(&wizard.act(OcAction::Play(0), now))
+        .pop()
+        .expect("asked");
+    wizard.refused(request.generation, ProbeRefusal::EffectOutdated);
+    assert_eq!(wizard.view().message.as_deref(), Some(EFFECT_OUTDATED));
+    assert!(!wizard.is_live());
     // Muted: said so.
     let request = requests(&wizard.act(OcAction::Play(0), now))
         .pop()
@@ -1379,16 +1386,22 @@ fn measurement_refusals_are_honest_and_stop_hide_and_escape_end_the_burst() {
     assert!(measure_requests(&commands).is_empty());
     let _ = (wizard, now);
 
-    // APO mode (and the start page note): the action is gated honestly and never opens the
+    // An outdated effect (and the start page note): the action is gated honestly and never opens the
     // measurement page.
     let (mut wizard, now) = open_with(
         stereo(),
         Context {
-            measure_mode_unsupported: true,
+            effect_outdated: true,
             ..mic_context()
         },
     );
-    assert!(wizard.view().notes.iter().any(|note| note.contains("APO")));
+    assert!(
+        wizard
+            .view()
+            .notes
+            .iter()
+            .any(|note| note.contains("older CrossFX effect"))
+    );
     assert!(!wizard.view().measure_open);
     let commands = wizard.act(OcAction::OpenMeasure, now);
     assert!(commands.is_empty());
@@ -2288,11 +2301,11 @@ fn a_bass_retry_hides_the_old_result_while_running_and_restores_it_on_stop_error
 }
 
 #[test]
-fn apo_and_original_sound_gate_delays_measure_switches_next_and_save() {
+fn an_outdated_effect_and_the_original_sound_gate_delays_measure_switches_next_and_save() {
     // Run the same checks in both unsupported modes, with a non-empty stereo layout.
     for context in [
         Context {
-            measure_mode_unsupported: true,
+            effect_outdated: true,
             ..mic_context()
         },
         Context {

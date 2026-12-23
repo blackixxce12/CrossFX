@@ -2752,7 +2752,9 @@ pub struct CalibrationStatus {
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
-    /// `low_rate`, `compare` or `refused`; `null` otherwise.
+    /// `low_rate`, `compare` or `refused`; `effect_outdated` when nothing of a saved calibration
+    /// plays, because Windows still runs an older version of the APO mode's effect; `null`
+    /// otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
     /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
@@ -2876,6 +2878,9 @@ impl CalibrationStatus {
         facts: &crossfx_core::calibration::MeasureAvailability,
     ) -> Self {
         self.measurement = MeasurementStatus::of(facts);
+        if facts.effect_outdated && self.saved {
+            self.reason = Some("effect_outdated");
+        }
         self
     }
 
@@ -6207,6 +6212,24 @@ mod tests {
         let unavailable = status.with_measurement(&facts);
         assert!(!unavailable.measurement.available);
         assert_eq!(unavailable.measurement.reason, Some("bluetooth_mic"));
+        // Windows still runs an older effect: nothing of the calibration plays, and why.
+        let outdated = CalibrationStatus::of(
+            Playing {
+                entry: Some(0),
+                ..Playing::default()
+            },
+            &table,
+            true,
+            false,
+            48_000,
+        )
+        .with_measurement(&crossfx_core::calibration::MeasureAvailability {
+            effect_outdated: true,
+            ..facts.clone()
+        });
+        assert!(outdated.saved && !outdated.profile_active && !outdated.speakers_active);
+        assert_eq!(outdated.reason, Some("effect_outdated"));
+        assert_eq!(outdated.measurement.reason, Some("effect_outdated"));
         assert_eq!(
             unavailable.measurement.line(),
             "unavailable (bluetooth_mic)"

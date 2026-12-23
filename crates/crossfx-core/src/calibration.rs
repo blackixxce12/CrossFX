@@ -1970,6 +1970,14 @@ room_cuts = ["PK 63 -4.5 5.2", "PK 122 -3.0 6.0"]
         );
         assert_eq!(
             measure_availability(&MeasureAvailability {
+                effect_outdated: true,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::EffectOutdated)
+        );
+        assert_eq!(MeasureRefusal::EffectOutdated.code(), "effect_outdated");
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
                 separate_speakers: false,
                 ..ready.clone()
             }),

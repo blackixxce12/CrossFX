@@ -4336,15 +4336,15 @@ impl<S: System> Engine<S> {
             .unwrap_or(2);
         let frames = heartbeat.map_or(0, |hb| hb.processed_frames);
         let processing = self.apo_session.engaged && self.apo_heartbeat_processing;
-        // An older effect plays the presets only.
-        let calibration = if self.apo_effect_was_outdated() {
-            crossfx_core::calibration::Playing {
-                layout: self.calibration.playing().layout,
+        let mut calibration = self.calibration.playing();
+        if self.apo_effect_was_outdated() {
+            // It plays the presets only: the device has its entry, and nothing of it is heard.
+            calibration = crossfx_core::calibration::Playing {
+                entry: calibration.entry,
+                layout: calibration.layout,
                 ..crossfx_core::calibration::Playing::default()
-            }
-        } else {
-            self.calibration.playing()
-        };
+            };
+        }
         let status = AudioStatus {
             calibration,
             processing,

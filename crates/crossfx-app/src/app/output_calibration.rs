@@ -220,11 +220,10 @@ impl App {
             .as_deref()
             .and_then(|name| mics.iter().find(|mic| mic.name == name))
             .or_else(|| mics.first());
-        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
-            == Some(crossfx_core::audio_mode::Entry::Apo);
         MeasureAvailability {
             separate_speakers,
-            sound_mode_supported: !apo && params.compat != DspCompat::Windows,
+            sound_mode_supported: params.compat != DspCompat::Windows,
+            effect_outdated: self.apo_effect_outdated(),
             output_busy: self.calibration_place.is_none(),
             muted: params.mute,
             processed_by,
@@ -238,6 +237,20 @@ impl App {
                 raw_supported: mic.raw_supported,
             }),
         }
+    }
+
+    /// Windows' APO mode with an effect that is too old for the calibration: Windows loaded it
+    /// before this version was installed, and keeps it until its audio service restarts. Only what
+    /// the effect says now counts; one that is not heard is asked by the first sound.
+    pub(crate) fn apo_effect_outdated(&self) -> bool {
+        self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo)
+            && self.apo_status.as_ref().is_some_and(|snapshot| {
+                snapshot.fresh
+                    && snapshot.heartbeat.as_ref().is_some_and(|heartbeat| {
+                        heartbeat.known_minor < crossfx_core::apo::APO_BLOB_MINOR_V1_2
+                    })
+            })
     }
 
     /// What Settings ▸ Audio's "Calibrate…" says in its tooltip; `None` while the output lane
@@ -319,8 +332,6 @@ impl App {
             .and_then(|facts| facts.output(device));
         let (processed_by, leveller) = processing_facts(facts);
         let (mics, default_mic) = self.calibration_mics();
-        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
-            == Some(crossfx_core::audio_mode::Entry::Apo);
         Context {
             table: self.settings.output_calibrations.clone(),
             name,
@@ -335,7 +346,7 @@ impl App {
             mics,
             default_mic,
             muted: params.mute,
-            measure_mode_unsupported: apo,
+            effect_outdated: self.apo_effect_outdated(),
         }
     }
 
