@@ -40,7 +40,7 @@ type EpCase = (&'static str, Box<dyn Fn(&mut crate::os::EndpointSnapshot)>);
 type FakeCase = (&'static str, Box<dyn Fn(&mut FakeOs)>);
 
 fn deadline() -> Deadline<SystemClock> {
-    Deadline::starting_now(Duration::from_secs(60))
+    Deadline::starting_now(crate::engine::RUN_LIMIT)
 }
 
 fn reg_opts() -> Options {
@@ -4681,6 +4681,39 @@ fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
 // -------------------------------------------------------------------------------------------------
 // The clock corrected while a microphone restart is pending (R3-4)
 // -------------------------------------------------------------------------------------------------
+
+#[test]
+fn no_run_short_of_time_begins_an_audiosrv_restart() {
+    let short = || Deadline::starting_now(Duration::from_secs(60));
+    let restart = Options {
+        restart_audio: true,
+        ..reg_opts()
+    };
+    // Set-up of the render APO: registered, the restart pending.
+    let mut fake = one_endpoint_fake();
+    let report = crate::engine::register(&mut fake, &short(), &restart);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered && state.restart_pending);
+    // The microphone alone.
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    let mut options = capture_only_options();
+    options.restart_audio = true;
+    options.no_restart = false;
+    let report = crate::engine::register(&mut fake, &short(), &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.state.as_ref().expect("state").capture_restart_pending);
+    // Removal: it finishes after a Windows restart.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let report = crate::engine::unhook(&mut fake, &short(), &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+}
 
 /// CrossFX with the render APO, uninstalled while sound was playing (exit 3): the files wait for
 /// the finalizer. Then its files are installed again, before Windows restarts.

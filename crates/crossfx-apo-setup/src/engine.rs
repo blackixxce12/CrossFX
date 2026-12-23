@@ -54,6 +54,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Run time limit of a mutating run (`deadline` + watchdog in the entry point).
 pub const RUN_LIMIT: Duration = Duration::from_secs(120);
 
+/// What a run must have left of [`RUN_LIMIT`] to begin an Audiosrv restart. A service that answers
+/// late (30 s), stops late (15 s, then 40 s more) and starts late (15 s) takes 100 s, and the
+/// watchdog, 10 s behind the limit, ends the process whatever it is doing: between the stop and
+/// the start that would leave the computer without sound. With less time the restart stays
+/// pending, as while something plays.
+const RESTART_RESERVE: Duration = Duration::from_secs(90);
+
+fn time_to_restart(deadline: &Deadline<SystemClock>) -> bool {
+    deadline.remaining() >= RESTART_RESERVE
+}
+
 /// Options of a mutating verb.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -1580,7 +1591,7 @@ fn path_e_with_capture<O: Os>(
                 }
             }
         }
-        if !original_blocks && !os.active_render_sessions(&affected) {
+        if !original_blocks && time_to_restart(deadline) && !os.active_render_sessions(&affected) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     report_restart = true;
@@ -1919,7 +1930,7 @@ fn capture_only_path_e<O: Os>(
             false
         };
         let active = !affected.is_empty() && os.active_capture_sessions(&affected);
-        if !original_blocks && !active && !render_active {
+        if !original_blocks && !active && !render_active && time_to_restart(deadline) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -2561,7 +2572,10 @@ fn register_core<O: Os>(
             let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
             let affected_guids =
                 collect_affected_guids_opt(&initial_endpoints, existing_journal.as_ref());
-            if !original_blocks && !os.active_render_sessions(&affected_guids) {
+            if !original_blocks
+                && time_to_restart(deadline)
+                && !os.active_render_sessions(&affected_guids)
+            {
                 match os.restart_audiosrv() {
                     Ok(status) => {
                         restart_performed = true;
@@ -3232,7 +3246,10 @@ fn register_core<O: Os>(
     let mut aud_after = aud;
     if will_try_restart {
         let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
-        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+        if !original_blocks
+            && time_to_restart(deadline)
+            && !os.active_render_sessions(&affected_guids)
+        {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -3729,6 +3746,7 @@ fn removal<O: Os>(
         // Empty guids is uncertain (pending removal/tampered journal): fail closed without asking.
         if !original_blocks
             && !affected_guids.is_empty()
+            && time_to_restart(deadline)
             && !os.active_render_sessions(&affected_guids)
         {
             match os.restart_audiosrv() {
