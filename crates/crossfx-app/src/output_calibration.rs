@@ -2280,7 +2280,9 @@ impl Wizard {
             }
             OcPage::Sides => self.sides_settled(),
             OcPage::Done => {
-                !(self.context.ask_socket && self.changes_polarity_or_sides()) || self.socket_ticked
+                self.timing_editable()
+                    && (!(self.context.ask_socket && self.changes_polarity_or_sides())
+                        || self.socket_ticked)
             }
             OcPage::Measure => measure_view.as_ref().is_some_and(|view| match view.stage {
                 MeasureStage::Setup => false,
@@ -2295,7 +2297,13 @@ impl Wizard {
         let message = if self.page == OcPage::Measure {
             self.measure_message()
         } else {
-            self.message.map(message_text)
+            // The calibration may have become unavailable after the check began (an effect that was
+            // silent then says it is an older one): the last page says why "Save" is grey.
+            self.message.map(message_text).or_else(|| {
+                (self.page == OcPage::Done)
+                    .then(|| self.blocked_note())
+                    .flatten()
+            })
         };
         let mut notes = self.notes();
         if self.timing_editable()

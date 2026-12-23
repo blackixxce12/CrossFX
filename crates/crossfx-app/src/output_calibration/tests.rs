@@ -2362,6 +2362,51 @@ fn an_outdated_effect_and_the_original_sound_gate_delays_measure_switches_next_a
 }
 
 #[test]
+fn the_last_page_says_why_save_is_grey_when_the_calibration_became_unavailable() {
+    // The effect says it is an older one only once sound plays: the check may be under way by then.
+    for (blocked, why) in [
+        (
+            Context {
+                effect_outdated: true,
+                ..context()
+            },
+            EFFECT_OUTDATED,
+        ),
+        (
+            Context {
+                original_sound: true,
+                ..context()
+            },
+            ORIGINAL_SOUND,
+        ),
+    ] {
+        let (mut wizard, now) = open(stereo());
+        to_sides(&mut wizard, Listener::SeparateSpeakers, now);
+        wizard.draft.levels_db.insert("FL".to_owned(), -1.5);
+        wizard.go(OcPage::Done, &mut Vec::new());
+        assert!(wizard.view().can_next);
+        assert_eq!(wizard.view().message, None);
+        let draft = wizard.draft().clone();
+        wizard.set_context(blocked);
+        assert!(!wizard.view().can_next);
+        assert_eq!(wizard.view().message.as_deref(), Some(why));
+        wizard.act(OcAction::Save, now);
+        assert_eq!(wizard.page(), OcPage::Done);
+        // Available again: the same draft is saved.
+        wizard.set_context(context());
+        assert!(wizard.view().can_next);
+        assert_eq!(wizard.view().message, None);
+        assert_eq!(wizard.draft(), &draft);
+        assert!(
+            wizard
+                .act(OcAction::Save, now)
+                .iter()
+                .any(|command| matches!(command, Command::Save(_)))
+        );
+    }
+}
+
+#[test]
 fn start_page_measure_reason_and_mic_facts_are_visible_and_honest() {
     // Headphones answer: the start page says why measurement is unavailable.
     let (mut wizard, now) = open_with(stereo(), mic_context());
