@@ -166,6 +166,8 @@ mod tests {
     #[derive(Default)]
     struct StoreState {
         user_blob: Option<Vec<u8>>,
+        /// Runs on the user blob just before it is read: CrossFX writing at that very moment.
+        before_user_read: Option<fn(&mut Vec<u8>)>,
         volatile_heartbeat: Option<Vec<u8>>,
         volatile_meters: Option<Vec<u8>>,
     }
@@ -195,8 +197,14 @@ mod tests {
         }
         fn GetValue(&self, key: *const PROPERTYKEY) -> windows_core::Result<PROPVARIANT> {
             let key = unsafe { &*key };
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let params_fmt = key.fmtid == PARAMS_FMTID || key.fmtid == CAPTURE_PARAMS_FMTID;
+            if !self.volatile
+                && let Some(change) = state.before_user_read
+                && let Some(blob) = state.user_blob.as_mut()
+            {
+                change(blob);
+            }
             let bytes = if !self.volatile && params_fmt && key.pid == APO_PARAMS_PID {
                 state.user_blob.as_deref()
             } else if self.volatile && params_fmt && key.pid == APO_HEARTBEAT_PID {

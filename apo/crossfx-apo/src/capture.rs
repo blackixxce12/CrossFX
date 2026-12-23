@@ -680,7 +680,6 @@ fn publish_blob(shared: &CaptureShared, nonrt: &mut CaptureNonRt, blob: ApoCaptu
 
 fn refresh_from_device(shared: &CaptureShared, nonrt: &mut CaptureNonRt) -> bool {
     let rate = shared.sample_rate.load(Ordering::Relaxed);
-    let now = now_filetime();
     let dev = nonrt.device;
     let parsed = if dev.is_null() {
         None
@@ -697,7 +696,9 @@ fn refresh_from_device(shared: &CaptureShared, nonrt: &mut CaptureNonRt) -> bool
     };
     match parsed {
         Some(raw) => {
-            let effective = raw.published_at(now, rate);
+            // Taken after the read: CrossFX may renew the lease while the store is being read,
+            // and a stamp later than this time counts as stale.
+            let effective = raw.published_at(now_filetime(), rate);
             nonrt.applied_major = APO_CAPTURE_BLOB_MAJOR;
             nonrt.applied_minor = crossfx_core::apo::APO_CAPTURE_BLOB_KNOWN_MINOR;
             nonrt.raw_blob = Some(raw);

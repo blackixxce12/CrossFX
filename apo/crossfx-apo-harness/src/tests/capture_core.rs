@@ -99,3 +99,25 @@ fn a_reference_that_is_not_float32_is_refused() {
     drop(aux);
     finish(f);
 }
+
+/// R1-6: a lease renewed while the object is reading it is a live lease, not one "from the
+/// future": taken for that, it left the microphone unprocessed for the whole lock.
+#[test]
+fn a_lease_renewed_during_the_read_engages_the_lock() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _hooks = HooksGuard::watcher_disabled();
+    const EP: &str = "{0.0.1.00000000}.{f1000000-0002-4111-8111-111111111111}";
+    let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
+    f.store_state.lock().unwrap().before_user_read = Some(|blob| {
+        // The clock's own step is far below this, so the stamp is later than any time the
+        // object took before the read.
+        std::thread::sleep(Duration::from_millis(2));
+        *blob = capture_blob_bytes(false);
+    });
+    lock(&f, &f.fmt);
+    let hb = wait_capture_heartbeat(&f.store_state, |_| true);
+    assert_eq!(hb.state, ApoAckState::Processing);
+    assert!(unsafe { f.apo.GetLatency() }.expect("latency") > 0);
+    unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
+    finish(f);
+}
