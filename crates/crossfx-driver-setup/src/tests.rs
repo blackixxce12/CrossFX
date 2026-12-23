@@ -2188,6 +2188,19 @@ mod declined_marker {
         assert!(fake.devnode_mut(&instance).is_some_and(|d| d.present));
     }
 
+    /// The device is gone but the run ends in a failure further on: the user's choice stays
+    /// recorded, or the next upgrade would install the driver again.
+    #[test]
+    fn a_removal_that_fails_after_the_device_is_gone_keeps_the_decline() {
+        let (mut fake, mut record) = installed();
+        let instance = read(&record).unwrap().device_instance_id.unwrap();
+        record.fail_remove_key = true;
+        let report = remove_with(&mut fake, &mut record, false);
+        assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+        assert!(fake.devnode_mut(&instance).is_none_or(|d| !d.present));
+        assert!(fake.declined, "{:#?}", report.lines);
+    }
+
     #[test]
     fn row_six_clears_a_stale_marker_on_nothing_but_row_eleven_keeps_the_decline() {
         // Row 6: current driver, stale declined marker from a removal that left it or an older

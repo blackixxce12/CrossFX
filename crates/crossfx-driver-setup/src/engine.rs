@@ -1302,7 +1302,7 @@ pub fn remove(
     let exit = remove_run(&mut run);
     // A removal of CrossFX's device is a user's choice: remember it so an upgrade does not bring
     // the driver back automatically and CrossFX does not offer it again. The marker was written
-    // before the removal started; a run that did not remove anything puts the old value back. A
+    // before the removal started; a run that did not remove the device puts the old value back. A
     // dry run changes nothing, and `forget` keeps the device.
     if !options.dry_run && !matches!(exit, Exit::Changed | Exit::RestartNeeded) {
         run.revert_declined();
@@ -1450,6 +1450,9 @@ fn remove_owned<O: Os, S: RecordStore, C: Clock>(
         }
         match run.os.uninstall_device(instance) {
             Ok(needs) => {
+                // The device is gone, so the user's choice stands whatever happens to the rest:
+                // a revert would let the next upgrade install the driver again.
+                run.declined_before = None;
                 reboot |= needs;
                 let _ = run.os.wait_pnp_idle(PNP_IDLE);
                 run.say(format!("R2c: device {instance} removed"));
