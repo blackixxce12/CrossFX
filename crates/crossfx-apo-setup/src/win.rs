@@ -17,6 +17,7 @@ use crossfx_core::apo::{
     APO_CONTEXT_GUID, APO_DLL_NAME, APO_JOURNAL_KEY, APO_SETUP_EXE, APO_STATE_KEY,
 };
 use crossfx_core::fxvad::{self, RegValue};
+use crossfx_core::identity::BINARY;
 use crossfx_hardening::Refusal;
 use crossfx_hardening::journal::{self, JournalError, JournalStore, ProtectedKey};
 use crossfx_hardening::lock::{
@@ -31,11 +32,13 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Service, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-    FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
+    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -72,7 +75,8 @@ use windows::Win32::System::Services::{
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, QueryServiceStatusEx, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE, SERVICE_CONTROL_STOP,
     SERVICE_ENUMERATE_DEPENDENTS, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE,
@@ -379,7 +383,13 @@ fn reg_value_present(root: HKEY, subkey: &str, name: &str) -> Result<bool, u32> 
 }
 
 fn reg_key_exists(root: HKEY, subkey: &str) -> Result<bool, u32> {
-    Ok(reg_open(root, subkey, KEY_QUERY_VALUE)?.is_some())
+    let Some(handle) = reg_open(root, subkey, KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    Ok(true)
 }
 
 fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, u32> {
@@ -1228,7 +1238,12 @@ fn delete_backup_key(path: &str) -> Result<(), OsError> {
         index += 1;
     }
     for child in children {
-        delete_backup_key(&format!(r"{path}\{child}"))?;
+        if let Err(error) = delete_backup_key(&format!(r"{path}\{child}")) {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return Err(error);
+        }
     }
     let nt = unsafe { NtDeleteKey(handle) };
     unsafe {
@@ -1243,6 +1258,8 @@ fn delete_backup_key(path: &str) -> Result<(), OsError> {
 // -------------------------------------------------------------------------------------------------
 // Services
 // -------------------------------------------------------------------------------------------------
+
+const AUDIOSRV: &str = "Audiosrv";
 
 struct Scm(SC_HANDLE);
 impl Drop for Scm {
@@ -1265,26 +1282,32 @@ fn open_audio_service(access: u32) -> Result<(Scm, Svc), OsError> {
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(|error| os_error("OpenSCManagerW", &error))?;
     let scm = Scm(scm);
-    let name = wide("Audiosrv");
+    let name = wide(AUDIOSRV);
     let svc = unsafe { OpenServiceW(scm.0, PCWSTR(name.as_ptr()), access) }
         .map_err(|error| os_error("OpenServiceW(Audiosrv)", &error))?;
     Ok((scm, Svc(svc)))
 }
 
-fn query_audiosrv() -> Result<AudiosrvStatus, OsError> {
-    let (_scm, svc) = open_audio_service(SERVICE_QUERY_STATUS)?;
-    let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
+fn service_process_status(svc: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, OsError> {
+    // The structure itself is the buffer, so it is aligned for what is read from it.
+    let mut info = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0_u32;
+    // SAFETY: `info` is plain integers, valid for any bytes, and nothing else refers to it while
+    // the slice over exactly its bytes lives.
     unsafe {
-        QueryServiceStatusEx(
-            svc.0,
-            SC_STATUS_PROCESS_INFO,
-            Some(&mut buffer),
-            &raw mut needed,
-        )
+        let bytes = std::slice::from_raw_parts_mut(
+            (&raw mut info).cast::<u8>(),
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        );
+        QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(bytes), &raw mut needed)
     }
     .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
-    let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+    Ok(info)
+}
+
+fn query_audiosrv() -> Result<AudiosrvStatus, OsError> {
+    let (_scm, svc) = open_audio_service(SERVICE_QUERY_STATUS)?;
+    let info = service_process_status(svc.0)?;
     let running = info.dwCurrentState == SERVICE_RUNNING;
     Ok(AudiosrvStatus {
         running,
@@ -1308,33 +1331,223 @@ fn wait_service(svc: SC_HANDLE, target: u32, timeout: Duration) -> Result<(), Os
     }
 }
 
-fn stop_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
-    let mut status = SERVICE_STATUS::default();
-    match unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) } {
-        Ok(()) => {}
-        Err(error) => {
-            let code = code_of(&error);
-            // ERROR_SERVICE_NOT_ACTIVE (1062): already stopped, fine.
-            if code != 1062 {
-                return Err(OsError::new("ControlService(STOP)", code));
-            }
-        }
-    }
-    wait_service(handle, SERVICE_STOPPED.0, timeout)
+/// Whether a service that answered STOP with the error `code` may stop all the same, so that this
+/// run has to see to its start: `ERROR_SERVICE_NOT_ACTIVE` (1062), it is stopped already;
+/// `ERROR_SERVICE_REQUEST_TIMEOUT` (1053), it was too busy to answer within 30 s but may have the
+/// request and stop later; `ERROR_SERVICE_CANNOT_ACCEPT_CTRL` (1061), it is stopping or starting.
+fn may_stop_after(code: u32) -> bool {
+    matches!(code, 1053 | 1061 | 1062)
 }
 
-fn start_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
-    match unsafe { StartServiceW(handle, None) } {
-        Ok(()) => {}
-        Err(error) => {
-            let code = code_of(&error);
-            // ERROR_SERVICE_ALREADY_RUNNING (1056): already running, fine.
-            if code != 1056 {
-                return Err(OsError::new("StartServiceW", code));
+fn request_stop(handle: SC_HANDLE) -> Result<(), OsError> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) }.or_else(|error| {
+        let code = code_of(&error);
+        if may_stop_after(code) {
+            Ok(())
+        } else {
+            Err(OsError::new("ControlService(STOP)", code))
+        }
+    })
+}
+
+/// One service and the time spent on it (a trait so that the waits below are tested without a
+/// service and without waiting).
+trait ServiceProbe {
+    /// The service's current state (`SERVICE_STOPPED` and so on).
+    fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError>;
+    /// `StartServiceW`; the error is its code.
+    fn start(&mut self) -> Result<(), u32>;
+    /// Wait a moment and return the time since the probe was made.
+    fn pause(&mut self) -> Duration;
+}
+
+/// Wait until a service told to stop has stopped: up to `limit`, and up to `stopping_limit` while
+/// it says that it is stopping, for it cannot be started before it has.
+fn settle_service(probe: &mut impl ServiceProbe, limit: Duration, stopping_limit: Duration) {
+    while let Ok(state) = probe.state() {
+        let limit = if state == SERVICE_STOP_PENDING {
+            stopping_limit
+        } else {
+            limit
+        };
+        if state == SERVICE_STOPPED || probe.pause() >= limit {
+            return;
+        }
+    }
+}
+
+/// Start a service and wait up to `limit` until it runs. `ERROR_SERVICE_ALREADY_RUNNING` (1056)
+/// is also the answer of one that is still stopping, so a service seen stopped is started again
+/// until the limit.
+fn start_until_running(probe: &mut impl ServiceProbe, limit: Duration) -> Result<(), OsError> {
+    loop {
+        match probe.start() {
+            Ok(()) | Err(1056) => {}
+            Err(code) => return Err(OsError::new("StartServiceW", code)),
+        }
+        loop {
+            let state = probe.state()?;
+            if state == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if probe.pause() >= limit {
+                return Err(OsError::new("wait_service_state", 1460));
+            }
+            if state == SERVICE_STOPPED {
+                break;
             }
         }
     }
-    wait_service(handle, SERVICE_RUNNING.0, timeout)
+}
+
+/// [`ServiceProbe`] on an open service handle.
+struct ScmProbe {
+    handle: SC_HANDLE,
+    since: Instant,
+}
+
+impl ScmProbe {
+    fn new(handle: SC_HANDLE) -> Self {
+        Self {
+            handle,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl ServiceProbe for ScmProbe {
+    fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError> {
+        let mut status = SERVICE_STATUS::default();
+        unsafe { QueryServiceStatus(self.handle, &raw mut status) }
+            .map_err(|error| os_error("QueryServiceStatus", &error))?;
+        Ok(status.dwCurrentState)
+    }
+
+    fn start(&mut self) -> Result<(), u32> {
+        unsafe { StartServiceW(self.handle, None) }.map_err(|error| code_of(&error))
+    }
+
+    fn pause(&mut self) -> Duration {
+        std::thread::sleep(Duration::from_millis(100));
+        self.since.elapsed()
+    }
+}
+
+/// The service control calls of the Audiosrv restart, by service name (a trait so that the order
+/// and the recovery of [`restart_services`] are tested without touching a service).
+trait ServiceControl {
+    /// Send STOP. `Ok` means the service is stopping or stopped, or may yet stop.
+    fn request_stop(&mut self, name: &str) -> Result<(), OsError>;
+    /// Wait until it is stopped, within the normal limit.
+    fn wait_stopped(&mut self, name: &str) -> Result<(), OsError>;
+    /// After a failure: wait longer for a service that is still stopping, so that it can be
+    /// started again (a start while it is stopping is refused).
+    fn settle(&mut self, name: &str);
+    /// Start it and wait until it runs; one that runs already is no error.
+    fn start(&mut self, name: &str) -> Result<(), OsError>;
+}
+
+/// Stop `dependents`, then `main`, and start them all again in the opposite order. A failure must
+/// never leave the computer without sound: once a STOP was sent, every way out first tries to
+/// start `main` and each service that was told to stop, going on past one that does not start.
+/// The first error is returned after that.
+fn restart_services<C: ServiceControl>(
+    control: &mut C,
+    main: &str,
+    dependents: &[String],
+) -> Result<(), OsError> {
+    let mut told_to_stop: Vec<&str> = Vec::new();
+    let mut result = Ok(());
+    for name in dependents
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(main))
+    {
+        result = control.request_stop(name).and_then(|()| {
+            told_to_stop.push(name);
+            control.wait_stopped(name)
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+    if told_to_stop.is_empty() {
+        return result;
+    }
+    if result.is_err() {
+        for name in &told_to_stop {
+            control.settle(name);
+        }
+        if !told_to_stop.contains(&main) {
+            // Not stopped by us, but the dependents need it running.
+            told_to_stop.push(main);
+        }
+    }
+    for name in told_to_stop.iter().rev() {
+        let started = control.start(name);
+        result = result.and(started);
+    }
+    result
+}
+
+/// [`ServiceControl`] on the real service manager. A handle opened to stop a service stays open
+/// for its start, so the right to start it is known before it is stopped.
+struct ScmControl<'a> {
+    scm: &'a Scm,
+    open: Vec<(String, Svc)>,
+}
+
+impl ScmControl<'_> {
+    fn handle(&mut self, name: &str) -> Result<SC_HANDLE, OsError> {
+        if let Some((_, svc)) = self.open.iter().find(|(open, _)| open == name) {
+            return Ok(svc.0);
+        }
+        let name_w = wide(name);
+        let svc = unsafe {
+            OpenServiceW(
+                self.scm.0,
+                PCWSTR(name_w.as_ptr()),
+                SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+            )
+        }
+        .map_err(|error| os_error("OpenServiceW(restart)", &error))?;
+        self.open.push((name.to_owned(), Svc(svc)));
+        Ok(svc)
+    }
+}
+
+impl ServiceControl for ScmControl<'_> {
+    fn request_stop(&mut self, name: &str) -> Result<(), OsError> {
+        request_stop(self.handle(name)?)
+    }
+
+    fn wait_stopped(&mut self, name: &str) -> Result<(), OsError> {
+        let limit = if name == AUDIOSRV { 15 } else { 10 };
+        wait_service(
+            self.handle(name)?,
+            SERVICE_STOPPED.0,
+            Duration::from_secs(limit),
+        )
+    }
+
+    fn settle(&mut self, name: &str) {
+        if let Ok(handle) = self.handle(name) {
+            settle_service(
+                &mut ScmProbe::new(handle),
+                Duration::from_secs(20),
+                Duration::from_secs(40),
+            );
+        }
+    }
+
+    fn start(&mut self, name: &str) -> Result<(), OsError> {
+        let limit = if name == AUDIOSRV { 15 } else { 10 };
+        start_until_running(
+            &mut ScmProbe::new(self.handle(name)?),
+            Duration::from_secs(limit),
+        )
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1933,28 +2146,34 @@ fn run_task_c(console_sid: &str) -> Result<(), OsError> {
         .map_err(|error| OsError::new("engine repair task xml", error.code))?;
     let sddl = crate::capture::engine_repair_task_sddl(console_sid)
         .map_err(|error| OsError::new("engine repair task sddl", error.code))?;
+    register_task(ENGINE_REPAIR_TASK_NAME, &xml, &sddl)
+}
+
+/// Create or replace the SYSTEM task `name` in the scheduler's root folder with the definition
+/// `xml` and the security descriptor `sddl` (both made of compiled-in text and known folders).
+fn register_task(name: &str, xml: &str, sddl: &str) -> Result<(), OsError> {
     let _apartment = Apartment::enter();
     let (_service, folder) = task_service()?;
-    let path = windows_core::BSTR::from(format!("\\{ENGINE_REPAIR_TASK_NAME}"));
-    let xml_bstr = windows_core::BSTR::from(xml);
+    let path = windows_core::BSTR::from(format!("\\{name}"));
+    let xml = windows_core::BSTR::from(xml);
     let empty = VARIANT::default();
-    let sddl_variant = bstr_variant(&sddl);
+    let sddl = bstr_variant(sddl);
     // SAFETY: all BSTRs and variants are live for the call; RegisterTask copies what it needs.
     let registered: windows_core::Result<IRegisteredTask> = unsafe {
         folder.RegisterTask(
             &path,
-            &xml_bstr,
+            &xml,
             TASK_CREATE_OR_UPDATE.0,
             &empty,
             &empty,
             TASK_LOGON_SERVICE_ACCOUNT,
-            &sddl_variant,
+            &sddl,
         )
     };
-    clear_variant(sddl_variant);
-    let _ = registered
-        .map_err(|error| OsError::new("RegisterTask(CrossFX Engine Repair)", code_of(&error)))?;
-    Ok(())
+    clear_variant(sddl);
+    registered
+        .map(|_| ())
+        .map_err(|error| OsError::new("RegisterTask", code_of(&error)))
 }
 
 fn wake_task_c_registered() -> bool {
@@ -2181,8 +2400,8 @@ impl Os for WindowsOs {
     fn journal_present(&mut self) -> bool {
         // Never reads the admin-only value; a standard user's access denied simply answers false.
         matches!(
-            reg_open(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY, KEY_QUERY_VALUE),
-            Ok(Some(_))
+            reg_key_exists(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY),
+            Ok(true)
         )
     }
 
@@ -2579,7 +2798,8 @@ impl Os for WindowsOs {
             }
         }
         if needed > 0 {
-            let mut buffer = vec![0_u8; needed as usize];
+            // u64 words: the entries hold pointers, a byte buffer need not be aligned for them.
+            let mut buffer = vec![0_u64; (needed as usize).div_ceil(size_of::<u64>())];
             unsafe {
                 EnumDependentServicesW(
                     svc.0,
@@ -2603,47 +2823,13 @@ impl Os for WindowsOs {
                 }
             }
         }
-        // Stop active dependents first (remember them to restore).
-        for name in &dependents {
-            let name_w = wide(name);
-            let dep = unsafe {
-                OpenServiceW(
-                    scm.0,
-                    PCWSTR(name_w.as_ptr()),
-                    SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
-                )
-            }
-            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
-            let dep = Svc(dep);
-            stop_service(dep.0, Duration::from_secs(10))?;
-        }
-        stop_service(svc.0, Duration::from_secs(15))?;
-        start_service(svc.0, Duration::from_secs(15))?;
-        for name in dependents.iter().rev() {
-            let name_w = wide(name);
-            let dep = unsafe {
-                OpenServiceW(
-                    scm.0,
-                    PCWSTR(name_w.as_ptr()),
-                    SERVICE_START | SERVICE_QUERY_STATUS,
-                )
-            }
-            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
-            let dep = Svc(dep);
-            start_service(dep.0, Duration::from_secs(10))?;
-        }
-        let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
-        let mut needed_status = 0_u32;
-        unsafe {
-            QueryServiceStatusEx(
-                svc.0,
-                SC_STATUS_PROCESS_INFO,
-                Some(&mut buffer),
-                &raw mut needed_status,
-            )
-        }
-        .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
-        let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+        // Active dependents stop first and start last; a failure restores what was stopped.
+        let mut control = ScmControl {
+            scm: &scm,
+            open: Vec::new(),
+        };
+        restart_services(&mut control, AUDIOSRV, &dependents)?;
+        let info = service_process_status(svc.0)?;
         Ok(AudiosrvStatus {
             running: info.dwCurrentState == SERVICE_RUNNING,
             pid: info.dwProcessId,
@@ -2696,39 +2882,11 @@ impl Os for WindowsOs {
 
     fn schedule_finalize_task(&mut self) -> Result<(), OsError> {
         let exe = apo_folder()?.join(APO_SETUP_EXE);
-        let action = finalize_task_action(&exe)?;
-        let schtasks = system32_dir()?.join("schtasks.exe");
-        let status = Command::new(&schtasks)
-            .args([
-                "/Create",
-                "/TN",
-                FINALIZE_TASK_NAME,
-                "/TR",
-                action.as_str(),
-                "/SC",
-                "ONSTART",
-                "/RU",
-                "SYSTEM",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|error| {
-                OsError::new(
-                    "schtasks /Create",
-                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
-                )
-            })?;
-        if status.status.success() {
-            Ok(())
-        } else {
-            Err(OsError::new(
-                "schtasks /Create",
-                status.status.code().unwrap_or(5).cast_unsigned(),
-            ))
-        }
+        register_task(
+            FINALIZE_TASK_NAME,
+            &finalize_task_xml(&exe)?,
+            FINALIZE_TASK_SDDL,
+        )
     }
 
     fn delete_finalize_task(&mut self) -> Result<(), OsError> {
@@ -2752,6 +2910,15 @@ impl Os for WindowsOs {
         } else {
             Ok(())
         }
+    }
+
+    fn app_installed(&mut self) -> bool {
+        apo_folder().map_or(true, |folder| {
+            folder
+                .join(format!("{BINARY}.exe"))
+                .try_exists()
+                .unwrap_or(true)
+        })
     }
 
     fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
@@ -2929,10 +3096,15 @@ impl Os for WindowsOs {
     }
 }
 
-/// The fixed task action for the scheduled finalizer: the compiled-in helper path, quoted, then
-/// the literal verb `finalize`. The path comes only from the known-folder API plus compiled-in
-/// names; quotes, CR and LF are refused (no command-line injection).
-fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
+/// The finalizer task's security descriptor: SYSTEM and Administrators, nobody else.
+const FINALIZE_TASK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// The definition of the scheduled finalizer: at Windows start, as SYSTEM, the compiled-in helper
+/// path with the literal verb `finalize`. The path comes only from the known-folder API plus
+/// compiled-in names; quotes, CR and LF are refused (no command-line injection). Defined in XML
+/// because `schtasks /Create` cannot say that it also runs on battery: its default would put the
+/// end of a removal off until a start with the charger connected.
+fn finalize_task_xml(exe: &Path) -> Result<String, OsError> {
     let text = exe.to_string_lossy();
     if text.is_empty()
         || text
@@ -2941,7 +3113,42 @@ fn finalize_task_action(exe: &Path) -> Result<String, OsError> {
     {
         return Err(OsError::new("finalize task path", 87));
     }
-    Ok(format!("\"{text}\" finalize"))
+    let exe = crate::capture::xml_escape(&text);
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>CrossFX</Author>
+    <Description>Finishes the removal of the CrossFX audio effect after a Windows restart.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>finalize</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#
+    ))
 }
 
 fn clear_old_dll(old: &Path) -> Result<(), OsError> {
@@ -3071,6 +3278,47 @@ pub fn terminate_now(code: u32) -> ! {
 /// console session is a real user session (not 0/`0xFFFFFFFF`), and the current process is in
 /// that session. Anything else is fail-closed (the caller treats the restart as blocked).
 #[must_use]
+/// Whether an endpoint may be playing or recording, from its `IMMDevice::GetState` (`state`) and a
+/// look at its sessions (`sessions`: is one active). The APO's lists and the journal also name
+/// endpoints that are unplugged, disabled or gone; those cannot have an active session, and
+/// Windows answers a session query on them with an error (`AUDCLNT_E_DEVICE_INVALIDATED` and
+/// others), which must not read as "sound is playing" and block the restart for good. Everything
+/// unknown about an endpoint that is there still counts as active (fail closed); when the query
+/// fails, the state is asked again, for the device may have just been unplugged.
+fn endpoint_may_be_in_use(
+    state: &dyn Fn() -> Result<DEVICE_STATE, OsError>,
+    sessions: &dyn Fn() -> Result<bool, OsError>,
+) -> bool {
+    let present = || state().map_or(true, |state| state == DEVICE_STATE_ACTIVE);
+    present() && sessions().unwrap_or_else(|_| present())
+}
+
+/// Whether one of the device's audio sessions is active.
+fn has_active_session(device: &IMMDevice) -> Result<bool, OsError> {
+    // SAFETY: plain calls on interfaces that live for the whole function.
+    unsafe {
+        let manager: IAudioSessionManager2 = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|error| os_error("Activate(IAudioSessionManager2)", &error))?;
+        let sessions = manager
+            .GetSessionEnumerator()
+            .map_err(|error| os_error("GetSessionEnumerator", &error))?;
+        let count = sessions
+            .GetCount()
+            .map_err(|error| os_error("IAudioSessionEnumerator::GetCount", &error))?;
+        for index in 0..count {
+            let state = sessions
+                .GetSession(index)
+                .and_then(|control| control.GetState())
+                .map_err(|error| os_error("IAudioSessionControl::GetState", &error))?;
+            if state == AudioSessionStateActive {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether any endpoint `guids` in `prefix` (`{0.0.0.00000000}` render or `{0.0.1.00000000}`
 /// capture) has an active session, or the check cannot be made (fail closed).
 fn active_sessions_on(guids: &[String], prefix: &str) -> bool {
@@ -3105,30 +3353,15 @@ fn active_sessions_on(guids: &[String], prefix: &str) -> bool {
         let device_id = wide(&format!("{prefix}.{guid}"));
         let device = match unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr())) } {
             Ok(device) => device,
+            // The endpoint no longer exists (only the journal still names it): nothing to play on.
+            Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => continue,
             Err(_) => return true,
         };
-        let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-            Ok(manager) => manager,
-            Err(_) => return true,
+        let state = || {
+            unsafe { device.GetState() }.map_err(|error| os_error("IMMDevice::GetState", &error))
         };
-        let sessions = match unsafe { manager.GetSessionEnumerator() } {
-            Ok(sessions) => sessions,
-            Err(_) => return true,
-        };
-        let count = match unsafe { sessions.GetCount() } {
-            Ok(count) => count,
-            Err(_) => return true,
-        };
-        for index in 0..count {
-            let control = match unsafe { sessions.GetSession(index) } {
-                Ok(control) => control,
-                Err(_) => return true,
-            };
-            match unsafe { control.GetState() } {
-                Ok(state) if state == AudioSessionStateActive => return true,
-                Ok(_) => {}
-                Err(_) => return true,
-            }
+        if endpoint_may_be_in_use(&state, &|| has_active_session(&device)) {
+            return true;
         }
     }
     false
@@ -3165,25 +3398,39 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        clear_old_dll, clear_old_dll_with, file_cleanup_raw_command, finalize_task_action,
-        sessions_can_observe,
+        FINALIZE_TASK_SDDL, SERVICE_RUNNING, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP_PENDING,
+        SERVICE_STOPPED, ServiceControl, ServiceProbe, clear_old_dll, clear_old_dll_with,
+        endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml, may_stop_after,
+        restart_services, sessions_can_observe, settle_service, start_until_running,
     };
-    use crate::os::{BOOT_MARKER_TOLERANCE, boot_marker_matches};
+    use crate::os::{BOOT_MARKER_TOLERANCE, OsError, boot_marker_matches};
+    use std::time::Duration;
 
     #[test]
     fn the_finalizer_task_and_file_cleanup_strings_are_fixed_and_uninjectable() {
         let exe = Path::new(r"C:\Program Files\CrossFX\crossfx-apo-setup.exe");
-        assert_eq!(
-            finalize_task_action(exe).expect("action"),
-            r#""C:\Program Files\CrossFX\crossfx-apo-setup.exe" finalize"#
-        );
+        let xml = finalize_task_xml(exe).expect("definition");
+        for part in [
+            r"<Command>C:\Program Files\CrossFX\crossfx-apo-setup.exe</Command>",
+            "<Arguments>finalize</Arguments>",
+            "<BootTrigger>",
+            "<UserId>S-1-5-18</UserId>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            // A laptop started on battery finishes the removal as well.
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<StartWhenAvailable>true</StartWhenAvailable>",
+        ] {
+            assert_eq!(xml.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(FINALIZE_TASK_SDDL, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
         for bad in [
             "C:\\Program Files\\CrossFX\\x\"y.exe",
             "C:\\bad\ncrossfx-apo-setup.exe",
             "C:\\bad\rcrossfx-apo-setup.exe",
             "",
         ] {
-            assert!(finalize_task_action(Path::new(bad)).is_err(), "{bad:?}");
+            assert!(finalize_task_xml(Path::new(bad)).is_err(), "{bad:?}");
         }
         let folder = Path::new(r"C:\Program Files\CrossFX");
         let raw = file_cleanup_raw_command(folder).expect("raw command");
@@ -3255,6 +3502,228 @@ mod tests {
         assert!(boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE));
         assert!(!boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE + 1));
         assert!(!boot_marker_matches(boot, boot + 10_000_000_000));
+    }
+
+    /// Services in memory: which run, which calls fail, and the calls made.
+    #[derive(Default)]
+    struct FakeServices {
+        running: Vec<&'static str>,
+        fail: Vec<&'static str>,
+        calls: Vec<String>,
+    }
+
+    impl FakeServices {
+        fn call(&mut self, call: &str, name: &str) -> Result<(), OsError> {
+            let call = format!("{call} {name}");
+            let failed = self.fail.contains(&call.as_str());
+            self.calls.push(call);
+            if failed {
+                Err(OsError::new("fake", 1460))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl ServiceControl for FakeServices {
+        fn request_stop(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("stop", name)?;
+            self.running.retain(|running| *running != name);
+            Ok(())
+        }
+        fn wait_stopped(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("wait", name)
+        }
+        fn settle(&mut self, name: &str) {
+            let _ = self.call("settle", name);
+        }
+        fn start(&mut self, name: &str) -> Result<(), OsError> {
+            self.call("start", name)?;
+            let name = ["Audiosrv", "A", "B"]
+                .into_iter()
+                .find(|known| *known == name)
+                .expect("a known service");
+            if !self.running.contains(&name) {
+                self.running.push(name);
+            }
+            Ok(())
+        }
+    }
+
+    /// A service whose state changes with time: the state from each second on. Every pause is a
+    /// second; a start of a stopped service makes it run, one of any other is refused with 1056.
+    struct TimedService {
+        states: Vec<(u64, SERVICE_STATUS_CURRENT_STATE)>,
+        now: u64,
+    }
+
+    impl TimedService {
+        fn new(states: &[(u64, SERVICE_STATUS_CURRENT_STATE)]) -> Self {
+            Self {
+                states: states.to_vec(),
+                now: 0,
+            }
+        }
+
+        fn current(&self) -> SERVICE_STATUS_CURRENT_STATE {
+            self.states
+                .iter()
+                .rfind(|(from, _)| *from <= self.now)
+                .expect("a state from 0 on")
+                .1
+        }
+    }
+
+    impl ServiceProbe for TimedService {
+        fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError> {
+            Ok(self.current())
+        }
+        fn start(&mut self) -> Result<(), u32> {
+            if self.current() != SERVICE_STOPPED {
+                return Err(1056);
+            }
+            self.states = vec![(0, SERVICE_RUNNING)];
+            Ok(())
+        }
+        fn pause(&mut self) -> Duration {
+            self.now += 1;
+            Duration::from_secs(self.now)
+        }
+    }
+
+    #[test]
+    fn a_service_that_stops_late_is_waited_for_and_started_again() {
+        let secs = Duration::from_secs;
+        // Every answer after which the service may still stop counts as a stop; a refusal does not.
+        for code in [1053, 1061, 1062] {
+            assert!(may_stop_after(code), "{code}");
+        }
+        for code in [5, 1051, 1052] {
+            assert!(!may_stop_after(code), "{code}");
+        }
+        // Stopping for longer than the normal limit: waited for while it says so.
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING), (30, SERVICE_STOPPED)]);
+        settle_service(&mut service, secs(20), secs(40));
+        assert_eq!(service.now, 30);
+        // Still running after a stop it did not answer: waited for up to the normal limit.
+        let mut service = TimedService::new(&[(0, SERVICE_RUNNING), (12, SERVICE_STOPPED)]);
+        settle_service(&mut service, secs(20), secs(40));
+        assert_eq!(service.now, 12);
+        for (state, limit) in [(SERVICE_RUNNING, 20), (SERVICE_STOP_PENDING, 40)] {
+            let mut service = TimedService::new(&[(0, state)]);
+            settle_service(&mut service, secs(20), secs(40));
+            assert_eq!(service.now, limit);
+        }
+        // The start comes while it is still stopping ("already running"): it is started again.
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING), (5, SERVICE_STOPPED)]);
+        assert!(start_until_running(&mut service, secs(15)).is_ok());
+        assert_eq!(service.current(), SERVICE_RUNNING);
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING)]);
+        assert!(start_until_running(&mut service, secs(15)).is_err());
+        assert_eq!(service.now, 15);
+        let mut service = TimedService::new(&[(0, SERVICE_RUNNING)]);
+        assert!(start_until_running(&mut service, secs(15)).is_ok());
+        assert_eq!(service.now, 0);
+    }
+
+    fn restart(fail: &[&'static str]) -> (FakeServices, Result<(), OsError>) {
+        let mut services = FakeServices {
+            running: vec!["Audiosrv", "A", "B"],
+            fail: fail.to_vec(),
+            ..FakeServices::default()
+        };
+        let result = restart_services(&mut services, "Audiosrv", &["A".to_owned(), "B".to_owned()]);
+        services.running.sort_unstable();
+        (services, result)
+    }
+
+    #[test]
+    fn an_interrupted_audiosrv_restart_starts_every_stopped_service_again() {
+        let all = ["A", "Audiosrv", "B"];
+        let (services, result) = restart(&[]);
+        assert!(result.is_ok());
+        assert_eq!(services.running, all);
+        assert_eq!(
+            services.calls,
+            [
+                "stop A",
+                "wait A",
+                "stop B",
+                "wait B",
+                "stop Audiosrv",
+                "wait Audiosrv",
+                "start Audiosrv",
+                "start B",
+                "start A"
+            ]
+        );
+        // STOP accepted but too slow, or refused, at every service: everything runs again, the
+        // still stopping one was waited for, and the first error is reported.
+        for fail in [
+            "wait A",
+            "stop B",
+            "wait B",
+            "stop Audiosrv",
+            "wait Audiosrv",
+        ] {
+            let (services, result) = restart(&[fail]);
+            assert_eq!(result.unwrap_err().code, 1460, "{fail}");
+            assert_eq!(services.running, all, "{fail}: {:?}", services.calls);
+            let settled = services
+                .calls
+                .iter()
+                .position(|call| call.starts_with("settle"));
+            let started = services
+                .calls
+                .iter()
+                .position(|call| call == "start Audiosrv");
+            assert!(settled.is_some() && settled < started, "{fail}");
+        }
+        // Nothing was stopped: nothing is started either.
+        let (services, result) = restart(&["stop A"]);
+        assert!(result.is_err());
+        assert_eq!(services.calls, ["stop A"]);
+        // One dependent that does not start does not keep the others down.
+        let (services, result) = restart(&["start B"]);
+        assert!(result.is_err());
+        assert_eq!(services.running, ["A", "Audiosrv"]);
+    }
+
+    #[test]
+    fn an_endpoint_that_is_not_there_never_counts_as_playing() {
+        use std::cell::Cell;
+        use windows::Win32::Media::Audio::{
+            DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT,
+            DEVICE_STATE_UNPLUGGED,
+        };
+        let failed = || Err(crate::os::OsError::new("GetSessionEnumerator", 4));
+        for gone in [
+            DEVICE_STATE_DISABLED,
+            DEVICE_STATE_NOTPRESENT,
+            DEVICE_STATE_UNPLUGGED,
+        ] {
+            assert!(!endpoint_may_be_in_use(&|| Ok(gone), &failed), "{gone:?}");
+        }
+        // On an active endpoint its sessions decide, and an unknown answer counts as active.
+        let active = || Ok(DEVICE_STATE_ACTIVE);
+        assert!(endpoint_may_be_in_use(&active, &|| Ok(true)));
+        assert!(!endpoint_may_be_in_use(&active, &|| Ok(false)));
+        assert!(endpoint_may_be_in_use(&active, &failed));
+        assert!(endpoint_may_be_in_use(
+            &|| Err(crate::os::OsError::new("GetState", 5)),
+            &failed
+        ));
+        // Unplugged between the two questions.
+        let asked = Cell::new(0);
+        let leaving = || {
+            asked.set(asked.get() + 1);
+            Ok(if asked.get() == 1 {
+                DEVICE_STATE_ACTIVE
+            } else {
+                DEVICE_STATE_NOTPRESENT
+            })
+        };
+        assert!(!endpoint_may_be_in_use(&leaving, &failed));
     }
 
     #[test]

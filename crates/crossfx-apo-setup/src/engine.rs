@@ -54,6 +54,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Run time limit of a mutating run (`deadline` + watchdog in the entry point).
 pub const RUN_LIMIT: Duration = Duration::from_secs(120);
 
+/// What a run must have left of [`RUN_LIMIT`] to begin an Audiosrv restart. A service that answers
+/// late (30 s), stops late (15 s, then 40 s more) and starts late (15 s) takes 100 s, and the
+/// watchdog, 10 s behind the limit, ends the process whatever it is doing: between the stop and
+/// the start that would leave the computer without sound. With less time the restart stays
+/// pending, as while something plays.
+const RESTART_RESERVE: Duration = Duration::from_secs(90);
+
+fn time_to_restart(deadline: &Deadline<SystemClock>) -> bool {
+    deadline.remaining() >= RESTART_RESERVE
+}
+
 /// Options of a mutating verb.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -713,22 +724,39 @@ fn load_journal<O: Os>(os: &mut O) -> JournalLoad {
     }
 }
 
-/// Whether a previous registration exists for `register --from-installer`: an endpoint still lists
-/// our CLSID, `EngineState.Registered = 1`, or the journal is a finished ownership record (not a
-/// pending removal, not removed by the user).
+/// Whether a previous **render** registration exists for `register --from-installer`: an endpoint
+/// still lists our CLSID, `EngineState.Registered = 1`, or the journal is a finished ownership
+/// record of a playback endpoint (not a pending removal, not removed by the user). A microphone
+/// registration in the shared journal is no render registration: counting it would put the render
+/// APO on every playback device of a user who only ever set the microphone up.
+///
+/// The `.msi` rollback of 1.2.1 and 1.2.2 wrote `Registered = 1` when only microphone entries
+/// remained, so that flag is not believed when the journal knows nothing but microphones, nor
+/// when it is still the rollback's own (`LastOutcome = rolled_back`) and the journal has no
+/// entry: the microphone was removed since.
 #[must_use]
 pub fn previous_registration(
     journal: Option<&Journal>,
     state: Option<&EngineState>,
     endpoints: &[EndpointSnapshot],
 ) -> bool {
-    if any_endpoint_listed(endpoints) || state.is_some_and(|s| s.registered) {
+    if any_endpoint_listed(endpoints) {
+        return true;
+    }
+    let capture_only_journal =
+        journal.is_some_and(|j| !j.endpoints.is_empty() && !j.has_render_entries());
+    let no_entries = journal.is_none_or(|j| j.endpoints.is_empty());
+    if state.is_some_and(|s| {
+        s.registered
+            && !capture_only_journal
+            && !(no_entries && s.last_outcome == OUTCOME_ROLLED_BACK)
+    }) {
         return true;
     }
     let pending = state.is_some_and(|s| s.pending_removal);
     let removed = state.is_some_and(|s| s.removed_by_user);
     journal
-        .is_some_and(|j| j.stage == Stage::Done && !j.endpoints.is_empty() && !pending && !removed)
+        .is_some_and(|j| j.stage == Stage::Done && j.has_render_entries() && !pending && !removed)
 }
 
 /// Reconciliation of an interrupted registration journal (rev 4 R4-D41): inspect the actual
@@ -792,18 +820,75 @@ fn restore_or_remove_entry(
     }
 }
 
+/// The entries of `list` that are not ours, in their order.
+fn foreign_entries(list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+        .cloned()
+        .collect()
+}
+
+fn same_entries(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// What removal puts back where the composite list still is what we wrote: the prior list, unless
+/// that would drop another program's effect. A `repair` of 1.2.0-1.2.2 that moved us back to the
+/// front took over entries added since the registration into `composite_written` but left the
+/// prior without them, so such a journal must not be followed to the letter: the foreign entries
+/// of what we wrote win. The one list we wrote foreign entries into ourselves is the copy of the
+/// vendor's single list (prior `None`), which goes as a whole.
+fn restored_composite(entry: &EndpointEntry, fresh: &EndpointSnapshot) -> Option<Vec<String>> {
+    let foreign = foreign_entries(&entry.composite_written);
+    if foreign.is_empty() {
+        return entry.composite_prior.clone();
+    }
+    match &entry.composite_prior {
+        Some(prior) if same_entries(prior, &foreign) => Some(prior.clone()),
+        Some(_) => Some(foreign),
+        None => {
+            // By length: the vendor may have changed its own single list since it was copied.
+            let is_single_copy = matches!(
+                normalized_list(&fresh.single_efx),
+                Ok(Some(single)) if foreign_entries(&single).len() == foreign.len()
+            );
+            (!is_single_copy).then_some(foreign)
+        }
+    }
+}
+
+/// The journal entry for writing `plan` on the endpoint. `continues`: this run finishes the
+/// registration `old_entry` is of, or puts it back in order; it is not a new one over a removal
+/// that waited for a restart.
 fn entry_from_plan(
     guid: &str,
     plan: &EligiblePlan,
     fresh: &EndpointSnapshot,
     old_entry: Option<EndpointEntry>,
+    continues: bool,
     run_id: &str,
 ) -> EndpointEntry {
     if let Some(mut entry) = old_entry {
         // Existing ownership record: keep its earliest prior and creator where the list still
         // carries our CLSID or the prior matches; update the written list when we write again.
         if plan.needs_composite_write {
+            if !plan.already_listed && !continues {
+                // A removal waiting for a restart had taken our CLSID out and this run puts it
+                // back, so a rollback of this run takes it out again. Gone without a removal (a
+                // driver update cleared the list), it is still the registration set up before,
+                // which a rollback keeps; and a write that an interrupted run announced and never
+                // made stays that run's.
+                entry.added_by = run_id.to_owned();
+            }
             if entry.composite_prior == plan.composite_prior || plan.already_listed {
+                // Only moved to the front: the prior stays. But if another program has changed
+                // its entries since, the recorded prior no longer is what removal should leave.
+                let foreign = foreign_entries(&plan.composite_planned);
+                if plan.already_listed
+                    && !same_entries(&foreign, &foreign_entries(&entry.composite_written))
+                {
+                    entry.composite_prior = (!foreign.is_empty()).then_some(foreign);
+                }
                 entry.composite_written = plan.composite_planned.clone();
             } else {
                 entry.composite_prior = plan.composite_prior.clone();
@@ -1012,8 +1097,9 @@ fn revert_context_if_created<O: Os>(os: &mut O, guid: &str) -> bool {
 }
 
 /// CAS-unhook one endpoint from its journal entry (phase 1 of removal, and total rollback of a
-/// registration). Restores the prior value exactly when the current list equals what we wrote, or
-/// removes only our CLSID when another program has changed the list since. Restores the modes list
+/// registration). Restores the prior value when the current list equals what we wrote
+/// ([`restored_composite`]), or removes only our CLSID when another program has changed the list
+/// since. Restores the modes list
 /// only when we created it and it still equals what we wrote. Reads and verifies every step.
 enum UnhookError {
     Read,
@@ -1036,7 +1122,7 @@ fn cas_unhook_entry<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<bool, Un
         let has_ours = list_contains_clsid(current);
         let mut target: Option<Option<Vec<String>>> = None;
         if *current == entry.composite_written {
-            target = Some(entry.composite_prior.clone());
+            target = Some(restored_composite(entry, &fresh));
         } else if has_ours {
             let filtered: Vec<String> = current
                 .iter()
@@ -1293,7 +1379,7 @@ fn register_early_failure<O: Os>(
         None,
         restart_pending,
         state_before.is_some_and(|s| s.pending_removal),
-        state_before.is_some_and(|s| s.pending_remove_files),
+        false,
         None,
         OUTCOME_FAILED,
         step,
@@ -1524,7 +1610,7 @@ fn path_e_with_capture<O: Os>(
                 }
             }
         }
-        if !original_blocks && !os.active_render_sessions(&affected) {
+        if !original_blocks && time_to_restart(deadline) && !os.active_render_sessions(&affected) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     report_restart = true;
@@ -1723,7 +1809,6 @@ fn capture_only_path_e<O: Os>(
         existing.capture_boot_id = 0;
         state_changed = true;
     }
-    let render_was_pending = state.as_ref().is_some_and(|state| state.restart_pending);
     if dll_replaced && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
         report
@@ -1733,8 +1818,8 @@ fn capture_only_path_e<O: Os>(
     // The DLL is shared with the render APO. If the final DLL was replaced while a render
     // registration is present (state record, render journal entries or a listed render
     // endpoint), the old DLL may still be mapped in audiodg for playback: record the render
-    // restart pending like path E does (never clear an existing render RestartPending here) and
-    // let the restart gate below take the render side into account.
+    // restart pending like path E does and let the restart gate below take the render side into
+    // account.
     let render_registered = if dll_replaced {
         let state_registered = state.as_ref().is_some_and(|state| state.registered);
         let journal_render = match load_journal(os) {
@@ -1755,8 +1840,15 @@ fn capture_only_path_e<O: Os>(
         let state = state.get_or_insert_with(|| {
             EngineState::fresh(VERSION, os.now_filetime(), aud.pid, host.boot_marker)
         });
-        if !state.restart_pending {
+        if !state.restart_pending
+            || state.audiosrv_pid != aud.pid
+            || state.boot_id != host.boot_marker
+        {
+            // Also over a flag left from an earlier boot: with that boot's marker this run's
+            // real pending restart would read as long done.
             state.restart_pending = true;
+            state.audiosrv_pid = aud.pid;
+            state.boot_id = host.boot_marker;
             state_changed = true;
         }
     }
@@ -1857,7 +1949,7 @@ fn capture_only_path_e<O: Os>(
             false
         };
         let active = !affected.is_empty() && os.active_capture_sessions(&affected);
-        if !original_blocks && !active && !render_active {
+        if !original_blocks && !active && !render_active && time_to_restart(deadline) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -1875,9 +1967,12 @@ fn capture_only_path_e<O: Os>(
                         state.capture_restart_pending = false;
                         state.capture_audiosrv_pid = 0;
                         state.capture_boot_id = 0;
-                        // Only the render pending raised by this run's DLL replacement is
-                        // cleared; an older render pending stays as the decision requires.
-                        if render_dll_pending && !render_was_pending {
+                        // The restarted Audiosrv has loaded the render registration as well, so
+                        // no render restart is pending any more, whoever asked for it and
+                        // whenever; keeping an old flag next to the new boot marker would even
+                        // revive one from before the last reboot. A pending removal still needs
+                        // its own phase 2.
+                        if !state.pending_removal {
                             state.restart_pending = false;
                         }
                         state.version = VERSION.to_owned();
@@ -1896,12 +1991,12 @@ fn capture_only_path_e<O: Os>(
                         .lines
                         .push(format!("failed: Audiosrv restart ({error})"));
                     if let Some(state) = state.as_mut() {
+                        // `AudiosrvPid`/`BootId` stay: they say when the render restart became
+                        // pending, and this run set them above if it was the one.
                         state.version = VERSION.to_owned();
                         state.at = os.now_filetime();
                         state.last_outcome = OUTCOME_PARTIAL.to_owned();
                         state.last_error = "audiosrv_restart".to_owned();
-                        state.audiosrv_pid = aud.pid;
-                        state.boot_id = host.boot_marker;
                         state_changed = true;
                     }
                 }
@@ -2045,29 +2140,31 @@ fn register_from_installer<O: Os>(
         }
         JournalLoad::Error(error) => return os_failure("journal read", &error),
     };
-    let state_before = match os.read_state() {
+    let mut state_before = match os.read_state() {
         Ok(state) => state,
         Err(error) => return os_failure("EngineState read", &error),
     };
+    // The files are installed again, however this run ends: the finalizer of an earlier uninstall
+    // must not delete them after the restart. Written first, for many of the ways out below write
+    // no state. A failed write is no reason to stop: the finalizer also looks for crossfx.exe.
+    if let Some(state) = state_before.as_mut().filter(|s| s.pending_remove_files) {
+        state.pending_remove_files = false;
+        let _ = os.write_state(state);
+    }
     let endpoints = match os.list_endpoints() {
         Ok(endpoints) => endpoints,
         Err(error) => return os_failure("endpoint enumeration", &error),
     };
     let existing = previous_registration(journal.as_ref(), state_before.as_ref(), &endpoints);
     if host.sac_enforcing {
-        if !existing {
-            return Report::new(
-                Exit::Nothing,
-                "installer no-op: Smart App Control enforcing; nothing changed",
-            );
-        }
-        return sac_cleanup(
+        return sac_from_installer(
             os,
             deadline,
             &host,
-            state_before.as_ref(),
+            state_before,
             journal,
             &endpoints,
+            existing,
         );
     }
     let saved_mode = crate::decide::SavedAudioMode::from_saved(os.saved_audio_mode());
@@ -2098,10 +2195,10 @@ fn register_from_installer<O: Os>(
             Report::new(Exit::Nothing, "installer no-op: nothing changed")
         }
         FromInstallerAction::NoopEnsureState => {
-            match ensure_state_noop(os, &host, state_before.as_ref()) {
-                Ok(_) => Report::new(Exit::Nothing, "installer no-op: APO not registered"),
-                Err(error) => os_failure("EngineState write", &error),
+            if let Err(error) = ensure_state_noop(os, &host, state_before.as_ref()) {
+                return os_failure("EngineState write", &error);
             }
+            finalize_dll_for_capture(os, &host)
         }
         FromInstallerAction::Register => {
             if host.console_user_sid.is_none() {
@@ -2122,6 +2219,105 @@ fn register_from_installer<O: Os>(
             )
         }
     }
+}
+
+/// The installer's no-op rows leave the render APO alone, but the installer has just staged a new
+/// `crossfx_apo.dll.new`, and the microphone's APO lives in that same DLL: with a capture
+/// registration the staged file is put in place here (nothing else would until the user's next
+/// manual repair) and the capture restart is recorded. Audiosrv is not restarted and neither the
+/// render nor the capture registration changes; a refused or failed replacement is reported and
+/// leaves the old DLL loadable.
+fn finalize_dll_for_capture<O: Os>(os: &mut O, host: &HostFacts) -> Report {
+    let noop = "installer no-op: APO not registered";
+    if !crate::capture::capture_registration_present(os) {
+        return Report::new(Exit::Nothing, noop);
+    }
+    match os.finalize_dll(&decide::dll_path(&host.program_files)) {
+        Ok(DllFinalize::Replaced) => {}
+        Ok(finalize) if finalize.is_ok() => return Report::new(Exit::Nothing, noop),
+        Ok(_) => {
+            return Report::new(
+                Exit::WrongArchOrDll,
+                "refused: the APO DLL is missing or not built for this machine's architecture; the microphone registration is unchanged",
+            );
+        }
+        Err(error) => return os_failure("DLL finalize", &error),
+    }
+    let mut state = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    if let Err(error) = crate::capture::mark_capture_pending_for_replaced_dll(os, host, &mut state)
+    {
+        return os_failure("EngineState write", &error);
+    }
+    Report::new(
+        Exit::Changed,
+        "render APO not registered; replaced the APO DLL for the microphone, restart pending",
+    )
+}
+
+/// `register --from-installer` under an enforcing Smart App Control, which blocks the DLL of both
+/// APOs: the microphone's registration goes at once (its lists, COM class, context keys and task;
+/// no Audiosrv restart), the render one through [`sac_cleanup`] when there is one. Neither may be
+/// left pointing audio at a class that cannot load.
+fn sac_from_installer<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    host: &HostFacts,
+    mut state_before: Option<EngineState>,
+    mut journal: Option<Journal>,
+    endpoints: &[EndpointSnapshot],
+    existing_render: bool,
+) -> Report {
+    let mut capture_lines: Vec<String> = Vec::new();
+    let mut capture_failed = false;
+    if crate::capture::capture_registration_present(os) {
+        let cap = crate::capture::cleanup_for_removal(os, None, true);
+        capture_failed = cap.failed;
+        capture_lines = cap.lines;
+        capture_lines.push(
+            if cap.failed {
+                "Smart App Control enforcing: the microphone registration could not be removed completely"
+            } else {
+                "Smart App Control enforcing: removed the microphone registration"
+            }
+            .to_owned(),
+        );
+        // The cleanup rewrote both records; the render cleanup must not write the old ones back.
+        journal = match load_journal(os) {
+            JournalLoad::Valid(journal) => Some(journal),
+            JournalLoad::Absent => None,
+            JournalLoad::Tampered | JournalLoad::Error(_) => {
+                capture_lines.push("failed: the journal could not be read again".to_owned());
+                return Report::with_lines(Exit::Failed, capture_lines);
+            }
+        };
+        state_before = match os.read_state() {
+            Ok(state) => state,
+            Err(error) => return os_failure("EngineState read", &error),
+        };
+    }
+    let mut report = if existing_render {
+        sac_cleanup(
+            os,
+            deadline,
+            host,
+            state_before.as_ref(),
+            journal,
+            endpoints,
+        )
+    } else {
+        Report::new(
+            Exit::Nothing,
+            "installer no-op: Smart App Control enforcing; the render APO is not registered",
+        )
+    };
+    report.lines.extend(capture_lines);
+    if capture_failed {
+        report.exit = Exit::Failed;
+    }
+    report
 }
 
 /// SAC enforcing upgrade cleanup (`register --from-installer` with a previous registration):
@@ -2260,7 +2456,7 @@ fn register_core<O: Os>(
     options: &Options,
     mode: RegisterMode,
     host: HostFacts,
-    state_before: Option<EngineState>,
+    mut state_before: Option<EngineState>,
     existing_journal: Option<Journal>,
     initial_endpoints: Vec<EndpointSnapshot>,
 ) -> Report {
@@ -2287,6 +2483,11 @@ fn register_core<O: Os>(
         );
     };
     let dll_replaced = matches!(finalize, DllFinalize::Replaced);
+    // The microphone's APO is in the same DLL, so its audio graphs hold the old file too. A failed
+    // write here is not lost: `state_before` carries the marker into every later state write.
+    let capture_dll_pending = dll_replaced
+        && crate::capture::mark_capture_pending_for_replaced_dll(os, &host, &mut state_before)
+            .unwrap_or(true);
 
     // Read-only facts needed both by the no-endpoint path and by the normal registration loop.
     // A failure after a staged DLL replacement records the failed state and RestartPending = 1
@@ -2338,7 +2539,7 @@ fn register_core<O: Os>(
     }
     let journal_entries_exist = existing_journal
         .as_ref()
-        .is_some_and(|j| !j.endpoints.is_empty());
+        .is_some_and(Journal::has_render_entries);
     let existing_registration = state_before.as_ref().is_some_and(|s| s.registered)
         || any_endpoint_listed(&initial_endpoints)
         || journal_entries_exist
@@ -2352,6 +2553,10 @@ fn register_core<O: Os>(
             // Fresh register/repair/from-installer with zero eligible endpoints: no COM, no new
             // journal record, no claim of registration.
             return match ensure_state_noop(os, &host, state_before.as_ref()) {
+                Ok(_) if capture_dll_pending => Report::new(
+                    Exit::Changed,
+                    "no eligible playback endpoint; replaced the APO DLL for the microphone, restart pending",
+                ),
                 Ok(_) => Report::new(
                     Exit::Nothing,
                     if options.from_installer {
@@ -2386,7 +2591,10 @@ fn register_core<O: Os>(
             let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
             let affected_guids =
                 collect_affected_guids_opt(&initial_endpoints, existing_journal.as_ref());
-            if !original_blocks && !os.active_render_sessions(&affected_guids) {
+            if !original_blocks
+                && time_to_restart(deadline)
+                && !os.active_render_sessions(&affected_guids)
+            {
                 match os.restart_audiosrv() {
                     Ok(status) => {
                         restart_performed = true;
@@ -2418,9 +2626,6 @@ fn register_core<O: Os>(
             |s| s.registered,
         );
         let prior_pending = state_before.as_ref().is_some_and(|s| s.pending_removal);
-        let prior_pending_files = state_before
-            .as_ref()
-            .is_some_and(|s| s.pending_remove_files);
         let registered_by_this_run = if state_before.as_ref().is_none_or(|s| !s.registered) {
             Some(run_id.as_str())
         } else {
@@ -2436,7 +2641,7 @@ fn register_core<O: Os>(
             registered_by_this_run,
             restart_pending,
             prior_pending,
-            prior_pending_files,
+            false,
             None,
             outcome,
             error_final,
@@ -2495,6 +2700,12 @@ fn register_core<O: Os>(
     } else if journal_was_new {
         journal.engine_state_created_by = None;
     }
+    let unfinished = orig_journal.as_ref().is_some_and(|j| {
+        matches!(
+            j.stage,
+            Stage::Preparing | Stage::Registering | Stage::Repairing
+        )
+    });
     let mut lines: Vec<String> = Vec::new();
     if let Some(prev) = &orig_journal
         && prev.stage != Stage::Done
@@ -2515,6 +2726,13 @@ fn register_core<O: Os>(
     let failure_restart_pending = |before: &Option<EngineState>| {
         before.as_ref().is_some_and(|s| s.restart_pending) || replacement_needs_restart
     };
+    // Only a registration that succeeds ends a removal pending from before and the user's
+    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends with every state this
+    // run writes: whoever runs a set-up has the APO files installed (again), so the finalizer must
+    // not delete them. An installer's run has cleared it before anything could fail
+    // (`register_from_installer`); for a run that ends before its first write, the finalizer
+    // itself keeps the files of an installed CrossFX.
+    let removal_pending_before = state_before.as_ref().is_some_and(|s| s.pending_removal);
     let write_journal_now =
         |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
             os.write_journal(journal)?;
@@ -2541,9 +2759,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 OUTCOME_FAILED,
                 "journal_write",
             );
@@ -2571,9 +2789,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 if com_reverted && journal_reverted {
                     OUTCOME_FAILED
                 } else {
@@ -2610,9 +2828,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 OUTCOME_FAILED,
                 if com_reverted {
                     "com_verify"
@@ -2656,8 +2874,14 @@ fn register_core<O: Os>(
         match verdict {
             Verdict::Eligible(plan) => {
                 let old_entry = find_entry(&journal, &fresh.guid).cloned();
-                let new_entry =
-                    entry_from_plan(&fresh.guid, &plan, &fresh, old_entry.clone(), &run_id);
+                let new_entry = entry_from_plan(
+                    &fresh.guid,
+                    &plan,
+                    &fresh,
+                    old_entry.clone(),
+                    unfinished || !removal_pending_before,
+                    &run_id,
+                );
                 let adopted_new_entry = old_entry.is_none();
                 let needs_list_write = plan.needs_modes_write || plan.needs_composite_write;
                 // An existing ownership entry with no list write and an existing context key
@@ -3053,7 +3277,10 @@ fn register_core<O: Os>(
     let mut aud_after = aud;
     if will_try_restart {
         let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
-        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+        if !original_blocks
+            && time_to_restart(deadline)
+            && !os.active_render_sessions(&affected_guids)
+        {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -3232,9 +3459,12 @@ fn rollback_run_after_fatal<O: Os>(
         false,
         None,
         state_before.is_some_and(|s| s.restart_pending) || replacement_pending,
+        // A removal this run did not undo is still pending (its scheduled finalizer looks at
+        // this flag, and only it clears COM, the context keys and the journal), and a user's
+        // removal still stands for the next installer. The files are wanted again.
+        state_before.is_some_and(|s| s.pending_removal),
         false,
-        false,
-        Some(false),
+        None,
         outcome,
         error_code,
     );
@@ -3547,6 +3777,7 @@ fn removal<O: Os>(
         // Empty guids is uncertain (pending removal/tampered journal): fail closed without asking.
         if !original_blocks
             && !affected_guids.is_empty()
+            && time_to_restart(deadline)
             && !os.active_render_sessions(&affected_guids)
         {
             match os.restart_audiosrv() {
@@ -3884,7 +4115,8 @@ fn write_removal_failure_state<O: Os>(
 /// are removed (the journal is deleted when no earlier registration remains), and `EngineState`
 /// is deleted when that run created it or updated to `rolled_back`. A rollback never leaves
 /// `PendingRemoval` and never restarts. With earlier entries, the earlier registration's COM,
-/// journal entries and state stay.
+/// journal entries and state stay; when those entries are the microphone's alone, the journal and
+/// the capture state stay for it and `Registered` goes back to 0, for no render APO is left.
 #[allow(clippy::too_many_lines)]
 fn rollback_record<O: Os>(
     os: &mut O,
@@ -3938,7 +4170,9 @@ fn rollback_record<O: Os>(
         || (journal.com_written && journal.com_added_by.as_deref() == Some(run_id));
     let state_owned = journal.engine_state_created_by.as_deref() == Some(run_id)
         && journal.journal_created_by == run_id;
-    let has_earlier_entries = !remaining_entries.is_empty();
+    // What the journal must be kept for, and whether a render registration is part of it.
+    let has_earlier_entries = !remaining_entries.is_empty() || journal.capture_com_written;
+    let has_earlier_render = remaining_entries.iter().any(|e| e.flow != "capture");
     if target_entries.is_empty() && !com_owned && !state_owned {
         return Report::new(
             Exit::Nothing,
@@ -4056,13 +4290,24 @@ fn rollback_record<O: Os>(
         new_journal.endpoints = remaining_entries;
         new_journal.stage = Stage::Done;
         new_journal.run_id = run_id.to_owned();
+        if com_owned && !has_earlier_render {
+            // The render COM values are back at what they were before the run: this journal, now
+            // the microphone's alone, no longer owns any.
+            new_journal.com_written = false;
+            new_journal.com_prior = None;
+            new_journal.com_changed_by_run = None;
+            new_journal.com_added_by = None;
+        }
         if os.write_journal(&new_journal).is_err() {
             return Report::new(Exit::Failed, "rollback failed: journal write failed");
         }
         if let Some(st0) = state_before.as_ref() {
             let mut st = st0.clone();
             st.at = now;
-            st.registered = true;
+            st.registered = has_earlier_render;
+            if !has_earlier_render {
+                st.restart_pending = false;
+            }
             st.pending_removal = false;
             st.pending_remove_files = false;
             st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
@@ -4078,7 +4323,12 @@ fn rollback_record<O: Os>(
                 Exit::Changed
             },
             vec![format!(
-                "rollback: removed run {run_id}'s entries; earlier registration kept"
+                "rollback: removed run {run_id}'s entries; earlier {} kept",
+                if has_earlier_render {
+                    "registration"
+                } else {
+                    "microphone registration"
+                }
             )],
         );
     }
@@ -4337,10 +4587,13 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
             "finalizer: the journal could not be deleted; pending removal kept",
         );
     }
+    // The flag is of an uninstall. With crossfx.exe there CrossFX is installed (again), and its
+    // files stay, also when its installer's set-up could not get as far as clearing the flag.
+    let remove_files = state.pending_remove_files && !os.app_installed();
     // Registry cleanup finished. Now update/delete EngineState and remove the scheduled task; only
     // after both succeed is the post-exit file cleanup scheduled (so a failure never leaves a
     // pending state with the helper deleted or an orphan SYSTEM task).
-    let state_was_deleted = if state.pending_remove_files {
+    let state_was_deleted = if remove_files {
         if let Err(error) = os.delete_state() {
             let _ = record_finalizer_failure(os, &state, "state_delete", now);
             return Report::new(
@@ -4414,7 +4667,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         }
         return Report::with_lines(Exit::Failed, lines);
     }
-    if state.pending_remove_files {
+    if remove_files {
         if let Err(error) = os.schedule_file_cleanup_after_exit() {
             // State and task were already cleaned; restore the pending state and the task so the
             // next start retries instead of leaving the uninstall half-finished with files on disk.
@@ -4445,7 +4698,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         );
     } else {
         lines.push(
-            "the APO files were left in place (only an uninstaller-created pending removal removes them)"
+            "the APO files were left in place (only an uninstaller-created pending removal removes them, and only with CrossFX gone)"
                 .to_owned(),
         );
     }

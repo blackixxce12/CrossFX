@@ -508,6 +508,16 @@ pub struct Journal {
     pub endpoints: Vec<EndpointEntry>,
 }
 
+impl Journal {
+    /// Whether an entry records a playback registration. The journal is shared with the capture
+    /// APO, so "has entries" alone says nothing about the render APO: a journal holding only the
+    /// microphone must never read as an earlier render registration.
+    #[must_use]
+    pub fn has_render_entries(&self) -> bool {
+        self.endpoints.iter().any(|entry| entry.flow != "capture")
+    }
+}
+
 /// The journal value's format version this helper writes and reads.
 pub const JOURNAL_SCHEMA: u32 = 1;
 
@@ -833,7 +843,7 @@ pub trait Os {
     fn remove_old_dll(&mut self, dll_path: &Path) -> Result<bool, OsError>;
     /// Create/replace the one-time startup task that runs `crossfx-apo-setup.exe finalize` as
     /// SYSTEM (fixed task name, fixed compiled helper path, no arguments; no arbitrary paths or
-    /// command line). Existing task is replaced (`/F`).
+    /// command line), on battery as well. An existing task is replaced.
     ///
     /// # Errors
     /// The task scheduler call failed.
@@ -843,6 +853,11 @@ pub trait Os {
     /// # Errors
     /// The task exists and could not be deleted.
     fn delete_finalize_task(&mut self) -> Result<(), OsError>;
+    /// Whether CrossFX itself is installed: `crossfx.exe` is in the folder of the APO files. The
+    /// uninstallers remove it (or queue it for the restart, which Windows does before any task
+    /// starts), so with it there the APO files belong to an installation. `true` when it cannot be
+    /// told: files left behind do less harm than files missing.
+    fn app_installed(&mut self) -> bool;
     /// Schedule the fixed file cleanup after this process exits (uninstaller-created pending
     /// removal): a system command wrapper (`cmd.exe` from System32) waits briefly and
     /// deletes the fixed APO files under `<ProgramFiles>\CrossFX` — `crossfx-apo-setup.exe`,
@@ -927,7 +942,7 @@ pub trait Os {
     fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError>;
     /// Install the SYSTEM scheduled task `CrossFX Engine Repair` running the fixed hidden verb
     /// `task-c` (fixed compiled helper path, no arguments; fixed name; logon, periodic repetition
-    /// and on-demand triggers; IgnoreNew; explicit task SDDL granting `console_sid` Run only plus
+    /// and on-demand triggers; IgnoreNew; explicit task SDDL granting `console_sid` read and run plus
     /// SYSTEM and Administrators full control).
     ///
     /// # Errors

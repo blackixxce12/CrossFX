@@ -20,9 +20,16 @@ use crate::decide::{self, MalformedFx, normalized_list};
 use crate::engine::{VERSION, validate_journal};
 use crate::os::{
     CaptureEndpointSnapshot, EndpointEntry, EngineState, FxValue, HostFacts, JOURNAL_SCHEMA,
-    Journal, JournalRead, Os, OsError, Stage, boot_marker_matches, com_equals_prior, com_matches,
-    com_present, desired_capture_com_state,
+    Journal, JournalRead, Os, OsError, Stage, com_equals_prior, com_matches, com_present,
+    desired_capture_com_state,
 };
+
+/// How far the boot marker of a capture pending flag may be off, in FILETIME ticks: two minutes,
+/// as the app allows for the same fields. The marker is the system clock minus the uptime, so a
+/// clock correction (time synchronization, a change by hand) moves it within one boot. The
+/// Audiosrv process id has to match as well and tells a quick reboot apart; the finalizer, which
+/// has the marker alone, keeps the tight [`boot_marker_matches`](crate::os::boot_marker_matches).
+pub const CAPTURE_BOOT_TOLERANCE: u64 = 1_200_000_000;
 
 /// Whether a capture pending-add flag in `EngineState` belongs to the current boot and Audiosrv
 /// instance. A stored zero pid/boot is treated as matching (conservative pending); when both are
@@ -37,7 +44,8 @@ pub fn capture_restart_pending_active(
 ) -> bool {
     pending
         && (stored_audiosrv_pid == 0 || stored_audiosrv_pid == current_audiosrv_pid)
-        && (stored_boot_id == 0 || boot_marker_matches(stored_boot_id, host.boot_marker))
+        && (stored_boot_id == 0
+            || stored_boot_id.abs_diff(host.boot_marker) <= CAPTURE_BOOT_TOLERANCE)
 }
 
 /// Clear the separate capture pending fields of an existing `EngineState` (never creates it),
@@ -116,6 +124,32 @@ fn mark_capture_pending_ahead<O: Os>(
     Ok(Some(before))
 }
 
+/// Record that a replaced APO DLL still has to be loaded for the microphone: both APOs live in the
+/// one DLL, so replacing it for either leaves the old file mapped in the capture graph until
+/// Audiosrv or Windows restarts. Without a registered microphone nothing is recorded (`false`).
+/// `state` is updated even when the write fails, so the caller's next state write carries it.
+///
+/// # Errors
+/// `EngineState` could not be written.
+pub(crate) fn mark_capture_pending_for_replaced_dll<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state: &mut Option<EngineState>,
+) -> Result<bool, OsError> {
+    if !any_capture_reference_left(os).unwrap_or(true) {
+        return Ok(false);
+    }
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let now = os.now_filetime();
+    let marked =
+        state.get_or_insert_with(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    marked.capture_restart_pending = true;
+    marked.capture_audiosrv_pid = aud.pid;
+    marked.capture_boot_id = host.boot_marker;
+    os.write_state(marked)?;
+    Ok(true)
+}
+
 fn restore_capture_pending_ahead<O: Os>(os: &mut O, before: Option<EngineState>) {
     match before {
         Some(state) => {
@@ -178,8 +212,10 @@ fn list_is_exact_ours(list: &[String], our_clsid: &str) -> bool {
 }
 
 /// Explicit security descriptor for the `CrossFX Engine Repair` task: SYSTEM and Administrators
-/// full control, the active console user's SID **Run only** (`TASK_RUN`, 0x10). Validates the SID
-/// shape (no injection into the SDDL/XML).
+/// full control, the active console user's SID read and execute (`FRFX`). Task Scheduler checks a
+/// task's DACL with file rights: `GetTask` needs file read, `IRegisteredTask::Run` file execute;
+/// neither lets the user change or delete the task. Validates the SID shape (no injection into the
+/// SDDL/XML).
 ///
 /// # Errors
 /// `console_sid` is not a bare `S-1-…` SID string.
@@ -188,7 +224,7 @@ pub fn engine_repair_task_sddl(console_sid: &str) -> Result<String, OsError> {
         return Err(OsError::new("engine repair task sid", 87));
     }
     Ok(format!(
-        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00000010;;;{console_sid})"
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{console_sid})"
     ))
 }
 
@@ -202,7 +238,7 @@ fn valid_sid(sid: &str) -> bool {
         })
 }
 
-fn xml_escape(text: &str) -> String {
+pub(crate) fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -914,6 +950,8 @@ pub fn path_e<O: Os>(
         (_, None) => {
             out.lines
                 .push("capture: mic_apo_due absent or unreadable; capture unchanged".to_owned());
+            // The registration, if any, stays: the caller must not drop its pending marker.
+            out.registered = any_capture_reference_left(os).unwrap_or(true);
             return out;
         }
         (_, Some(text)) if text.trim().is_empty() => None,
@@ -950,6 +988,7 @@ pub fn path_e<O: Os>(
         }
     }
     let mut registered_guid: Option<String> = None;
+    let mut was_listed = false;
     if let Some(due_guid) = due.as_deref() {
         {
             match os.read_capture_endpoint(due_guid) {
@@ -986,6 +1025,7 @@ pub fn path_e<O: Os>(
                         }
                     }
                     CaptureVerdict::Eligible(plan) => {
+                        was_listed = capture_endpoint_listed(&ep);
                         let existing = journal
                             .as_ref()
                             .and_then(|j| capture_entry(j, due_guid))
@@ -1032,6 +1072,11 @@ pub fn path_e<O: Os>(
                                 }
                                 Err(error) => {
                                     failed = true;
+                                    // A microphone registered before this run still is: only
+                                    // this run's writes were taken back.
+                                    if was_listed {
+                                        registered_guid = Some(due_guid.to_owned());
+                                    }
                                     if let Some(before) = ahead_prior.take() {
                                         restore_capture_pending_ahead(os, before);
                                     }
@@ -1057,8 +1102,10 @@ pub fn path_e<O: Os>(
     }
     // When nothing is registered keep no capture COM/context/task (references decide, not a
     // removed_any flag: an orphan after a failed removal/rescan is cleaned too); when registered
-    // install task C, and roll the new registration back if the task cannot be installed (a
-    // registration without its SYSTEM removal task would otherwise leave dead capture state).
+    // install task C, and roll a new registration back if the task cannot be installed (a
+    // registration without its SYSTEM removal task would otherwise leave dead capture state). One
+    // that was there before this run stays: a passing Task Scheduler failure in a repair must not
+    // cost the user a working microphone effect.
     let _ = removed_any;
     if registered_guid.is_none() {
         if let Err(error) = cleanup_capture_com_if_unreferenced(os, &mut journal, true) {
@@ -1072,18 +1119,21 @@ pub fn path_e<O: Os>(
         out.lines.push(format!(
             "capture: installing the repair task failed: {error}"
         ));
-        // Roll back this run's new capture registration/context/COM and the pending marker.
-        if let Err(rollback_error) = remove_capture_entries_except(os, &mut journal, None, true) {
-            out.lines.push(format!(
-                "capture: rolling back after task install failure failed: {rollback_error}"
-            ));
+        if !was_listed {
+            // Roll back this run's new capture registration/context/COM and the pending marker.
+            if let Err(rollback_error) = remove_capture_entries_except(os, &mut journal, None, true)
+            {
+                out.lines.push(format!(
+                    "capture: rolling back after task install failure failed: {rollback_error}"
+                ));
+            }
+            let _ = cleanup_capture_com_if_unreferenced(os, &mut journal, true);
+            if let Some(before) = ahead_prior.take() {
+                restore_capture_pending_ahead(os, before);
+            }
+            registered_guid = None;
+            out.needs_restart = false;
         }
-        let _ = cleanup_capture_com_if_unreferenced(os, &mut journal, true);
-        if let Some(before) = ahead_prior.take() {
-            restore_capture_pending_ahead(os, before);
-        }
-        registered_guid = None;
-        out.needs_restart = false;
     }
     out.registered = registered_guid.is_some();
     // Persist the capture journal entries only when this run changed capture state; an idempotent
@@ -1148,20 +1198,13 @@ fn register_capture_endpoint<O: Os>(
         run_id,
         dll_path,
         host,
-        existed_journal,
         existing_entry,
     );
     if let Err(error) = result {
-        // Roll back every piece this failed attempt may have written: lists via the journal
-        // entry, a newly created context key, capture COM (when it was not already desired), and
+        // Roll back every piece this failed attempt may have written: lists to what this run
+        // found, a newly created context key, capture COM (when it was not already desired), and
         // the journal itself.
-        if let Some(entry) = journal
-            .as_ref()
-            .and_then(|j| capture_entry(j, &ep.guid))
-            .cloned()
-        {
-            let _ = revert_capture_endpoint(os, &entry);
-        }
+        let _ = undo_capture_list_writes(os, &ep.guid, plan);
         if let Some(j) = journal.as_mut() {
             j.endpoints
                 .retain(|e| !(e.flow == "capture" && e.guid.eq_ignore_ascii_case(&ep.guid)));
@@ -1192,7 +1235,6 @@ fn register_capture_endpoint_inner<O: Os>(
     run_id: &str,
     dll_path: &str,
     host: &HostFacts,
-    existed_journal: bool,
     existing_entry: Option<&EndpointEntry>,
 ) -> Result<bool, OsError> {
     let mut changed = false;
@@ -1205,7 +1247,6 @@ fn register_capture_endpoint_inner<O: Os>(
     let Some(sid) = host.console_user_sid.clone() else {
         return Err(OsError::new("capture console sid", 5));
     };
-    let journal_before_all = journal.clone();
     if journal.is_none() {
         *journal = Some(new_journal(run_id, dll_path));
     }
@@ -1259,7 +1300,7 @@ fn register_capture_endpoint_inner<O: Os>(
         .retain(|e| !(e.flow == "capture" && e.guid == ep.guid));
     j.endpoints.push(entry.clone());
     write_capture_journal(os, j)?;
-    // Write the sole composite MFX list and the mode list, read back, revert on mismatch.
+    // Write the sole composite MFX list and the mode list, read back; the caller undoes a mismatch.
     if plan.needs_composite_write {
         let fresh = os
             .read_capture_endpoint(&ep.guid)?
@@ -1288,8 +1329,6 @@ fn register_capture_endpoint_inner<O: Os>(
             .ok_or(OsError::new("capture endpoint gone", 2))?;
         if !matches!(normalized_list(&after.composite_mfx), Ok(Some(ref l)) if l == &plan.composite_planned)
         {
-            let _ = revert_capture_endpoint(os, &entry);
-            restore_capture_journal_after_failure(os, &journal_before_all, existed_journal);
             return Err(OsError::new("capture composite read-back", 13));
         }
     }
@@ -1314,8 +1353,6 @@ fn register_capture_endpoint_inner<O: Os>(
             .ok_or(OsError::new("capture endpoint gone", 2))?;
         if !matches!(normalized_list(&after.capture_modes), Ok(Some(ref l)) if l == &plan.modes_planned)
         {
-            let _ = revert_capture_endpoint(os, &entry);
-            restore_capture_journal_after_failure(os, &journal_before_all, existed_journal);
             return Err(OsError::new("capture modes read-back", 13));
         }
     }
@@ -1339,6 +1376,35 @@ fn restore_capture_journal_after_failure<O: Os>(
             }
         }
     }
+}
+
+/// Undo what a failed registration run may have written into the lists of `guid`: only a list
+/// `plan` meant to write and that holds the planned value goes back to what this run found there.
+/// The journal's entry cannot decide this: on a repair it is the earlier registration's, whose
+/// prior lies before that registration, and following it would remove a working microphone.
+fn undo_capture_list_writes<O: Os>(
+    os: &mut O,
+    guid: &str,
+    plan: &CapturePlan,
+) -> Result<(), OsError> {
+    let Some(ep) = os.read_capture_endpoint(guid)? else {
+        return Ok(());
+    };
+    let holds = |value: &FxValue<Vec<String>>, planned: &[String]| matches!(normalized_list(value), Ok(Some(ref list)) if list == planned);
+    let mut result = Ok(());
+    if plan.needs_composite_write && holds(&ep.composite_mfx, &plan.composite_planned) {
+        result = match &plan.composite_prior {
+            Some(prior) => os.set_capture_mfx(guid, prior),
+            None => os.delete_capture_mfx(guid),
+        };
+    }
+    if plan.needs_modes_write && holds(&ep.capture_modes, &plan.modes_planned) {
+        result = result.and(match &plan.modes_prior {
+            Some(prior) => os.set_capture_modes(guid, prior),
+            None => os.delete_capture_modes(guid),
+        });
+    }
+    result
 }
 
 fn revert_capture_endpoint<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<(), OsError> {
@@ -1563,10 +1629,21 @@ pub fn cleanup_for_removal<O: Os>(
 }
 
 /// On `register --from-installer` (upgrade), if the capture COM class exists from an earlier
-/// path E, refresh/repoint it alongside the render COM so the DLL path/version stays loadable.
-/// Never adds capture COM or any capture endpoint.
+/// path E, refresh/repoint it alongside the render COM so the DLL path/version stays loadable,
+/// and register the repair task again with this version's definition and DACL (the one 1.2.0-1.2.2
+/// registered cannot be started by the user it was meant for). Never adds capture COM or any
+/// capture endpoint; without a registered microphone no task is made.
 pub fn refresh_capture_com_if_present<O: Os>(os: &mut O, host: &HostFacts) -> CaptureReport {
     let mut out = CaptureReport::default();
+    if let Some(sid) = host.console_user_sid.as_deref()
+        && any_capture_reference_left(os).unwrap_or(false)
+        && let Err(error) = os.install_engine_repair_task(sid)
+    {
+        // The task of the earlier version stays, and its periodic run does the work.
+        out.lines.push(format!(
+            "capture: refreshing the repair task failed: {error}"
+        ));
+    }
     let dll = decide::dll_path(&host.program_files);
     let dll_str = dll.to_string_lossy().into_owned();
     let Ok(current) = os.read_capture_com_state() else {
@@ -2536,10 +2613,7 @@ mod capture_tests {
         assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
         assert!(!xml.contains(sid), "the console SID is in the SDDL only");
         let sddl = engine_repair_task_sddl(sid).expect("sddl");
-        assert_eq!(
-            sddl,
-            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00000010;;;S-1-5-21-1001)"
-        );
+        assert_eq!(sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;S-1-5-21-1001)");
         assert!(engine_repair_task_sddl("S-1-5-21-1001);(A;;FA;;;WD").is_err());
         assert!(engine_repair_task_sddl("not-a-sid").is_err());
         assert!(engine_repair_task_xml("", sid).is_err());

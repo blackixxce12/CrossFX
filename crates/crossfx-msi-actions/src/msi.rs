@@ -23,13 +23,14 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_core::{GUID, PCWSTR, PWSTR};
 
-use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE};
+use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE, APO_STATE_KEY};
 use crossfx_core::fxvad::{self, RegValue};
 use crossfx_hardening::journal;
 
 use crate::{
-    APO_EXIT_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
-    DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
+    APO_EXIT_PENDING_REMOVAL, APO_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY,
+    CUSTOM_ACTION_DATA, DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY,
+    braced_guid, is_set_aside, parse_run_start, remove_or_set_aside, restart_for_the_apo,
 };
 
 /// `ERROR_SUCCESS` as a custom action returns it.
@@ -95,8 +96,8 @@ pub extern "system" fn FxvadRestartCheck(install: MSIHANDLE) -> u32 {
         );
         return DONE;
     };
-    let outcome = read_dword(fxvad::FXVAD_OUTCOME);
-    let time = read_qword(fxvad::FXVAD_OUTCOME_TIME);
+    let outcome = read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_OUTCOME);
+    let time = read_qword(fxvad::INSTALL_KEY, fxvad::FXVAD_OUTCOME_TIME);
     if fxvad::restart_after_run(outcome, time, start) {
         // SAFETY: the installation's own handle; a run mode Windows Installer lets a custom action
         // set.
@@ -140,8 +141,8 @@ pub extern "system" fn FxvadOutcomeEnsure(install: MSIHANDLE) -> u32 {
         );
         return DONE;
     };
-    let outcome = read_dword(fxvad::FXVAD_OUTCOME);
-    let time = read_qword(fxvad::FXVAD_OUTCOME_TIME);
+    let outcome = read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_OUTCOME);
+    let time = read_qword(fxvad::INSTALL_KEY, fxvad::FXVAD_OUTCOME_TIME);
     if fxvad::run_wrote_outcome(outcome, time, start) {
         log(
             install,
@@ -193,7 +194,7 @@ pub extern "system" fn FxvadDeclineNote(install: MSIHANDLE) -> u32 {
         fxvad::FXVAD_DECLINED,
         &RegValue::Dword(1),
     ) {
-        Ok(()) if read_dword(fxvad::FXVAD_DECLINED) == Some(1) => log(
+        Ok(()) if read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_DECLINED) == Some(1) => log(
             install,
             "FxvadDeclineNote: the driver feature was left out; FxvadDeclined = 1 is recorded",
         ),
@@ -229,7 +230,7 @@ fn explicitly_requests_driver(addlocal: Option<&str>) -> bool {
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn FxvadDeclinedState(install: MSIHANDLE) -> u32 {
-    if read_dword(fxvad::FXVAD_DECLINED) != Some(1) {
+    if read_dword(fxvad::INSTALL_KEY, fxvad::FXVAD_DECLINED) != Some(1) {
         log(
             install,
             "FxvadDeclinedState: no declined marker; the feature state is left to migration",
@@ -326,8 +327,9 @@ pub extern "system" fn ApoRunInit(install: MSIHANDLE) -> u32 {
 /// lists; COM, context keys and journal wait for a Windows restart, and the helper's scheduled
 /// finalizer will finish and remove the files after the restart): the files stay in place and
 /// loadable and the log says so. On any other helper outcome the files also stay loadable; the
-/// install still succeeds (`Return="ignore"`). A file still mapped (in audiodg) is queued for
-/// deletion at the next restart with `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
+/// install still succeeds (`Return="ignore"`). A file still mapped (in audiodg) is renamed and
+/// queued for deletion at the next restart under that name ([`remove_or_set_aside`]) with
+/// `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
 /// The command line comes in `CustomActionData` (the package's `ApoUnhook` property).
 /// Returns `ERROR_SUCCESS` always.
 #[unsafe(no_mangle)]
@@ -374,17 +376,11 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
         &format!("ApoUnhook: the APO helper exited with {code:?}"),
     );
     if code == Some(i32::try_from(APO_EXIT_PENDING_REMOVAL).unwrap_or(3)) {
-        // Not a silent success: ask Windows Installer for a restart at the end (msiexec 3010) so
-        // the scheduled finalizer finishes the removal and the uninstaller reports the pending
-        // state. The helper and DLL stay loadable until then.
-        // SAFETY: the installation's own handle; a run mode Windows Installer lets a custom action
-        // set.
-        let status = unsafe { MsiSetMode(install, MSIRUNMODE_REBOOTATEND, true) };
+        // Not a silent success: ApoRestartCheck asks for the restart, which a deferred action
+        // may not. The helper and DLL stay loadable until then.
         log(
             install,
-            &format!(
-                "ApoUnhook: removal finishes after Windows restart (pending removal); the APO files stay loadable and the scheduled finalizer removes them after the restart (MsiSetMode(REBOOTATEND) returned {status})"
-            ),
+            "ApoUnhook: removal finishes after Windows restart (pending removal); the APO files stay loadable and the scheduled finalizer removes them after the restart",
         );
         return DONE;
     }
@@ -410,37 +406,70 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
         if !path.exists() {
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => log(install, &format!("ApoUnhook: removed {name}")),
-            Err(error) => {
-                let existing = wide(&path.to_string_lossy());
-                // SAFETY: a NUL-terminated path and a null destination; MoveFileExW only reads
-                // them. A failure is logged, never fails the uninstall.
-                let queued = unsafe {
-                    MoveFileExW(
-                        PCWSTR(existing.as_ptr()),
-                        PCWSTR::null(),
-                        MOVEFILE_DELAY_UNTIL_REBOOT,
-                    )
-                    .is_ok()
-                };
-                if queued {
-                    log(
-                        install,
-                        &format!(
-                            "ApoUnhook: {name} is in use ({error}); removal queued for the next restart"
-                        ),
-                    );
-                } else {
-                    log(
-                        install,
-                        &format!("ApoUnhook: {name} could not be removed or queued ({error})"),
-                    );
-                }
-            }
-        }
+        let done = remove_or_set_aside(
+            &path,
+            |path| std::fs::remove_file(path),
+            |from, to| std::fs::rename(from, to),
+            delete_at_restart,
+        );
+        log(install, &format!("ApoUnhook: {name} {done}"));
     }
     DONE
+}
+
+/// Asks for a restart at the end of the uninstall (msiexec ends with 3010) when the APO's removal
+/// waits for one: the helper left `PendingRemoval` = 1 in its state key, or `ApoUnhook` set a file
+/// in use aside ([`is_set_aside`]). The setup program's uninstaller has the same rule
+/// (`ApoUninstallStep` and `RemoveApoFile` in crossfx.iss).
+///
+/// Scheduled in `InstallExecuteSequence` after `InstallFinalize`, where the deferred `ApoUnhook`
+/// has run; that action cannot ask itself, as Windows Installer lets a deferred one only read
+/// the run modes. Reads one value and the names in the folder, and writes nothing. Returns
+/// `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoRestartCheck(install: MSIHANDLE) -> u32 {
+    let pending = read_dword(APO_STATE_KEY, APO_PENDING_REMOVAL);
+    let set_aside = get_property(install, "INSTALLFOLDER")
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .is_some_and(|files| {
+            files
+                .flatten()
+                .any(|file| is_set_aside(&file.file_name().to_string_lossy()))
+        });
+    if restart_for_the_apo(pending, set_aside) {
+        // SAFETY: the installation's own handle; a run mode Windows Installer lets an immediate
+        // custom action set.
+        let status = unsafe { MsiSetMode(install, MSIRUNMODE_REBOOTATEND, true) };
+        log(
+            install,
+            &format!(
+                "ApoRestartCheck: the removal finishes after a restart; MsiSetMode(REBOOTATEND) returned {status}"
+            ),
+        );
+    } else {
+        log(
+            install,
+            &format!(
+                "ApoRestartCheck: no restart for the APO ({APO_PENDING_REMOVAL} {pending:?}, no file set aside)"
+            ),
+        );
+    }
+    DONE
+}
+
+/// Queues `path` for deletion at the next Windows start.
+fn delete_at_restart(path: &Path) -> std::io::Result<()> {
+    let existing = wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated path and a null destination; MoveFileExW only reads them.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(existing.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
+    .map_err(std::io::Error::from)
 }
 
 /// Splits a command line into the program and its arguments, with double quotes as the only
@@ -529,14 +558,15 @@ fn get_property(install: MSIHANDLE, name: &str) -> Option<String> {
     }
 }
 
-/// A value under `HKLM\SOFTWARE\CrossFX` (64-bit view), `size` bytes of the type `flags` names.
+/// A value under `key` in `HKLM` (64-bit view), `size` bytes of the type `flags` names.
 fn read_value(
+    key: &str,
     name: &str,
     flags: REG_ROUTINE_FLAGS,
     data: *mut core::ffi::c_void,
     size: u32,
 ) -> bool {
-    let key = wide(fxvad::INSTALL_KEY);
+    let key = wide(key);
     let name = wide(name);
     let mut size = size;
     // SAFETY: NUL-terminated strings, and `data` points to `size` writable bytes (the callers'
@@ -555,14 +585,14 @@ fn read_value(
     status == ERROR_SUCCESS
 }
 
-fn read_dword(name: &str) -> Option<u32> {
+fn read_dword(key: &str, name: &str) -> Option<u32> {
     let mut value = 0_u32;
-    read_value(name, RRF_RT_REG_DWORD, (&raw mut value).cast(), 4).then_some(value)
+    read_value(key, name, RRF_RT_REG_DWORD, (&raw mut value).cast(), 4).then_some(value)
 }
 
-fn read_qword(name: &str) -> Option<u64> {
+fn read_qword(key: &str, name: &str) -> Option<u64> {
     let mut value = 0_u64;
-    read_value(name, RRF_RT_REG_QWORD, (&raw mut value).cast(), 8).then_some(value)
+    read_value(key, name, RRF_RT_REG_QWORD, (&raw mut value).cast(), 8).then_some(value)
 }
 
 /// The current UTC time as a FILETIME, the clock and unit of the helper's `FxvadOutcomeTime`.

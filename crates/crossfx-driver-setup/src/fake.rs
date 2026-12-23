@@ -746,6 +746,8 @@ pub struct FakeRecord {
     pub values: BTreeMap<String, RegValue>,
     /// A value name whose write fails.
     pub fail_write: Option<&'static str>,
+    /// Deleting the record's key fails.
+    pub fail_remove_key: bool,
     pub key_removed: u32,
     pub writes: u32,
     /// Set by a [`Hook`]: the key as another run left it, read from then on.
@@ -801,6 +803,12 @@ impl JournalStore for FakeRecord {
 impl RecordStore for FakeRecord {
     fn remove_key(&mut self) -> Result<(), JournalError> {
         self.absorb();
+        if self.fail_remove_key {
+            return Err(JournalError::Os {
+                call: "RegDeleteTreeW",
+                code: 5,
+            });
+        }
         self.values.clear();
         self.key_removed += 1;
         Ok(())

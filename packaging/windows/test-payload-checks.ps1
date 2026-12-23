@@ -152,7 +152,7 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     $features = @($goodFeatures | Where-Object { $Driver -or $_[1] -ne 'cInf' })
     $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner', 'CrossFxMsiActions')
     $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome',
-        'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')
+        'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook', 'ApoRestartCheck')
     $regLocator = @()
     $upgrade = @()
     $conditions = @()
@@ -235,7 +235,7 @@ Test-Case 'T-B2: the driver feature in a .msi without the driver fails' {
     Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B2:' 'features'
 }
 Test-Case 'T-B7: every x64 form carries the APO files and actions, and no old action name is accepted' {
-    foreach ($missing in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
+    foreach ($missing in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook', 'ApoRestartCheck')) {
         $facts = New-Facts -Driver
         $facts.Actions = @($facts.Actions | Where-Object { $_ -ne $missing })
         Assert-Throws { Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver } 'T-B7:' $missing
