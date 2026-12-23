@@ -1711,7 +1711,7 @@ mod tests {
             harness.point(state, rects.details[3].center());
             assert_eq!(
                 harness.click(state, target, PointerButton::Primary),
-                [expected.clone()],
+                std::slice::from_ref(&expected),
                 "{label}: by pointer"
             );
             // Resting on row 4 is looking at it.

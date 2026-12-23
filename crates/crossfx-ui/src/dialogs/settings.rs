@@ -10421,7 +10421,11 @@ mod tests {
                 if busy || (original && !runs_beside_the_original) {
                     assert!(asked.is_empty(), "{snapshot} {busy} {original}: {asked:?}");
                 } else {
-                    assert_eq!(asked, [action.clone()], "{snapshot} {busy} {original}");
+                    assert_eq!(
+                        asked,
+                        std::slice::from_ref(&action),
+                        "{snapshot} {busy} {original}"
+                    );
                 }
             }
         }
