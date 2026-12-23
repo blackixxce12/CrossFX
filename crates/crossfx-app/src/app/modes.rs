@@ -247,13 +247,22 @@ impl App {
         // decision against it: its registration stays in the registry with the device's key, and
         // waking task C here would remove what only another administrator prompt can put back.
         // An `apo` choice keeps it even while a free cable stands in; `auto` only where it would
-        // use the APO once the microphone is back.
+        // use the APO once the devices are back.
         let either_cable = self.settings.audio_input_mode.chosen() == AudioInputMode::Cable
             || resolution.chosen.chosen() == AudioInputMode::Cable;
-        if resolution.status(InputEntry::Apo).reason == Some(InputReason::NoMicrophone)
+        // The same headset may be the only output too: `auto` then loses the APO output for want
+        // of a device, not for another output, and that is no decision either.
+        let output_away = !chosen_apo
             && !either_cable
-            && (chosen_apo || (resolution.facts.output_apo && !resolution.facts.cable_free))
-        {
+            && !resolution.facts.output_apo
+            && !resolution.facts.cable_free
+            && self.output_apo_but_for_a_device();
+        let apo_expected = !either_cable
+            && (chosen_apo
+                || output_away
+                || (resolution.facts.output_apo && !resolution.facts.cable_free));
+        let apo_reason = resolution.status(InputEntry::Apo).reason;
+        if apo_reason == Some(InputReason::NoMicrophone) && apo_expected {
             return None;
         }
         let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
@@ -301,6 +310,16 @@ impl App {
             InputPath::None(InputReason::InputOff) | InputPath::Cable | InputPath::None(_) => false,
         };
         if !eligible_due {
+            // With the output's device away the microphone itself, still here, may be fine.
+            let microphone_ready = matches!(
+                apo_reason,
+                None | Some(
+                    InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded
+                )
+            );
+            if output_away && microphone_ready {
+                return None;
+            }
             return cleared();
         }
         if resolution.chosen.chosen() == AudioInputMode::Cable && resolution.unavailable.is_some() {
@@ -316,6 +335,23 @@ impl App {
             Some(guid) => Some(guid),
             None => cleared(),
         }
+    }
+
+    /// Whether the output is the APO, or would be if a device for it were connected:
+    /// `NoEligibleDevice` is all that stands against it, so no other output is in its place by
+    /// choice. The output's resolution comes before the input's: with the device back it is the
+    /// APO while the input's facts still say otherwise.
+    fn output_apo_but_for_a_device(&self) -> bool {
+        self.audio_mode.as_ref().is_some_and(|resolution| {
+            let mut facts = resolution.facts;
+            if facts.apo.reason() == Some(Reason::NoEligibleDevice) {
+                facts.apo.eligible_endpoints = 1;
+                // With no device none can be listed: what is left of the set-up says it was made.
+                facts.apo.registered = facts.apo.registration_present;
+            }
+            crossfx_core::audio_mode::resolve(&resolution.chosen, &facts).effective
+                == Some(Entry::Apo)
+        })
     }
 
     /// Whether this copy's host and install can use the capture APO at all (resolution facts:

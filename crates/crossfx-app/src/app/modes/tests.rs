@@ -2773,6 +2773,109 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     assert_eq!(a.mic_apo_due(), Some(String::new()));
 }
 
+#[test]
+fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let stored = |a: &App| {
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.clone())
+            .unwrap_or_default()
+    };
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let output = ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered: true,
+            registration_present: true,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let mut no_output = output;
+    no_output.apo.eligible_endpoints = 0;
+    no_output.apo.registered = false;
+    let connected = InputFacts {
+        output_apo: true,
+        ..base_input_facts()
+    };
+    let without_output = InputFacts {
+        output_apo: false,
+        ..connected
+    };
+    let unplugged = InputFacts {
+        selected: SelectedMicrophone::None,
+        ..without_output
+    };
+    let start = |mode: &AudioMode| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.wake_capture_task = count_due_wake;
+        a.settings.audio_mode = mode.clone();
+        a.settings.input_enabled = true;
+        a.settings.power = true;
+        tell(&mut a, resolved(mode, output));
+        tell_input(&mut a, &AudioInputMode::Auto, connected);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "apo", "engaged", None,
+        ))));
+        assert_eq!(stored(&a), mic_guid);
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        a
+    };
+    for mode in [AudioMode::Auto, AudioMode::Apo] {
+        // As the engine tells it: the output's resolution, the input's on the microphone it had,
+        // then on none; and back in the same order.
+        let mut a = start(&mode);
+        tell(&mut a, resolved(&mode, no_output));
+        tell_input(&mut a, &AudioInputMode::Auto, without_output);
+        assert_eq!(
+            a.mic_apo_due(),
+            None,
+            "{mode:?}: only the output is gone yet"
+        );
+        tell_input(&mut a, &AudioInputMode::Auto, unplugged);
+        let mut gone = capture_snapshot("none", "no_cable", None);
+        gone.endpoint = None;
+        a.receive(AudioToUi::ApoMicrophone(Some(gone)));
+        assert_eq!(a.mic_apo_due(), None);
+        assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{mode:?}");
+        tell(&mut a, resolved(&mode, output));
+        tell_input(&mut a, &AudioInputMode::Auto, connected);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "apo", "engaged", None,
+        ))));
+        assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+        assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{mode:?}");
+    }
+    // Another output there is what `auto` takes even with the headset back, or the output chosen:
+    // that decides, and so does the PC's sound along with the microphone.
+    let mut a = start(&AudioMode::Auto);
+    let with_cable = ModeFacts {
+        cable: true,
+        ..no_output
+    };
+    a.settings.audio_mode = AudioMode::Cable;
+    tell(&mut a, resolved(&AudioMode::Cable, with_cable));
+    tell_input(&mut a, &AudioInputMode::Auto, unplugged);
+    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+    let mut a = start(&AudioMode::Auto);
+    tell(&mut a, resolved(&AudioMode::Auto, no_output));
+    let pc_sound = InputFacts {
+        pc_sound_in_mic: true,
+        ..without_output
+    };
+    tell_input(&mut a, &AudioInputMode::Auto, pc_sound);
+    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+}
+
 // ---- 1.2.1: the Audio input tab's controller, status, watch and helper actions ---------------
 
 #[test]
