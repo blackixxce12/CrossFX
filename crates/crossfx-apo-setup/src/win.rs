@@ -31,11 +31,13 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Service, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-    FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
+    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -3071,6 +3073,47 @@ pub fn terminate_now(code: u32) -> ! {
 /// console session is a real user session (not 0/`0xFFFFFFFF`), and the current process is in
 /// that session. Anything else is fail-closed (the caller treats the restart as blocked).
 #[must_use]
+/// Whether an endpoint may be playing or recording, from its `IMMDevice::GetState` (`state`) and a
+/// look at its sessions (`sessions`: is one active). The APO's lists and the journal also name
+/// endpoints that are unplugged, disabled or gone; those cannot have an active session, and
+/// Windows answers a session query on them with an error (`AUDCLNT_E_DEVICE_INVALIDATED` and
+/// others), which must not read as "sound is playing" and block the restart for good. Everything
+/// unknown about an endpoint that is there still counts as active (fail closed); when the query
+/// fails, the state is asked again, for the device may have just been unplugged.
+fn endpoint_may_be_in_use(
+    state: &dyn Fn() -> Result<DEVICE_STATE, OsError>,
+    sessions: &dyn Fn() -> Result<bool, OsError>,
+) -> bool {
+    let present = || state().map_or(true, |state| state == DEVICE_STATE_ACTIVE);
+    present() && sessions().unwrap_or_else(|_| present())
+}
+
+/// Whether one of the device's audio sessions is active.
+fn has_active_session(device: &IMMDevice) -> Result<bool, OsError> {
+    // SAFETY: plain calls on interfaces that live for the whole function.
+    unsafe {
+        let manager: IAudioSessionManager2 = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|error| os_error("Activate(IAudioSessionManager2)", &error))?;
+        let sessions = manager
+            .GetSessionEnumerator()
+            .map_err(|error| os_error("GetSessionEnumerator", &error))?;
+        let count = sessions
+            .GetCount()
+            .map_err(|error| os_error("IAudioSessionEnumerator::GetCount", &error))?;
+        for index in 0..count {
+            let state = sessions
+                .GetSession(index)
+                .and_then(|control| control.GetState())
+                .map_err(|error| os_error("IAudioSessionControl::GetState", &error))?;
+            if state == AudioSessionStateActive {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether any endpoint `guids` in `prefix` (`{0.0.0.00000000}` render or `{0.0.1.00000000}`
 /// capture) has an active session, or the check cannot be made (fail closed).
 fn active_sessions_on(guids: &[String], prefix: &str) -> bool {
@@ -3105,30 +3148,15 @@ fn active_sessions_on(guids: &[String], prefix: &str) -> bool {
         let device_id = wide(&format!("{prefix}.{guid}"));
         let device = match unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr())) } {
             Ok(device) => device,
+            // The endpoint no longer exists (only the journal still names it): nothing to play on.
+            Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => continue,
             Err(_) => return true,
         };
-        let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-            Ok(manager) => manager,
-            Err(_) => return true,
+        let state = || {
+            unsafe { device.GetState() }.map_err(|error| os_error("IMMDevice::GetState", &error))
         };
-        let sessions = match unsafe { manager.GetSessionEnumerator() } {
-            Ok(sessions) => sessions,
-            Err(_) => return true,
-        };
-        let count = match unsafe { sessions.GetCount() } {
-            Ok(count) => count,
-            Err(_) => return true,
-        };
-        for index in 0..count {
-            let control = match unsafe { sessions.GetSession(index) } {
-                Ok(control) => control,
-                Err(_) => return true,
-            };
-            match unsafe { control.GetState() } {
-                Ok(state) if state == AudioSessionStateActive => return true,
-                Ok(_) => {}
-                Err(_) => return true,
-            }
+        if endpoint_may_be_in_use(&state, &|| has_active_session(&device)) {
+            return true;
         }
     }
     false
@@ -3165,8 +3193,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        clear_old_dll, clear_old_dll_with, file_cleanup_raw_command, finalize_task_action,
-        sessions_can_observe,
+        clear_old_dll, clear_old_dll_with, endpoint_may_be_in_use, file_cleanup_raw_command,
+        finalize_task_action, sessions_can_observe,
     };
     use crate::os::{BOOT_MARKER_TOLERANCE, boot_marker_matches};
 
@@ -3255,6 +3283,43 @@ mod tests {
         assert!(boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE));
         assert!(!boot_marker_matches(boot, boot + BOOT_MARKER_TOLERANCE + 1));
         assert!(!boot_marker_matches(boot, boot + 10_000_000_000));
+    }
+
+    #[test]
+    fn an_endpoint_that_is_not_there_never_counts_as_playing() {
+        use std::cell::Cell;
+        use windows::Win32::Media::Audio::{
+            DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT,
+            DEVICE_STATE_UNPLUGGED,
+        };
+        let failed = || Err(crate::os::OsError::new("GetSessionEnumerator", 4));
+        for gone in [
+            DEVICE_STATE_DISABLED,
+            DEVICE_STATE_NOTPRESENT,
+            DEVICE_STATE_UNPLUGGED,
+        ] {
+            assert!(!endpoint_may_be_in_use(&|| Ok(gone), &failed), "{gone:?}");
+        }
+        // On an active endpoint its sessions decide, and an unknown answer counts as active.
+        let active = || Ok(DEVICE_STATE_ACTIVE);
+        assert!(endpoint_may_be_in_use(&active, &|| Ok(true)));
+        assert!(!endpoint_may_be_in_use(&active, &|| Ok(false)));
+        assert!(endpoint_may_be_in_use(&active, &failed));
+        assert!(endpoint_may_be_in_use(
+            &|| Err(crate::os::OsError::new("GetState", 5)),
+            &failed
+        ));
+        // Unplugged between the two questions.
+        let asked = Cell::new(0);
+        let leaving = || {
+            asked.set(asked.get() + 1);
+            Ok(if asked.get() == 1 {
+                DEVICE_STATE_ACTIVE
+            } else {
+                DEVICE_STATE_NOTPRESENT
+            })
+        };
+        assert!(!endpoint_may_be_in_use(&leaving, &failed));
     }
 
     #[test]
