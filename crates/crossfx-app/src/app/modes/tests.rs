@@ -2753,6 +2753,20 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
         assert_eq!(stored(&a), "");
         assert_eq!(wakes(), 1);
     }
+    // Following Windows' default is the same: with no microphone left it waits; only another
+    // live one that Windows makes the default takes the place, one registration at a time.
+    let mut a = start(&AudioInputMode::Apo);
+    tell_input(&mut a, &AudioInputMode::Apo, unplugged);
+    a.receive(gone());
+    assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0));
+    let other = "{44444444-4444-4444-8444-444444444444}";
+    tell_input(&mut a, &AudioInputMode::Apo, connected);
+    assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0));
+    let mut snapshot = capture_snapshot("none", "not_set_up", None);
+    snapshot.endpoint = Some(format!("{{0.0.1.00000000}}.{other}"));
+    a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+    assert_eq!((stored(&a).as_str(), wakes()), (other, 1));
+    // The processing switched off.
     let mut a = start(&AudioInputMode::Apo);
     tell_input(&mut a, &AudioInputMode::Apo, unplugged);
     a.settings.input_enabled = false;
