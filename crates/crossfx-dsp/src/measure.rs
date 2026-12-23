@@ -77,6 +77,11 @@ pub const MARKER_HZ: f64 = 1_000.0;
 /// The timing burst's lead-in before its first marker: 0.70 s, enough for a ≤0.4 s reverb tail
 /// left by the music fade to die away before the first restart marker.
 pub const TIMING_LEAD_SECONDS: f64 = 0.700;
+/// Where in the lead-in the noise is measured: from this long before a run's first marker,
+/// seconds, once the tail of whatever sounded before has died away.
+const TIMING_NOISE_FROM_SECONDS: f64 = 0.350;
+/// And until this long before it.
+const TIMING_NOISE_TO_SECONDS: f64 = 0.050;
 /// One channel's marker window at the start of its slot.
 pub const TIMING_MARKER_SECONDS: f64 = 0.230;
 /// One channel's sweep.
@@ -1065,31 +1070,22 @@ pub fn decode_timing(
     let len_y = frames_ceil(rel_end + 0.02, rate).ok_or(MeasureFault::Interrupted)?;
     let y = resample(&samples, fit.a, fit.ratio, len_y)?;
     let high_band = TIMING_SWEEP_HIGH_HZ.min(0.45 * rate);
-    // Noise: the gaps after each sweep, averaged over every run and slot.
-    let mut noise_sum = 0.0;
-    let mut noise_count = 0;
+    // Noise: the quiet lead-in before each run's first marker, the loudest run's. Never the gaps
+    // after the sweeps: the room's own tail sounds there, and rises with the sweep that left it, so
+    // that a quiet living room would be refused at any level.
+    let lead_len = frames_rounded(TIMING_NOISE_FROM_SECONDS - TIMING_NOISE_TO_SECONDS, rate)
+        .ok_or(MeasureFault::Interrupted)?;
+    let mut noise = 1e-30_f64;
     for run in 0..runs {
-        for slot in 0..count {
-            let gap_start = run as f64 * burst_len
-                + slot as f64 * TIMING_SLOT_SECONDS
-                + TIMING_MARKER_SECONDS
-                + TIMING_SWEEP_SECONDS;
-            let Some(start) = frames_rounded(gap_start, rate) else {
-                continue;
-            };
-            let Some(end) = frames_rounded(gap_start + TIMING_GAP_SECONDS, rate) else {
-                continue;
-            };
-            if let Some(gap) = y.get(start..end) {
-                noise_sum += band_power(gap, rate, TIMING_SWEEP_LOW_HZ, high_band);
-                noise_count += 1;
-            }
-        }
+        let from = run as f64 * burst_len - TIMING_NOISE_FROM_SECONDS;
+        let lead = resample(
+            &samples,
+            fit.a + fit.ratio * from * rate,
+            fit.ratio,
+            lead_len,
+        )?;
+        noise = noise.max(band_power(&lead, rate, TIMING_SWEEP_LOW_HZ, high_band));
     }
-    if noise_count == 0 {
-        return Err(MeasureFault::Interrupted);
-    }
-    let noise = (noise_sum / noise_count as f64).max(1e-30);
     let mut arrivals = vec![Vec::with_capacity(runs); count];
     let mut levels = vec![Vec::with_capacity(runs); count];
     let mut slot_snrs = vec![f64::INFINITY; count];
@@ -1101,7 +1097,7 @@ pub fn decode_timing(
             let sweep_start =
                 run as f64 * burst_len + slot as f64 * TIMING_SLOT_SECONDS + TIMING_MARKER_SECONDS;
             let (arrival, level_db) = timing_slot(&y, rate, sweep_start)?;
-            // SNR of this slot's sweep segment: its band power against the gaps' noise.
+            // SNR of this slot's sweep segment: its band power against the lead-in's noise.
             let seg_start = frames_rounded(sweep_start - SEGMENT_PRE_SECONDS, rate)
                 .ok_or(MeasureFault::Interrupted)?;
             let seg_len = frames_rounded(
@@ -1406,11 +1402,13 @@ pub fn analyse_room(positions: &[BassPosition], rate: f64) -> Result<RoomAnalysi
         *slot = 10.0 * power.max(1e-30).log10();
     }
     // Baseline: one-octave arithmetic moving average in dB (±48 points), clamped at the ends.
-    let octave = BASS_GRID_STEPS_PER_OCTAVE;
+    // Half an octave to either side: a wider one stands well under the knee of a speaker's own
+    // roll-off, and a sound speaker would be cut there.
+    let half = BASS_GRID_STEPS_PER_OCTAVE / 2;
     let mut baseline = vec![0.0_f64; count];
     for (i, slot) in baseline.iter_mut().enumerate() {
-        let from = i.saturating_sub(octave);
-        let to = (i + octave + 1).min(count);
+        let from = i.saturating_sub(half);
+        let to = (i + half + 1).min(count);
         *slot = average_db[from..to].iter().sum::<f64>() / (to - from) as f64;
     }
     let excess: Vec<f64> = average_db
@@ -1864,6 +1862,90 @@ mod tests {
         assert!(result.snr_db >= SNR_HARD_DB);
     }
 
+    /// `capture` as heard in a room: the direct sound and an exponentially decaying diffuse tail,
+    /// the direct-to-reverberant ratio `drr_db`.
+    fn in_a_room(capture: &[f32], rate: f64, rt60: f64, drr_db: f64) -> Vec<f32> {
+        let mut rng = Rng(0x0bad_cafe);
+        let mut tail: Vec<f64> = (0..(rt60 * rate) as usize)
+            .map(|i| rng.next() * 10.0_f64.powf(-3.0 * i as f64 / (rt60 * rate)))
+            .collect();
+        let energy: f64 = tail.iter().map(|value| value * value).sum();
+        let scale = (10.0_f64.powf(-drr_db / 10.0) / energy).sqrt();
+        for value in &mut tail {
+            *value *= scale;
+        }
+        tail[0] = 1.0;
+        let nfft = next_pow2(capture.len() + tail.len());
+        let fft = Fft::new(nfft);
+        let spectrum = |values: &mut dyn Iterator<Item = f64>| {
+            let mut buffer = vec![Complex::ZERO; nfft];
+            for (slot, value) in buffer.iter_mut().zip(values) {
+                slot.re = value;
+            }
+            fft.run(&mut buffer, false);
+            buffer
+        };
+        let mut heard = spectrum(&mut capture.iter().map(|&value| f64::from(value)));
+        let room = spectrum(&mut tail.iter().copied());
+        for (value, room) in heard.iter_mut().zip(&room) {
+            *value = value.mul(*room);
+        }
+        fft.run(&mut heard, true);
+        heard
+            .iter()
+            .take(capture.len())
+            .map(|value| value.re as f32)
+            .collect()
+    }
+
+    #[test]
+    fn a_room_s_own_tail_is_no_noise_and_noise_in_any_run_still_is() {
+        let rate = 24_000.0;
+        let channels = plan(&[Position::FrontLeft, Position::FrontRight]);
+        let kind = MeasureKind::Timing { channels };
+        let sims = [(0.0, 0.0, None), (0.0, 0.0, None)];
+        let dry = synth_timing_capture(rate, &channels, 2, &sims, 0.0, 0.0, 0.4);
+        for (rt60, drr_db) in [(0.3, 5.0), (0.4, 5.0), (0.4, 0.0)] {
+            let room: Vec<f32> = in_a_room(&dry, rate, rt60, drr_db)
+                .iter()
+                .map(|value| value * 0.5)
+                .collect();
+            let with_noise = |amplitude: f64, from: usize| -> Vec<f32> {
+                let mut rng = Rng(0x7357_1234);
+                room.iter()
+                    .enumerate()
+                    .map(|(i, &value)| {
+                        let noise = amplitude * rng.next();
+                        if i < from {
+                            value
+                        } else {
+                            value + noise as f32
+                        }
+                    })
+                    .collect()
+            };
+            let result = decode_timing(&with_noise(0.0005, 0), rate, kind, 2)
+                .unwrap_or_else(|fault| panic!("RT60 {rt60} s, {drr_db} dB: {fault:?}"));
+            assert!(result.snr_db > 30.0, "{}", result.snr_db);
+            // Noise of the background is refused as before, and so is one that only began after
+            // the first run.
+            let second_run = ((0.4 + timing_burst_seconds(2)) * rate) as usize;
+            for from in [0, second_run] {
+                let refused = decode_timing(&with_noise(0.04, from), rate, kind, 2);
+                assert!(
+                    matches!(refused, Err(MeasureFault::TooNoisy { .. })),
+                    "RT60 {rt60} s, {drr_db} dB, noise from {from}: {refused:?}"
+                );
+            }
+        }
+        // A capture that begins inside the lead-in has no quiet to judge by.
+        let cut = &dry[((0.4 + TIMING_LEAD_SECONDS - 0.2) * rate) as usize..];
+        assert_eq!(
+            decode_timing(cut, rate, kind, 2),
+            Err(MeasureFault::Interrupted)
+        );
+    }
+
     #[test]
     fn clipping_and_a_second_arrival_are_refused() {
         let rate = 24_000.0;
@@ -2224,8 +2306,26 @@ mod tests {
     }
 
     #[test]
+    fn a_speaker_s_own_roll_off_is_no_room_peak() {
+        // A sound bass-reflex speaker: a fourth-order Butterworth high-pass, nothing resonating.
+        for corner in [30.0, 45.0, 55.0, 65.0, 80.0, 100.0, 150.0] {
+            let response_db = bass_grid()
+                .iter()
+                .map(|&f| (-10.0 * (1.0 + (corner / f).powi(8)).log10()) as f32)
+                .collect();
+            let position = BassPosition {
+                response_db,
+                snr_db: 35.0,
+                marker_db: 0.0,
+            };
+            let analysis = analyse_room(&vec![position; 5], 48_000.0).expect("comparable curves");
+            assert!(analysis.cuts.is_empty(), "{corner} Hz: {:?}", analysis.cuts);
+        }
+    }
+
+    #[test]
     fn the_room_analyser_power_averages_positions_ignores_dips_and_spaces_cuts() {
-        // Synthetic curves directly on the grid: one position has a +9 dB peak at 55 Hz, the
+        // Synthetic curves directly on the grid: one position has a +11 dB peak at 55 Hz, the
         // others a flat response; a dip at 110 Hz must be ignored, and two peaks closer than
         // 1/3 octave keep only the stronger.
         let grid = bass_grid();
@@ -2246,7 +2346,7 @@ mod tests {
                 marker_db: 0.0,
             }
         };
-        let strong = curve(&[(55.0, 9.0, 0.10)]);
+        let strong = curve(&[(55.0, 11.0, 0.10)]);
         let flat = curve(&[]);
         let positions = vec![strong, flat.clone(), flat.clone(), flat.clone(), flat];
         let analysis = analyse_room(&positions, 48_000.0).expect("comparable room curves");
@@ -2257,12 +2357,12 @@ mod tests {
             analysis.cuts
         );
         assert!(analysis.cuts[0].gain_db <= -4.0 && analysis.cuts[0].gain_db >= -12.0);
-        // Power average, not dB average: at the peak, 10·log10((10^0.9 + 4)/5) dB above flat.
+        // Power average, not dB average: at the peak, 10·log10((10^1.1 + 4)/5) dB above flat.
         let index = grid
             .iter()
             .position(|&f| (f - 55.0).abs() < 0.2)
             .expect("grid has 55 Hz");
-        let expected = 10.0 * ((10.0_f64.powf(0.9) + 4.0) / 5.0).log10();
+        let expected = 10.0 * ((10.0_f64.powf(1.1) + 4.0) / 5.0).log10();
         assert!(
             (f64::from(analysis.before_db[index]) - expected).abs() < 0.15,
             "{} vs {expected}",

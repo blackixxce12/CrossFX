@@ -847,7 +847,9 @@ fn negative_load_verdict_runs_path_u_falls_back_and_shows_not_loaded() {
     h.forget();
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL); // the throttled playing check sees playback and starts the timer
-    h.tick(apo::APO_LOAD_TIMEOUT);
+    h.tick(apo::APO_LOAD_TIMEOUT); // the shared probe opens the endpoint
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    h.tick(apo::APO_HEARTBEAT_POLL); // and still no heartbeat, with the playback going on
     assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
     assert!(h.engine.apo_load_failed);
     let writes: Vec<(String, ApoControlBlob)> = std::mem::take(&mut h.fake().apo_writes);
@@ -984,6 +986,7 @@ fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
+    h.tick(apo::APO_HEARTBEAT_POLL);
     assert!(h.engine.apo_load_failed);
     assert!(!h.engine.apo_session.engaged);
     // RefreshApo clears the verdict; the fake still reports the removed registration.
@@ -1177,34 +1180,137 @@ fn unsupported_format_and_out_of_memory_heartbeats_are_not_negative_load_evidenc
     h.tick(Duration::from_secs(10));
     assert!(h.fake().apo_removed_clsid.is_empty());
     assert!(h.engine.apo_session.engaged);
+}
 
-    // A fresh pass_through while the target plays is negative after the 5 s timeout.
+/// Ticks of the watchdog's poll for `by`, as the control thread runs, never one jump.
+fn run_for(h: &mut Harness, by: Duration) {
+    let end = h.now + by;
+    while h.now < end {
+        h.tick(apo::APO_HEARTBEAT_POLL);
+    }
+}
+
+fn show(h: &mut Harness, state: ApoAckState) {
     let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
-    h.tick(apo::APO_HEARTBEAT_POLL);
-    h.tick(apo::APO_LOAD_TIMEOUT);
-    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-    assert!(h.engine.apo_load_failed);
+    h.fake()
+        .apo_heartbeats
+        .insert(speakers().id, heartbeat(state, 1, now_ft));
 }
 
 #[test]
-fn fresh_disengaged_heartbeat_is_negative_load_evidence_too() {
+fn an_effect_seen_loaded_is_never_unregistered_by_playback_that_bypasses_it() {
+    // An exclusive player takes the device after the effect processed, or showed itself loaded in
+    // any other state: the session plays on, the last heartbeat goes stale.
+    for state in [
+        ApoAckState::Processing,
+        ApoAckState::PassThrough,
+        ApoAckState::Disengaged,
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        show(&mut h, state);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        show(&mut h, ApoAckState::PassThrough);
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(60));
+        assert!(h.fake().apo_removed_clsid.is_empty(), "{state:?}");
+        assert!(!h.engine.apo_load_failed);
+        assert!(h.engine.apo_session.engaged);
+        assert_eq!(h.fake().render_shared_probes_asked, 0);
+    }
+}
+
+#[test]
+fn an_endpoint_held_exclusively_from_the_start_gives_no_load_verdict() {
+    for answer in [
+        capture_apo::SharedCaptureProbe::Exclusive,
+        capture_apo::SharedCaptureProbe::Unavailable,
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.fake().render_shared_probe = answer;
+        h.start();
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(60));
+        assert!(h.fake().apo_removed_clsid.is_empty(), "{answer:?}");
+        assert!(!h.engine.apo_load_failed);
+        assert!(h.engine.apo_session.engaged);
+        let asked = h.fake().render_shared_probes_asked;
+        assert!((2..=12).contains(&asked), "once a timeout: {asked}");
+        // Shared playback the effect is still missing from is a verdict again.
+        h.fake().render_shared_probe = capture_apo::SharedCaptureProbe::Shared;
+        run_for(&mut h, Duration::from_secs(6));
+        assert_eq!(h.fake().apo_removed_clsid, [speakers().id]);
+    }
+}
+
+#[test]
+fn the_shared_probe_can_show_the_effect_loaded_or_the_playback_over() {
+    // The probe's own shared graph loads the effect, which writes its heartbeat.
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();
-    let _ = take_writes(&mut h);
-    h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::Disengaged, 1, now_ft),
-    );
+    h.fake().playing.insert(speakers().id, vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
-    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-    assert!(h.engine.apo_load_failed);
+    assert_eq!(h.fake().render_shared_probes_asked, 1);
+    show(&mut h, ApoAckState::PassThrough);
+    run_for(&mut h, Duration::from_secs(30));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+
+    // The exclusive stream ended just before the probe, which therefore opened.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.tick(apo::APO_LOAD_TIMEOUT);
+    assert_eq!(h.fake().render_shared_probes_asked, 1);
+    h.fake().playing.clear();
+    run_for(&mut h, Duration::from_secs(30));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+}
+
+#[test]
+fn load_evidence_is_forgotten_on_refresh_a_service_restart_and_a_new_registration() {
+    let refresh: fn(&mut Harness) = |h| h.send(UiToAudio::RefreshApo);
+    let restart: fn(&mut Harness) = |h| h.fake().service_pid = Some(901);
+    let register: fn(&mut Harness) = |h| {
+        let listed = std::mem::take(&mut h.fake().apo_probe.listed);
+        h.tick(apo::APO_PROBE_PERIOD);
+        h.fake().apo_probe.listed = listed;
+    };
+    for (what, forget) in [
+        ("refresh", refresh),
+        ("restart", restart),
+        ("register", register),
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        show(&mut h, ApoAckState::PassThrough);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        assert_eq!(h.engine.apo_load_evidence.len(), 1);
+        // Past the old heartbeat's freshness for a registration that merely came back.
+        h.tick(Duration::from_secs(6));
+        assert_eq!(
+            h.engine.apo_load_evidence.len(),
+            1,
+            "it outlives the heartbeat"
+        );
+        forget(&mut h);
+        h.tick(apo::APO_PROBE_PERIOD);
+        assert!(h.engine.apo_load_evidence.is_empty(), "{what}");
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(6));
+        assert_eq!(h.fake().apo_removed_clsid, [speakers().id], "{what}");
+    }
+
+    // A heartbeat still fresh, but written before the refresh, is the old effect's.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    show(&mut h, ApoAckState::PassThrough);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.send(UiToAudio::RefreshApo);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert!(h.engine.apo_heartbeat_fresh);
+    assert!(h.engine.apo_load_evidence.is_empty());
 }
 
 #[test]
@@ -1226,14 +1332,12 @@ fn watchdog_skips_com_while_processing_and_throttles_the_playing_check() {
         0,
         "a healthy Processing heartbeat must return before any COM session enumeration"
     );
-    // Not processing while playing: the playing check runs at most every 200 ms, one session
+    // No heartbeat while playing: the playing check runs at most every 200 ms, one session
     // enumeration each time.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.fake().sessions_asked = 0;
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
     h.tick(apo::APO_HEARTBEAT_POLL);
     let first = h.fake().sessions_asked;
     assert_eq!(first, 1);
@@ -1542,11 +1646,6 @@ fn mixed_healthy_disabled_or_pack_listing_and_runnable_unlisted_endpoint_is_not_
 fn watchdog_does_not_repeat_the_session_check_on_the_same_instant() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
     h.fake().sessions_asked = 0;
     h.start();
     assert_eq!(
@@ -1678,4 +1777,390 @@ fn applied_change_generation_advances_on_parameter_change_but_not_on_lease_renew
     h.tick(apo::APO_HEARTBEAT_POLL);
     assert_eq!(h.engine.apo_applied_change_generation, 3);
     assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 3);
+}
+
+fn output_muted(h: &Harness) -> Option<bool> {
+    h.engine
+        .lanes
+        .output
+        .stream
+        .as_ref()
+        .map(|stream| stream.shared().system_muted())
+}
+
+fn apo_beside_a_cable() -> Harness {
+    let [cable_in, cable_out] = cable();
+    apo_harness(
+        vec![speakers(), microphone(), cable_in, cable_out],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    )
+}
+
+#[test]
+fn a_lane_that_follows_apo_mode_after_a_sleep_is_heard() {
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(Duration::from_secs(3600));
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+}
+
+#[test]
+fn a_mode_changed_in_the_sleep_is_silent_until_the_wake() {
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+    assert!(h.engine.lanes.output.stream.is_none());
+    assert!(
+        h.engine.lanes.output.system_mute,
+        "asleep, the rules of APO mode leave the lane silent"
+    );
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(WAKE_MUTE);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+}
+
+#[test]
+fn a_pick_apo_mode_cannot_take_is_answered_with_the_device_it_stays_on() {
+    let headphones = headphones();
+    let mut h = apo_harness(
+        vec![speakers(), headphones.clone(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    );
+    h.start();
+    let attached = |h: &Harness| -> Vec<Option<String>> {
+        h.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AudioToUi::Attached {
+                    direction: DeviceDirection::Output,
+                    node_name,
+                } => Some(node_name),
+                _ => None,
+            })
+            .collect()
+    };
+    let pick = |h: &mut Harness| {
+        h.send(UiToAudio::SelectDevice {
+            node_name: headphones.id.clone(),
+            direction: OUT,
+        });
+    };
+    let _ = attached(&h);
+    pick(&mut h);
+    assert_eq!(attached(&h), [Some(speakers().id)]);
+    pick(&mut h);
+    assert_eq!(
+        attached(&h),
+        [Some(speakers().id)],
+        "every pick is answered"
+    );
+    assert!(h.engine.apo_session.engaged);
+    assert_ne!(h.engine.memory.get(OUT).user_selected, headphones.id);
+
+    // With the lane off the pick switches it on, on the device the effect is set up on.
+    h.send(UiToAudio::DetachLane(OUT));
+    assert_eq!(attached(&h), [None]);
+    assert!(!h.engine.apo_session.engaged);
+    pick(&mut h);
+    assert_eq!(attached(&h), [Some(speakers().id)]);
+    assert!(h.engine.lanes.output.enabled);
+    assert!(h.engine.apo_session.engaged);
+}
+
+#[test]
+fn a_default_the_user_moves_off_the_effect_s_device_stays_there_with_a_ranking_too() {
+    let headphones = headphones();
+    let to_headphones = |h: &mut Harness| {
+        for role in [Role::Console, Role::Multimedia] {
+            h.fake()
+                .defaults
+                .output
+                .set(role, Some(headphones.id.clone()));
+        }
+        for role in [Role::Console, Role::Multimedia] {
+            h.event(Event::DefaultChanged {
+                direction: OUT,
+                role,
+                id: Some(headphones.id.clone()),
+            });
+        }
+    };
+    let ranked = |endpoints: Vec<Endpoint>| {
+        let mut h = apo_harness(
+            endpoints,
+            all_roles(&speakers().id),
+            all_roles(&microphone().id),
+            AudioMode::Apo,
+            &[speakers().id.as_str()],
+        );
+        h.start();
+        h.send(UiToAudio::SetDevicePriority {
+            direction: OUT,
+            names: vec![speakers().id, headphones.id.clone()],
+            new_devices_first: false,
+        });
+        h.send(UiToAudio::SelectDevice {
+            node_name: speakers().id,
+            direction: OUT,
+        });
+        h.forget();
+        h
+    };
+    let moved = |h: &Harness| {
+        h.did()
+            .into_iter()
+            .filter(|did| matches!(did, Did::SetDefault(..)))
+            .collect::<Vec<_>>()
+    };
+
+    let mut h = ranked(vec![speakers(), headphones.clone(), microphone()]);
+    to_headphones(&mut h);
+    for _ in 0..20 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(moved(&h), [], "the user's own move is left alone");
+
+    // A headset just connected, which Windows makes the default before it can be listed.
+    let mut h = ranked(vec![speakers(), microphone()]);
+    to_headphones(&mut h);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(moved(&h), [], "not decided yet");
+    h.fake().endpoints.push(headphones.clone());
+    for _ in 0..20 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(moved(&h), []);
+}
+
+fn engaged_writes(h: &mut Harness) -> Vec<(String, bool)> {
+    take_writes(h)
+        .into_iter()
+        .map(|(id, blob)| (id, blob.engaged))
+        .collect()
+}
+
+#[test]
+fn a_failed_disengaged_write_is_retried_until_the_lease_is_up() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    assert!(!h.engine.apo_session.engaged);
+    let attempts = h.fake().apo_write_attempts;
+    h.tick(Duration::from_millis(199));
+    assert_eq!(h.fake().apo_write_attempts, attempts);
+    h.tick(Duration::from_millis(1));
+    assert_eq!(h.fake().apo_write_attempts, attempts + 1);
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    assert_eq!(engaged_writes(&mut h), [(speakers().id, false)]);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(engaged_writes(&mut h), [], "written once");
+
+    // Nothing to stop once the effect's own lease has run out.
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.fake().apo_write_error = Some("gone".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    h.tick(Duration::from_millis(u64::from(APO_LEASE_MS)));
+    assert!(h.engine.apo_disengage_retry.is_none());
+    // And an engagement in between is never undone by an old retry.
+    h.fake().apo_write_error = None;
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    h.fake().apo_write_error = None;
+    let _ = take_writes(&mut h);
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.tick(Duration::from_millis(400));
+    assert_eq!(engaged_writes(&mut h).last(), Some(&(speakers().id, true)));
+    assert!(h.engine.apo_session.engaged);
+}
+
+#[test]
+fn a_lane_waits_out_the_lease_of_an_effect_it_could_not_disengage() {
+    // Never written: the lane starts once the effect has stopped by itself.
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    let lease = Duration::from_millis(u64::from(APO_LEASE_MS));
+    h.tick(lease - Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.tick(Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_some());
+
+    // Written on a retry: the ordinary bounded wait from there.
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    h.tick(apo::APO_DISENGAGE_WAIT - Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.tick(Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_some());
+
+    // The effect's device is unplugged: nothing plays there, and nothing waits for its lease.
+    let headphones = headphones();
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![
+            speakers(),
+            headphones.clone(),
+            microphone(),
+            cable_in,
+            cable_out,
+        ],
+        all_roles(&headphones.id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[headphones.id.as_str()],
+    );
+    h.start();
+    assert!(h.engine.apo_session.engaged);
+    h.fake().apo_write_error = Some("no such device".to_owned());
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != headphones.id);
+    *h.fake().defaults.get_mut(OUT) = all_roles(&speakers().id);
+    h.fake().apo_probe = usable_probe(&[]);
+    h.send(UiToAudio::RescanDevices);
+    assert!(h.engine.apo_disengage_pending.is_some());
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    assert!(h.engine.apo_disengage_pending.is_none());
+}
+
+#[test]
+fn another_endpoints_answer_does_not_end_the_wait_for_the_effect_that_still_runs() {
+    let headphones = headphones();
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![
+            speakers(),
+            headphones.clone(),
+            microphone(),
+            cable_in,
+            cable_out,
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones.id.as_str()],
+    );
+    h.start();
+    assert_eq!(
+        h.engine.apo_session.active_endpoint.as_deref(),
+        Some(speakers().id.as_str())
+    );
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    // The headphones got the blob and their effect answers; the speakers' has not heard of it.
+    let generation = h.engine.apo_session.generation;
+    let answer = |h: &mut Harness, id: &str, state, generation| {
+        let now_ft = h.fake().filetime;
+        h.fake()
+            .apo_heartbeats
+            .insert(id.to_owned(), heartbeat(state, generation, now_ft));
+    };
+    answer(&mut h, &headphones.id, ApoAckState::Disengaged, generation);
+    h.tick(Duration::from_millis(100));
+    assert!(h.engine.lanes.output.stream.is_none());
+    assert!(h.engine.apo_disengage_pending.is_some());
+
+    // Written on a retry, and answered.
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    answer(&mut h, &speakers().id, ApoAckState::Disengaged, generation);
+    h.tick(Duration::from_millis(10));
+    assert!(h.engine.lanes.output.stream.is_some());
+}
+
+#[test]
+fn the_original_fxsound_keeps_the_default_it_claims_while_it_runs() {
+    let mut h = apo_harness(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    assert!(h.engine.apo_session.engaged);
+    h.forget();
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    for role in [Role::Console, Role::Multimedia] {
+        h.fake().defaults.output.set(role, Some(fxsound().id));
+        h.event(Event::DefaultChanged {
+            direction: OUT,
+            role,
+            id: Some(fxsound().id),
+        });
+    }
+    assert!(h.engine.original.is_some());
+    for _ in 0..30 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    let moved = |h: &Harness| {
+        h.did()
+            .into_iter()
+            .filter(|did| matches!(did, Did::SetDefault(..)))
+            .count()
+    };
+    assert_eq!(moved(&h), 0, "{:?}", h.did());
+    assert!(!h.engine.apo_session.engaged);
+
+    // Quit without giving it back: the device the user picked has the sound again.
+    h.fake().original = None;
+    h.tick(ORIGINAL_EVERY);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        h.defaults(OUT).get(Role::Multimedia),
+        Some(speakers().id.as_str())
+    );
+    assert!(h.engine.apo_session.engaged);
 }

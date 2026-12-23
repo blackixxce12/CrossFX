@@ -1100,10 +1100,9 @@ impl OutputDsp {
         let has = |position: Position| self.positions[..channels].contains(&Some(position));
         match kind {
             MeasureKind::Timing { channels: plan } => {
-                let positions: Vec<Position> = plan.iter().flatten().copied().collect();
-                if positions.is_empty()
-                    || positions.len() > crossfx_core::calibration::TIMING_GROUP
-                    || positions.iter().any(|position| !has(*position))
+                // On the audio thread: no list of the plan's positions is built.
+                if plan.iter().all(Option::is_none)
+                    || plan.iter().flatten().any(|position| !has(*position))
                 {
                     return None;
                 }
@@ -5066,6 +5065,10 @@ pub(crate) mod tests {
             dsp.probe_kind(missing).is_none(),
             "no centre channel in the layout"
         );
+        let empty = ProbeSound::Measure(MeasureKind::Timing {
+            channels: [None; crossfx_core::calibration::TIMING_GROUP],
+        });
+        assert!(dsp.probe_kind(empty).is_none(), "nothing to play");
         assert!(
             dsp.probe_kind(ProbeSound::Measure(MeasureKind::Bass))
                 .is_some()

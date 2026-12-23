@@ -2107,3 +2107,33 @@ fn with_a_cable_as_the_only_input_there_is_no_microphone() {
     assert_ne!(snapshot.state, "ineligible");
     assert!(take_capture_writes(&mut h).is_empty());
 }
+
+#[test]
+fn a_microphone_moved_to_the_cable_after_a_sleep_on_the_capture_apo_is_heard() {
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with_input(
+        vec![speakers(), microphone(), cable_in, cable_out.clone()],
+        AudioMode::Apo,
+        crossfx_core::AudioInputMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    h.start();
+    select_microphone(&mut h);
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(Duration::from_secs(60));
+    h.send(UiToAudio::SetAudioInputMode(
+        crossfx_core::AudioInputMode::Cable,
+    ));
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+    h.record_from(&cable_out.id);
+    let muted = h
+        .engine
+        .lanes
+        .input
+        .stream
+        .as_ref()
+        .map(|stream| stream.shared().system_muted());
+    assert_eq!(muted, Some(false));
+}
