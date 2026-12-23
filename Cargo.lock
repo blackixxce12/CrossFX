@@ -823,6 +823,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossfx-usbmic"
+version = "1.2.2"
+dependencies = [
+ "log",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

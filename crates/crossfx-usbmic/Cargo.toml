@@ -1,0 +1,59 @@
+[package]
+name = "crossfx-usbmic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A virtual USB microphone for Windows: a USB Audio Class 1 device served over USB/IP to usbip-win2's host controller"
+publish = false
+
+[lib]
+name = "crossfx_usbmic"
+path = "src/lib.rs"
+
+# The protocol, the descriptors, the device and the server are plain Rust that builds and is tested
+# on every target; only the host controller's IOCTLs, the pacing timer and the kernel's connection
+# check are Windows' (`src/lib.rs`).
+[dependencies]
+log = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    # The host controller's device interface (`CM_Get_Device_Interface_ListW`).
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    # Who owns the other end of the loopback connection (`GetExtendedTcpTable`).
+    "Win32_NetworkManagement_IpHelper",
+    # `CreateWaitableTimerExW`'s and `CreateFileW`'s signatures.
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    # `DeviceIoControl`.
+    "Win32_System_IO",
+    # The performance counter the microphone is paced by.
+    "Win32_System_Performance",
+    # The driver's version, from its uninstall entry.
+    "Win32_System_Registry",
+    # The waitable timer, the wake event and MMCSS.
+    "Win32_System_Threading",
+    # The interrupt time the driver answers as the bus time.
+    "Win32_System_WindowsProgramming",
+] }
+windows-core = { workspace = true }
+
+[dev-dependencies]
+# The recording check prints its verdicts as JSON (`examples/usbmic-check.rs`).
+serde_json = { workspace = true }
+
+# What only the two examples call: the console's Ctrl+C, the process token's integrity level, and
+# WASAPI with the endpoint's property store.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
