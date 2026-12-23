@@ -11,7 +11,7 @@
 //! [`crate::device`] on why.
 
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -228,7 +228,7 @@ impl Server {
         self.shared.alarm.ring();
         if let Some(stream) = &self.shared.lock().stream {
             // Ends the reading thread's `read`.
-            let _ = stream.shutdown(Shutdown::Both);
+            hang_up(stream);
         }
         if let Some(reader) = self.reader.take()
             && reader.join().is_err()
@@ -252,14 +252,14 @@ fn serve(shared: &Arc<Shared>, listener: TcpListener, policy: PeerPolicy) {
     // The one chance is taken.
     drop(listener);
     let reason = match converse(shared, stream) {
+        _ if shared.stopping.load(Ordering::Acquire) => "stopped".to_owned(),
         Ok(()) => "the host closed the connection".to_owned(),
-        Err(_) if shared.stopping.load(Ordering::Acquire) => "stopped".to_owned(),
         Err(error) => error.to_string(),
     };
     {
         let mut link = shared.lock();
         if let Some(stream) = link.stream.take() {
-            let _ = stream.shutdown(Shutdown::Both);
+            hang_up(&stream);
         }
         if std::mem::take(&mut link.streaming) {
             link.source.streaming(false);
@@ -455,6 +455,7 @@ fn read_commands(shared: &Shared, stream: &mut impl Read) -> io::Result<()> {
             let outcome = device
                 .isochronous(&submit, list, &*shared.clock, out)
                 .map_err(io::Error::other)?;
+            link.tell_source();
             if outcome == Queued::Stalled {
                 link.send()?;
             }
@@ -466,7 +467,6 @@ fn read_commands(shared: &Shared, stream: &mut impl Read) -> io::Result<()> {
                 requested: submit.start_frame,
                 outcome,
             });
-            link.tell_source();
             // The pacing thread has slept without an end if nothing waited.
             if matches!(outcome, Queued::Waiting { depth: 1, .. }) {
                 shared.alarm.ring();
@@ -474,6 +474,8 @@ fn read_commands(shared: &Shared, stream: &mut impl Read) -> io::Result<()> {
         } else {
             let outcome = device.control(&submit, out);
             let setting = device.setting();
+            // Before the answer: a host that has it finds the source knowing.
+            link.tell_source();
             link.send()?;
             shared.observer.event(Event::Control {
                 at: shared.clock.now(),
@@ -481,7 +483,6 @@ fn read_commands(shared: &Shared, stream: &mut impl Read) -> io::Result<()> {
                 outcome,
                 setting,
             });
-            link.tell_source();
         }
     }
 }
@@ -500,7 +501,7 @@ fn pace(shared: &Shared, over: &AtomicBool) -> io::Result<()> {
                 if let Err(error) = link.send() {
                     // The reading thread may be waiting for a host that no longer reads.
                     if let Some(stream) = &link.stream {
-                        let _ = stream.shutdown(Shutdown::Both);
+                        hang_up(stream);
                     }
                     return Err(error);
                 }
@@ -529,21 +530,25 @@ fn pace(shared: &Shared, over: &AtomicBool) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-use crate::os::{Alarm, ProAudio, SYSTEM_PROCESS, peer_process};
+use crate::os::{Alarm, ProAudio, SYSTEM_PROCESS, hang_up, peer_process};
 #[cfg(not(windows))]
-use elsewhere::{Alarm, ProAudio, SYSTEM_PROCESS, peer_process};
+use elsewhere::{Alarm, ProAudio, SYSTEM_PROCESS, hang_up, peer_process};
 
 /// Stand-ins for what `crate::os` asks of Windows: enough for the tests.
 #[cfg(not(windows))]
 mod elsewhere {
     use super::{Duration, Hns, Mutex, PoisonError, io};
-    use std::net::SocketAddrV4;
+    use std::net::{Shutdown, SocketAddrV4, TcpStream};
     use std::sync::Condvar;
 
     pub(super) const SYSTEM_PROCESS: u32 = 4;
 
     pub(super) fn peer_process(_peer: SocketAddrV4, _local: SocketAddrV4) -> Option<u32> {
         None
+    }
+
+    pub(super) fn hang_up(stream: &TcpStream) {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 
     pub(super) struct ProAudio;

@@ -286,7 +286,10 @@ fn windows_enumeration_finds_a_microphone() {
     // A class request with data: the data is read, or the next answer would be garbage.
     assert_eq!(host.control([0x21, 1, 0, 2, 0, 2, 2, 0]).status, -32);
     assert_eq!(host.control([0x80, 8, 0, 0, 0, 0, 1, 0]).data, [1]);
+    // Though the host keeps its side open.
+    let began = Instant::now();
     server.stop();
+    assert!(began.elapsed() < Duration::from_secs(1));
     assert!(host.closed());
 }
 
@@ -446,6 +449,8 @@ fn strangers_are_let_go_and_the_host_still_gets_in() {
     drop(hasty);
 
     let _host = Host::import(server.port());
+    // It is written down once the answer is out.
+    eventually("the import", || journal.lines().len() == 5);
     let lines = journal.lines();
     assert_eq!(lines.len(), 5, "{lines:?}");
     assert!(lines[..4].iter().all(|line| line.starts_with("refused")));

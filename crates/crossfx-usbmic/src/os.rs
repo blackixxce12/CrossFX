@@ -2,14 +2,15 @@
 //! scheduling class of an audio thread, and who is at the other end of a connection.
 #![allow(unsafe_code)]
 
-use std::net::SocketAddrV4;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::net::{Shutdown, SocketAddrV4, TcpStream};
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR, WAIT_OBJECT_0};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
 };
+use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
@@ -140,6 +141,20 @@ impl Drop for ProAudio {
         // is a local of the function that made it, and is not `Send`.
         let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
     }
+}
+
+/// End a connection, for every thread that is reading from it or writing to it. Shutting it down is
+/// not enough on Windows: a read already waiting goes on waiting until the peer closes its side as
+/// well, two minutes if it never does.
+pub(crate) fn hang_up(stream: &TcpStream) {
+    // First, so that a read which has not begun yet ends at once.
+    let _ = stream.shutdown(Shutdown::Both);
+    // A socket is a handle as wide as a pointer.
+    let socket = HANDLE(stream.as_raw_socket() as *mut _);
+    // SAFETY: the socket is open as long as `stream`. No one here has overlapped calls under way,
+    // whose buffers a cancellation would leave to their owner: every call is a blocking one.
+    // It fails when there is nothing to cancel, which is as good.
+    let _ = unsafe { CancelIoEx(socket, None) };
 }
 
 /// The process the kernel's own sockets belong to.

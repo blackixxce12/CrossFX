@@ -194,8 +194,9 @@ const DIP: f64 = 0.06;
 pub struct Break {
     /// The frame of the recording it is near.
     pub frame: usize,
-    /// How many frames are missing there, or less than nothing for some that came twice. `None`
-    /// when no number of them explains the turn.
+    /// How many frames are missing there, or less than nothing for some that came twice. 0 when the
+    /// tone goes on where it would have been: a hole or a click, with nothing lost. `None` when no
+    /// number of frames explains the turn.
     pub missing: Option<i64>,
 }
 
@@ -457,7 +458,8 @@ mod tests {
         let mut hole = recording(96_000);
         hole[50_000..50_480].fill([0.0; 2]);
         let report = tone(&hole).expect("long");
-        assert!(report.uneven > 0, "{report:?}");
+        assert_eq!(report.breaks.len(), 1, "{report:?}");
+        assert_eq!(report.breaks[0].missing, Some(0));
         assert!(!report.clean());
         let mut click = recording(96_000);
         click[50_000][1] = 0.5;
