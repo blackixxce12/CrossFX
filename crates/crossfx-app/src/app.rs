@@ -169,6 +169,11 @@ pub enum Refusal {
     NothingToUndo {
         preset: String,
     },
+    /// Overwrite or Undo while an application's preset is still heard after its rule ended and the
+    /// user's own is due back: they would act on a preset the user did not choose.
+    OwnPresetDue {
+        preset: String,
+    },
     /// Overwrite of a preset that ships with CrossFX, which would leave a user copy shadowing it.
     FactoryOverwrite {
         preset: String,
@@ -226,6 +231,7 @@ impl std::fmt::Display for Refusal {
                 }
                 Ok(())
             }
+            Self::OwnPresetDue { preset } => f.write_str(&per_app::own_preset_due_text(preset)),
             Self::NoPresetSelected => f.write_str("no preset is selected"),
             Self::NothingToSave { preset } => {
                 write!(f, "{preset:?} has no unsaved changes to save")
@@ -2864,6 +2870,9 @@ impl App {
     /// A new name is cut to what every CrossFX reads ([`crossfx_preset::new_preset_name`], 0.4.0
     /// audit #15), and a preset with no unsaved changes is saved as a copy of itself (audit #17).
     fn save_preset(&mut self, new_name: Option<String>) {
+        if new_name.is_none() && self.refused_while_own_preset_due() {
+            return;
+        }
         let Some(preset) = self.current_preset_snapshot() else {
             return;
         };
@@ -2927,6 +2936,9 @@ impl App {
     /// opening the menu and the click refuses it (item 3.6, design S §4.1). Returns whether the
     /// overwrite went ahead.
     pub fn overwrite_preset_opened_for(&mut self, lane: DeviceDirection, name: &str) -> bool {
+        if self.refused_while_own_preset_due() {
+            return false;
+        }
         let still_offered = self.state.direction == lane
             && self.state.preset().is_some_and(|p| p.name == name)
             && self
@@ -2943,6 +2955,9 @@ impl App {
     /// Drop the selected preset's unsaved edits and load it as saved, on either lane
     /// (`FxController.cpp:1317-1332`).
     fn undo_preset_changes(&mut self) {
+        if self.refused_while_own_preset_due() {
+            return;
+        }
         let Some(index) = self.state.selected_preset else {
             return;
         };
@@ -2979,6 +2994,9 @@ impl App {
     /// The menu's or preset box's Undo Preset Changes, bound to the lane and preset it was
     /// offered for: a switch between the offer and the click refuses it (design S §4.1).
     pub fn undo_preset_changes_opened_for(&mut self, lane: DeviceDirection, name: &str) -> bool {
+        if self.refused_while_own_preset_due() {
+            return false;
+        }
         let still_offered = self.state.direction == lane
             && self.state.preset().is_some_and(|p| p.name == name)
             && self.preset_command_allowed(&PresetCommand::Undo).is_ok();
@@ -4895,12 +4913,12 @@ impl App {
                         preset: preset.name.clone(),
                     });
                 }
-                Ok(())
+                self.own_preset_not_due(&preset.name)
             }
             PresetCommand::Undo => {
                 let preset = selected()?;
                 if preset.modified {
-                    Ok(())
+                    self.own_preset_not_due(&preset.name)
                 } else {
                     Err(Refusal::NothingToUndo {
                         preset: preset.name.clone(),
@@ -5000,7 +5018,7 @@ impl App {
         PresetMenu {
             save_new: offered(PresetCommand::SaveAs(String::new())),
             overwrite: offered(PresetCommand::Overwrite),
-            undo: self.state.undo_offered(),
+            undo: self.state.undo_offered() && !self.own_preset_due_here(),
             rename: offered(PresetCommand::Rename(String::new())),
             delete: offered(PresetCommand::Delete),
             export: transfer,

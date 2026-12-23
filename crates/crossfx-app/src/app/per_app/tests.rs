@@ -3118,6 +3118,69 @@ mod windows_rule_tests {
     }
 
     #[test]
+    fn save_and_undo_leave_the_applications_preset_alone_until_the_own_one_is_back() {
+        let (mut app, _engine, dir) = started();
+        select_output(&mut app, "Gaming");
+        app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+        app.settings.output_preset = "Music".to_owned();
+        app.settings_dirty = true;
+        rule(&mut app, &battlefield(), "RulePreset");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.apps.last_auto_switch = None;
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        block_autosave(dir.path());
+        force(&mut app, None, t + Duration::from_millis(100));
+        assert!(app.apps.own_preset_due);
+        let file = dir.path().join("user").join("RulePreset.fac");
+        let saved = std::fs::read(&file).expect("the rule's preset");
+        let words = tr_args(RULE_BY_APP_JUST_CHANGED, &["RulePreset"]);
+
+        let menu = app.preset_menu();
+        assert!(!menu.overwrite && !menu.undo);
+        assert!(menu.save_new, "the edits can still go under a new name");
+        for action in [
+            UiAction::SavePreset,
+            UiAction::UndoPresetChanges,
+            UiAction::UndoPresetChangesFor {
+                direction: OUT,
+                name: "RulePreset".to_owned(),
+            },
+        ] {
+            app.state.dismiss_notification();
+            app.handle(std::slice::from_ref(&action));
+            assert_eq!(
+                app.state.notification.as_deref(),
+                Some(words.as_str()),
+                "{action:?}"
+            );
+            assert!(app.state.preset().is_some_and(|p| p.modified), "{action:?}");
+            assert_eq!(app.settings().output_preset, "Music", "{action:?}");
+        }
+        assert!(!app.overwrite_preset_opened_for(OUT, "RulePreset"));
+        for flag in ["--overwrite_preset", "--undo_preset"] {
+            assert_eq!(run_line(&mut app, &[flag]).stderr, words, "{flag}");
+        }
+        assert_eq!(std::fs::read(&file).expect("still there"), saved);
+
+        // An autosave that fails is tried again by itself, and then the own preset is back and
+        // the commands act on it as ever.
+        let due = app.autosave_due.expect("an edit is due to autosave");
+        app.poll_audio_at(due);
+        assert!(app.apps.own_preset_due);
+        let again = app.autosave_due.expect("tried again without another edit");
+        std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+        app.poll_audio_at(again);
+        app.poll_audio_at(again + Duration::from_secs(5));
+        assert_eq!(heard(&app), Some("Music"));
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 2.0)]);
+        assert!(app.preset_menu().undo);
+        app.handle(&[UiAction::UndoPresetChanges]);
+        assert!(app.state.preset().is_some_and(|p| !p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
     fn a_pick_after_a_failed_stash_is_the_users_own_and_nothing_takes_it_back() {
         let (mut app, _engine, dir) = started();
         rule(&mut app, &battlefield(), "Gaming");
@@ -3138,13 +3201,13 @@ mod windows_rule_tests {
     }
 
     #[test]
-    fn a_failed_stash_giving_way_clears_on_ordinary_undo_and_preset_select() {
+    fn a_failed_stash_giving_way_clears_on_save_as_and_preset_select() {
         #[derive(Clone, Copy, Debug)]
         enum Action {
-            Undo,
+            SaveAs,
             Select,
         }
-        for action in [Action::Undo, Action::Select] {
+        for action in [Action::SaveAs, Action::Select] {
             let (mut app, _engine, dir) = started();
             select_output(&mut app, "Gaming");
             app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
@@ -3164,7 +3227,10 @@ mod windows_rule_tests {
             assert_eq!(heard(&app), Some("RulePreset"), "{action:?}");
             std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
             match action {
-                Action::Undo => app.handle(&[UiAction::UndoPresetChanges]),
+                Action::SaveAs => {
+                    app.handle(&[UiAction::SavePresetAs("Kept".to_owned())]);
+                    assert_eq!(app.settings().output_preset, "Kept");
+                }
                 Action::Select => select_output(&mut app, "Gaming"),
             }
             assert!(

@@ -71,7 +71,7 @@ use crossfx_ui::state::{
 use crossfx_dsp::preset::{MusicLevels, preset_params};
 
 use super::{
-    App, LaneControls, PresetVoicing, apply_microphone_settings, lane_index, voice_params,
+    App, LaneControls, PresetVoicing, Refusal, apply_microphone_settings, lane_index, voice_params,
 };
 use crate::events::AppEvent;
 use crossfx_core::i18n::tr_args;
@@ -209,6 +209,12 @@ pub(super) enum PresetLoadError {
 /// frequencies (the live bands).
 pub(super) fn layout_changed(start: &DspParams, target: &DspParams) -> bool {
     start.num_bands != target.num_bands || start.bands().0 != target.bands().0
+}
+
+/// Why Overwrite and Undo are refused while the user's own preset is due back: what the command
+/// line says just after an automatic switch, naming the application's `preset` still heard.
+pub(super) fn own_preset_due_text(preset: &str) -> String {
+    tr_args(RULE_BY_APP_JUST_CHANGED, &[preset])
 }
 
 /// One step of the glide at `t` in `0.0..=1.0`: effects move straight over the whole second;
@@ -1505,6 +1511,33 @@ impl App {
             .then(|| tr_args(RULE_BY_APP_JUST_CHANGED, &[name.as_str()]))
     }
 
+    /// Whether the lane being edited still plays an application's preset whose rule has ended,
+    /// with the user's own due back: what is heard is then not the user's to save or undo.
+    pub(super) fn own_preset_due_here(&self) -> bool {
+        self.apps.own_preset_due && self.state.direction == DeviceDirection::Output
+    }
+
+    /// [`Self::own_preset_due_here`] as the refusal of a command that would act on `preset`.
+    pub(super) fn own_preset_not_due(&self, preset: &str) -> Result<(), Refusal> {
+        if self.own_preset_due_here() {
+            Err(Refusal::OwnPresetDue {
+                preset: preset.to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse Overwrite and Undo, with the words for it, while the user's own preset is due back.
+    pub(super) fn refused_while_own_preset_due(&mut self) -> bool {
+        if !self.own_preset_due_here() {
+            return false;
+        }
+        let preset = self.output_heard_name().unwrap_or_default();
+        self.raise_notice(own_preset_due_text(&preset));
+        true
+    }
+
     /// Tell the controller whether a control is held down in the window: automatic switches wait
     /// while one is, and for 2 s after.
     pub fn set_rule_control_held(&mut self, held: bool, now: Instant) {
@@ -1792,6 +1825,11 @@ impl App {
         }
         if self.apps.rule_stash_failed && !self.output_preset_is_modified() {
             self.apps.rule_stash_failed = false;
+        }
+        if self.apps.own_preset_due && self.apps.rule_stash_failed && self.autosave_due.is_none() {
+            // Saving and undoing are refused until the own preset is back, so the stash that
+            // holds it up is tried again without waiting for another edit.
+            self.autosave_due = Some(now + super::AUTOSAVE_INTERVAL);
         }
         if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
             return;
