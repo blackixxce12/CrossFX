@@ -25,7 +25,7 @@
 
 #![allow(dead_code)]
 
-use crossfx_aec::lane::far_end::{FarFeed, FarFifo, delay_hint_ms};
+use crossfx_aec::lane::far_end::{FarFeed, FarFifo, FarStats, delay_hint_ms};
 use crossfx_aec::lane::presence::{Presence, Verdict};
 use crossfx_aec::{AecConfig, EchoCanceller};
 use crossfx_core::apo::{
@@ -77,6 +77,68 @@ enum Source {
     Bypass,
     VoiceOnly,
     Full,
+}
+
+/// The oldest a packet's time stamp is believed to be, in seconds.
+const OLDEST_STAMP: f64 = 0.5;
+/// How far in the future a packet may seem to end: the reading of the clock and the rounding.
+const STAMP_SLACK: f64 = 1e-3;
+/// This many implausible stamps in a row, or one before any plausible, and the stream's stamps
+/// are not used any more in this lock.
+const BAD_STAMPS: u32 = 3;
+
+/// One stream's time stamps (`APO_CONNECTION_PROPERTY_V2::u64QPCTime`), checked before use.
+///
+/// Microsoft documents the stamp as that "for an audio buffer" and does not say of which frame.
+/// Taken for the first one, as in WASAPI, a buffer that has been recorded ends before now. A
+/// stamp that meant the last frame would put that end in the future, and is caught here.
+#[derive(Debug, Clone, Copy, Default)]
+struct StampedStream {
+    /// Whether a plausible stamp has come in this lock.
+    seen: bool,
+    /// Implausible or missing stamps in a row.
+    bad: u32,
+    /// How long before now the packets' first frames lie by their stamps, in seconds, averaged:
+    /// for the diagnostics, implausible stamps included.
+    age: Option<f64>,
+}
+
+impl StampedStream {
+    /// The stamp of a packet's first frame, if its last one, `length` seconds later, lies in a
+    /// time the packet can have been recorded in.
+    fn check(&mut self, now: f64, first: Option<f64>, length: f64) -> Option<f64> {
+        let first = first.filter(|at| at.is_finite());
+        if let Some(first) = first {
+            let age = now - first;
+            self.age = Some(self.age.map_or(age, |old| old + (age - old) * 0.01));
+        }
+        let plausible = first.filter(|first| {
+            let ended = now - (first + length);
+            (-STAMP_SLACK..=OLDEST_STAMP).contains(&ended)
+        });
+        if plausible.is_some() {
+            self.seen = true;
+            self.bad = 0;
+        } else {
+            self.bad = self.bad.saturating_add(1);
+        }
+        plausible
+    }
+
+    const fn given_up(&self) -> bool {
+        self.bad >= BAD_STAMPS || (self.bad > 0 && !self.seen)
+    }
+}
+
+/// How the reference and the microphone meet, for `--status` and the live check of the stamps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct FarDiagnostics {
+    /// Both streams are placed by their stamps; otherwise by when they came, as in 1.2.
+    pub(crate) stamps_used: bool,
+    /// Seconds between the stamp of a packet and the time it was processed, averaged.
+    pub(crate) mic_age: Option<f64>,
+    pub(crate) far_age: Option<f64>,
+    pub(crate) stats: FarStats,
 }
 
 /// An interleaved delay line of `depth` frames, which may change while it runs: the line keeps
@@ -163,6 +225,14 @@ pub(crate) struct CaptureShell {
     presence: Option<Presence>,
     fifo: Option<FarFifo>,
     far_feed: FarFeed,
+    far_rate: u32,
+    mic_stamps: StampedStream,
+    far_stamps: StampedStream,
+    /// The stamps are not used in this lock any more: one of the streams has none to rely on,
+    /// and one stream placed by its stamps and the other by its arrival would not meet.
+    stamps_off: bool,
+    /// When the next microphone frame was recorded, while its stream is stamped.
+    mic_next: Option<f64>,
     ref_bad: bool,
     ref_present: bool,
     /// The microphone as it came, at the device's rate.
@@ -224,6 +294,11 @@ impl CaptureShell {
             presence: None,
             fifo: None,
             far_feed: FarFeed::new(48_000, 48_000),
+            far_rate: CORE_RATE,
+            mic_stamps: StampedStream::default(),
+            far_stamps: StampedStream::default(),
+            stamps_off: false,
+            mic_next: None,
             ref_bad: false,
             ref_present: false,
             raw_buf,
@@ -317,6 +392,11 @@ impl CaptureShell {
         self.ref_bad = ref_present && !ref_usable;
         let far_rate = if ref_usable { ref_rate } else { CORE_RATE };
         self.far_feed = FarFeed::new(far_rate, CORE_RATE);
+        self.far_rate = far_rate;
+        self.mic_stamps = StampedStream::default();
+        self.far_stamps = StampedStream::default();
+        self.stamps_off = false;
+        self.mic_next = None;
 
         if !self.in_scope {
             return LockInfo {
@@ -585,13 +665,18 @@ impl CaptureShell {
             }
         };
         let core_total = core_frames * ch;
+        // When this chunk's last frame was recorded: by its stamp, or taken for now.
+        self.mic_next = self
+            .mic_next
+            .map(|first| first + frames as f64 / f64::from(self.sample_rate));
+        let mic_end = self.mic_next.unwrap_or(now_secs);
 
         // Feed the far end for this microphone block before the microphone reaches the canceller.
         if (self.current == Source::Full || target == Source::Full)
             && let Some(fifo) = self.fifo.as_mut()
         {
             self.far_feed.pieces(core_frames, |now_frames, behind| {
-                let recorded = now_secs - behind - core_behind;
+                let recorded = mic_end - behind - core_behind;
                 let far = fifo.read(now_secs, Some(recorded), now_frames);
                 if let Some(presence) = self.presence.as_mut() {
                     presence.far(far);
@@ -712,19 +797,49 @@ impl CaptureShell {
         any_nonzero
     }
 
-    /// Feed one drained reference packet into the `FarFifo` (RT).
+    /// Start one `APOProcess` of `frames` microphone frames whose first was recorded at `first`,
+    /// as far as Windows says (RT). Comes before the reference packets that wait for it.
+    pub(crate) fn begin_block(&mut self, now_secs: f64, first: Option<f64>, frames: usize) {
+        let length = frames as f64 / f64::from(self.sample_rate);
+        let first = self.mic_stamps.check(now_secs, first, length);
+        self.stamps_off |= self.mic_stamps.given_up();
+        self.mic_next = first.filter(|_| !self.stamps_off);
+    }
+
+    /// Feed one drained reference packet, its first frame recorded at `first_secs`, into the
+    /// `FarFifo` (RT).
     pub(crate) fn arrived_far(
         &mut self,
         now_secs: f64,
-        recorded_secs: Option<f64>,
+        first_secs: Option<f64>,
         frames: usize,
         samples: Option<&[u8]>,
     ) {
         if self.ref_bad {
             return;
         }
+        let length = frames as f64 / f64::from(self.far_rate);
+        let first = self.far_stamps.check(now_secs, first_secs, length);
+        if self.far_stamps.given_up() {
+            self.stamps_off = true;
+            self.mic_next = None;
+        }
+        // The FIFO wants the last frame's time.
+        let recorded = first
+            .filter(|_| self.mic_next.is_some())
+            .map(|first| first + length);
         if let Some(fifo) = self.fifo.as_mut() {
-            fifo.arrived(now_secs, recorded_secs, frames, samples, false);
+            fifo.arrived(now_secs, recorded, frames, samples, false);
+        }
+    }
+
+    /// How the two streams meet so far in this lock.
+    pub(crate) fn far_diagnostics(&self) -> FarDiagnostics {
+        FarDiagnostics {
+            stamps_used: !self.stamps_off && self.mic_stamps.seen && self.far_stamps.seen,
+            mic_age: self.mic_stamps.age,
+            far_age: self.far_stamps.age,
+            stats: self.fifo.as_ref().map(FarFifo::stats).unwrap_or_default(),
         }
     }
 
@@ -1129,5 +1244,105 @@ mod tests {
             info.latency_frames,
             "as told at the lock"
         );
+    }
+
+    /// Lock for echo cancelling at 48 kHz with a reference stream at 48 kHz.
+    fn locked_with_reference() -> (CaptureShell, ApoCaptureBlob) {
+        let mut shell = CaptureShell::try_new().expect("shell");
+        let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+        eff.echo_cancel = true;
+        eff.budget_frames = u64::MAX;
+        let reference = (true, true, 48_000, 1);
+        let info = shell.lock_format(48_000.0, 1, 4, true, true, Some(&eff), reference);
+        assert!(info.locked_engaged, "{info:?}");
+        (shell, eff)
+    }
+
+    /// One 10 ms block of both streams, whose stamps lie `mic_age` and `far_age` before now.
+    fn stamped_block(
+        shell: &mut CaptureShell,
+        blob: &ApoCaptureBlob,
+        now: f64,
+        mic_age: Option<f64>,
+        far_age: Option<f64>,
+    ) {
+        shell.begin_block(now, mic_age.map(|age| now - age), 480);
+        shell.arrived_far(now, far_age.map(|age| now - age), 480, Some(&[0; 480 * 4]));
+        let mut output = [0.0_f32; 480];
+        let input = [0.0_f32; 480];
+        unsafe {
+            shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, blob, now);
+        }
+    }
+
+    /// R1-3: a gap in the stamped reference is filled, which only the stamps can tell.
+    #[test]
+    fn a_gap_in_the_stamped_reference_is_filled() {
+        let (mut shell, blob) = locked_with_reference();
+        for block in 0..100 {
+            let now = 1.0 + f64::from(block) * 0.01;
+            // Two packets are lost, their time with them.
+            if (50..52).contains(&block) {
+                shell.begin_block(now, Some(now - 0.018), 480);
+                let mut output = [0.0_f32; 480];
+                let input = [0.0_f32; 480];
+                let _ = unsafe {
+                    shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, &blob, now)
+                };
+                continue;
+            }
+            stamped_block(&mut shell, &blob, now, Some(0.018), Some(0.012));
+        }
+        let told = shell.far_diagnostics();
+        assert!(told.stamps_used, "{told:?}");
+        assert!((told.mic_age.expect("microphone") - 0.018).abs() < 1e-6);
+        assert!((told.far_age.expect("reference") - 0.012).abs() < 1e-6);
+        assert_eq!(told.stats.packets, 98);
+        assert_eq!(told.stats.dropped_frames, 0, "{told:?}");
+        assert!(
+            told.stats.gap_frames + told.stats.late_frames > 0,
+            "{told:?}"
+        );
+    }
+
+    /// Stamps that cannot be true leave everything as it was in 1.2: both streams are placed by
+    /// when they came.
+    #[test]
+    fn implausible_stamps_fall_back_to_the_time_of_arrival() {
+        for (mic_age, far_age) in [
+            // The end of the packet in the future: the stamp is not the first frame's.
+            (Some(0.002), Some(0.012)),
+            (Some(0.018), Some(-0.020)),
+            // Seconds old, not a time at all, none.
+            (Some(0.018), Some(5.0)),
+            (Some(f64::NAN), Some(0.012)),
+            (None, Some(0.012)),
+            (Some(0.018), None),
+        ] {
+            let (mut shell, blob) = locked_with_reference();
+            let (mut plain, _) = locked_with_reference();
+            for block in 0..40 {
+                let now = 1.0 + f64::from(block) * 0.01;
+                stamped_block(&mut shell, &blob, now, mic_age, far_age);
+                stamped_block(&mut plain, &blob, now, None, None);
+            }
+            let told = shell.far_diagnostics();
+            assert!(!told.stamps_used, "{mic_age:?} {far_age:?}: {told:?}");
+            assert_eq!(told.stats, plain.far_diagnostics().stats);
+        }
+    }
+
+    /// One odd stamp among good ones costs that packet's place, not the stamps.
+    #[test]
+    fn a_single_odd_stamp_does_not_give_the_stamps_up() {
+        let (mut shell, blob) = locked_with_reference();
+        for block in 0..60 {
+            let far_age = if block == 30 { -1.0 } else { 0.012 };
+            let now = 1.0 + f64::from(block) * 0.01;
+            stamped_block(&mut shell, &blob, now, Some(0.018), Some(far_age));
+        }
+        let told = shell.far_diagnostics();
+        assert!(told.stamps_used, "{told:?}");
+        assert_eq!(told.stats.dropped_frames, 0);
     }
 }

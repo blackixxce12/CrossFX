@@ -97,8 +97,24 @@ static HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
 /// Monotonic `LockForProcess` serial shared across the DLL's objects.
 static LOCK_SERIAL: AtomicU32 = AtomicU32::new(0);
 
-/// `ACP2` (the `APO_CONNECTION_PROPERTY_V2` signature).
-const SIGNATURE_ACP2: u32 = 0x3250_4341;
+/// `APO_CONNECTION_PROPERTY_V2_SIGNATURE`: the C literal `'ACP2'`, whose first character is the
+/// number's highest byte.
+const SIGNATURE_ACP2: u32 = u32::from_be_bytes(*b"ACP2");
+
+/// The QPC stamp of a connection property that may be an `APO_CONNECTION_PROPERTY_V2`.
+///
+/// # Safety
+/// `connection` must point to a readable property, of the length its signature says; it need not
+/// be aligned.
+unsafe fn qpc_stamp(connection: *const APO_CONNECTION_PROPERTY) -> Option<u64> {
+    // SAFETY: the caller's promise; the longer structure is read only where it is one.
+    unsafe {
+        let property = core::ptr::read_unaligned(connection);
+        (property.u32Signature == SIGNATURE_ACP2).then(|| {
+            core::ptr::read_unaligned(connection.cast::<APO_CONNECTION_PROPERTY_V2>()).u64QPCTime
+        })
+    }
+}
 
 #[inline]
 fn now_filetime() -> u64 {
@@ -1560,6 +1576,12 @@ unsafe fn process_body(
 
     let now = qpc_now_seconds(shared);
     let qpc_freq = shared.qpc_freq.load(Ordering::Relaxed);
+    // SAFETY: Windows' property, valid for this call and of the length its signature says.
+    let stamp = unsafe { qpc_stamp(*pp_in) };
+    if let Some(shell) = unsafe { (*shared.shell.get()).as_mut() } {
+        let first = stamp.map(|ticks| qpc_ticks_to_seconds(ticks, qpc_freq));
+        shell.begin_block(now, first, frames as usize);
+    }
     // Drain the reference packet ring into the FarFifo.
     if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
         ring.drain(|pkt_frames, _silent, stamp, bytes| {
@@ -1952,20 +1974,14 @@ unsafe extern "system" fn auxrt_accept_input(
         if frames == 0 {
             return;
         }
-        let mut has_stamp = false;
-        let mut stamp = 0_u64;
-        if prop.u32Signature == SIGNATURE_ACP2 {
-            let v2 = core::ptr::read_unaligned(connection.cast::<APO_CONNECTION_PROPERTY_V2>());
-            has_stamp = true;
-            stamp = v2.u64QPCTime;
-        }
+        let stamp = qpc_stamp(connection);
         let silent = prop.u32BufferFlags == BUFFER_SILENT;
         let src = prop.pBuffer as *const u8;
         if !silent && src.is_null() {
             return;
         }
         if let Some(ring) = (*shared.ref_ring.get()).as_ref()
-            && ring.offer(frames, silent, has_stamp, stamp, src)
+            && ring.offer(frames, silent, stamp.is_some(), stamp.unwrap_or(0), src)
         {
             shared.ref_packets.fetch_add(1, Ordering::Relaxed);
         }
@@ -2078,5 +2094,20 @@ mod tests {
         assert_eq!(qpc_ticks_to_seconds(24_000_000, 24_000_000), 1.0);
         assert_eq!(qpc_ticks_to_seconds(12_000_000, 24_000_000), 0.5);
         assert_eq!(qpc_ticks_to_seconds(0, 0), 0.0);
+    }
+
+    /// R1-3: the signature is the C literal `'ACP2'`, 0x41435032, not its bytes in memory order.
+    #[test]
+    fn a_stamp_is_read_where_windows_signs_the_longer_structure() {
+        let mut property = APO_CONNECTION_PROPERTY_V2 {
+            u64QPCTime: 77,
+            ..Default::default()
+        };
+        property.property.u32Signature = 0x4143_5032;
+        let connection = (&raw const property).cast::<APO_CONNECTION_PROPERTY>();
+        assert_eq!(unsafe { qpc_stamp(connection) }, Some(77));
+        // The shorter structure has nothing after it to read.
+        let plain = APO_CONNECTION_PROPERTY::default();
+        assert_eq!(unsafe { qpc_stamp(&raw const plain) }, None);
     }
 }

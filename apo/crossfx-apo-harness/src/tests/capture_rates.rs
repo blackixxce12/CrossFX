@@ -50,6 +50,7 @@ fn run(
     seconds: usize,
     echo_cancel: bool,
     rnnoise: bool,
+    stamped: bool,
     far: &Far,
     mut microphone: impl FnMut(f64) -> f32,
 ) -> Run {
@@ -102,6 +103,9 @@ fn run(
     lock(&f, &FakeMediaType::float32(1, rate));
     let hb = wait_capture_heartbeat(&f.store_state, |_| true);
 
+    let mut qpc_freq = 0_i64;
+    unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&raw mut qpc_freq) }
+        .expect("QPC frequency");
     let block = rate as usize / 100;
     let mut packet = vec![0.0_f32; ref_block];
     let mut input = vec![0.0_f32; block];
@@ -117,15 +121,31 @@ fn run(
         for (n, slot) in input.iter_mut().enumerate() {
             *slot = microphone(start + n as f64 / f64::from(rate));
         }
-        let property = APO_CONNECTION_PROPERTY {
-            pBuffer: packet.as_ptr() as usize,
-            u32ValidFrameCount: ref_block as u32,
-            u32BufferFlags: BUFFER_VALID,
-            u32Signature: 0,
+        // The first frames' times: recorded somewhat before the packets come.
+        let now = 1_000.0 + start + 0.01;
+        let property = |buffer: *const f32, frames: usize, age: f64| APO_CONNECTION_PROPERTY_V2 {
+            property: APO_CONNECTION_PROPERTY {
+                pBuffer: buffer as usize,
+                u32ValidFrameCount: frames as u32,
+                u32BufferFlags: BUFFER_VALID,
+                u32Signature: if stamped { SIGNATURE_ACP2 } else { 0 },
+            },
+            u64QPCTime: ((now - age) * qpc_freq as f64) as u64,
         };
+        let reference = property(packet.as_ptr(), ref_block, 0.012);
+        let capture = property(input.as_ptr(), block, 0.018);
+        let mut made = property(output.as_mut_ptr(), 0, 0.0);
+        // A stamped reference delivers nothing while nothing plays, as a loopback may.
+        let quiet = stamped && packet.iter().all(|sample| *sample == 0.0);
         let before = crossfx_apo_thread_allocs();
-        unsafe { auxrt.AcceptInput(1, &raw const property) };
-        run_block(&f, &input, &mut output, block as u32, BUFFER_VALID);
+        unsafe {
+            if !quiet {
+                auxrt.AcceptInput(1, (&raw const reference).cast());
+            }
+            let inputs = [(&raw const capture).cast::<APO_CONNECTION_PROPERTY>()];
+            let mut outputs = [(&raw mut made).cast::<APO_CONNECTION_PROPERTY>()];
+            f.rt.APOProcess(1, inputs.as_ptr(), 1, outputs.as_mut_ptr());
+        }
         allocations += crossfx_apo_thread_allocs() - before;
         if index >= (seconds - 1) * 100 {
             sent += input.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
@@ -156,7 +176,9 @@ fn the_echo_is_cancelled_at_other_rates_than_48_khz() {
     const EP: &str = "{0.0.1.00000000}.{f3000000-0001-4111-8111-111111111111}";
     let far = Far::new();
     for rate in [16_000, 44_100, 96_000] {
-        let done = run(EP, rate, 6, true, false, &far, |t| 0.3 * far.at(t - 0.03));
+        let done = run(EP, rate, 6, true, false, false, &far, |t| {
+            0.3 * far.at(t - 0.03)
+        });
         assert_eq!(done.state, ApoAckState::Processing, "{rate} Hz");
         assert_eq!(done.ref_rate, 48_000, "{rate} Hz");
         assert_eq!(done.allocations, 0, "{rate} Hz: APOProcess allocated");
@@ -175,12 +197,39 @@ fn the_noise_suppression_runs_at_every_rate() {
     let far = Far::new();
     for rate in [8_000, 11_025, 16_000, 44_100, 48_000, 192_000, 384_000] {
         let mut state = 0x0f0f_0f0f_1234_5678_u64;
-        let done = run(EP, rate, 3, false, true, &far, |_| {
+        let done = run(EP, rate, 3, false, true, false, &far, |_| {
             0.02 * synth_noise(&mut state)
         });
         assert_eq!(done.state, ApoAckState::Processing, "{rate} Hz");
         assert_eq!(done.allocations, 0, "{rate} Hz: APOProcess allocated");
         let kept = 10.0 * (done.got / done.sent).log10();
         assert!(kept < -12.0, "{rate} Hz: {kept:.1} dB of the noise is left");
+    }
+}
+
+/// R1-3: with both streams stamped the echo goes as well, though the reference stops between the
+/// sounds and comes back.
+#[test]
+fn the_echo_is_cancelled_with_stamped_streams() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _hooks = HooksGuard::watcher_disabled().with_fake_clock(1_000.0);
+    const EP: &str = "{0.0.1.00000000}.{f3000000-0003-4111-8111-111111111111}";
+    let far = Far::new();
+    for rate in [48_000, 44_100] {
+        let echo = |t: f64| 0.3 * far.at(t - 0.03);
+        let plain = run(EP, rate, 6, true, false, false, &far, echo);
+        let stamped = run(EP, rate, 6, true, false, true, &far, echo);
+        assert_eq!(stamped.allocations, 0);
+        let kept = |run: &Run| 10.0 * (run.got / run.sent).log10();
+        println!(
+            "{rate}: {:.1} dB plain, {:.1} dB stamped",
+            kept(&plain),
+            kept(&stamped)
+        );
+        assert!(
+            kept(&stamped) < -20.0,
+            "{rate} Hz: {:.1} dB",
+            kept(&stamped)
+        );
     }
 }

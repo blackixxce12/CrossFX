@@ -78,6 +78,8 @@ mod tests {
     const CAPTURE_DISCOVERY_GUID: GUID = GUID::from_u128(APO_CAPTURE_DISCOVERY_GUID_U128);
     /// `IApoAcousticEchoCancellation2` IID (not in `windows 0.101`).
     const AEC2_IID: GUID = GUID::from_u128(0xF235_855F_F06D_45B3_A63F_EE4B_7150_9DC2);
+    /// `APO_CONNECTION_PROPERTY_V2_SIGNATURE`: `'ACP2'` of audioenginebaseapo.h, as MSVC reads it.
+    const SIGNATURE_ACP2: u32 = 0x4143_5032;
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     fn now_ft() -> u64 {
@@ -2313,7 +2315,7 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{dddddddd-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
         let auxrt: IApoAuxiliaryInputRT = qi_from_outer(f.outer);
@@ -2817,7 +2819,7 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{ffffffff-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
         let auxrt: IApoAuxiliaryInputRT = qi_from_outer(f.outer);
@@ -3021,7 +3023,7 @@ mod tests {
     fn capture_fuzz_chunk_lengths_and_non_finite_samples_do_not_panic() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const EP: &str = "{0.0.1.00000000}.{e2e2e2e2-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let _hooks = HooksGuard::watcher_disabled();
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(true)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
