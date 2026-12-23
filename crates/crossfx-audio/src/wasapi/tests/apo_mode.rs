@@ -1885,3 +1885,68 @@ fn a_pick_apo_mode_cannot_take_is_answered_with_the_device_it_stays_on() {
     assert!(h.engine.lanes.output.enabled);
     assert!(h.engine.apo_session.engaged);
 }
+
+#[test]
+fn a_default_the_user_moves_off_the_effect_s_device_stays_there_with_a_ranking_too() {
+    let headphones = headphones();
+    let to_headphones = |h: &mut Harness| {
+        for role in [Role::Console, Role::Multimedia] {
+            h.fake()
+                .defaults
+                .output
+                .set(role, Some(headphones.id.clone()));
+        }
+        for role in [Role::Console, Role::Multimedia] {
+            h.event(Event::DefaultChanged {
+                direction: OUT,
+                role,
+                id: Some(headphones.id.clone()),
+            });
+        }
+    };
+    let ranked = |endpoints: Vec<Endpoint>| {
+        let mut h = apo_harness(
+            endpoints,
+            all_roles(&speakers().id),
+            all_roles(&microphone().id),
+            AudioMode::Apo,
+            &[speakers().id.as_str()],
+        );
+        h.start();
+        h.send(UiToAudio::SetDevicePriority {
+            direction: OUT,
+            names: vec![speakers().id, headphones.id.clone()],
+            new_devices_first: false,
+        });
+        h.send(UiToAudio::SelectDevice {
+            node_name: speakers().id,
+            direction: OUT,
+        });
+        h.forget();
+        h
+    };
+    let moved = |h: &Harness| {
+        h.did()
+            .into_iter()
+            .filter(|did| matches!(did, Did::SetDefault(..)))
+            .collect::<Vec<_>>()
+    };
+
+    let mut h = ranked(vec![speakers(), headphones.clone(), microphone()]);
+    to_headphones(&mut h);
+    for _ in 0..20 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(moved(&h), [], "the user's own move is left alone");
+
+    // A headset just connected, which Windows makes the default before it can be listed.
+    let mut h = ranked(vec![speakers(), microphone()]);
+    to_headphones(&mut h);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(moved(&h), [], "not decided yet");
+    h.fake().endpoints.push(headphones.clone());
+    for _ in 0..20 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(moved(&h), []);
+}

@@ -3777,7 +3777,10 @@ impl<S: System> Engine<S> {
             .user_selected
             .clone();
         if !user.is_empty() && registered.iter().any(|id| id == &user) {
-            if self.asleep_since.is_none() {
+            // A default whose new endpoint is not listed yet may be the user's next pick: left
+            // where it went until that is decided ([`Self::decide_default`]).
+            let undecided = !self.pending.get(DeviceDirection::Output).is_empty();
+            if self.asleep_since.is_none() && !undecided {
                 for role in [Role::Console, Role::Multimedia] {
                     let current = self.defaults.get(DeviceDirection::Output).get(role);
                     if current != Some(user.as_str()) {
@@ -5424,6 +5427,9 @@ impl<S: System> Engine<S> {
     /// The desktop picked `picked` as the default device of `direction`: whether the lane takes it
     /// as the user's own pick and follows it there — it is a real device, the lane is on and
     /// follows the system's default device, with no ranking (`docs/spec/12-audio-io.md` §21, 4a).
+    /// In APO mode a ranking says nothing: the effect runs where the sound goes, there is no claim
+    /// to leave a role with the user on, and a pick not taken here would be undone by
+    /// [`Self::apo_pick_target`] on the next beat.
     ///
     /// The power may be off, and the lane hold no claim: a pick made then is the device the lane
     /// plays to once it is on, as on Linux. Never the recording side of a cable, for the input
@@ -5442,7 +5448,9 @@ impl<S: System> Engine<S> {
             return false;
         }
         let lane = self.lanes.get(direction);
-        if !lane.enabled || !self.preference.get(direction).ranking.is_empty() {
+        let ranked = !self.preference.get(direction).ranking.is_empty()
+            && !(direction == DeviceDirection::Output && self.apo_effective());
+        if !lane.enabled || ranked {
             return false;
         }
         let memory = self.memory.get_mut(direction);
