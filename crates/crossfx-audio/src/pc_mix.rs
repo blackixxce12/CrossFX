@@ -478,16 +478,18 @@ pub(crate) fn decide(
             .or_default()
             .push(process.pid);
     }
+    // A root whose tree contains an excluded process would capture that process too. Left out
+    // before the roots are told from their descendants: a program of its own under such a root (a
+    // game beside the recorder, both started by one launcher) is then a root itself.
     let remaining: BTreeSet<u32> = render
         .into_iter()
         .filter(|pid| !excluded.contains(pid))
+        .filter(|&pid| !has_descendant_in(pid, &excluded, &children))
         .collect();
     let mut roots: Vec<u32> = remaining
         .iter()
         .copied()
         .filter(|&pid| !has_ancestor_in(pid, &remaining, &by_pid))
-        // A root whose tree contains an excluded process would capture that process too.
-        .filter(|&pid| !has_descendant_in(pid, &excluded, &children))
         .collect();
     roots.sort_unstable();
     roots.dedup();
@@ -1674,6 +1676,27 @@ mod tests {
     }
 
     #[test]
+    fn a_program_beside_the_recorder_under_a_playing_launcher_is_included() {
+        let procs = [
+            proc(1, 0, "explorer.exe"),
+            proc(10, 1, "steam.exe"),
+            proc(20, 10, "obs64.exe"),
+            proc(30, 10, "game.exe"),
+            proc(31, 30, "game-audio.exe"),
+        ];
+        assert_eq!(
+            decide(
+                &known(&[20]),
+                &render(&[1, 10, 30, 31]),
+                Some(&procs),
+                true,
+                99
+            ),
+            PcDecision::Allowed(PcSourceDecision::ProcessInclude(vec![30]))
+        );
+    }
+
+    #[test]
     fn the_chooser_keeps_the_recorder_out_and_others_in_with_random_trees() {
         // Fuzz-style: property checks over generated process trees.
         let mut seed = 0x1234_5678_u32;
@@ -1734,28 +1757,14 @@ mod tests {
                 );
                 covered.extend(tree);
             }
-            // Every non-excluded renderer is either covered by a root, or is under a remaining
-            // renderer whose tree contains an excluded process (so it was dropped, fail safe).
-            let remaining: BTreeSet<u32> = renderer
-                .iter()
-                .copied()
-                .filter(|pid| !excluded.contains(pid))
-                .collect();
+            // Every other renderer is covered, unless its own tree contains an excluded process.
             for &pid in &renderer {
-                if excluded.contains(&pid) || covered.contains(&pid) {
-                    continue;
-                }
-                let mut at = pid;
-                let mut poison = false;
-                let mut seen = BTreeSet::new();
-                while at != 0 && seen.insert(at) {
-                    if remaining.contains(&at) && !tree_of(at, &procs).is_disjoint(&excluded) {
-                        poison = true;
-                        break;
-                    }
-                    at = procs.iter().find(|p| p.pid == at).map_or(0, |p| p.parent);
-                }
-                assert!(poison, "renderer {pid} was neither excluded nor included");
+                assert!(
+                    excluded.contains(&pid)
+                        || covered.contains(&pid)
+                        || !tree_of(pid, &procs).is_disjoint(&excluded),
+                    "renderer {pid} was neither excluded nor included"
+                );
             }
         }
     }
