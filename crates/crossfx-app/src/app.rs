@@ -606,6 +606,9 @@ pub struct App {
     /// meantime does not take the pick back. The lane's next [`AudioToUi::Attached`] or error is
     /// the engine's answer and ends it, so it never outlives that answer.
     requested_device: [Option<String>; 2],
+    /// The output picked last, and the preset it replaced with the one it remembers: what a pick
+    /// APO mode cannot take gives back ([`App::output_pick_refused`]).
+    output_pick: Option<(String, Option<String>)>,
     /// The device each lane's preset goes with, outputs first: the saved device at start-up, then
     /// every device the lane attaches to. Unlike `attached` it outlives a detach, a reconnect and
     /// the wait for a lane's first attachment, so a lane that attaches to the device it was
@@ -916,6 +919,7 @@ impl App {
             attached: [None, None],
             attachment_heard: [false, false],
             requested_device: [None, None],
+            output_pick: None,
             preset_device: DeviceDirection::ALL.map(|lane| {
                 Some(settings.device_name(lane))
                     .filter(|name| !name.is_empty())
@@ -1344,7 +1348,19 @@ impl App {
                     self.preset_device[slot].clone_from(&node_name);
                 }
                 self.show_lane_selections();
-                if moved_on_its_own && let Some(node_name) = node_name {
+                // Only a pick made here, never the saved device announced at the start.
+                let pick = (direction == DeviceDirection::Output)
+                    .then(|| self.output_pick.take())
+                    .flatten()
+                    .filter(|(picked, _)| requested.as_ref() == Some(picked));
+                if let Some((picked, before)) = pick
+                    && let Some(stays) = node_name.as_deref()
+                    && stays != picked
+                    && self.audio_mode.as_ref().and_then(|mode| mode.effective)
+                        == Some(crossfx_core::audio_mode::Entry::Apo)
+                {
+                    self.output_pick_refused(&picked, stays, before.as_deref());
+                } else if moved_on_its_own && let Some(node_name) = node_name {
                     self.quietly(|app| app.bring_back_device_preset(direction, &node_name));
                 }
             }
@@ -2578,22 +2594,49 @@ impl App {
     /// nothing, when what it remembers is no longer a preset, or when that preset is already the
     /// lane's.
     fn bring_back_device_preset(&mut self, lane: DeviceDirection, node_name: &str) {
-        let Some(preset) = self
+        if let Some(preset) = self
             .settings
             .preset_for_device(node_name, lane)
             .map(ToOwned::to_owned)
-        else {
-            return;
+        {
+            self.bring_back_preset(lane, &preset);
+        }
+    }
+
+    /// The engine left the output on `stays` instead of `picked`, on which the APO effect is not
+    /// set up: say so, and give back `before`, the preset the pick replaced — what plays is still
+    /// the device it was for.
+    fn output_pick_refused(&mut self, picked: &str, stays: &str, before: Option<&str>) {
+        if let Some(before) = before {
+            self.quietly(|app| app.bring_back_preset(DeviceDirection::Output, before));
+        }
+        let shown = |name: &str| {
+            self.state
+                .devices
+                .iter()
+                .find(|device| device.name == name && device.direction == DeviceDirection::Output)
+                .map_or_else(|| name.to_owned(), |device| device.description.clone())
         };
+        let (picked, stays) = (shown(picked), shown(stays));
+        self.raise_notice(Words::new(move || {
+            tr_args(
+                "The APO effect is not set up on %s, so the sound stays on %s. To use that device, choose another audio mode.",
+                &[&picked, &stays],
+            )
+        }));
+    }
+
+    /// [`App::bring_back_device_preset`] with the preset named.
+    fn bring_back_preset(&mut self, lane: DeviceDirection, preset: &str) {
         self.in_lane(lane, |app| {
             // While a rule is in force on Windows the device's preset still becomes the user's
             // own if it is a preset there, but is not heard until the rule ends (design S §4).
             if lane == DeviceDirection::Output && app.apps.rule_in_force.is_some() {
                 if app.state.presets.iter().any(|p| p.name == preset) {
                     app.settings
-                        .set_preset_for_direction(DeviceDirection::Output, &preset);
+                        .set_preset_for_direction(DeviceDirection::Output, preset);
                     app.settings_dirty = true;
-                    app.remember_preset_for_selected_device(&preset);
+                    app.remember_preset_for_selected_device(preset);
                 }
                 return;
             }
@@ -3468,6 +3511,11 @@ impl App {
             .preset_for_device(&name, direction)
             .map(ToOwned::to_owned);
 
+        // A preset picked along with the device is the user's word on what is heard, and is not
+        // given back with a refused device.
+        let replaced = (lane == DeviceDirection::Output && picked.is_none())
+            .then(|| self.settings.preset_for_direction(lane).to_owned());
+
         // The pick, shown at once — and the device a preset picked below is remembered against,
         // whatever the combo ends up showing (see the end of this function).
         self.state.set_selection(direction, Some(index));
@@ -3551,6 +3599,8 @@ impl App {
 
         if lane == DeviceDirection::Output {
             self.note_user_ceilings_all();
+            let replaced = replaced.filter(|was| was != self.settings.preset_for_direction(lane));
+            self.output_pick = Some((name.clone(), replaced));
         }
         // `"Output: "` + name, and the preset in use with it (`FxController.cpp:1150`).
         let preset = self.state.preset().map(|p| p.name.clone());
@@ -4103,6 +4153,7 @@ impl App {
             attached: [None, None],
             attachment_heard: [false, false],
             requested_device: [None, None],
+            output_pick: None,
             preset_device: [None, None],
             volume_save_due: None,
             autosave_due: None,
@@ -15792,6 +15843,63 @@ mod tests {
         engine.feed(attached(OUT, Some(SPEAKERS)));
         app.poll_audio();
         assert_eq!(app.lane_preset(OUT), Some(("Alpha", false)));
+    }
+
+    #[test]
+    fn an_output_apo_mode_cannot_take_is_told_of_and_gives_the_preset_back() {
+        let mut apo = crossfx_core::audio_mode::resolve(
+            &crossfx_core::AudioMode::Cable,
+            &crossfx_core::audio_mode::ModeFacts::default(),
+        );
+        apo.effective = Some(crossfx_core::audio_mode::Entry::Apo);
+        let mut apo = Some(apo);
+        let pick_speakers = |app: &mut App| {
+            let at = app.state.devices.iter().position(|d| d.name == SPEAKERS);
+            app.handle(&[UiAction::SelectOutput(at.expect("listed"))]);
+            assert_eq!(app.lane_preset(OUT), Some(("Alpha", false)));
+            assert_eq!(selected(app, OUT), Some(SPEAKERS));
+        };
+        let notices = |app: &mut App| {
+            app.drain_events()
+                .into_iter()
+                .filter(|event| matches!(event, AppEvent::Notice { .. }))
+                .count()
+        };
+
+        let (mut app, engine, _dir) = on_the_headphones();
+        app.audio_mode.clone_from(&apo);
+        pick_speakers(&mut app);
+        let _ = app.drain_events();
+        engine.feed(attached(OUT, Some(HEADPHONES)));
+        app.poll_audio();
+        assert_eq!(selected(&app, OUT), Some(HEADPHONES));
+        assert_eq!(app.lane_preset(OUT), Some(("Beta", false)));
+        assert_eq!(notices(&mut app), 1);
+        assert_eq!(
+            app.settings.preset_for_device(SPEAKERS, OUT),
+            Some("Alpha"),
+            "the speakers' own is left alone"
+        );
+        // Said once, and for a pick only.
+        engine.feed(attached(OUT, Some(HEADPHONES)));
+        app.poll_audio();
+        assert_eq!(notices(&mut app), 0);
+
+        // A pick the engine takes says nothing and keeps the preset it brought.
+        pick_speakers(&mut app);
+        let _ = app.drain_events();
+        engine.feed(attached(OUT, Some(SPEAKERS)));
+        app.poll_audio();
+        assert_eq!(app.lane_preset(OUT), Some(("Alpha", false)));
+        assert_eq!(notices(&mut app), 0);
+
+        // Saved, and announced at the start: answered elsewhere without a word.
+        let (mut app, engine, _dir) = started_with(saved_settings(OUT));
+        app.audio_mode = apo.take();
+        engine.feed(AudioToUi::Devices(two_lane_devices()));
+        engine.feed(attached(OUT, Some(SPEAKERS)));
+        app.poll_audio();
+        assert_eq!(notices(&mut app), 0);
     }
 
     #[test]
