@@ -2753,7 +2753,8 @@ pub struct CalibrationStatus {
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
     /// `low_rate`, `compare` or `refused`; `effect_outdated` when nothing of a saved calibration
-    /// plays, because Windows still runs an older version of the APO mode's effect; `null`
+    /// plays, because Windows still runs an older version of the APO mode's effect (known
+    /// while sound plays: `null` once that effect has been silent for a few seconds); `null`
     /// otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
@@ -2879,7 +2880,13 @@ impl CalibrationStatus {
     ) -> Self {
         self.measurement = MeasurementStatus::of(facts);
         if facts.effect_outdated && self.saved {
-            self.reason = Some("effect_outdated");
+            // With the original's sound a newer effect would play no calibration either: a restart
+            // of Windows is not the answer then.
+            self.reason = Some(if facts.sound_mode_supported {
+                "effect_outdated"
+            } else {
+                "original_sound"
+            });
         }
         self
     }
@@ -6230,6 +6237,27 @@ mod tests {
         assert!(outdated.saved && !outdated.profile_active && !outdated.speakers_active);
         assert_eq!(outdated.reason, Some("effect_outdated"));
         assert_eq!(outdated.measurement.reason, Some("effect_outdated"));
+        // The original's sound besides: that is what keeps the calibration from playing.
+        let outdated_original = CalibrationStatus::of(
+            Playing {
+                entry: Some(0),
+                ..Playing::default()
+            },
+            &table,
+            true,
+            true,
+            48_000,
+        )
+        .with_measurement(&crossfx_core::calibration::MeasureAvailability {
+            effect_outdated: true,
+            sound_mode_supported: false,
+            ..facts.clone()
+        });
+        assert_eq!(outdated_original.reason, Some("original_sound"));
+        assert_eq!(
+            outdated_original.measurement.reason,
+            Some("sound_mode_unsupported")
+        );
         assert_eq!(
             unavailable.measurement.line(),
             "unavailable (bluetooth_mic)"
