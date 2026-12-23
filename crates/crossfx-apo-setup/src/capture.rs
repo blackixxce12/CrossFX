@@ -116,6 +116,32 @@ fn mark_capture_pending_ahead<O: Os>(
     Ok(Some(before))
 }
 
+/// Record that a replaced APO DLL still has to be loaded for the microphone: both APOs live in the
+/// one DLL, so replacing it for either leaves the old file mapped in the capture graph until
+/// Audiosrv or Windows restarts. Without a registered microphone nothing is recorded (`false`).
+/// `state` is updated even when the write fails, so the caller's next state write carries it.
+///
+/// # Errors
+/// `EngineState` could not be written.
+pub(crate) fn mark_capture_pending_for_replaced_dll<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state: &mut Option<EngineState>,
+) -> Result<bool, OsError> {
+    if !any_capture_reference_left(os).unwrap_or(true) {
+        return Ok(false);
+    }
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let now = os.now_filetime();
+    let marked =
+        state.get_or_insert_with(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    marked.capture_restart_pending = true;
+    marked.capture_audiosrv_pid = aud.pid;
+    marked.capture_boot_id = host.boot_marker;
+    os.write_state(marked)?;
+    Ok(true)
+}
+
 fn restore_capture_pending_ahead<O: Os>(os: &mut O, before: Option<EngineState>) {
     match before {
         Some(state) => {
@@ -914,6 +940,8 @@ pub fn path_e<O: Os>(
         (_, None) => {
             out.lines
                 .push("capture: mic_apo_due absent or unreadable; capture unchanged".to_owned());
+            // The registration, if any, stays: the caller must not drop its pending marker.
+            out.registered = any_capture_reference_left(os).unwrap_or(true);
             return out;
         }
         (_, Some(text)) if text.trim().is_empty() => None,

@@ -4060,3 +4060,266 @@ fn failed_capture_sync_keeps_an_active_capture_restart_pending() {
     assert_eq!(state.capture_audiosrv_pid, aud_pid);
     assert_eq!(state.capture_boot_id, fake.host.boot_marker);
 }
+
+// -------------------------------------------------------------------------------------------------
+// The installer over a microphone-only registration (R2-1, R2-5)
+// -------------------------------------------------------------------------------------------------
+
+fn capture_only_options() -> Options {
+    Options {
+        capture_only: true,
+        apo_default_on: true,
+        ..Options::default()
+    }
+}
+
+/// A user who only set the microphone up (`register --capture-only`), the pending restart settled,
+/// and whose next installer has staged a new DLL.
+fn microphone_only_then_staged_dll() -> FakeOs {
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    let report = register(&mut fake, &capture_only_options());
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    let state = fake.state.as_mut().expect("state");
+    assert!(!state.registered);
+    state.capture_restart_pending = false;
+    state.capture_audiosrv_pid = 0;
+    state.capture_boot_id = 0;
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake.clear_log();
+    fake
+}
+
+fn assert_render_untouched(fake: &FakeOs) {
+    assert_eq!(fake.com, ComState::default(), "no render COM");
+    assert_eq!(fake.endpoints, vec![bare_endpoint(GUID_A)]);
+    assert!(!fake.state.as_ref().is_some_and(|state| state.registered));
+}
+
+fn assert_microphone_kept(fake: &FakeOs) {
+    assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert!(com_present(&fake.capture_com));
+    let journal = fake.journal.as_ref().expect("the microphone's journal");
+    assert!(validate_journal(journal));
+    assert!(
+        journal
+            .endpoints
+            .iter()
+            .any(|e| e.flow == "capture" && e.guid == MIC_GUID)
+    );
+}
+
+#[test]
+fn from_installer_never_reads_a_microphone_only_journal_as_a_render_registration() {
+    // A working driver, and an explicit cable: neither may get the render APO.
+    for (outcome, mode) in [
+        (DriverOutcome::Code(0), None),
+        (DriverOutcome::NotRun, Some("cable".to_owned())),
+    ] {
+        let mut fake = microphone_only_then_staged_dll();
+        fake.saved_audio_mode = mode;
+        let journal = fake.journal.clone();
+        let report = register(&mut fake, &from_installer_options(outcome, true));
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert_render_untouched(&fake);
+        assert_microphone_kept(&fake);
+        assert_eq!(fake.journal, journal);
+        // The microphone gets the new DLL, and the restart it still needs is recorded.
+        assert!(!fake.dll_staged_present);
+        assert!(fake.dll_old_present);
+        assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+        let state = fake.state.as_ref().expect("state");
+        assert!(state.capture_restart_pending);
+        assert_eq!(state.capture_audiosrv_pid, fake.audiosrv.pid);
+        assert_eq!(state.capture_boot_id, fake.host.boot_marker);
+        assert!(!state.restart_pending);
+        // The same installer again: nothing staged, nothing to do.
+        let report = register(&mut fake, &from_installer_options(outcome, true));
+        assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    }
+}
+
+#[test]
+fn from_installer_after_a_render_only_removal_still_updates_the_microphones_dll() {
+    let mut fake = register_render_and_capture();
+    let report = remove(
+        &mut fake,
+        &Options {
+            render_only: true,
+            restart_audio: true,
+            apo_default_on: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    let endpoints = fake.endpoints.clone();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(!fake.dll_staged_present);
+    assert_eq!(fake.endpoints, endpoints);
+    assert_eq!(fake.com, ComState::default());
+    assert_microphone_kept(&fake);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.removed_by_user);
+    assert!(!state.registered);
+    assert!(state.capture_restart_pending);
+}
+
+#[test]
+fn from_installer_reports_a_dll_it_could_not_replace_and_keeps_the_microphone() {
+    let mut fake = microphone_only_then_staged_dll();
+    fake.fail_finalize_dll = true;
+    let options = from_installer_options(DriverOutcome::Code(0), true);
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_render_untouched(&fake);
+    assert_microphone_kept(&fake);
+
+    let mut fake = microphone_only_then_staged_dll();
+    fake.dll_staged_pe_ok = false;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::WrongArchOrDll, "{:?}", report.lines);
+    assert_render_untouched(&fake);
+    assert_microphone_kept(&fake);
+
+    // Without a microphone registration the no-op leaves the staged file for a later set-up.
+    let mut fake = one_endpoint_fake();
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(fake.dll_staged_present);
+    assert_eq!(log_count(&fake, "finalize_dll"), 0);
+}
+
+#[test]
+fn a_dll_replaced_for_the_render_apo_marks_the_microphone_pending_too() {
+    // An upgrade with both APOs registered and settled.
+    let mut fake = register_render_and_capture();
+    assert_eq!(
+        repair(&mut fake, &opts_repair(true, false)).exit,
+        Exit::Changed
+    );
+    assert!(!fake.state.as_ref().unwrap().capture_restart_pending);
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.registered && state.restart_pending);
+    assert!(state.capture_restart_pending);
+    assert_eq!(state.capture_audiosrv_pid, fake.audiosrv.pid);
+
+    // The render APO is due, but no playback endpoint is eligible.
+    let mut fake = microphone_only_then_staged_dll();
+    fake.endpoints.clear();
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::NotRun, true),
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_microphone_kept(&fake);
+    let state = fake.state.as_ref().unwrap();
+    assert!(!state.registered);
+    assert!(state.capture_restart_pending);
+}
+
+#[test]
+fn rollback_over_a_microphone_only_journal_keeps_it_and_claims_no_render_registration() {
+    let mut fake = microphone_only_then_staged_dll();
+    let capture_entries = fake.journal.as_ref().unwrap().endpoints.clone();
+    // The render APO is due here (no driver, `auto`), then Windows Installer rolls back.
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.into());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.state.as_ref().unwrap().registered);
+
+    let report = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_render_untouched(&fake);
+    assert_microphone_kept(&fake);
+    let journal = fake.journal.as_ref().unwrap();
+    assert_eq!(journal.endpoints, capture_entries);
+    assert!(journal.capture_com_written);
+    assert!(!journal.com_written);
+    assert!(journal.com_prior.is_none());
+    let state = fake.state.as_ref().unwrap();
+    assert!(!state.restart_pending);
+    assert!(
+        state.capture_restart_pending,
+        "the replaced DLL still has to load for the microphone"
+    );
+    // The next installer with a working driver leaves the render APO alone.
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_render_untouched(&fake);
+}
+
+#[test]
+fn records_of_earlier_versions_still_lead_to_the_right_installer_decision() {
+    // 1.2.1/1.2.2 rolled back over a microphone and left Registered = 1 with no render entry.
+    let mut fake = microphone_only_then_staged_dll();
+    {
+        let state = fake.state.as_mut().unwrap();
+        state.registered = true;
+        state.version = "1.2.2".into();
+        state.last_outcome = OUTCOME_ROLLED_BACK.into();
+    }
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_render_untouched(&fake);
+    assert_microphone_kept(&fake);
+
+    // A 1.2.0 journal has no capture fields at all: it is still read, and still an earlier
+    // render registration, with or without the state and with the endpoint list reset meanwhile.
+    let json = format!(
+        r#"{{"schema":1,"version":"1.2.0","run_id":"{RUN_A}","stage":"done",
+        "dll_path":"C:\\Program Files\\CrossFX\\crossfx_apo.dll","com_written":true,
+        "com_prior":null,"com_changed_by_run":null,"com_added_by":"{RUN_A}",
+        "engine_state_created_by":"{RUN_A}","journal_created_by":"{RUN_A}",
+        "endpoints":[{{"flow":"render","guid":"{GUID_A}","composite_key":"{PKEY_COMPOSITE_EFX}",
+        "composite_prior":null,"composite_written":["{CLSID}"],
+        "modes_key":"{}","modes_prior":null,"modes_written":["{MODE_DEFAULT}"],
+        "context_created":true,"context_prior_existed":false,"added_by":"{RUN_A}"}}]}}"#,
+        decide::PKEY_EFX_MODES_KEY
+    );
+    let journal: Journal = serde_json::from_str(&json).expect("a 1.2.0 journal parses");
+    assert!(validate_journal(&journal));
+    assert!(engine::previous_registration(Some(&journal), None, &[]));
+    let registered = EngineState {
+        registered: true,
+        ..EngineState::fresh("1.2.0", 1, 1, 1)
+    };
+    assert!(engine::previous_registration(
+        Some(&journal),
+        Some(&registered),
+        &[]
+    ));
+    // A registration whose journal is gone or empty is still believed.
+    assert!(engine::previous_registration(None, Some(&registered), &[]));
+    let mut empty = journal;
+    empty.endpoints.clear();
+    assert!(engine::previous_registration(
+        Some(&empty),
+        Some(&registered),
+        &[]
+    ));
+}

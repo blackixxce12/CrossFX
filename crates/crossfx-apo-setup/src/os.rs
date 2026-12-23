@@ -508,6 +508,16 @@ pub struct Journal {
     pub endpoints: Vec<EndpointEntry>,
 }
 
+impl Journal {
+    /// Whether an entry records a playback registration. The journal is shared with the capture
+    /// APO, so "has entries" alone says nothing about the render APO: a journal holding only the
+    /// microphone must never read as an earlier render registration.
+    #[must_use]
+    pub fn has_render_entries(&self) -> bool {
+        self.endpoints.iter().any(|entry| entry.flow != "capture")
+    }
+}
+
 /// The journal value's format version this helper writes and reads.
 pub const JOURNAL_SCHEMA: u32 = 1;
 

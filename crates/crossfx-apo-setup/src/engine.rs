@@ -713,22 +713,32 @@ fn load_journal<O: Os>(os: &mut O) -> JournalLoad {
     }
 }
 
-/// Whether a previous registration exists for `register --from-installer`: an endpoint still lists
-/// our CLSID, `EngineState.Registered = 1`, or the journal is a finished ownership record (not a
-/// pending removal, not removed by the user).
+/// Whether a previous **render** registration exists for `register --from-installer`: an endpoint
+/// still lists our CLSID, `EngineState.Registered = 1`, or the journal is a finished ownership
+/// record of a playback endpoint (not a pending removal, not removed by the user). A microphone
+/// registration in the shared journal is no render registration: counting it would put the render
+/// APO on every playback device of a user who only ever set the microphone up.
+///
+/// The `.msi` rollback of 1.2.1 and 1.2.2 wrote `Registered = 1` when only microphone entries
+/// remained, so that flag is not believed when the journal knows nothing but microphones.
 #[must_use]
 pub fn previous_registration(
     journal: Option<&Journal>,
     state: Option<&EngineState>,
     endpoints: &[EndpointSnapshot],
 ) -> bool {
-    if any_endpoint_listed(endpoints) || state.is_some_and(|s| s.registered) {
+    if any_endpoint_listed(endpoints) {
+        return true;
+    }
+    let capture_only_journal =
+        journal.is_some_and(|j| !j.endpoints.is_empty() && !j.has_render_entries());
+    if state.is_some_and(|s| s.registered) && !capture_only_journal {
         return true;
     }
     let pending = state.is_some_and(|s| s.pending_removal);
     let removed = state.is_some_and(|s| s.removed_by_user);
     journal
-        .is_some_and(|j| j.stage == Stage::Done && !j.endpoints.is_empty() && !pending && !removed)
+        .is_some_and(|j| j.stage == Stage::Done && j.has_render_entries() && !pending && !removed)
 }
 
 /// Reconciliation of an interrupted registration journal (rev 4 R4-D41): inspect the actual
@@ -2098,10 +2108,10 @@ fn register_from_installer<O: Os>(
             Report::new(Exit::Nothing, "installer no-op: nothing changed")
         }
         FromInstallerAction::NoopEnsureState => {
-            match ensure_state_noop(os, &host, state_before.as_ref()) {
-                Ok(_) => Report::new(Exit::Nothing, "installer no-op: APO not registered"),
-                Err(error) => os_failure("EngineState write", &error),
+            if let Err(error) = ensure_state_noop(os, &host, state_before.as_ref()) {
+                return os_failure("EngineState write", &error);
             }
+            finalize_dll_for_capture(os, &host)
         }
         FromInstallerAction::Register => {
             if host.console_user_sid.is_none() {
@@ -2122,6 +2132,42 @@ fn register_from_installer<O: Os>(
             )
         }
     }
+}
+
+/// The installer's no-op rows leave the render APO alone, but the installer has just staged a new
+/// `crossfx_apo.dll.new`, and the microphone's APO lives in that same DLL: with a capture
+/// registration the staged file is put in place here (nothing else would until the user's next
+/// manual repair) and the capture restart is recorded. Audiosrv is not restarted and neither the
+/// render nor the capture registration changes; a refused or failed replacement is reported and
+/// leaves the old DLL loadable.
+fn finalize_dll_for_capture<O: Os>(os: &mut O, host: &HostFacts) -> Report {
+    let noop = "installer no-op: APO not registered";
+    if !crate::capture::capture_registration_present(os) {
+        return Report::new(Exit::Nothing, noop);
+    }
+    match os.finalize_dll(&decide::dll_path(&host.program_files)) {
+        Ok(DllFinalize::Replaced) => {}
+        Ok(finalize) if finalize.is_ok() => return Report::new(Exit::Nothing, noop),
+        Ok(_) => {
+            return Report::new(
+                Exit::WrongArchOrDll,
+                "refused: the APO DLL is missing or not built for this machine's architecture; the microphone registration is unchanged",
+            );
+        }
+        Err(error) => return os_failure("DLL finalize", &error),
+    }
+    let mut state = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    if let Err(error) = crate::capture::mark_capture_pending_for_replaced_dll(os, host, &mut state)
+    {
+        return os_failure("EngineState write", &error);
+    }
+    Report::new(
+        Exit::Changed,
+        "render APO not registered; replaced the APO DLL for the microphone, restart pending",
+    )
 }
 
 /// SAC enforcing upgrade cleanup (`register --from-installer` with a previous registration):
@@ -2260,7 +2306,7 @@ fn register_core<O: Os>(
     options: &Options,
     mode: RegisterMode,
     host: HostFacts,
-    state_before: Option<EngineState>,
+    mut state_before: Option<EngineState>,
     existing_journal: Option<Journal>,
     initial_endpoints: Vec<EndpointSnapshot>,
 ) -> Report {
@@ -2287,6 +2333,11 @@ fn register_core<O: Os>(
         );
     };
     let dll_replaced = matches!(finalize, DllFinalize::Replaced);
+    // The microphone's APO is in the same DLL, so its audio graphs hold the old file too. A failed
+    // write here is not lost: `state_before` carries the marker into every later state write.
+    let capture_dll_pending = dll_replaced
+        && crate::capture::mark_capture_pending_for_replaced_dll(os, &host, &mut state_before)
+            .unwrap_or(true);
 
     // Read-only facts needed both by the no-endpoint path and by the normal registration loop.
     // A failure after a staged DLL replacement records the failed state and RestartPending = 1
@@ -2338,7 +2389,7 @@ fn register_core<O: Os>(
     }
     let journal_entries_exist = existing_journal
         .as_ref()
-        .is_some_and(|j| !j.endpoints.is_empty());
+        .is_some_and(Journal::has_render_entries);
     let existing_registration = state_before.as_ref().is_some_and(|s| s.registered)
         || any_endpoint_listed(&initial_endpoints)
         || journal_entries_exist
@@ -2352,6 +2403,10 @@ fn register_core<O: Os>(
             // Fresh register/repair/from-installer with zero eligible endpoints: no COM, no new
             // journal record, no claim of registration.
             return match ensure_state_noop(os, &host, state_before.as_ref()) {
+                Ok(_) if capture_dll_pending => Report::new(
+                    Exit::Changed,
+                    "no eligible playback endpoint; replaced the APO DLL for the microphone, restart pending",
+                ),
                 Ok(_) => Report::new(
                     Exit::Nothing,
                     if options.from_installer {
@@ -3884,7 +3939,8 @@ fn write_removal_failure_state<O: Os>(
 /// are removed (the journal is deleted when no earlier registration remains), and `EngineState`
 /// is deleted when that run created it or updated to `rolled_back`. A rollback never leaves
 /// `PendingRemoval` and never restarts. With earlier entries, the earlier registration's COM,
-/// journal entries and state stay.
+/// journal entries and state stay; when those entries are the microphone's alone, the journal and
+/// the capture state stay for it and `Registered` goes back to 0, for no render APO is left.
 #[allow(clippy::too_many_lines)]
 fn rollback_record<O: Os>(
     os: &mut O,
@@ -3938,7 +3994,9 @@ fn rollback_record<O: Os>(
         || (journal.com_written && journal.com_added_by.as_deref() == Some(run_id));
     let state_owned = journal.engine_state_created_by.as_deref() == Some(run_id)
         && journal.journal_created_by == run_id;
-    let has_earlier_entries = !remaining_entries.is_empty();
+    // What the journal must be kept for, and whether a render registration is part of it.
+    let has_earlier_entries = !remaining_entries.is_empty() || journal.capture_com_written;
+    let has_earlier_render = remaining_entries.iter().any(|e| e.flow != "capture");
     if target_entries.is_empty() && !com_owned && !state_owned {
         return Report::new(
             Exit::Nothing,
@@ -4056,13 +4114,24 @@ fn rollback_record<O: Os>(
         new_journal.endpoints = remaining_entries;
         new_journal.stage = Stage::Done;
         new_journal.run_id = run_id.to_owned();
+        if com_owned && !has_earlier_render {
+            // The render COM values are back at what they were before the run: this journal, now
+            // the microphone's alone, no longer owns any.
+            new_journal.com_written = false;
+            new_journal.com_prior = None;
+            new_journal.com_changed_by_run = None;
+            new_journal.com_added_by = None;
+        }
         if os.write_journal(&new_journal).is_err() {
             return Report::new(Exit::Failed, "rollback failed: journal write failed");
         }
         if let Some(st0) = state_before.as_ref() {
             let mut st = st0.clone();
             st.at = now;
-            st.registered = true;
+            st.registered = has_earlier_render;
+            if !has_earlier_render {
+                st.restart_pending = false;
+            }
             st.pending_removal = false;
             st.pending_remove_files = false;
             st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
@@ -4078,7 +4147,12 @@ fn rollback_record<O: Os>(
                 Exit::Changed
             },
             vec![format!(
-                "rollback: removed run {run_id}'s entries; earlier registration kept"
+                "rollback: removed run {run_id}'s entries; earlier {} kept",
+                if has_earlier_render {
+                    "registration"
+                } else {
+                    "microphone registration"
+                }
             )],
         );
     }
