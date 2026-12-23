@@ -565,14 +565,20 @@ impl App {
         let offer_due = PLATFORM.audio_modes && self.driver_offer_due();
         // The driver lost (N4, N5, N9; the driver design §4.2, §4.9): said instead of N7 where the
         // same change makes both, since it says what happened to the driver and what to do. An
-        // explicit removal just said so with its own notice.
-        let quiet_loss = std::mem::take(&mut self.driver_setup.quiet_loss);
+        // explicit removal just said so with its own notice, and one whose helper still runs will:
+        // the device goes well before the helper ends.
+        let removing = self.driver_setup.removing();
+        let quiet_loss = std::mem::take(&mut self.driver_setup.quiet_loss)
+            || (removing
+                && before.as_ref().and_then(|before| before.effective)
+                    == Some(Entry::FxsoundCrossfx));
         let lost =
             !offer_due && !quiet_loss && PLATFORM.audio_modes && self.driver_loss(before.as_ref());
         if !offer_due
             && !lost
             && let Some((unavailable, effective)) = n7_now
             && n7_now != n7_before
+            && !(removing && unavailable.entry == Entry::FxsoundCrossfx)
         {
             let local_install = self.local_driver_install_available();
             self.raise_notice(Words::new(move || {
