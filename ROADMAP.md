@@ -179,6 +179,37 @@ and run the driver checks in CI again.
 Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
 correction, the AutoEq database download, and subwoofer alignment.
 
+### A microphone without VB-CABLE: the virtual USB microphone (Windows)
+
+Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
+cable. CrossFX would present a USB microphone over the open-source
+[usbip-win2](https://github.com/vadimgrn/usbip-win2), whose driver Microsoft has signed. An
+experiment with version 0.9.8.1 on one Windows 11 PC worked: recordings of 60 seconds had no gaps,
+and the microphone came back after repeated connections and after a crash. It is not part of any
+release. The code is in the
+[experiment/usb-microphone](https://github.com/blackixxce12/CrossFX/tree/experiment/usb-microphone/crates/crossfx-usbmic)
+branch.
+
+What has to happen first:
+
+- a USB product id of our own, requested from pid.codes in
+  [#1494](https://github.com/pidcodes/pidcodes.github.com/pull/1494);
+- the mode itself: the processed voice instead of the experiment's test tone, and a switch in
+  Settings;
+- a way around Windows' own voice effect (Voice Clarity), which Windows put on the new microphone
+  and which silenced the test tone;
+- checks in Discord, browsers and OBS, with sleep, and with Secure Boot and memory integrity on.
+
+Together with the mode, the installers would offer its driver:
+
+- **Setup.exe**: an item of its own next to FxSound LLC's driver and CrossFX's APO. It would say
+  what the driver is for, whose it is, and that Windows has to be restarted. It would be off unless
+  you tick it, and grey with the reason on a PC where the driver should not be installed: one with
+  an ARM64 processor, one that starts Windows from a USB disk, or one with the other driver behind
+  the crash reported in [#208](https://github.com/vadimgrn/usbip-win2/issues/208).
+- **.msi**: the same item, if a package of that kind can install and remove the driver as reliably.
+- **Uninstalling CrossFX** would offer to remove the driver only if CrossFX had installed it.
+
 ## A driver of our own: wanted most, and in need of a signature
 
 If it could be had, this would come before everything above: CrossFX's own virtual speakers and its
@@ -199,9 +230,5 @@ there already, and a virtual microphone could be next.
 
 ## Later, perhaps
 
-- A microphone without VB-CABLE, as a virtual USB microphone over the open-source
-  [usbip-win2](https://github.com/vadimgrn/usbip-win2), whose driver Microsoft has signed. We are
-  waiting for a release without the crash reported in
-  [#208](https://github.com/vadimgrn/usbip-win2/issues/208).
 - Right-to-left text for Arabic and Persian, once the toolkit CrossFX is drawn with supports it.
 - Signed installers, so that Windows does not warn about them.
