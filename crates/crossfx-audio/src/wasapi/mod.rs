@@ -993,12 +993,12 @@ pub(crate) trait System {
     /// Write the encoded capture control blob into the endpoint's CAPX `User` store (capture
     /// FMTID, PID 2).
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
-    /// Read the capture heartbeat from the endpoint's CAPX `Volatile` store (capture FMTID,
-    /// PID 3).
-    fn read_capture_heartbeat(
+    /// Read the capture heartbeats from the endpoint's CAPX `Volatile` store (capture FMTID,
+    /// PID 3 and, of the RAW mode, 5).
+    fn read_capture_heartbeats(
         &mut self,
         endpoint_id: &str,
-    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat>;
+    ) -> crossfx_core::apo::CaptureHeartbeats;
     /// Path U for capture: remove the capture CLSID from the endpoint's composite MFX list
     /// without elevation.
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool;
@@ -1742,11 +1742,11 @@ impl System for Windows {
         apo::write_capture_blob_with(&self.enumerator, endpoint_id, bytes)
     }
 
-    fn read_capture_heartbeat(
+    fn read_capture_heartbeats(
         &mut self,
         endpoint_id: &str,
-    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat> {
-        apo::read_capture_heartbeat_with(&self.enumerator, endpoint_id)
+    ) -> crossfx_core::apo::CaptureHeartbeats {
+        apo::read_capture_heartbeats_with(&self.enumerator, endpoint_id)
     }
 
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
@@ -2314,6 +2314,8 @@ pub(crate) struct Engine<S: System> {
     /// The capture control blob writer's session state.
     capture_session: capture_apo::CaptureApoSession,
     /// The last capture heartbeat read, its derived view and when it was read.
+    capture_heartbeats: crossfx_core::apo::CaptureHeartbeats,
+    /// The one of [`Self::capture_heartbeats`] that speaks for the microphone.
     capture_last_heartbeat: Option<crossfx_core::apo::ApoCaptureHeartbeat>,
     capture_hb_view: capture_apo::CaptureHeartbeatView,
     capture_last_hb_read: Option<Instant>,
@@ -2515,6 +2517,7 @@ impl<S: System> Engine<S> {
             capture_probe: capture_apo::CaptureProbe::default(),
             capture_path: None,
             capture_session: capture_apo::CaptureApoSession::default(),
+            capture_heartbeats: crossfx_core::apo::CaptureHeartbeats::default(),
             capture_last_heartbeat: None,
             capture_hb_view: capture_apo::CaptureHeartbeatView::default(),
             capture_last_hb_read: None,

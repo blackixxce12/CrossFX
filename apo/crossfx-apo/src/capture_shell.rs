@@ -320,6 +320,9 @@ pub(crate) struct CaptureShell {
     /// When the next microphone frame was recorded, while its stream is stamped.
     mic_next: Option<f64>,
     ref_bad: bool,
+    /// Whether this lock can cancel echo at all: see [`Self::can_cancel`].
+    can_cancel: bool,
+    reference_expected: bool,
     ref_present: bool,
     /// The microphone as it came, at the device's rate.
     raw_buf: Vec<f32>,
@@ -388,6 +391,8 @@ impl CaptureShell {
             stamps_off: false,
             mic_next: None,
             ref_bad: false,
+            can_cancel: true,
+            reference_expected: true,
             ref_present: false,
             raw_buf,
             core_buf,
@@ -482,6 +487,7 @@ impl CaptureShell {
         let ref_usable =
             ref_present && ref_float32 && ref_channels == 1 && crossfx_aec::takes_rate(ref_rate);
         self.ref_bad = ref_present && !ref_usable;
+        self.can_cancel = !self.ref_bad && (ref_present || self.reference_expected);
         let far_rate = if ref_usable { ref_rate } else { CORE_RATE };
         self.far_feed = FarFeed::new(far_rate, CORE_RATE);
         self.far_rate = far_rate;
@@ -619,7 +625,7 @@ impl CaptureShell {
         }
         self.fifo = Some(far_fifo);
         self.echo_cancel_on = false;
-        self.cap_held = !self.ref_bad;
+        self.cap_held = self.can_cancel;
         self.echo_verdict = EchoVerdict::Unknown;
         self.bypass.clear(channels, total_latency);
         self.voice_pad.clear(voice_channels, aec_latency);
@@ -670,10 +676,10 @@ impl CaptureShell {
         }
     }
 
-    /// The source an engaged blob asks for. A reference stream the canceller cannot take costs
-    /// the echo cancelling only: the voice chain runs without it.
+    /// The source an engaged blob asks for. A reference stream that is missing or that the
+    /// canceller cannot take costs the echo cancelling only: the voice chain runs without it.
     const fn source_for(&self, echo_cancel: bool) -> Source {
-        if echo_cancel && !self.ref_bad {
+        if echo_cancel && self.can_cancel {
             Source::Full
         } else {
             Source::VoiceOnly
@@ -733,8 +739,8 @@ impl CaptureShell {
         } else if want_processing {
             self.rt.budget_left = 0;
         }
-        self.echo_cancel_on = desired && blob.echo_cancel && !self.ref_bad;
-        if self.ref_bad {
+        self.echo_cancel_on = desired && blob.echo_cancel && self.can_cancel;
+        if !self.can_cancel {
             self.cap_held = false;
             self.echo_verdict = EchoVerdict::Unknown;
         }
@@ -915,7 +921,7 @@ impl CaptureShell {
         }
         self.frames_total = self.frames_total.saturating_add(frames as u64);
 
-        if !self.ref_bad
+        if self.can_cancel
             && let (Some(canceller), Some(presence)) =
                 (self.canceller.as_ref(), self.presence.as_mut())
         {
@@ -1030,6 +1036,17 @@ impl CaptureShell {
     }
     pub(crate) const fn reference_bad(&self) -> bool {
         self.ref_bad
+    }
+    /// Whether the next locks may count on a reference stream even where none was added yet. The
+    /// object of a RAW mode may not: Windows gives RAW streams none, which is no fault, and
+    /// without echo cancelling there is no reason to hold the makeup gain back for it.
+    pub(crate) const fn expect_reference(&mut self, expected: bool) {
+        self.reference_expected = expected;
+    }
+    /// Whether this lock can cancel echo, if asked: it has a reference stream the canceller can
+    /// take, or may still count on one.
+    pub(crate) const fn can_cancel(&self) -> bool {
+        self.can_cancel
     }
     pub(crate) const fn reference_present(&self) -> bool {
         self.ref_present

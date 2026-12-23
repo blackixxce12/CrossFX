@@ -525,7 +525,11 @@ fn fixed_620_byte_capture_heartbeat_decodes_at_documented_offsets_and_rules() {
         MODE_COMMUNICATIONS_U128,
         MicApo::Default
     ));
-    assert!(!mic_apo_processes(MODE_RAW_U128, MicApo::Default));
+    assert!(mic_apo_processes(MODE_RAW_U128, MicApo::Default));
+    assert!(!mic_apo_processes(
+        MODE_RAW_U128,
+        MicApo::CommunicationsOnly
+    ));
     assert!(mic_apo_processes(
         MODE_COMMUNICATIONS_U128,
         MicApo::CommunicationsOnly
@@ -582,6 +586,45 @@ fn capture_pack_allowlist_and_endpoint_ids_are_exact_and_fail_closed() {
     ] {
         assert_eq!(canonical_endpoint_guid(bad), None, "{bad:?}");
     }
+}
+
+#[test]
+fn the_heartbeat_at_work_speaks_for_the_microphone() {
+    let now = 1_000_000_000;
+    let beat = |mode, state, written_at| {
+        Some(ApoCaptureHeartbeat {
+            pid: 7,
+            mode,
+            state,
+            written_at,
+            ..ApoCaptureHeartbeat::default()
+        })
+    };
+    let (works, idle) = (ApoAckState::Processing, ApoAckState::Disengaged);
+    let stale = now - APO_HEARTBEAT_MAX_AGE_TICKS - 1;
+    let leading = |default, raw| {
+        let both = CaptureHeartbeats { default, raw };
+        both.leading(now).map(|heartbeat| heartbeat.mode)
+    };
+    assert_eq!(leading(None, None), None);
+    assert_eq!(leading(beat(0, idle, now), None), Some(0));
+    assert_eq!(leading(None, beat(3, idle, now)), Some(3));
+    // Both there: the one at work, and the ordinary one where that is no difference.
+    assert_eq!(leading(beat(0, idle, now), beat(3, works, now)), Some(3));
+    assert_eq!(leading(beat(0, works, now), beat(3, works, now)), Some(0));
+    assert_eq!(leading(beat(0, idle, now), beat(3, idle, now)), Some(0));
+    // One of them long gone, or both.
+    assert_eq!(leading(beat(0, works, stale), beat(3, idle, now)), Some(3));
+    assert_eq!(leading(beat(0, idle, now), beat(3, works, stale)), Some(0));
+    assert_eq!(
+        leading(beat(0, idle, stale), beat(3, works, stale)),
+        Some(0)
+    );
+    let both = CaptureHeartbeats {
+        default: beat(0, works, stale),
+        raw: beat(3, works, now),
+    };
+    assert_eq!(both.fresh(now).map(|hb| hb.mode).collect::<Vec<_>>(), [3]);
 }
 
 #[test]

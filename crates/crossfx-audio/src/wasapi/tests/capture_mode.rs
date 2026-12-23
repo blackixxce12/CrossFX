@@ -1966,3 +1966,101 @@ fn auto_input_follows_only_effective_or_setting_up_output_apo() {
     assert!(!h.engine.capture_session.engaged);
     assert!(take_capture_writes(&mut h).is_empty());
 }
+
+/// The object of the RAW mode has a heartbeat of its own: the status speaks of the one at work,
+/// and it is evidence that the effect is loaded.
+#[test]
+fn a_raw_stream_is_seen_beside_and_without_an_ordinary_one() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let raw = |h: &mut Harness, state| {
+        let beat = ApoCaptureHeartbeat {
+            mode: crossfx_core::apo::APO_CAPTURE_MODE_RAW,
+            ..heartbeat(state, 1, 2, h.fake().filetime)
+        };
+        h.fake()
+            .capture_raw_heartbeats
+            .insert(microphone().id.clone(), beat);
+    };
+    raw(&mut h, ApoAckState::Processing);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert!(snapshot.fresh && snapshot.processing);
+    assert_eq!(snapshot.heartbeat.map(|hb| hb.mode), Some(3));
+    assert!(h.engine.capture_load_evidence);
+
+    // An ordinary stream that is passed through does not hide it; one at work leads.
+    for (state, mode) in [(ApoAckState::PassThrough, 3), (ApoAckState::Processing, 0)] {
+        let beat = heartbeat(state, 1, 3, h.fake().filetime);
+        h.fake()
+            .capture_heartbeats
+            .insert(microphone().id.clone(), beat);
+        raw(&mut h, ApoAckState::Processing);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        let snapshot = h.engine.capture_status_snapshot();
+        assert!(snapshot.processing);
+        assert_eq!(snapshot.heartbeat.map(|hb| hb.mode), Some(mode));
+    }
+}
+
+/// The wizard may measure only when neither object processes any more, and either of them may be
+/// the one its own stream runs through.
+#[test]
+fn the_wizards_hold_waits_for_both_objects() {
+    for (ordinary, raw, expected) in [
+        // The wizard's stream is the RAW one, and an ordinary one runs on, no longer processed.
+        (
+            (ApoAckState::Disengaged, 1),
+            (ApoAckState::Disengaged, 9),
+            CaptureApoHoldOutcome::Confirmed,
+        ),
+        // The other way round.
+        (
+            (ApoAckState::Disengaged, 9),
+            (ApoAckState::Disengaged, 2),
+            CaptureApoHoldOutcome::Confirmed,
+        ),
+        // Another program's RAW stream is still processed.
+        (
+            (ApoAckState::Disengaged, 9),
+            (ApoAckState::Processing, 2),
+            CaptureApoHoldOutcome::MicrophoneInUse,
+        ),
+    ] {
+        let mut h = capture_harness();
+        start_capture(&mut h);
+        let beats = |h: &mut Harness, ordinary: (ApoAckState, u32), raw: (ApoAckState, u32)| {
+            let now = h.fake().filetime;
+            let id = microphone().id.clone();
+            let beat = heartbeat(ordinary.0, u32::MAX / 4, ordinary.1, now);
+            h.fake().capture_heartbeats.insert(id.clone(), beat);
+            let beat = ApoCaptureHeartbeat {
+                mode: crossfx_core::apo::APO_CAPTURE_MODE_RAW,
+                ..heartbeat(raw.0, u32::MAX / 4, raw.1, now)
+            };
+            h.fake().capture_raw_heartbeats.insert(id, beat);
+        };
+        let works = ApoAckState::Processing;
+        beats(&mut h, (works, 1), (works, 2));
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        h.forget();
+        h.send(UiToAudio::HoldCaptureApo {
+            token: 5,
+            hold: true,
+        });
+        let mut outcome = None;
+        for _ in 0..12 {
+            beats(&mut h, ordinary, raw);
+            h.tick(Duration::from_millis(250));
+            outcome = outcome.or(h.messages().into_iter().find_map(|message| match message {
+                AudioToUi::CaptureApoHold { token: 5, outcome }
+                    if outcome != CaptureApoHoldOutcome::Pending =>
+                {
+                    Some(outcome)
+                }
+                _ => None,
+            }));
+        }
+        assert_eq!(outcome, Some(expected), "{ordinary:?} {raw:?}");
+    }
+}

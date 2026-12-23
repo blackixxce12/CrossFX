@@ -34,17 +34,18 @@ use std::time::{Duration, Instant};
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
     APO_BLOB_MAX_LEN, APO_CAPTURE_BLOB_MAGIC, APO_CAPTURE_FMTID_U128, APO_CAPTURE_HEARTBEAT_LEN,
-    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128,
-    APO_DEFAULT_ON, APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME,
-    APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED,
-    APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN,
-    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED,
-    APO_STATE_KEY, ApoAckState, ApoCaptureHeartbeat, ApoControlBlob, ApoHeartbeat, ApoMeters,
-    CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO, HARDWARE_ENUMERATORS,
-    PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_FX_ENDPOINT,
-    PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD,
-    capture_channels_in_scope, decode_apo_heartbeat, decode_apo_meters, decode_capture_heartbeat,
-    encode_apo_blob, encode_capture_blob,
+    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CAPTURE_RAW_HEARTBEAT_PID,
+    APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON, APO_DLL_NAME,
+    APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM,
+    APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN,
+    APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128,
+    APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoControlBlob,
+    ApoHeartbeat, ApoMeters, CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO,
+    CaptureHeartbeats, HARDWARE_ENUMERATORS, PKEY_CAPTURE_CLSID_LISTS_FMTID,
+    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_FX_ENDPOINT, PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX,
+    PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, capture_channels_in_scope,
+    decode_apo_heartbeat, decode_apo_meters, decode_capture_heartbeat, encode_apo_blob,
+    encode_capture_blob,
 };
 use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
@@ -1503,20 +1504,26 @@ pub(crate) fn read_apo_meters_with(
     )
 }
 
-/// Read and decode the capture heartbeat from the endpoint's CAPX `Volatile` store (capture
-/// FMTID, PID 3).
-pub(crate) fn read_capture_heartbeat_with(
+/// Read and decode the heartbeats of the capture objects from the endpoint's CAPX `Volatile`
+/// store (capture FMTID, PID 3 and, of the RAW mode, 5).
+pub(crate) fn read_capture_heartbeats_with(
     enumerator: &com::Enumerator,
     endpoint_id: &str,
-) -> Option<ApoCaptureHeartbeat> {
-    read_volatile(
-        enumerator,
-        endpoint_id,
-        APO_CAPTURE_FMTID_U128,
-        APO_CAPTURE_HEARTBEAT_PID,
-        APO_CAPTURE_HEARTBEAT_LEN,
-        decode_capture_heartbeat,
-    )
+) -> CaptureHeartbeats {
+    let read = |pid| {
+        read_volatile(
+            enumerator,
+            endpoint_id,
+            APO_CAPTURE_FMTID_U128,
+            pid,
+            APO_CAPTURE_HEARTBEAT_LEN,
+            decode_capture_heartbeat,
+        )
+    };
+    CaptureHeartbeats {
+        default: read(APO_CAPTURE_HEARTBEAT_PID),
+        raw: read(APO_CAPTURE_RAW_HEARTBEAT_PID),
+    }
 }
 
 // -------------------------------------------------------------------------------------------------

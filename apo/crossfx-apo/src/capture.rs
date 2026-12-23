@@ -7,8 +7,8 @@
 //! `IApoAuxiliaryInputConfiguration` and `IApoAuxiliaryInputRT` (the render object answers
 //! `E_NOINTERFACE` for all four). The AEC interfaces exist only on this capture object.
 //!
-//! * Processing runs only in the mode the build constant `MIC_APO` selects (DEFAULT for 1.2.0)
-//!   and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
+//! * Processing runs only in the modes the build constant `MIC_APO` selects (DEFAULT, and RAW
+//!   where the microphone's mode list names it) and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
 //!   other mode / format / lock is bit-exact pass-through. Out-of-scope microphone formats
 //!   (outside float32 8–384 kHz 1–8 channels) are accepted `S_OK` as pass-through and reported
 //!   `unsupported_format`.
@@ -35,8 +35,9 @@ use std::sync::{Arc, Mutex};
 
 use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128,
-    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CAPTURE_REFERENCE_ID_MAX,
-    APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, ApoAckState, ApoCaptureBlob, ApoCaptureHeartbeat,
+    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_MODE_RAW, APO_CAPTURE_PARAMS_PID,
+    APO_CAPTURE_RAW_HEARTBEAT_PID, APO_CAPTURE_REFERENCE_ID_MAX, APO_CONTEXT_GUID,
+    APO_CONTEXT_GUID_U128, ApoAckState, ApoCaptureBlob, ApoCaptureHeartbeat,
     CLSID_CAPTURE_APO_U128, EchoVerdict, MIC_APO, capture_channels_in_scope, decode_capture_blob,
     encode_capture_heartbeat, mic_apo_processes,
 };
@@ -93,6 +94,10 @@ static PARAMS_KEY: PROPERTYKEY = PROPERTYKEY {
 static HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: PARAMS_FMTID,
     pid: APO_CAPTURE_HEARTBEAT_PID,
+};
+static RAW_HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_RAW_HEARTBEAT_PID,
 };
 /// Monotonic `LockForProcess` serial shared across the DLL's objects.
 static LOCK_SERIAL: AtomicU32 = AtomicU32::new(0);
@@ -795,8 +800,18 @@ fn write_heartbeat(shared: &CaptureShared, nonrt: &CaptureNonRt) -> bool {
     if nonrt.device.is_null() {
         return false;
     }
-    let mut bytes = encode_capture_heartbeat(&build_heartbeat(shared, nonrt));
-    unsafe { crate::write_blob_property(nonrt.device, true, &HEARTBEAT_KEY, &mut bytes) }
+    put_heartbeat(nonrt, &build_heartbeat(shared, nonrt))
+}
+
+/// Write `heartbeat` where the object's mode has its place.
+fn put_heartbeat(nonrt: &CaptureNonRt, heartbeat: &ApoCaptureHeartbeat) -> bool {
+    let key = if nonrt.mode_code == APO_CAPTURE_MODE_RAW {
+        &RAW_HEARTBEAT_KEY
+    } else {
+        &HEARTBEAT_KEY
+    };
+    let mut bytes = encode_capture_heartbeat(heartbeat);
+    unsafe { crate::write_blob_property(nonrt.device, true, key, &mut bytes) }
 }
 
 // ---- watcher (non-RT thread) -------------------------------------------------------------------
@@ -827,8 +842,7 @@ fn on_watcher_wake(
     }
     let hb = build_heartbeat(shared, &nonrt);
     if wake.refresh || wake.heartbeat || local.last_heartbeat != Some(hb) {
-        let mut bytes = encode_capture_heartbeat(&hb);
-        unsafe { crate::write_blob_property(nonrt.device, true, &HEARTBEAT_KEY, &mut bytes) };
+        put_heartbeat(&nonrt, &hb);
         local.last_heartbeat = Some(hb);
     }
     mode
@@ -1128,6 +1142,8 @@ unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, p: *const u
             0
         } else if d.mode.to_u128() == crossfx_core::apo::MODE_COMMUNICATIONS_U128 {
             1
+        } else if d.mode.to_u128() == crossfx_core::apo::MODE_RAW_U128 {
+            APO_CAPTURE_MODE_RAW
         } else {
             2
         };
@@ -1303,15 +1319,18 @@ unsafe extern "system" fn cfg_lock(
                     };
                     let info = unsafe {
                         match (*shared.shell.get()).as_mut() {
-                            Some(shell) => shell.lock_format(
-                                rate,
-                                channels as usize,
-                                voice_mask(&nonrt, channels, f_in.dwChannelMask),
-                                processing_mode,
-                                locked_engaged,
-                                effective.as_ref(),
-                                ref_info,
-                            ),
+                            Some(shell) => {
+                                shell.expect_reference(nonrt.mode_code != APO_CAPTURE_MODE_RAW);
+                                shell.lock_format(
+                                    rate,
+                                    channels as usize,
+                                    voice_mask(&nonrt, channels, f_in.dwChannelMask),
+                                    processing_mode,
+                                    locked_engaged,
+                                    effective.as_ref(),
+                                    ref_info,
+                                )
+                            }
                             None => crossfx_capture_lock_default(),
                         }
                     };
@@ -1341,13 +1360,12 @@ unsafe extern "system" fn cfg_lock(
                         // A wrong-format reference leaves the canceller bypassed: the first
                         // heartbeat (written just below) must not claim echo cancellation or
                         // the presence cap is held.
-                        let echo_cancel = effective.is_some_and(|b| b.echo_cancel)
-                            && info.locked_engaged
-                            && !ref_bad;
+                        let cancels = info.locked_engaged
+                            && unsafe { (*shared.shell.get()).as_ref() }
+                                .is_some_and(CaptureShell::can_cancel);
+                        let echo_cancel = effective.is_some_and(|b| b.echo_cancel) && cancels;
                         shared.echo_cancel_on.store(echo_cancel, Ordering::Relaxed);
-                        shared
-                            .cap_held
-                            .store(info.locked_engaged && !ref_bad, Ordering::Relaxed);
+                        shared.cap_held.store(cancels, Ordering::Relaxed);
                         locked_engaged = info.locked_engaged;
                     }
                 }
@@ -1825,6 +1843,11 @@ unsafe extern "system" fn notif_handle(this: *mut c_void, notif: *const APO_NOTI
         };
         if !shared.locked.load(Ordering::Acquire) || nonrt.discovery_only || nonrt.device.is_null()
         {
+            return;
+        }
+        // An object of another mode only passes sound through, and has no heartbeat of its own:
+        // it would write over the one of the object that processes.
+        if !shared.processing_mode.load(Ordering::Acquire) {
             return;
         }
         let n = &*(*notif).Anonymous.audioSystemEffectsPropertyChange;

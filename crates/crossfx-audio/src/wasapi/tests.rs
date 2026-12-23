@@ -206,6 +206,7 @@ struct Fake {
     capture_writes: Vec<(String, crossfx_core::apo::ApoCaptureBlob)>,
     /// Capture heartbeats the capture CAPX `Volatile` store answers per endpoint.
     capture_heartbeats: HashMap<String, crossfx_core::apo::ApoCaptureHeartbeat>,
+    capture_raw_heartbeats: HashMap<String, crossfx_core::apo::ApoCaptureHeartbeat>,
     /// Capture path U removals asked of the fake.
     capture_removed_clsid: Vec<String>,
     /// Whether capture path U removals succeed.
@@ -885,11 +886,14 @@ impl System for Fake {
         Ok(())
     }
 
-    fn read_capture_heartbeat(
+    fn read_capture_heartbeats(
         &mut self,
         endpoint_id: &str,
-    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat> {
-        self.capture_heartbeats.get(endpoint_id).copied()
+    ) -> crossfx_core::apo::CaptureHeartbeats {
+        crossfx_core::apo::CaptureHeartbeats {
+            default: self.capture_heartbeats.get(endpoint_id).copied(),
+            raw: self.capture_raw_heartbeats.get(endpoint_id).copied(),
+        }
     }
 
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
@@ -1093,6 +1097,7 @@ fn harness_kept(
         capture_shared_probes_asked: 0,
         capture_writes: Vec::new(),
         capture_heartbeats: HashMap::new(),
+        capture_raw_heartbeats: HashMap::new(),
         capture_removed_clsid: Vec::new(),
         capture_remove_succeeds: true,
         capture_write_error: None,

@@ -4,18 +4,23 @@ use super::*;
 use windows::Win32::Media::Audio::Apo::APOERR_FORMAT_NOT_SUPPORTED;
 
 /// What the interfaces of one capture object need for a locked run with a reference stream.
-struct Aux {
+pub(super) struct Aux {
     cfg: IApoAuxiliaryInputConfiguration,
 }
 
 impl Aux {
-    fn of(f: &Fixture) -> Self {
+    pub(super) fn of(f: &Fixture) -> Self {
         Self {
             cfg: qi_from_outer(f.outer),
         }
     }
 
-    fn add(&self, id: u32, data: &[u8], fmt: &IAudioMediaType) -> windows_core::Result<()> {
+    pub(super) fn add(
+        &self,
+        id: u32,
+        data: &[u8],
+        fmt: &IAudioMediaType,
+    ) -> windows_core::Result<()> {
         let desc = APO_CONNECTION_DESCRIPTOR {
             Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
             pBuffer: 0,
@@ -28,7 +33,7 @@ impl Aux {
         result
     }
 
-    fn remove(&self, id: u32) {
+    pub(super) fn remove(&self, id: u32) {
         unsafe { self.cfg.RemoveAuxiliaryInput(id) }.expect("remove aux");
     }
 }

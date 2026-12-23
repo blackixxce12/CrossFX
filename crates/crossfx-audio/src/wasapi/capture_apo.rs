@@ -8,8 +8,9 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_MINOR, APO_LEASE_MS, APO_RENEW_MS, ApoAckState, ApoCaptureBlob,
-    ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo, REF_ROLE,
+    APO_CAPTURE_BLOB_MINOR, APO_CAPTURE_MODE_RAW, APO_LEASE_MS, APO_RENEW_MS, ApoAckState,
+    ApoCaptureBlob, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo,
+    REF_ROLE,
 };
 use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
 use crossfx_core::messages::InputDspParams;
@@ -186,6 +187,16 @@ pub(crate) const fn processing_mode_code(mic_apo: MicApo) -> u32 {
     }
 }
 
+/// Whether an object of the heartbeat's mode is one that processes under `mic_apo`.
+#[must_use]
+pub(crate) const fn heartbeat_mode_matches(
+    heartbeat: &ApoCaptureHeartbeat,
+    mic_apo: MicApo,
+) -> bool {
+    heartbeat.mode == processing_mode_code(mic_apo)
+        || (matches!(mic_apo, MicApo::Default) && heartbeat.mode == APO_CAPTURE_MODE_RAW)
+}
+
 /// Derive the heartbeat view at `now_ft` for the build's `mic_apo`.
 #[must_use]
 pub(crate) fn heartbeat_view(
@@ -194,8 +205,8 @@ pub(crate) fn heartbeat_view(
     mic_apo: MicApo,
 ) -> CaptureHeartbeatView {
     let fresh = heartbeat.fresh_at(now_ft);
-    let expected = processing_mode_code(mic_apo);
-    let processing = heartbeat.processing_at_mode(now_ft, expected);
+    let processing = heartbeat_mode_matches(heartbeat, mic_apo)
+        && heartbeat.processing_at_mode(now_ft, heartbeat.mode);
     let terminal = fresh
         && !heartbeat.chain_runs()
         && matches!(
@@ -233,15 +244,6 @@ pub(crate) fn heartbeat_acknowledges_disengage(
                 | ApoAckState::OutOfMemory
                 | ApoAckState::ReferenceFormat
         )
-}
-
-/// Whether the heartbeat is in the processing mode at all (or any mode when `mic_apo` None).
-#[must_use]
-pub(crate) const fn heartbeat_mode_matches(
-    heartbeat: &ApoCaptureHeartbeat,
-    mic_apo: MicApo,
-) -> bool {
-    heartbeat.mode == processing_mode_code(mic_apo)
 }
 
 /// The capture APO load watchdog (design §4.4, D31): negative path-U evidence only when **all**

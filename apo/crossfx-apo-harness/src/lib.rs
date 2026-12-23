@@ -62,6 +62,7 @@ mod tests {
     mod capture_formats;
     mod capture_pcm;
     mod capture_rates;
+    mod capture_raw;
 
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
@@ -177,6 +178,8 @@ mod tests {
         before_user_read: Option<fn(&mut Vec<u8>)>,
         volatile_heartbeat: Option<Vec<u8>>,
         volatile_meters: Option<Vec<u8>>,
+        /// The other volatile values of the capture object, by PID.
+        volatile_capture: std::collections::HashMap<u32, Vec<u8>>,
     }
 
     #[implement(IPropertyStore)]
@@ -218,6 +221,8 @@ mod tests {
                 state.volatile_heartbeat.as_deref()
             } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                 state.volatile_meters.as_deref()
+            } else if self.volatile && key.fmtid == CAPTURE_PARAMS_FMTID {
+                state.volatile_capture.get(&key.pid).map(Vec::as_slice)
             } else {
                 None
             };
@@ -266,6 +271,8 @@ mod tests {
                     state.volatile_heartbeat = Some(slice.to_vec());
                 } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                     state.volatile_meters = Some(slice.to_vec());
+                } else if self.volatile && key.fmtid == CAPTURE_PARAMS_FMTID {
+                    state.volatile_capture.insert(key.pid, slice.to_vec());
                 } else if !self.volatile && params_fmt && key.pid == APO_PARAMS_PID {
                     state.user_blob = Some(slice.to_vec());
                 }
@@ -800,7 +807,7 @@ mod tests {
 
     fn make_capture_fixture_with(
         ep_id: &'static str,
-        mut extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
+        extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
         mode: GUID,
         initial_blob: Option<Vec<u8>>,
     ) -> Fixture {
@@ -808,6 +815,16 @@ mod tests {
             user_blob: initial_blob,
             ..StoreState::default()
         }));
+        make_capture_fixture_on(ep_id, store_state, extra, mode)
+    }
+
+    /// An object of `mode` on the endpoint whose stores are `store_state`.
+    fn make_capture_fixture_on(
+        ep_id: &'static str,
+        store_state: Arc<Mutex<StoreState>>,
+        mut extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
+        mode: GUID,
+    ) -> Fixture {
         let mut items = vec![(ep_id, Arc::clone(&store_state))];
         items.append(&mut extra);
         let coll: IMMDeviceCollection = FakeCollection { items }.into();

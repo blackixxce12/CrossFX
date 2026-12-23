@@ -157,12 +157,15 @@ impl BrowserRaw {
 pub const BROWSER_RAW: BrowserRaw = BrowserRaw::True;
 
 /// Whether a locked capture instance in `mode` (a `u128` GUID; `0` is a zero mode treated as
-/// [`MODE_DEFAULT`]) processes under `mic_apo`.
+/// [`MODE_DEFAULT`]) processes under `mic_apo`. A RAW stream meets the effect only where the
+/// microphone's mode list names RAW, so an object made for one is there to process it.
 #[must_use]
 pub const fn mic_apo_processes(mode_guid: u128, mic_apo: MicApo) -> bool {
     match mic_apo {
         MicApo::None => false,
-        MicApo::Default => mode_guid == 0 || mode_guid == MODE_DEFAULT_U128,
+        MicApo::Default => {
+            mode_guid == 0 || mode_guid == MODE_DEFAULT_U128 || mode_guid == MODE_RAW_U128
+        }
         MicApo::CommunicationsOnly => mode_guid == MODE_COMMUNICATIONS_U128,
     }
 }
@@ -305,6 +308,12 @@ pub const APO_CAPTURE_FMTID_U128: u128 = 0xB6E2_C4D1_9A57_4F38_8C20_5D1E_7A9B_3F
 pub const APO_CAPTURE_PARAMS_PID: u32 = 2;
 /// Property PID of the capture heartbeat in the `Volatile` store (`VT_BLOB`).
 pub const APO_CAPTURE_HEARTBEAT_PID: u32 = 3;
+/// Property PID of the heartbeat of the object of the RAW mode. Windows makes an object for
+/// every mode in use, so a RAW and a DEFAULT one may run at once: with one value between them
+/// each would hide the other.
+pub const APO_CAPTURE_RAW_HEARTBEAT_PID: u32 = 5;
+/// The mode code ([`ApoCaptureHeartbeat::mode`]) of a RAW object.
+pub const APO_CAPTURE_MODE_RAW: u32 = 3;
 /// `PKEY_CompositeFX_ModeEffectClsid`: `{d04e05a6-…},14` — the microphone's MFX composite
 /// (the capture CLSID is its sole entry).
 pub const PKEY_COMPOSITE_MFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
@@ -1542,7 +1551,8 @@ pub struct ApoCaptureHeartbeat {
     pub pid: u32,
     /// Counter bumped at each `LockForProcess`.
     pub lock_serial: u32,
-    /// Processing mode code of the instance (`0` = DEFAULT, `1` = COMMUNICATIONS, other = other).
+    /// Processing mode code of the instance (`0` = DEFAULT, `1` = COMMUNICATIONS, `3` = RAW,
+    /// other = other).
     pub mode: u32,
     /// Last blob generation the effect published.
     pub applied_generation: u32,
@@ -1664,6 +1674,43 @@ impl ApoCaptureHeartbeat {
     #[must_use]
     pub fn processing_at_mode(&self, now_filetime: u64, mode: u32) -> bool {
         self.fresh_at(now_filetime) && self.mode == mode && self.chain_runs()
+    }
+}
+
+/// The heartbeats of a microphone's DEFAULT and RAW objects, as they were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureHeartbeats {
+    /// Of the object of the ordinary streams ([`APO_CAPTURE_HEARTBEAT_PID`]).
+    pub default: Option<ApoCaptureHeartbeat>,
+    /// Of the object of the RAW streams ([`APO_CAPTURE_RAW_HEARTBEAT_PID`]).
+    pub raw: Option<ApoCaptureHeartbeat>,
+}
+
+impl CaptureHeartbeats {
+    /// The one that speaks for the microphone: the DEFAULT object's, unless it is gone or idle
+    /// while the RAW object is there or at work.
+    #[must_use]
+    pub fn leading(&self, now_filetime: u64) -> Option<ApoCaptureHeartbeat> {
+        let Some(raw) = self.raw.filter(|raw| raw.fresh_at(now_filetime)) else {
+            return self.default;
+        };
+        match self.default {
+            Some(default)
+                if default.fresh_at(now_filetime)
+                    && (default.chain_runs() || !raw.chain_runs()) =>
+            {
+                Some(default)
+            }
+            _ => Some(raw),
+        }
+    }
+
+    /// Those written lately enough to say what happens now.
+    pub fn fresh(&self, now_filetime: u64) -> impl Iterator<Item = ApoCaptureHeartbeat> + use<> {
+        let both = [self.default, self.raw];
+        both.into_iter()
+            .flatten()
+            .filter(move |heartbeat| heartbeat.fresh_at(now_filetime))
     }
 }
 

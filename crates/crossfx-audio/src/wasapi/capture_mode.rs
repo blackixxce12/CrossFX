@@ -12,7 +12,8 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::apo::{
-    ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO, CaptureApoHoldOutcome, MIC_APO,
+    ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO, CaptureApoHoldOutcome,
+    CaptureHeartbeats, MIC_APO,
 };
 use crossfx_core::audio_mode::{InputFacts, MicApoPath, SelectedMicrophone, resolve_input};
 use crossfx_core::messages::{AudioToUi, InputDspParams};
@@ -30,10 +31,10 @@ use super::{Engine, System};
 pub(crate) struct CaptureHold {
     token: u64,
     since: Instant,
-    /// Fresh heartbeat observed before disengagement: `(host pid, lock_serial)`; `None` when no
-    /// fresh heartbeat existed (stale/absent store). A confirmation needs a new lock (a different
-    /// pid or lock serial; wrap-safe inequality).
-    baseline_lock: Option<(u32, u32)>,
+    /// The locks whose heartbeats were fresh before disengagement, as `(host pid, lock_serial)`:
+    /// of the DEFAULT and of the RAW object. A confirmation needs a new lock (another pid or lock
+    /// serial; the serial is counted across the objects of a host).
+    baseline_locks: Vec<(u32, u32)>,
     disengage_generation: Option<u32>,
     outcome: Option<CaptureApoHoldOutcome>,
 }
@@ -112,10 +113,10 @@ impl<S: System> Engine<S> {
                 .chain(fresh.registered.iter().cloned())
                 .chain(fresh.listed.iter().cloned())
                 .find(|id| {
-                    self.system.read_capture_heartbeat(id).is_some_and(|hb| {
-                        let view = capture_apo::heartbeat_view(&hb, now_ft, MIC_APO);
-                        view.fresh && capture_apo::heartbeat_mode_matches(&hb, MIC_APO)
-                    })
+                    self.system
+                        .read_capture_heartbeats(id)
+                        .fresh(now_ft)
+                        .any(|hb| capture_apo::heartbeat_mode_matches(&hb, MIC_APO))
                 });
             if id.is_some() {
                 self.capture_restart_verified = true;
@@ -401,6 +402,7 @@ impl<S: System> Engine<S> {
 
     /// Clear the heartbeat view, read timestamp and watchdog (engage/disengage/target change).
     fn reset_capture_heartbeat(&mut self) {
+        self.capture_heartbeats = CaptureHeartbeats::default();
         self.capture_last_heartbeat = None;
         self.capture_hb_view = CaptureHeartbeatView::default();
         self.capture_last_hb_read = None;
@@ -769,9 +771,11 @@ impl<S: System> Engine<S> {
         let target = self.capture_probe.selected_id.clone();
         let baseline = target
             .as_deref()
-            .and_then(|id| self.system.read_capture_heartbeat(id))
-            .filter(|heartbeat| heartbeat.fresh_at(now_ft))
-            .map(|heartbeat| (heartbeat.pid, heartbeat.lock_serial));
+            .map(|id| self.system.read_capture_heartbeats(id))
+            .unwrap_or_default()
+            .fresh(now_ft)
+            .map(|heartbeat| (heartbeat.pid, heartbeat.lock_serial))
+            .collect::<Vec<_>>();
         let mut endpoints = self.capture_disengage_endpoints(target.as_deref());
         if let Some(target) = &target
             && !endpoints.iter().any(|id| id == target)
@@ -783,11 +787,13 @@ impl<S: System> Engine<S> {
         // Same write + retry-on-failure path as every other disengage: a failed hold blob stays
         // in `capture_disengage_retry` and is retried every 200 ms, never silently left engaged.
         let generation = self.write_disengage_capture(&endpoints, &params, now);
-        let _ = now_ft;
+        log::info!(
+            "capture APO: calibration hold {token} disengaged (generation {generation}, baseline locks {baseline:?})"
+        );
         self.capture_hold = Some(CaptureHold {
             token,
             since: now,
-            baseline_lock: baseline,
+            baseline_locks: baseline,
             disengage_generation: Some(generation),
             outcome: None,
         });
@@ -795,9 +801,6 @@ impl<S: System> Engine<S> {
             token,
             outcome: CaptureApoHoldOutcome::Pending,
         });
-        log::info!(
-            "capture APO: calibration hold {token} disengaged (generation {generation}, baseline lock {baseline:?})"
-        );
         self.publish_capture_status(now, true);
     }
 
@@ -850,10 +853,11 @@ impl<S: System> Engine<S> {
             .capture_last_hb_read
             .is_none_or(|at| now.saturating_duration_since(at) >= super::apo::APO_HEARTBEAT_POLL);
         if due {
-            self.capture_last_heartbeat = self.system.read_capture_heartbeat(target);
+            self.capture_heartbeats = self.system.read_capture_heartbeats(target);
             self.capture_last_hb_read = Some(now);
         }
         let now_ft = self.system.now_filetime();
+        self.capture_last_heartbeat = self.capture_heartbeats.leading(now_ft);
         self.capture_hb_view = match self.capture_last_heartbeat.as_ref() {
             Some(heartbeat) => capture_apo::heartbeat_view(heartbeat, now_ft, MIC_APO),
             None => CaptureHeartbeatView::default(),
@@ -899,29 +903,32 @@ impl<S: System> Engine<S> {
             return;
         };
         let generation = hold.disengage_generation.unwrap_or(0);
-        let baseline = hold.baseline_lock;
+        let baseline = hold.baseline_locks.clone();
         let last_ack = self.capture_last_heartbeat;
-        let fresh = last_ack.filter(|heartbeat| heartbeat.fresh_at(now_ft));
-        let is_new_lock = |heartbeat: &ApoCaptureHeartbeat| match baseline {
-            None => true,
-            Some((pid, lock_serial)) => {
-                heartbeat.pid != pid || heartbeat.lock_serial != lock_serial
-            }
+        // The measurement hears the microphone through one of the two objects: which one, the
+        // engine cannot tell, so neither may still process.
+        let fresh: Vec<ApoCaptureHeartbeat> = self.capture_heartbeats.fresh(now_ft).collect();
+        let is_new_lock = |heartbeat: &ApoCaptureHeartbeat| {
+            !baseline.contains(&(heartbeat.pid, heartbeat.lock_serial))
         };
         let mut outcome = None;
-        if let Some(heartbeat) = fresh
-            && is_new_lock(&heartbeat)
-            && capture_apo::heartbeat_acknowledges_disengage(&heartbeat, now_ft, generation)
+        if !fresh.iter().any(ApoCaptureHeartbeat::chain_runs)
+            && fresh.iter().any(|heartbeat| {
+                is_new_lock(heartbeat)
+                    && capture_apo::heartbeat_acknowledges_disengage(heartbeat, now_ft, generation)
+            })
         {
             outcome = Some(CaptureApoHoldOutcome::Confirmed);
         }
         if outcome.is_none() && now.saturating_duration_since(hold.since) >= CAPTURE_DISENGAGE_BOUND
         {
-            outcome = Some(match fresh {
-                Some(heartbeat) if heartbeat.chain_runs() && !is_new_lock(&heartbeat) => {
-                    CaptureApoHoldOutcome::MicrophoneInUse
-                }
-                _ => CaptureApoHoldOutcome::CouldNotConfirm,
+            let in_use = fresh
+                .iter()
+                .any(|heartbeat| heartbeat.chain_runs() && !is_new_lock(heartbeat));
+            outcome = Some(if in_use {
+                CaptureApoHoldOutcome::MicrophoneInUse
+            } else {
+                CaptureApoHoldOutcome::CouldNotConfirm
             });
         }
         if let Some(outcome) = outcome {
@@ -929,7 +936,7 @@ impl<S: System> Engine<S> {
                 hold.outcome = Some(outcome);
             }
             log::info!(
-                "capture APO: calibration hold {token} on {} -> {outcome:?} (baseline lock {baseline:?}, \
+                "capture APO: calibration hold {token} on {} -> {outcome:?} (baseline locks {baseline:?}, \
                  last ack: {:?}, generation {generation})",
                 target.as_deref().unwrap_or("-"),
                 last_ack.map(|heartbeat| (
