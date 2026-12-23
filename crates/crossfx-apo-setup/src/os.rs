@@ -937,7 +937,7 @@ pub trait Os {
     fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError>;
     /// Install the SYSTEM scheduled task `CrossFX Engine Repair` running the fixed hidden verb
     /// `task-c` (fixed compiled helper path, no arguments; fixed name; logon, periodic repetition
-    /// and on-demand triggers; IgnoreNew; explicit task SDDL granting `console_sid` Run only plus
+    /// and on-demand triggers; IgnoreNew; explicit task SDDL granting `console_sid` read and run plus
     /// SYSTEM and Administrators full control).
     ///
     /// # Errors

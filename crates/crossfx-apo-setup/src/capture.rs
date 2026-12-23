@@ -212,8 +212,10 @@ fn list_is_exact_ours(list: &[String], our_clsid: &str) -> bool {
 }
 
 /// Explicit security descriptor for the `CrossFX Engine Repair` task: SYSTEM and Administrators
-/// full control, the active console user's SID **Run only** (`TASK_RUN`, 0x10). Validates the SID
-/// shape (no injection into the SDDL/XML).
+/// full control, the active console user's SID read and execute (`FRFX`). Task Scheduler checks a
+/// task's DACL with file rights: `GetTask` needs file read, `IRegisteredTask::Run` file execute;
+/// neither lets the user change or delete the task. Validates the SID shape (no injection into the
+/// SDDL/XML).
 ///
 /// # Errors
 /// `console_sid` is not a bare `S-1-…` SID string.
@@ -222,7 +224,7 @@ pub fn engine_repair_task_sddl(console_sid: &str) -> Result<String, OsError> {
         return Err(OsError::new("engine repair task sid", 87));
     }
     Ok(format!(
-        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00000010;;;{console_sid})"
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{console_sid})"
     ))
 }
 
@@ -1627,10 +1629,21 @@ pub fn cleanup_for_removal<O: Os>(
 }
 
 /// On `register --from-installer` (upgrade), if the capture COM class exists from an earlier
-/// path E, refresh/repoint it alongside the render COM so the DLL path/version stays loadable.
-/// Never adds capture COM or any capture endpoint.
+/// path E, refresh/repoint it alongside the render COM so the DLL path/version stays loadable,
+/// and register the repair task again with this version's definition and DACL (the one 1.2.0-1.2.2
+/// registered cannot be started by the user it was meant for). Never adds capture COM or any
+/// capture endpoint; without a registered microphone no task is made.
 pub fn refresh_capture_com_if_present<O: Os>(os: &mut O, host: &HostFacts) -> CaptureReport {
     let mut out = CaptureReport::default();
+    if let Some(sid) = host.console_user_sid.as_deref()
+        && any_capture_reference_left(os).unwrap_or(false)
+        && let Err(error) = os.install_engine_repair_task(sid)
+    {
+        // The task of the earlier version stays, and its periodic run does the work.
+        out.lines.push(format!(
+            "capture: refreshing the repair task failed: {error}"
+        ));
+    }
     let dll = decide::dll_path(&host.program_files);
     let dll_str = dll.to_string_lossy().into_owned();
     let Ok(current) = os.read_capture_com_state() else {
@@ -2600,10 +2613,7 @@ mod capture_tests {
         assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
         assert!(!xml.contains(sid), "the console SID is in the SDDL only");
         let sddl = engine_repair_task_sddl(sid).expect("sddl");
-        assert_eq!(
-            sddl,
-            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00000010;;;S-1-5-21-1001)"
-        );
+        assert_eq!(sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;S-1-5-21-1001)");
         assert!(engine_repair_task_sddl("S-1-5-21-1001);(A;;FA;;;WD").is_err());
         assert!(engine_repair_task_sddl("not-a-sid").is_err());
         assert!(engine_repair_task_xml("", sid).is_err());

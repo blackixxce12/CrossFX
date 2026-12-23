@@ -4731,3 +4731,29 @@ fn a_clock_correction_does_not_end_a_pending_microphone_restart() {
     fake.host.boot_marker += 60 * SECOND;
     assert_eq!(finalize(&mut fake).exit, Exit::Changed);
 }
+
+// -------------------------------------------------------------------------------------------------
+// The repair task's rights (R3-2)
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_upgrade_registers_the_repair_task_of_a_microphone_again() {
+    let options = from_installer_options(DriverOutcome::Code(0), true);
+    let mut fake = microphone_only_then_staged_dll();
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "install_engine_repair_task"), 1);
+    // A failure leaves the earlier task and does not fail the installer's step.
+    let mut fake = microphone_only_then_staged_dll();
+    fake.fail_install_repair_task = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.engine_repair_task_present);
+    assert_microphone_kept(&fake);
+    // No microphone, no task.
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "install_engine_repair_task"), 0);
+}
