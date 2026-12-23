@@ -438,9 +438,9 @@ pub fn run(env: &Environment) -> Report {
         // the endpoints, the driver's devnodes and CrossFX's registry keys, read only. The input
         // check needs the capture probe for the microphone the settings select.
         let (chosen_input, input_enabled, pc_sound_in_mic) = chosen_audio_input(&env.settings_path);
-        let input_device = chosen_input_device(&env.settings_path);
+        let (input_device, ranking) = chosen_input_device(&env.settings_path);
         let probe = running.then(|| {
-            crossfx_audio::ModeProbe::read_for_input(Some(&input_device))
+            crossfx_audio::ModeProbe::read_for_input(Some(&input_device), ranking)
                 .map_err(|err| err.to_string())
         });
         let mode = ModeCheck::of(probe, &chosen_audio_mode(&env.settings_path));
@@ -568,16 +568,19 @@ fn chosen_audio_input(path: &Path) -> (crossfx_core::AudioInputMode, bool, bool)
     )
 }
 
-/// The input device the settings file selects, read only (empty when absent or unparsable).
+/// The input device the settings file selects, and how it ranks the input devices, read only
+/// (empty when absent or unparsable).
 #[cfg(windows)]
-fn chosen_input_device(path: &Path) -> String {
+fn chosen_input_device(path: &Path) -> (String, Vec<String>) {
+    let input = crossfx_core::DeviceDirection::Input;
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str::<Settings>(&text).ok())
         .map(|settings| {
-            settings
-                .device_name(crossfx_core::DeviceDirection::Input)
-                .to_owned()
+            (
+                settings.device_name(input).to_owned(),
+                crate::priority::ranking(&settings, input),
+            )
         })
         .unwrap_or_default()
 }

@@ -257,6 +257,10 @@ pub use wasapi::disengage_capture_all_registered;
 /// run once (`wasapi::guard`; the driver design §4.8).
 #[cfg(windows)]
 pub use wasapi::guard as wasapi_guard;
+/// Whether a device's name in the Sound settings is a virtual cable's
+/// (`wasapi::endpoints::is_cable_name`).
+#[cfg(windows)]
+pub use wasapi::is_cable_name;
 /// What the Windows engine sees, as a report for a person to read: every endpoint as the engine
 /// classifies it, the virtual device each lane would stand on, the formats, the defaults and the
 /// original FxSound. Read only: nothing is changed (`wasapi::probe`).
@@ -746,6 +750,10 @@ pub struct StartOptions {
     pub output_device: String,
     /// The device the settings save for the input lane, as [`Self::output_device`].
     pub input_device: String,
+    /// Whether [`Self::input_device`] is a virtual cable by the name the settings have for it
+    /// ([`is_cable_name`]): the endpoints cannot say so once the cable is uninstalled, and it
+    /// would read as the user's microphone, unplugged. Linux ignores it.
+    pub input_device_is_cable: bool,
 }
 
 impl Default for StartOptions {
@@ -764,6 +772,7 @@ impl Default for StartOptions {
             known_processors: Vec::new(),
             output_device: String::new(),
             input_device: String::new(),
+            input_device_is_cable: false,
         }
     }
 }
@@ -984,6 +993,7 @@ impl AudioEngine {
             known_processors: _,
             output_device: _,
             input_device: _,
+            input_device_is_cable: _,
         } = options;
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;

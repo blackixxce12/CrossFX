@@ -157,6 +157,39 @@ fn without_instance_number(name: &str) -> &str {
     rest.strip_prefix("- ").unwrap_or(name)
 }
 
+/// The cable an adapter's name, in lower case, says it is.
+fn cable_adapter(adapter: &str) -> Option<VirtualKind> {
+    // Only here, where the name is matched: the adapter's name as Windows gives it, number
+    // and all, is what tells one instance's twin from another's (`capture_twin`).
+    let adapter = without_instance_number(adapter.trim());
+    if adapter.starts_with("vb-audio virtual cable") {
+        Some(VirtualKind::VbCable)
+    } else if adapter.starts_with("vb-audio cable ") || adapter.starts_with("vb-audio hi-fi cable")
+    {
+        Some(VirtualKind::VbAudioCable)
+    } else if adapter == "virtual audio cable" || adapter.starts_with("virtual audio cable ") {
+        Some(VirtualKind::VirtualAudioCable)
+    } else {
+        None
+    }
+}
+
+/// The adapter an endpoint's friendly name, in lower case, ends with in brackets:
+/// "cable input (vb-audio virtual cable)".
+fn adapter_in_brackets(friendly: &str) -> &str {
+    friendly
+        .rsplit_once('(')
+        .map(|(_, inside)| inside.trim_end_matches(')').trim())
+        .unwrap_or_default()
+}
+
+/// Whether `friendly`, the name the Sound settings show, is a virtual cable's: all there is to
+/// tell by for a device that is not there any more, whose name the settings still have.
+#[must_use]
+pub fn is_cable_name(friendly: &str) -> bool {
+    cable_adapter(adapter_in_brackets(&friendly.to_lowercase())).is_some()
+}
+
 impl Endpoint {
     /// Which virtual device this endpoint is part of, if any (module docs, "The virtual devices").
     pub(crate) fn virtual_kind(&self) -> Option<VirtualKind> {
@@ -172,29 +205,12 @@ impl Endpoint {
         let friendly = self.friendly_name.to_lowercase();
         let adapter = self.interface_name.to_lowercase();
         let adapter = if adapter.is_empty() {
-            // An endpoint whose adapter says nothing is named after it in brackets:
-            // "CABLE Input (VB-Audio Virtual Cable)".
-            friendly
-                .rsplit_once('(')
-                .map(|(_, inside)| inside.trim_end_matches(')').trim().to_owned())
-                .unwrap_or_default()
+            // An endpoint whose adapter says nothing is named after it in brackets.
+            adapter_in_brackets(&friendly).to_owned()
         } else {
             adapter
         };
-        // Only here, where the name is matched: the adapter's name as Windows gives it, number
-        // and all, is what tells one instance's twin from another's (`capture_twin`).
-        let adapter = without_instance_number(adapter.trim());
-        if adapter.starts_with("vb-audio virtual cable") {
-            Some(VirtualKind::VbCable)
-        } else if adapter.starts_with("vb-audio cable ")
-            || adapter.starts_with("vb-audio hi-fi cable")
-        {
-            Some(VirtualKind::VbAudioCable)
-        } else if adapter == "virtual audio cable" || adapter.starts_with("virtual audio cable ") {
-            Some(VirtualKind::VirtualAudioCable)
-        } else {
-            None
-        }
+        cable_adapter(&adapter)
     }
 
     /// Whether this endpoint is one of FxSound LLC's drivers', and on what fact
@@ -1043,6 +1059,16 @@ pub(crate) mod tests {
         assert!(!offered_alone(&fxsound()));
         assert!(offered_alone(&speakers()));
         assert!(offered_alone(&microphone()));
+    }
+
+    #[test]
+    fn a_cable_is_told_by_the_name_the_settings_keep() {
+        for endpoint in cable().iter().chain(&cable_2()).chain(&cable_a()) {
+            assert!(is_cable_name(&endpoint.friendly_name), "{endpoint:?}");
+        }
+        for name in [microphone().friendly_name.as_str(), "", "CABLE Output"] {
+            assert!(!is_cable_name(name), "{name}");
+        }
     }
 
     #[test]

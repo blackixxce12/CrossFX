@@ -1330,7 +1330,10 @@ impl SettingsState {
                 "vendor_effects" => tr(MIC_CAPTURE_VENDOR_EFFECTS),
                 "enhancements_off" => tr(MIC_CAPTURE_ENHANCEMENTS_OFF),
                 "effect_pack" => tr("An effect pack of Windows is in use"),
-                "ineligible" | "malformed_fx" => tr(MIC_CAPTURE_INELIGIBLE),
+                "ineligible" | "malformed_fx" => crate::modes::input_reason_of(
+                    crossfx_core::audio_mode::InputReason::Ineligible,
+                    self.modes.microphone.as_deref(),
+                ),
                 "device_format" | "unsupported_format" => tr(MIC_CAPTURE_FORMAT),
                 "out_of_memory" => tr(MIC_CAPTURE_OUT_OF_MEMORY),
                 "windows_10" => tr("Windows 11 only"),
@@ -4099,8 +4102,6 @@ pub const MIC_CAPTURE_NOT_REGISTERED: &str = "Not set up, press Repair";
 pub const MIC_CAPTURE_VENDOR_EFFECTS: &str = "Has the maker's own effects";
 /// Path `none` with audio enhancements off.
 pub const MIC_CAPTURE_ENHANCEMENTS_OFF: &str = "Audio enhancements are off";
-/// Path `none` when the microphone is otherwise ineligible.
-pub const MIC_CAPTURE_INELIGIBLE: &str = "Not a device CrossFX's effect can use";
 /// Path `none` when the microphone's format is outside the capture APO's scope.
 pub const MIC_CAPTURE_FORMAT: &str = "Format outside 16–192 kHz, 1–2 channels";
 /// Path `none` when Windows' audio had too little memory for the effect.

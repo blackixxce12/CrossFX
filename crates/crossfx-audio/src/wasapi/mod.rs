@@ -309,6 +309,7 @@ use crate::{
 };
 
 pub use apo::{disengage_apo_all_registered, disengage_capture_all_registered};
+pub use endpoints::is_cable_name;
 pub use probe::{
     MicrophoneProbe, ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe,
     session_meters,
@@ -2184,6 +2185,10 @@ pub(crate) struct Engine<S: System> {
     /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are
     /// its own (K8).
     fxsound_listed: HashSet<String>,
+    /// The recording endpoints known this run to be a virtual device's, there or not any more: a
+    /// cable uninstalled is still no microphone that will be plugged in again
+    /// ([`Self::capture_selected_microphone_id`]).
+    virtual_inputs: HashSet<String>,
     /// The FxSound driver's devnodes and the install's facts as last read
     /// ([`System::driver_scan`]).
     scan: driver::Scan,
@@ -2460,6 +2465,11 @@ impl<S: System> Engine<S> {
             crossfx_ours: Vec::new(),
             seen_left: None,
             fxsound_listed: HashSet::new(),
+            virtual_inputs: options
+                .input_device_is_cable
+                .then(|| options.input_device.clone())
+                .into_iter()
+                .collect(),
             scan: driver::Scan::default(),
             // Read at the start ([`Self::start`]).
             console: true,
@@ -2663,6 +2673,15 @@ impl<S: System> Engine<S> {
                         .iter()
                         .filter(|endpoint| {
                             endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
+                        })
+                        .map(|endpoint| endpoint.id.clone()),
+                );
+                self.virtual_inputs.extend(
+                    self.endpoints
+                        .iter()
+                        .filter(|endpoint| {
+                            endpoint.direction == DeviceDirection::Input
+                                && endpoint.virtual_kind().is_some()
                         })
                         .map(|endpoint| endpoint.id.clone()),
                 );
@@ -5894,15 +5913,20 @@ impl<S: System> Engine<S> {
             .and_then(|placed| placed.before.clone())
     }
 
+    /// The default the device rules start from, among `devices`.
+    fn users_default(&self, direction: DeviceDirection, devices: &[DeviceInfo]) -> Option<String> {
+        if self.is_blind(direction) {
+            // Nothing says which device is the user's: the likeliest ([`likely`]).
+            self.likeliest(direction, devices)
+        } else {
+            self.rules_default(direction)
+        }
+    }
+
     /// Ask the device rules for a lane's device, and remember what they saw.
     fn choose(&mut self, direction: DeviceDirection, ours: &str, now: Instant) -> Choice {
         let devices = self.device_infos();
-        let current = if self.is_blind(direction) {
-            // Nothing says which device is the user's: the likeliest ([`likely`]).
-            self.likeliest(direction, &devices)
-        } else {
-            self.rules_default(direction)
-        };
+        let current = self.users_default(direction, &devices);
         let selection = devices::choose_device(
             &devices,
             direction,

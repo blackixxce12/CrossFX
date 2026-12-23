@@ -1354,6 +1354,7 @@ impl App {
                 if node_name.is_some() {
                     self.preset_device[slot].clone_from(&node_name);
                 }
+                self.save_the_microphone_for_a_gone_cable();
                 self.show_lane_selections();
                 if moved_on_its_own && let Some(node_name) = node_name {
                     self.quietly(|app| app.bring_back_device_preset(direction, &node_name));
@@ -1630,6 +1631,7 @@ impl App {
         // Where each lane stands is settled step by step below — the list, the saved devices
         // announced, a newcomer taken — and said once, where it ends up.
         self.place_lane_selections();
+        self.save_the_microphone_for_a_gone_cable();
         let mut messages = self.device_priority_messages();
         messages.extend(self.saved_devices_for_engine());
         for (direction, newcomer) in DeviceDirection::ALL.into_iter().zip(learned.promoted) {
@@ -1639,6 +1641,35 @@ impl App {
         }
         self.note_lane_devices();
         messages
+    }
+
+    /// Save the microphone the lane is on in place of a cable that is not there to pick any more,
+    /// uninstalled or CrossFX's own now: versions before 1.3 let one be saved, and it named no
+    /// microphone. A cable still listed is the user's to keep.
+    fn save_the_microphone_for_a_gone_cable(&mut self) {
+        let input = DeviceDirection::Input;
+        let listed = |name: &str| {
+            self.state
+                .devices
+                .iter()
+                .find(|device| device.direction == input && device.name == name)
+        };
+        let Some(real) = self
+            .attached(input)
+            .and_then(listed)
+            .filter(|device| !device.is_virtual)
+            .map(|device| device.name.clone())
+        else {
+            return;
+        };
+        if !saves_a_cable(&self.settings) || listed(self.settings.device_name(input)).is_some() {
+            return;
+        }
+        log::info!("the saved microphone was a virtual cable; saving the one in use, {real}");
+        self.settings.set_device_name(input, &real);
+        self.settings_dirty = true;
+        // The lane is on it: nothing to announce, and no pick of the user's.
+        self.announced_device[lane_index(input)] = Some(real);
     }
 
     /// The rankings the engine has not been given yet ([`device_priority`]), each lane's once per
@@ -5652,7 +5683,18 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         known_processors: settings.known_processors.clone(),
         output_device: saved(DeviceDirection::Output),
         input_device: saved(DeviceDirection::Input),
+        input_device_is_cable: saves_a_cable(settings),
     }
+}
+
+/// Whether the microphone the settings save is a virtual cable, by the name they have for it.
+fn saves_a_cable(settings: &Settings) -> bool {
+    let saved = settings.device_name(DeviceDirection::Input);
+    settings.device_configs.iter().any(|config| {
+        config.direction == DeviceDirection::Input
+            && config.device_id == saved
+            && crate::platform::is_cable_name(&config.device_name)
+    })
 }
 
 /// Both lanes' claim on the session default, taken (`want`) or handed back — what the power switch
@@ -5946,9 +5988,14 @@ fn saved_device_to_announce(
     announced: &mut Option<String>,
 ) -> Option<UiToAudio> {
     let wanted = settings.device_name(direction);
+    // A cable saved as the microphone may never be listed again — uninstalled, or CrossFX's own
+    // now — and the lane is still the user's to have: the engine finds the microphone.
     let listed = devices
         .iter()
-        .any(|d| d.name == wanted && d.direction == direction);
+        .any(|d| d.name == wanted && d.direction == direction)
+        || (direction == DeviceDirection::Input
+            && saves_a_cable(settings)
+            && devices.iter().any(|d| d.direction == direction));
     if !settings.lane_enabled(direction) {
         *announced = None;
         return None;
@@ -9878,6 +9925,63 @@ mod tests {
         );
         // The engine runs the speakers' lane already; there is nothing to move it to.
         assert_eq!(app.saved_devices_for_engine(), []);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_cable_that_is_gone_gives_way_to_the_microphone_in_use() {
+        const CABLE: &str = "{0.0.1.00000000}.{cable-out}";
+        const REAL: &str = "alsa_input.usb-fifine";
+        let cable = AudioDevice {
+            description: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_virtual: true,
+            ..device(CABLE, IN, false)
+        };
+        let attached = |name: &str| AudioToUi::Attached {
+            direction: IN,
+            node_name: Some(name.to_owned()),
+        };
+        // What 1.2.x left: the cable picked while it was listed, and learnt by its name.
+        let mut app = app_remembering(true, OUT);
+        let mut with_cable = both_devices();
+        with_cable.push(cable);
+        app.adopt_device_list(with_cable.clone());
+        app.settings.set_device_name(IN, CABLE);
+        app.users_microphone = None;
+        assert!(engine_start_options(&app.settings, "en").input_device_is_cable);
+
+        // Listed, it is the user's to keep, wherever the engine puts the lane.
+        assert_eq!(announcements(&mut app, with_cable), [select(CABLE, IN)]);
+        app.receive(attached(REAL));
+        assert_eq!(app.settings.device_name(IN), CABLE);
+
+        // Gone at the next start: the lane is asked for all the same, once…
+        app.announced_device = [None, None];
+        app.attached = [None, None];
+        let said = announcements(&mut app, both_devices());
+        assert!(said.contains(&select(CABLE, IN)), "{said:?}");
+        assert_eq!(announcements(&mut app, both_devices()), []);
+        // …and the microphone the engine finds is saved, with no word of the user's on it.
+        app.receive(attached(REAL));
+        assert_eq!(app.settings.device_name(IN), REAL);
+        assert_eq!(app.users_microphone, None);
+        assert_eq!(announcements(&mut app, both_devices()), []);
+        assert!(!engine_start_options(&app.settings, "en").input_device_is_cable);
+    }
+
+    #[test]
+    fn a_saved_microphone_that_is_unplugged_stays_saved() {
+        let mut app = app_remembering(true, OUT);
+        let mut devices = both_devices();
+        devices.push(device("alsa_input.webcam", IN, false));
+        app.adopt_device_list(devices.clone());
+        devices.remove(1);
+        app.adopt_device_list(devices);
+        app.receive(AudioToUi::Attached {
+            direction: IN,
+            node_name: Some("alsa_input.webcam".to_owned()),
+        });
+        assert_eq!(app.settings.device_name(IN), "alsa_input.usb-fifine");
     }
 
     #[test]

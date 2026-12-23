@@ -1050,6 +1050,8 @@ pub struct ModesPane {
     pub driver_busy: bool,
     /// The engine's last audio input resolution (Windows, 1.2.1): independent of the output.
     pub input: Option<crossfx_core::audio_mode::InputResolution>,
+    /// The name of the microphone the input resolution is about, where it is known.
+    pub microphone: Option<String>,
 }
 
 /// The primary action of entry 1 for its current reason (rev 4 R4-D42).
@@ -1351,6 +1353,17 @@ pub fn input_reason_label(reason: InputReason) -> String {
     tr(reason.label())
 }
 
+/// An input reason's label with the microphone it is about, where the reason alone would leave the
+/// user to guess which device it means. The name last: a line too narrow cuts it, not the reason.
+#[must_use]
+pub fn input_reason_of(reason: InputReason, microphone: Option<&str>) -> String {
+    let label = input_reason_label(reason);
+    match microphone.filter(|name| !name.is_empty()) {
+        Some(name) if reason == InputReason::Ineligible => format!("{label}: {name}"),
+        _ => label,
+    }
+}
+
 /// Notice N7 for an input choice that cannot run and the entry used instead.
 #[must_use]
 pub fn input_n7(unavailable: InputUnavailable, effective: InputEntry) -> String {
@@ -1548,7 +1561,7 @@ impl ModesPane {
         if let Some(entry) = hovered
             && let Some(reason) = self.input_reason(entry)
         {
-            return Some(input_reason_label(reason));
+            return Some(input_reason_of(reason, self.microphone.as_deref()));
         }
         let resolution = self.input.as_ref()?;
         if resolution.path == InputPath::None(InputReason::InputOff) {
@@ -1561,7 +1574,10 @@ impl ModesPane {
                     InputEntry::Cable => InputPath::Cable,
                 }
         {
-            return Some(input_reason_label(unavailable.reason));
+            return Some(input_reason_of(
+                unavailable.reason,
+                self.microphone.as_deref(),
+            ));
         }
         match resolution.path {
             InputPath::Apo | InputPath::Cable => Some(if chosen.chosen().is_auto() {
@@ -1569,7 +1585,7 @@ impl ModesPane {
             } else {
                 tr(IN_USE)
             }),
-            InputPath::None(reason) => Some(input_reason_label(reason)),
+            InputPath::None(reason) => Some(input_reason_of(reason, self.microphone.as_deref())),
         }
     }
 
@@ -3421,6 +3437,34 @@ mod tests {
         facts.capture_pending = false;
         let pane = input_pane(&auto, facts);
         assert!(!pane.input_remove_available());
+    }
+
+    #[test]
+    fn a_microphone_no_effect_can_be_on_is_named_with_the_reason() {
+        let facts = InputFacts {
+            output_apo: true,
+            ..input_facts_for(SelectedMicrophone::Ineligible {
+                reason: "ineligible",
+            })
+        };
+        let chosen = crossfx_core::AudioInputMode::Apo;
+        let mut pane = input_pane(&chosen, facts);
+        let label = input_reason_label(InputReason::Ineligible);
+        assert_eq!(pane.input_status_line(&chosen, None), Some(label.clone()));
+        pane.microphone = Some("Line In (USB Audio)".to_owned());
+        let named = format!("{label}: Line In (USB Audio)");
+        for hovered in [None, Some(InputEntry::Apo)] {
+            assert_eq!(
+                pane.input_status_line(&chosen, hovered),
+                Some(named.clone())
+            );
+        }
+        // The other reasons say themselves what is wrong.
+        let maker = InputReason::VendorEffects;
+        assert_eq!(
+            input_reason_of(maker, pane.microphone.as_deref()),
+            input_reason_label(maker)
+        );
     }
 
     #[test]

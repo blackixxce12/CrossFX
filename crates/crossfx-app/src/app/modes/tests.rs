@@ -3626,3 +3626,67 @@ fn a_cancelled_or_failed_input_setup_clears_the_hold_and_rewrites_the_due() {
         );
     }
 }
+
+/// A cable picked in the list, while the engine has the effect on the real microphone: the record
+/// the helper registers by names that one, and the window says which one a reason is about.
+#[test]
+fn a_picked_cable_never_becomes_the_effects_microphone() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    const CABLE: &str = "{0.0.1.00000000}.{22222222-2222-4222-8222-222222222222}";
+    let mut snapshot = capture_snapshot("apo", "engaged", None);
+    let real = snapshot.endpoint.clone().expect("a microphone");
+    let due = crossfx_core::apo::canonical_endpoint_guid(&real).expect("an endpoint id");
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.audio_input_mode = AudioInputMode::Apo;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    a.state.devices = [
+        (real.as_str(), "Line In (USB Audio)"),
+        (CABLE, "CABLE Output"),
+    ]
+    .map(|(id, description)| crossfx_core::AudioDevice {
+        id: 0,
+        name: id.to_owned(),
+        description: description.to_owned(),
+        is_default: false,
+        direction: crossfx_core::DeviceDirection::Input,
+        form_factor: String::new(),
+        is_virtual: id == CABLE,
+    })
+    .to_vec();
+    tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+    a.users_microphone = Some(CABLE.to_owned());
+    let facts = |selected| InputFacts {
+        output_apo: true,
+        selected,
+        ..base_input_facts()
+    };
+    tell_input(
+        &mut a,
+        &AudioInputMode::Apo,
+        facts(SelectedMicrophone::Eligible { registered: true }),
+    );
+    a.receive(AudioToUi::ApoMicrophone(Some(snapshot.clone())));
+    assert_eq!(a.mode_record.mic_apo_due(), due);
+
+    tell_input(
+        &mut a,
+        &AudioInputMode::Apo,
+        facts(SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        }),
+    );
+    snapshot.path = "none".to_owned();
+    snapshot.state = "ineligible".to_owned();
+    a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+    assert_eq!(a.mode_record.mic_apo_due(), due);
+    let line = a
+        .modes_pane()
+        .input_status_line(&AudioInputMode::Apo, None)
+        .expect("a status line");
+    assert!(line.ends_with(": Line In (USB Audio)"), "{line}");
+}

@@ -128,6 +128,18 @@ impl App {
         (*mode == AudioInputMode::Apo).then(|| INPUT_APO_NEEDS_SETUP_NOTE.to_owned())
     }
 
+    /// The name of the microphone the capture APO is for, as the engine last said, while listed.
+    fn effects_microphone(&self) -> Option<String> {
+        let id = self.apo_microphone.as_ref()?.endpoint.as_deref()?;
+        self.state
+            .devices
+            .iter()
+            .find(|device| {
+                device.direction == crossfx_core::DeviceDirection::Input && device.name == id
+            })
+            .map(|device| device.description.clone())
+    }
+
     /// Take the engine's audio input resolution: keep it, raise the input N7 notice when an
     /// explicit choice newly cannot run and another path runs instead, refresh the microphone
     /// pane and the paper record (`mic_apo_due`), and publish `--watch`.
@@ -572,6 +584,7 @@ impl App {
             driver_remove_available,
             driver_busy: self.driver_busy(),
             input: self.audio_input.clone(),
+            microphone: self.effects_microphone(),
         }
     }
 
