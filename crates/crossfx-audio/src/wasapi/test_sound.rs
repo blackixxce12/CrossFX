@@ -14,7 +14,8 @@
 //!   and the pump's silence path is left as it is: it only counts a request as sound
 //!   (`LaneDsp::wants_to_run`). This is not a second stream to the real device. Never longer than
 //!   the longest a request can last ([`SILENCE_LONGEST`]); its session is hidden, and CrossFX's own
-//!   process is in no list of applications.
+//!   process is in no list of applications. In APO mode the effect plays the sound on the real
+//!   device, and the silence goes there ([`super::apo_stages`]).
 //!
 //! The thread that plays the silence is the real system's ([`Silence::start`]); the engine reaches
 //! it through `System::play_silence`, which the tests fake. No device's volume is read or written.
@@ -123,14 +124,9 @@ impl<S: System> Engine<S> {
     pub(super) fn play_probe(&mut self, request: &ProbeRequest, now: Instant) {
         // A test sound of the channel check replaces any measurement under way.
         self.interrupt_measure(now);
-        let virtual_device = self
-            .lanes
-            .get(DeviceDirection::Output)
-            .stream
-            .as_ref()
-            .map(|stream| stream.plan().capture.clone());
-        let Some(virtual_device) =
-            virtual_device.filter(|_| self.calibration.is_at(&request.device, &request.port))
+        let Some(runs_on) = self
+            .probe_runs_on()
+            .filter(|_| self.calibration.is_at(&request.device, &request.port))
         else {
             log::info!(
                 "calibration: test sound {} refused: the output lane is not on its device",
@@ -153,6 +149,24 @@ impl<S: System> Engine<S> {
                 crossfx_core::calibration::ProbeSound::Measure(_)
             ),
         };
+        self.hand_probe(arm, runs_on, SILENCE_LONGEST, now);
+    }
+
+    /// Hand `arm` to what plays it, the output lane or the effect, with silence into `runs_on` for
+    /// `longest` to run it. Whether it was taken.
+    pub(super) fn hand_probe(
+        &mut self,
+        arm: ProbeArm,
+        runs_on: String,
+        longest: Duration,
+        now: Instant,
+    ) -> bool {
+        let ends = now + longest;
+        if self.apo_effective() {
+            self.run_apo_silence(&runs_on, now, ends);
+            self.ask_apo_probe(arm, runs_on, now);
+            return true;
+        }
         if self
             .lane_events
             .get(DeviceDirection::Output)
@@ -162,30 +176,33 @@ impl<S: System> Engine<S> {
             log::warn!(
                 "calibration: the output lane's queue is full; the test sound is not played"
             );
-            return;
+            return false;
         }
-        let ends = now + SILENCE_LONGEST;
         match self.probe_silence.as_mut() {
             Some((_, until)) => *until = ends,
             None => {
                 self.probe_silence = self
                     .system
-                    .play_silence(&virtual_device, SILENCE_LONGEST)
+                    .play_silence(&runs_on, longest)
                     .map(|silence| (silence, ends));
             }
         }
         // An idle lane waits long for its packets: it is told at once.
         self.wake_output_stream();
+        true
     }
 
     /// `UiToAudio::StopProbe`: the lane fades the sound out, and the stream of silence goes a
     /// second later.
     pub(super) fn stop_probe(&mut self, now: Instant) {
-        if self
-            .lane_events
-            .get(DeviceDirection::Output)
-            .try_send(DspEvent::StopProbe)
-            .is_err()
+        self.stop_apo_probe();
+        // With no stream there is nobody to take it, and the queue would keep it for the next.
+        if !self.apo_effective()
+            && self
+                .lane_events
+                .get(DeviceDirection::Output)
+                .try_send(DspEvent::StopProbe)
+                .is_err()
         {
             log::warn!(
                 "calibration: the output lane's queue is full; the test sound is not stopped"
@@ -212,6 +229,7 @@ impl<S: System> Engine<S> {
     /// measurement is ended (the capture closed, the probe faded out).
     pub(super) fn forget_probe(&mut self) {
         self.interrupt_measure(Instant::now());
+        self.stop_apo_probe();
         self.probe_silence = None;
     }
 

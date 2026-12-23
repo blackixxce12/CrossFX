@@ -83,6 +83,8 @@ fn heartbeat(state: ApoAckState, generation: u32, written_at: u64) -> ApoHeartbe
         applied_generation: generation,
         applied_major: 1,
         applied_minor: 0,
+        known_minor: 0,
+        channel_mask: 0,
         state,
         sample_rate: 48_000,
         channels: 2,
@@ -1678,4 +1680,419 @@ fn applied_change_generation_advances_on_parameter_change_but_not_on_lease_renew
     h.tick(apo::APO_HEARTBEAT_POLL);
     assert_eq!(h.engine.apo_applied_change_generation, 3);
     assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 3);
+}
+
+// ---- the calibration, the soft stop and the test sound (1.3.0) ------------------------------
+
+/// A heartbeat of the 1.3.0 effect, written now.
+fn new_effect(h: &mut Harness, state: ApoAckState) -> ApoHeartbeat {
+    let now = h.fake().filetime;
+    ApoHeartbeat {
+        known_minor: crossfx_core::apo::APO_BLOB_MINOR_V1_2,
+        channel_mask: 0x3F,
+        channels: 6,
+        ..heartbeat(state, 1, now)
+    }
+}
+
+fn effect_says(h: &mut Harness, heartbeat: ApoHeartbeat) {
+    h.fake()
+        .apo_heartbeats
+        .insert(speakers().id.clone(), heartbeat);
+}
+
+fn calibrated() -> crossfx_core::calibration::OutputCalibration {
+    let mut entry = crossfx_core::calibration::OutputCalibration::new(&speakers().id, "");
+    entry.speakers_on = true;
+    entry.swap_front = true;
+    entry
+}
+
+fn sound(generation: u32, device: &str) -> crossfx_core::calibration::ProbeRequest {
+    use crossfx_core::calibration::{Listening, ProbeRequest, ProbeSound};
+    ProbeRequest {
+        generation,
+        device: device.to_owned(),
+        port: String::new(),
+        sound: ProbeSound::Channel(1),
+        listening: Listening::Speakers,
+        step: 2,
+    }
+}
+
+fn effect_answers(h: &mut Harness, arm: crossfx_core::apo::ApoProbeArm, phase: ProbePhase) {
+    let written_at = h.fake().filetime;
+    h.fake().apo_probes.insert(
+        speakers().id.clone(),
+        crossfx_core::apo::ApoProbeStatus {
+            pid: 1234,
+            lock_serial: 1,
+            id: arm.id,
+            generation: arm.generation,
+            phase,
+            slider_limits: false,
+            written_at,
+        },
+    );
+}
+
+use crossfx_core::calibration::{MeasureRefusal, ProbePhase, ProbeRefusal};
+
+#[test]
+fn the_effect_gets_the_calibration_and_the_soft_stop_with_the_blob() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let first = take_writes(&mut h).pop().expect("engaged").1;
+    assert!(first.stages.soft_stop, "the power is on");
+    assert!(h.messages().contains(&AudioToUi::CalibrationPlace(Some((
+        speakers().id.clone(),
+        String::new()
+    )))));
+
+    h.tick(Duration::from_millis(40));
+    take_writes(&mut h);
+    h.send(UiToAudio::SetOutputCalibrations(vec![calibrated()]));
+    h.tick(Duration::from_millis(40));
+    let writes = take_writes(&mut h);
+    let blob = writes.last().expect("a changed calibration is written").1;
+    assert!(
+        blob.stages
+            .calibration
+            .speakers
+            .is_some_and(|part| part.swap_front)
+    );
+    assert_eq!(blob.minor, crossfx_core::apo::APO_BLOB_MINOR_V1_2);
+
+    // What it runs at comes from the effect, and the status says what it plays.
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(250));
+    h.tick(Duration::from_millis(250));
+    let playing = h.engine.lanes.output.last_status.calibration;
+    assert!(playing.speakers);
+    assert_eq!(playing.entry, Some(0));
+    assert_eq!(playing.layout.positions().iter().flatten().count(), 6);
+    assert_eq!(
+        playing.layout,
+        crossfx_core::calibration::Layout::of_mask(0x3F, 6),
+        "the effect and the engine read a mask alike"
+    );
+}
+
+#[test]
+fn an_older_effect_is_told_apart_and_its_status_claims_no_calibration() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.send(UiToAudio::SetOutputCalibrations(vec![calibrated()]));
+    let now = h.fake().filetime;
+    effect_says(&mut h, heartbeat(ApoAckState::Processing, 1, now));
+    h.tick(Duration::from_millis(250));
+    h.tick(Duration::from_millis(250));
+    assert!(!h.engine.lanes.output.last_status.calibration.speakers);
+
+    let _ = h.messages();
+    h.send(UiToAudio::PlayProbe(sound(7, &speakers().id)));
+    let now = h.fake().filetime;
+    effect_says(&mut h, heartbeat(ApoAckState::Processing, 1, now));
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    assert!(h.messages().contains(&AudioToUi::ProbeRefused {
+        generation: 7,
+        reason: ProbeRefusal::EffectOutdated,
+    }));
+    assert!(h.engine.probe_silence.is_none());
+    assert!(
+        take_writes(&mut h)
+            .iter()
+            .all(|(_, blob)| blob.stages.probe.is_none())
+    );
+    h.send(UiToAudio::Measure(
+        crossfx_core::calibration::MeasureRequest {
+            generation: 8,
+            device: speakers().id.clone(),
+            port: String::new(),
+            mic: microphone().id.clone(),
+            kind: crossfx_core::calibration::MeasureKind::Bass,
+            listening: crossfx_core::calibration::Listening::Speakers,
+            step: 0,
+        },
+    ));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 8,
+        reason: MeasureRefusal::EffectOutdated,
+    }));
+    assert!(h.engine.measure.is_none());
+}
+
+#[test]
+fn a_calibration_keeps_a_new_effect_running_with_the_power_off_and_an_older_one_not() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.params.write(DspParams {
+        power: false,
+        ..DspParams::default()
+    });
+    h.start();
+    h.send(UiToAudio::SetOutputCalibrations(vec![calibrated()]));
+    h.tick(Duration::from_millis(250));
+    assert!(
+        !h.engine.apo_session.engaged,
+        "nothing is known of the effect"
+    );
+    let now = h.fake().filetime;
+    effect_says(&mut h, heartbeat(ApoAckState::Disengaged, 1, now));
+    h.tick(Duration::from_millis(250));
+    assert!(!h.engine.apo_session.engaged, "1.2 plays no calibration");
+
+    let heartbeat = new_effect(&mut h, ApoAckState::Disengaged);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(250));
+    assert!(h.engine.apo_session.engaged);
+    let blob = take_writes(&mut h).pop().expect("engaged").1;
+    assert!(blob.engaged && !blob.params.power && !blob.stages.soft_stop);
+    assert!(blob.stages.calibration.speakers.is_some());
+
+    // Without a calibration the power off disengages, as before.
+    h.send(UiToAudio::SetOutputCalibrations(Vec::new()));
+    h.tick(Duration::from_millis(40));
+    assert!(!h.engine.apo_session.engaged);
+    let off = take_writes(&mut h).pop().expect("disengaged").1;
+    assert!(!off.engaged && off.stages.is_empty());
+}
+
+#[test]
+fn a_test_sound_is_asked_of_the_effect_once_it_answers_and_leaves_the_blob_when_over() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(250));
+    h.tick(Duration::from_millis(1_000));
+    let _ = h.messages();
+    take_writes(&mut h);
+
+    // Another device than the effect's.
+    h.send(UiToAudio::PlayProbe(sound(1, &headphones().id)));
+    assert!(h.messages().contains(&AudioToUi::ProbeRefused {
+        generation: 1,
+        reason: ProbeRefusal::Elsewhere,
+    }));
+    assert!(h.fake().silences.is_empty());
+
+    h.send(UiToAudio::PlayProbe(sound(2, &speakers().id)));
+    assert_eq!(h.fake().silences, [speakers().id], "into the real device");
+    h.tick(Duration::from_millis(33));
+    assert!(
+        take_writes(&mut h)
+            .iter()
+            .all(|(_, blob)| blob.stages.probe.is_none()),
+        "the effect has not answered since the silence started"
+    );
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Waiting);
+
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    let blob = take_writes(&mut h).pop().expect("the request is written").1;
+    let arm = blob.stages.probe.expect("asked for");
+    assert_eq!((arm.generation, arm.step), (2, 2));
+    assert!(arm.may_start(h.fake().filetime, 0));
+
+    // Another id's word is not this one's.
+    effect_answers(
+        &mut h,
+        crossfx_core::apo::ApoProbeArm {
+            id: arm.id - 1,
+            ..arm
+        },
+        ProbePhase::Ended,
+    );
+    h.tick(Duration::from_millis(33));
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Waiting);
+    effect_answers(&mut h, arm, ProbePhase::Playing);
+    h.tick(Duration::from_millis(33));
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Playing);
+    assert_eq!(
+        h.engine.apo_session.stages.probe.map(|arm| arm.id),
+        Some(arm.id)
+    );
+    effect_answers(&mut h, arm, ProbePhase::Ended);
+    h.tick(Duration::from_millis(33));
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Ended);
+    let last = take_writes(&mut h).pop().expect("written at once").1;
+    assert!(last.engaged && last.stages.probe.is_none());
+
+    // The next one, and a stop: it leaves the blob at once, under a new identity.
+    h.send(UiToAudio::PlayProbe(sound(3, &speakers().id)));
+    h.tick(Duration::from_millis(33));
+    let next = take_writes(&mut h)
+        .pop()
+        .and_then(|(_, blob)| blob.stages.probe)
+        .expect("the effect is known to run");
+    assert!(next.id > arm.id);
+    assert_eq!(h.fake().silences.len(), 1, "one stream of silence");
+    h.send(UiToAudio::StopProbe);
+    let stopped = take_writes(&mut h).pop().expect("written at once").1;
+    assert!(stopped.stages.probe.is_none());
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Ended);
+    h.tick(Duration::from_millis(1_100));
+    assert!(h.engine.probe_silence.is_none());
+}
+
+#[test]
+fn a_test_sound_nobody_plays_is_given_up_and_a_lost_target_drops_it() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    // No effect answers at all.
+    h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
+    for _ in 0..31 {
+        h.tick(Duration::from_millis(100));
+    }
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Dropped);
+    // One that takes the request and says nothing.
+    h.send(UiToAudio::PlayProbe(sound(2, &speakers().id)));
+    h.tick(Duration::from_millis(33));
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.apo_session.stages.probe.is_some());
+    for _ in 0..36 {
+        h.tick(Duration::from_millis(100));
+    }
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Dropped);
+    assert!(h.engine.apo_session.stages.probe.is_none());
+    // The effect is told to stop altogether.
+    h.send(UiToAudio::PlayProbe(sound(3, &speakers().id)));
+    h.send(UiToAudio::DisengageApo);
+    let report = h.engine.probe_status.load();
+    assert_eq!((report.generation, report.phase), (3, ProbePhase::Dropped));
+    h.send(UiToAudio::PlayProbe(sound(4, &speakers().id)));
+    assert!(h.messages().contains(&AudioToUi::ProbeRefused {
+        generation: 4,
+        reason: ProbeRefusal::Elsewhere,
+    }));
+}
+
+#[test]
+fn a_test_sound_plays_with_the_power_off_and_carries_the_devices_volume() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.params.write(DspParams {
+        power: false,
+        ..DspParams::default()
+    });
+    h.start();
+    h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
+    assert!(!h.engine.apo_session.engaged);
+    h.tick(Duration::from_millis(33));
+    let heartbeat = new_effect(&mut h, ApoAckState::Disengaged);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    let blob = take_writes(&mut h).pop().expect("engaged for the sound").1;
+    assert!(blob.engaged && !blob.params.power);
+    let arm = blob.stages.probe.expect("asked for");
+    let volume = h
+        .fake()
+        .endpoint_level(&speakers().id)
+        .map_or(0.0, |level| level.loudest().min(0.0));
+    assert_eq!(arm.volume_db, volume);
+    effect_answers(&mut h, arm, ProbePhase::Ended);
+    h.tick(Duration::from_millis(33));
+    assert!(!h.engine.apo_session.engaged, "and off again after it");
+}
+
+#[test]
+fn identities_never_repeat_and_a_clock_set_back_starts_over() {
+    let mut link = apo_stages::StagesLink::default();
+    let now = 134_000_000_000_000_000;
+    let first = link.next_id(now);
+    assert_eq!(first, now);
+    assert_eq!(link.next_id(now), now + 1);
+    assert_eq!(link.next_id(now - 5), now + 2);
+    let hour = 36_000_000_000;
+    assert_eq!(link.next_id(now - hour), now - hour);
+}
+
+/// An armed measurement on a microphone that hears silence, as [`super::super::measure`] starts one.
+fn measuring(h: &mut Harness, generation: u32) {
+    use crossfx_core::calibration::{Listening, MeasureKind, MeasureRequest};
+    let worker = crate::measure_session::Worker::spawn(|stop, ring, ready| {
+        ring.configure(48_000.0);
+        for _ in 0..48_000 {
+            ring.push(0.0);
+        }
+        let _ = ready.send(Ok(()));
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let request = MeasureRequest {
+        generation,
+        device: speakers().id.clone(),
+        port: String::new(),
+        mic: microphone().id.clone(),
+        kind: MeasureKind::Bass,
+        listening: Listening::Speakers,
+        step: 0,
+    };
+    h.engine.measure = Some(crate::measure_session::Measurement::start(
+        request, worker, h.now,
+    ));
+    h.engine.measurement_hold = true;
+    // The worker answers on a thread of its own.
+    for _ in 0..2_000 {
+        h.tick(Duration::from_millis(1));
+        if !h.fake().silences.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the measurement never asked for its signal");
+}
+
+#[test]
+fn a_measurement_is_played_by_the_effect_and_ends_with_its_device() {
+    use crossfx_core::calibration::{MeasureFault, MeasureKind, ProbeSound};
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    measuring(&mut h, 5);
+    assert_eq!(h.fake().silences, [speakers().id]);
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    let arm = take_writes(&mut h)
+        .pop()
+        .and_then(|(_, blob)| blob.stages.probe)
+        .expect("the signal is asked of the effect");
+    assert_eq!(arm.sound, ProbeSound::Measure(MeasureKind::Bass));
+    effect_answers(&mut h, arm, ProbePhase::Playing);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.measure.is_some(), "it follows the effect's word");
+    let _ = h.messages();
+    h.send(UiToAudio::DisengageApo);
+    h.tick(Duration::from_millis(33));
+    assert!(h.messages().contains(&AudioToUi::Measurement {
+        generation: 5,
+        outcome: Err(MeasureFault::Interrupted),
+    }));
+    assert!(h.engine.measure.is_none() && !h.engine.measurement_hold);
+    assert!(h.engine.apo_session.stages.probe.is_none());
+}
+
+#[test]
+fn a_measurement_an_older_effect_cannot_play_says_so() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    measuring(&mut h, 6);
+    let now = h.fake().filetime;
+    effect_says(&mut h, heartbeat(ApoAckState::Processing, 1, now));
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 6,
+        reason: MeasureRefusal::EffectOutdated,
+    }));
+    assert!(h.engine.measure.is_none() && h.engine.probe_silence.is_none());
 }

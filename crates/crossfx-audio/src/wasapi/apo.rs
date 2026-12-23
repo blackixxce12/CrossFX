@@ -11,8 +11,9 @@
 //!   dynamic `load_failed` verdict and passes the result to the pure resolver
 //!   [`crossfx_core::audio_mode::ApoFacts`].
 //! - **CAPX transport** ([`write_apo_blob_with`], [`read_apo_heartbeat_with`],
-//!   [`read_apo_meters_with`]): the `User` store holds the versioned control blob (PID 2), the
-//!   `Volatile` store the effect's heartbeat (PID 3) and post-DSP meters (PID 4), all through
+//!   [`read_apo_meters_with`], [`read_apo_probe_with`]): the `User` store holds the versioned
+//!   control blob (PID 2), the `Volatile` store the effect's heartbeat (PID 3), post-DSP meters
+//!   (PID 4) and its word on a test sound (PID 5), all through
 //!   `IAudioSystemEffectsPropertyStore` activated with the context GUID. Every HRESULT is
 //!   checked; a short or malformed value decodes to `None`, never panics.
 //! - **Path U** ([`remove_our_clsid_from_endpoint`]): a non-elevated removal of our CLSID from an
@@ -21,12 +22,12 @@
 //! - **The session** ([`ApoSession`]): pure state of the blob writer — generation, event counters,
 //!   params and lease — tested without Windows.
 //!
-//! # What APO mode does not do (1.2.0 scope)
+//! # What the effect plays
 //!
 //! In APO mode the output lane is off: the effect runs in Windows' audio engine on the real
 //! device. Pass-through is bit-exact delayed pass-through at the Windows device volume (no gain
-//! is added to it); the output lane's calibration, soft stop and channel-check probe stages are
-//! lane-mode features and do not run in APO mode. The microphone lane is unchanged (a cable).
+//! is added to it). The output calibration, the soft stop and the calibration window's sounds go
+//! to the effect with the blob (`super::apo_stages`). The microphone lane is unchanged (a cable).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,13 +39,13 @@ use crossfx_core::apo::{
     APO_DEFAULT_ON, APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME,
     APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED,
     APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN,
-    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED,
-    APO_STATE_KEY, ApoAckState, ApoCaptureHeartbeat, ApoControlBlob, ApoHeartbeat, ApoMeters,
-    CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO, HARDWARE_ENUMERATORS,
-    PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_FX_ENDPOINT,
-    PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD,
-    decode_apo_heartbeat, decode_apo_meters, decode_capture_heartbeat, encode_apo_blob,
-    encode_capture_blob,
+    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_PROBE_LEN, APO_PROBE_PID,
+    APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoCaptureHeartbeat, ApoControlBlob,
+    ApoHeartbeat, ApoMeters, ApoProbeStatus, ApoStages, CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO,
+    CLSID_RENDER_APO, HARDWARE_ENUMERATORS, PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES,
+    PKEY_COMPOSITE_FX_ENDPOINT, PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES,
+    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat, decode_apo_meters, decode_apo_probe,
+    decode_capture_heartbeat, encode_apo_blob, encode_capture_blob,
 };
 use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
@@ -1503,6 +1504,22 @@ pub(crate) fn read_apo_meters_with(
     )
 }
 
+/// Read and decode the effect's word on a test sound from the endpoint's CAPX `Volatile` store
+/// (PID 5).
+pub(crate) fn read_apo_probe_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+) -> Option<ApoProbeStatus> {
+    read_volatile(
+        enumerator,
+        endpoint_id,
+        APO_PARAMS_FMTID_U128,
+        APO_PROBE_PID,
+        APO_PROBE_LEN,
+        decode_apo_probe,
+    )
+}
+
 /// Read and decode the capture heartbeat from the endpoint's CAPX `Volatile` store (capture
 /// FMTID, PID 3).
 pub(crate) fn read_capture_heartbeat_with(
@@ -1966,6 +1983,8 @@ pub(crate) struct ApoSession {
     pub(crate) active_endpoint: Option<String>,
     /// The parameters last written.
     pub(crate) last_params: DspParams,
+    /// What the effect is to play besides the presets, carried in every engaged blob.
+    pub(crate) stages: ApoStages,
     /// The last blob written.
     pub(crate) last_blob: Option<ApoControlBlob>,
     /// When the last blob was written.
@@ -1985,6 +2004,7 @@ impl Default for ApoSession {
             engaged: false,
             active_endpoint: None,
             last_params: DspParams::default(),
+            stages: ApoStages::default(),
             last_blob: None,
             last_push: None,
             reset_filter_seq: 0,
@@ -2013,7 +2033,8 @@ impl ApoSession {
 
     /// Account for one drained DSP event in the blob's counters (rev 4 R4-D37): reset filter
     /// state, spectrum, processed time, reverb tail ended/moved; `ResetAfterWake` resets the
-    /// filter state and ends the tail; probe/capture-statistics events are lane-only and ignored.
+    /// filter state and ends the tail. A test sound is no event here: it goes with the stages
+    /// (`super::apo_stages`); the capture statistics are the input lane's.
     pub(crate) fn note_event(&mut self, event: DspEvent) {
         match event {
             DspEvent::ResetFilterState => {
@@ -2042,7 +2063,7 @@ impl ApoSession {
     ) -> ApoControlBlob {
         params.sanitise();
         let next = self.generation.wrapping_add(1);
-        ApoControlBlob {
+        let mut blob = ApoControlBlob {
             engaged,
             generation: if next == 0 { 1 } else { next },
             renewed_at: now_ft,
@@ -2050,14 +2071,21 @@ impl ApoSession {
             reset_filter_seq: self.reset_filter_seq,
             events: self.events,
             params,
-            minor: crossfx_core::apo::required_blob_minor(&params),
+            stages: if engaged {
+                self.stages
+            } else {
+                ApoStages::default()
+            },
+            minor: 0,
             budget_frames: 0,
-        }
+        };
+        blob.minor = blob.required_minor();
+        blob
     }
 
     /// Whether another engaged blob must be written now for `target`: a transition, an event, a
-    /// changed parameter (at most every [`APO_WRITE_MIN`]) or the 2 s lease renewal. A disengaged
-    /// session writes nothing periodically.
+    /// changed parameter or stage (at most every [`APO_WRITE_MIN`]; a test sound asked for or
+    /// stopped at once) or the 2 s lease renewal. A disengaged session writes nothing periodically.
     pub(crate) fn write_due(
         &self,
         target: &str,
@@ -2080,9 +2108,12 @@ impl ApoSession {
         if last.reset_filter_seq != self.reset_filter_seq || last.events != self.events {
             return true;
         }
+        if last.stages.probe.map(|arm| arm.id) != self.stages.probe.map(|arm| arm.id) {
+            return true;
+        }
         let mut current = *params;
         current.sanitise();
-        if last.params != current {
+        if last.params != current || last.stages != self.stages {
             return self
                 .last_push
                 .is_none_or(|at| now.saturating_duration_since(at) >= APO_WRITE_MIN);
@@ -2125,6 +2156,8 @@ mod tests {
             applied_generation: generation,
             applied_major: 1,
             applied_minor: 0,
+            known_minor: 0,
+            channel_mask: 0,
             state,
             sample_rate: 48_000,
             channels: 2,

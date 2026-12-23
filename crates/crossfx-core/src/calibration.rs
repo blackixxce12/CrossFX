@@ -1156,6 +1156,9 @@ pub enum ProbeRefusal {
     /// Linux: the real device's own volume stands above 100 %, which would raise the test sound
     /// past its cap (design §4.1).
     AboveFull,
+    /// Windows' APO mode: the effect Windows runs is of an older CrossFX, which plays no
+    /// calibration and no test sound; Windows loads the new one when its audio service restarts.
+    EffectOutdated,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1215,8 +1218,12 @@ pub enum MeasureRefusal {
     MicNotRaw,
     /// A device effect is active on the output endpoint; named.
     DeviceEffectActive(String),
-    /// The sound mode does not run the output lane's calibration (APO mode).
+    /// The sound mode does not play the output lane's calibration («Like the original FxSound
+    /// LLC», or the original FxSound itself in charge of the sound).
     SoundModeUnsupported,
+    /// Windows' APO mode: the effect Windows runs is of an older CrossFX
+    /// ([`ProbeRefusal::EffectOutdated`]).
+    EffectOutdated,
     /// The output lane is not on the request's device and port, or on none.
     OutputBusy,
     /// The output lane is muted.
@@ -1238,6 +1245,7 @@ impl MeasureRefusal {
             Self::MicNotRaw => "mic_not_raw",
             Self::DeviceEffectActive(_) => "device_effect_active",
             Self::SoundModeUnsupported => "sound_mode_unsupported",
+            Self::EffectOutdated => "effect_outdated",
             Self::OutputBusy => "output_busy",
             Self::OutputMuted => "output_muted",
             Self::AboveFull => "above_full",
@@ -1266,9 +1274,11 @@ pub struct MeasureAvailability {
     /// The user's answer is "Separate speakers" (the wizard's listener answer; for status the
     /// device form factor outside headphones/headset).
     pub separate_speakers: bool,
-    /// The sound mode runs the output lane's probe (false in APO mode and «Like the original
-    /// FxSound LLC» with sound).
+    /// The sound mode runs the output lane's probe (false in «Like the original FxSound LLC» with
+    /// sound).
     pub sound_mode_supported: bool,
+    /// Windows' APO mode runs an older version of the effect.
+    pub effect_outdated: bool,
     /// The output lane is not on this device/port or has no stream.
     pub output_busy: bool,
     /// The output lane is muted.
@@ -1290,6 +1300,9 @@ pub struct MeasureAvailability {
 pub fn measure_availability(facts: &MeasureAvailability) -> Option<MeasureRefusal> {
     if !facts.sound_mode_supported {
         return Some(MeasureRefusal::SoundModeUnsupported);
+    }
+    if facts.effect_outdated {
+        return Some(MeasureRefusal::EffectOutdated);
     }
     if !facts.separate_speakers {
         return Some(MeasureRefusal::NotSeparateSpeakers);

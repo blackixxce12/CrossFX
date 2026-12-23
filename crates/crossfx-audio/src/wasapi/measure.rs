@@ -7,9 +7,9 @@
 //!   refusal becomes [`CaptureError`], never a processed fallback. The worker reports the open
 //!   result to the engine, then reads channel 0 of the stream's native format into the bounded
 //!   ring until it is told to stop, and closes the stream before its thread exits.
-//! * In APO mode the output lane's probe and calibration stages do not run, so
-//!   [`Engine::start_measure`] refuses with [`MeasureRefusal::SoundModeUnsupported`]. A request
-//!   for another device or port (or with no output stream) is [`MeasureRefusal::OutputBusy`].
+//! * In APO mode the effect plays the signal (`super::apo_stages`), unless Windows still runs one of
+//!   an older CrossFX ([`MeasureRefusal::EffectOutdated`]). A request for another device or port
+//!   (or with no output stream) is [`MeasureRefusal::OutputBusy`].
 //! * `StopMeasure`, leaving the lane, sleeping, a mode change or another test sound stops the
 //!   measurement: the probe is faded out over 20 ms with `DspEvent::StopProbe`, the worker is
 //!   stopped and joined (closing the capture), and the files are dropped with no outcome. A mute
@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    Listening, MEASURE_LONGEST, MeasureFault, MeasureRefusal, MeasureRequest, PROBE_SILENCE_AFTER,
-    PROBE_START_LIMIT, ProbeArm, ProbeSound,
+    Listening, MEASURE_LONGEST, MEASURE_PENDING_LIMIT, MeasureFault, MeasureRefusal,
+    MeasureRequest, PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeSound,
 };
-use crossfx_core::messages::{AudioToUi, DspEvent};
+use crossfx_core::messages::AudioToUi;
 
 use super::com::{self, CaptureStream, Enumerator, Packet, Woken};
 use super::endpoints::Endpoint;
@@ -150,15 +150,12 @@ impl<S: System> Engine<S> {
         let output_effect = self.effects.measure_refusal(&request.device);
         let reason = if request.listening != Listening::Speakers {
             Some(MeasureRefusal::NotSeparateSpeakers)
-        } else if self.apo_effective() || self.original.is_some() {
+        } else if self.original.is_some() {
             Some(MeasureRefusal::SoundModeUnsupported)
+        } else if self.apo_effect_outdated() {
+            Some(MeasureRefusal::EffectOutdated)
         } else if !self.calibration.is_at(&request.device, &request.port)
-            || self
-                .lanes
-                .get(DeviceDirection::Output)
-                .stream
-                .as_ref()
-                .is_none()
+            || self.probe_runs_on().is_none()
         {
             Some(MeasureRefusal::OutputBusy)
         } else if self.asleep_since.is_some() || self.lanes.get(DeviceDirection::Output).system_mute
@@ -187,6 +184,12 @@ impl<S: System> Engine<S> {
         let worker = start_worker(&request.mic);
         self.measure = Some(Measurement::start(request.clone(), worker, now));
         self.measurement_hold = true;
+        if self.apo_effective()
+            && let Some(runs_on) = self.probe_runs_on()
+        {
+            // Windows sets the effect up while the microphone opens, not when the signal is due.
+            self.run_apo_silence(&runs_on, now, now + MEASURE_PENDING_LIMIT);
+        }
         log::info!(
             "calibration: measurement {} started on {:?}",
             request.generation,
@@ -233,8 +236,8 @@ impl<S: System> Engine<S> {
     }
 
     /// The supervisor beat: advance an armed measurement (open, pre-roll, arm, follow the lane's
-    /// actual probe phase, analyse) or end it if the output lane left the request's place, APO
-    /// mode took over or it slept.
+    /// actual probe phase, analyse) or end it if the output lane left the request's place or it
+    /// slept.
     pub(super) fn tend_measure(&mut self, now: Instant) {
         let Some(mut measure) = self.measure.take() else {
             return;
@@ -242,13 +245,8 @@ impl<S: System> Engine<S> {
         let place_ok = self
             .calibration
             .is_at(&measure.request().device, &measure.request().port)
-            && self
-                .lanes
-                .get(DeviceDirection::Output)
-                .stream
-                .as_ref()
-                .is_some();
-        if self.apo_effective() || self.original.is_some() || !place_ok {
+            && self.probe_runs_on().is_some();
+        if self.original.is_some() || !place_ok {
             let generation = measure.request().generation;
             measure.cancel();
             self.measurement_hold = false;
@@ -312,36 +310,7 @@ impl<S: System> Engine<S> {
             asked: now,
             measure: true,
         };
-        if self
-            .lane_events
-            .get(DeviceDirection::Output)
-            .try_send(DspEvent::Probe(arm))
-            .is_err()
-        {
-            log::warn!(
-                "calibration: the output lane's queue is full; the measurement probe is not played"
-            );
-            return false;
-        }
-        let virtual_device = self
-            .lanes
-            .get(DeviceDirection::Output)
-            .stream
-            .as_ref()
-            .map(|stream| stream.plan().capture.clone());
-        if let Some(virtual_device) = virtual_device {
-            let ends = now + MEASURE_SILENCE_LONGEST;
-            match self.probe_silence.as_mut() {
-                Some((_, until)) => *until = ends,
-                None => {
-                    self.probe_silence = self
-                        .system
-                        .play_silence(&virtual_device, MEASURE_SILENCE_LONGEST)
-                        .map(|silence| (silence, ends));
-                }
-            }
-        }
-        self.wake_output_stream();
-        true
+        self.probe_runs_on()
+            .is_some_and(|runs_on| self.hand_probe(arm, runs_on, MEASURE_SILENCE_LONGEST, now))
     }
 }

@@ -242,6 +242,7 @@
 
 #[allow(unsafe_code)]
 mod apo;
+mod apo_stages;
 mod app_names;
 mod apps;
 mod browsers;
@@ -979,6 +980,10 @@ pub(crate) trait System {
     fn read_apo_heartbeat(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoHeartbeat>;
     /// Read the post-DSP meters from the endpoint's CAPX `Volatile` store (PID 4).
     fn read_apo_meters(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoMeters>;
+    /// Read the effect's word on a test sound from the endpoint's CAPX `Volatile` store (PID 5).
+    fn read_apo_probe(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoProbeStatus>;
+    /// The rate, channels and channel mask the endpoint's shared streams run at; nothing is opened.
+    fn shared_format(&mut self, endpoint_id: &str) -> Option<(u32, u32, u32)>;
     /// Read the capture APO facts, read only (plan 3.1; [`apo::probe_capture_facts`]).
     fn probe_capture_apo(
         &mut self,
@@ -1721,6 +1726,20 @@ impl System for Windows {
         apo::read_apo_meters_with(&self.enumerator, endpoint_id)
     }
 
+    fn read_apo_probe(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoProbeStatus> {
+        apo::read_apo_probe_with(&self.enumerator, endpoint_id)
+    }
+
+    fn shared_format(&mut self, endpoint_id: &str) -> Option<(u32, u32, u32)> {
+        let mix = self
+            .enumerator
+            .device(endpoint_id)
+            .ok()?
+            .mix_format()
+            .ok()?;
+        Some((mix.rate, u32::from(mix.channels), mix.mask.unwrap_or(0)))
+    }
+
     fn probe_capture_apo(
         &mut self,
         endpoints: &[Endpoint],
@@ -2090,6 +2109,8 @@ pub(crate) struct Engine<S: System> {
     /// The stream of silence that runs the output lane for the calibration window's test sound
     /// (`test_sound`), and when it goes at the latest.
     probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
+    /// What the effect plays besides the presets, in APO mode.
+    apo_stages: apo_stages::StagesLink,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
     /// that mix the computer's sound into the microphone or re-route either lane on their own
     /// must consult, staying quiet while it is `true`. Set only by the measurement request and
@@ -2423,6 +2444,7 @@ impl<S: System> Engine<S> {
             input_spec_pending: false,
             calibration,
             probe_silence: None,
+            apo_stages: apo_stages::StagesLink::default(),
             measurement_hold: false,
             measure: None,
             probe_status,
@@ -3791,12 +3813,7 @@ impl<S: System> Engine<S> {
     }
 
     fn write_silent_apo_meters(&mut self) {
-        if let Some(dsp) = self.lanes.output.dsp.as_mut() {
-            dsp.write_synthetic_meters(Meters {
-                sample_rate: crate::DEFAULT_SAMPLE_RATE,
-                ..Meters::default()
-            });
-        }
+        self.write_apo_lane_meters(None);
     }
 
     fn reset_apo_runtime_status(&mut self) {
@@ -3946,9 +3963,11 @@ impl<S: System> Engine<S> {
                     && a.mode == b.mode
                     && a.applied_major == b.applied_major
                     && a.applied_minor == b.applied_minor
+                    && a.known_minor == b.known_minor
                     && a.state == b.state
                     && a.sample_rate == b.sample_rate
                     && a.channels == b.channels
+                    && a.channel_mask == b.channel_mask
                     && (a.budget_left_frames != 0) == (b.budget_left_frames != 0)
             }
             _ => false,
@@ -4006,6 +4025,7 @@ impl<S: System> Engine<S> {
         if due {
             self.apo_last_heartbeat = self.system.read_apo_heartbeat(target);
             self.apo_last_heartbeat_read = Some(now);
+            self.note_apo_heartbeat(target, self.apo_last_heartbeat);
         }
         let now_ft = self.system.now_filetime();
         let heartbeat = self.apo_last_heartbeat;
@@ -4072,9 +4092,7 @@ impl<S: System> Engine<S> {
         }
         self.apo_last_meters = Some(meters);
         self.apo_meters_active = true;
-        if let Some(dsp) = self.lanes.output.dsp.as_mut() {
-            dsp.write_synthetic_meters(meters.to_meters());
-        }
+        self.write_apo_lane_meters(Some(meters.to_meters()));
     }
 
     /// The load watchdog (rev 4 R4-D39; SEC-1): while the target really plays audio, the target
@@ -4150,13 +4168,14 @@ impl<S: System> Engine<S> {
     /// The APO writer, heartbeat/meters poll and watchdog (rev 4 R4-D37/D38/D39/D40; TECH-9/11).
     ///
     /// Pass-through is at the Windows device volume: the engine adds no gain to the effect's
-    /// delayed pass-through. The output lane's calibration, soft stop and channel-check probe are
-    /// lane-mode stages and do not run in APO mode (1.2.0 scope); the mute bit travels in `params`.
+    /// delayed pass-through. The mute bit travels in `params`; the output lane's calibration, soft
+    /// stop and test sound with them ([`apo_stages`]).
     fn sync_apo(&mut self, now: Instant) {
         self.last_now = now;
         if !self.apo_effective() && !self.apo_session.engaged {
             self.apo_heartbeat_fresh = false;
             self.apo_heartbeat_processing = false;
+            self.tend_apo_stages(None, false, &DspParams::default(), now);
             self.publish_apo_status(now, false);
             return;
         }
@@ -4175,8 +4194,9 @@ impl<S: System> Engine<S> {
             None
         };
         let desired_eligible = self.should_engage_apo();
-        // TECH-4: power off disengages rather than sending engaged + power = false.
-        let desired = desired_eligible && params.power && target.is_some();
+        // TECH-4: power off disengages rather than sending engaged + power = false, unless the
+        // effect plays the device's calibration or a test sound, which the power does not switch.
+        let desired = self.tend_apo_stages(target.as_deref(), desired_eligible, &params, now);
         let mut disengaged_now: Vec<String> = Vec::new();
 
         // Leaving, or switching to another target: disengage the old target and every other
@@ -4268,6 +4288,7 @@ impl<S: System> Engine<S> {
                     let bytes = crossfx_core::apo::encode_apo_blob(&blob);
                     let applied_change = self.apo_session.last_blob.is_none_or(|last| {
                         last.params != blob.params
+                            || last.stages != blob.stages
                             || last.events != blob.events
                             || last.reset_filter_seq != blob.reset_filter_seq
                             || last.engaged != blob.engaged
@@ -4315,7 +4336,17 @@ impl<S: System> Engine<S> {
             .unwrap_or(2);
         let frames = heartbeat.map_or(0, |hb| hb.processed_frames);
         let processing = self.apo_session.engaged && self.apo_heartbeat_processing;
+        // An older effect plays the presets only.
+        let calibration = if self.apo_effect_was_outdated() {
+            crossfx_core::calibration::Playing {
+                layout: self.calibration.playing().layout,
+                ..crossfx_core::calibration::Playing::default()
+            }
+        } else {
+            self.calibration.playing()
+        };
         let status = AudioStatus {
+            calibration,
             processing,
             sample_rate: rate,
             channels,
@@ -7116,8 +7147,9 @@ impl<S: System> Engine<S> {
     /// original FxSound.
     fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) -> bool {
         let playing = self.lanes.get(direction).stream.is_some();
-        if direction == DeviceDirection::Output {
-            // A test sound asked for on this stream is not played on the next (design §4.4).
+        if direction == DeviceDirection::Output && (playing || !self.apo_effective()) {
+            // A test sound asked for on this stream is not played on the next (design §4.4). One the
+            // effect plays has no stream here, and goes with the effect's device (`apo_stages`).
             self.forget_probe();
         }
         if direction == DeviceDirection::Output && playing {

@@ -1834,9 +1834,8 @@ impl CalibrationFeed {
             .filter(|(entry, _)| entry.is_for(device, port))
     }
 
-    // Reached by the calibration window's test sound, whose messages come with the window.
-    #[cfg_attr(not(test), allow(dead_code))]
-    /// What the lane was last given.
+    /// What the lane was last given. APO mode hands it to the effect.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) const fn spec(&self) -> &CalibrationSpec {
         &self.written.spec
     }
