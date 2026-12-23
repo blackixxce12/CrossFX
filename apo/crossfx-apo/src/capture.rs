@@ -1849,6 +1849,11 @@ unsafe extern "system" fn aux_add(
         if desc.u32MaxFrameCount == 0 || desc.u32MaxFrameCount > 65_536 {
             return E_INVALIDARG;
         }
+        // `AcceptInput` copies four bytes a sample: a shorter sample would be read past the end
+        // of Windows' buffer. We ask for float32, so nothing else is expected.
+        if !crate::is_float32(&f) {
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        }
         let Ok(ring) =
             RefRing::try_new(desc.u32MaxFrameCount as usize, f.dwSamplesPerFrame as usize)
         else {
