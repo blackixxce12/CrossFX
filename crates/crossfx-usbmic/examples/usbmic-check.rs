@@ -35,14 +35,14 @@ mod check {
         AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
         AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
         AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        IAudioCaptureClient, IAudioClient, IMMDevice, WAVE_FORMAT_PCM, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE,
+        AUDCLNT_STREAMOPTIONS_RAW, AudioClientProperties, IAudioCaptureClient, IAudioClient,
+        IAudioClient2, IMMDevice, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
     use windows::Win32::System::Threading::{
         AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject,
     };
-    use windows_core::{GUID, w};
+    use windows_core::{GUID, Interface as _, w};
 
     use crate::common::{self, Endpoint};
 
@@ -51,6 +51,7 @@ usbmic-check: record the probe's test tone and say, as JSON, what became of it
 
   --seconds N    how long to record; 10 by default, 60 for U-4
   --exclusive    in exclusive mode, 48 kHz 16 bit; shared mode without it
+  --raw          in shared mode without Windows' own effects, such as Voice Clarity
   --wait N       how many seconds the endpoint has to appear; 5 by default
   --help
 
@@ -64,6 +65,7 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
         seconds: u32,
         wait: u64,
         exclusive: bool,
+        raw: bool,
         help: bool,
     }
 
@@ -72,6 +74,7 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
             seconds: 10,
             wait: 5,
             exclusive: false,
+            raw: false,
             help: false,
         };
         while let Some(option) = arguments.next() {
@@ -79,12 +82,16 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
                 "--seconds" => options.seconds = common::value(&option, &mut arguments)?,
                 "--wait" => options.wait = common::value(&option, &mut arguments)?,
                 "--exclusive" => options.exclusive = true,
+                "--raw" => options.raw = true,
                 "--help" | "-h" => options.help = true,
                 _ => return Err(format!("unknown option {option}; see --help")),
             }
         }
         if !(1..=3600).contains(&options.seconds) {
             return Err("--seconds: from 1 to 3600".into());
+        }
+        if options.raw && options.exclusive {
+            return Err("--raw is of shared mode, and --exclusive is not".into());
         }
         Ok(options)
     }
@@ -137,7 +144,11 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
                 "path": endpoint.path,
                 "found_after_s": waited,
             },
-            "mode": if options.exclusive { "exclusive" } else { "shared" },
+            "mode": match (options.exclusive, options.raw) {
+                (true, _) => "exclusive",
+                (false, true) => "shared, raw",
+                (false, false) => "shared",
+            },
             "integrity": common::integrity(),
             "rate_hz": recording.rate,
             "channels": recording.channels,
@@ -252,13 +263,29 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
     }
 
     /// In the engine's own format, so that nothing converts what the device delivered.
-    fn open_shared(device: &IMMDevice) -> Result<Stream, String> {
+    /// With `raw`, past the effects Windows puts on every microphone: its noise suppression takes a
+    /// steady tone for noise and leaves silence.
+    fn open_shared(device: &IMMDevice, raw: bool) -> Result<Stream, String> {
         /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`
         const FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00AA_0038_9B71);
         const EXTENSIBLE: u16 = 0xFFFE;
         /// 200 ms.
         const BUFFER: i64 = 2_000_000;
         let client = activate(device).map_err(|error| error.to_string())?;
+        if raw {
+            let properties = AudioClientProperties {
+                cbSize: size_of::<AudioClientProperties>() as u32,
+                Options: AUDCLNT_STREAMOPTIONS_RAW,
+                ..Default::default()
+            };
+            // SAFETY: the structure says its own size and outlives the call.
+            unsafe {
+                client
+                    .cast::<IAudioClient2>()
+                    .and_then(|client| client.SetClientProperties(&raw const properties))
+                    .map_err(|error| format!("raw: {error}"))?;
+            }
+        }
         // SAFETY: the format is COM's allocation: read unaligned, as an extensible one only when it
         // says that it is, and freed once, after its last use.
         unsafe {
@@ -360,7 +387,7 @@ Start usbmic-probe first; it needs usbip-win2 0.9.8.1.";
         let stream = if options.exclusive {
             open_exclusive(device)?
         } else {
-            open_shared(device)?
+            open_shared(device, options.raw)?
         };
         let Stream {
             client,
