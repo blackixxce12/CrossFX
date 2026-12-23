@@ -857,17 +857,26 @@ fn restored_composite(entry: &EndpointEntry, fresh: &EndpointSnapshot) -> Option
     }
 }
 
+/// The journal entry for writing `plan` on the endpoint. `unfinished`: `old_entry` is of a
+/// registration that was interrupted, which this run finishes.
 fn entry_from_plan(
     guid: &str,
     plan: &EligiblePlan,
     fresh: &EndpointSnapshot,
     old_entry: Option<EndpointEntry>,
+    unfinished: bool,
     run_id: &str,
 ) -> EndpointEntry {
     if let Some(mut entry) = old_entry {
         // Existing ownership record: keep its earliest prior and creator where the list still
         // carries our CLSID or the prior matches; update the written list when we write again.
         if plan.needs_composite_write {
+            if !plan.already_listed && !unfinished {
+                // Our CLSID was gone (a removal waiting for a restart, another program) and this
+                // run puts it back, so a rollback of this run takes it out again. A write that an
+                // interrupted run announced and never made stays that run's.
+                entry.added_by = run_id.to_owned();
+            }
             if entry.composite_prior == plan.composite_prior || plan.already_listed {
                 // Only moved to the front: the prior stays. But if another program has changed
                 // its entries since, the recorded prior no longer is what removal should leave.
@@ -2688,6 +2697,12 @@ fn register_core<O: Os>(
     } else if journal_was_new {
         journal.engine_state_created_by = None;
     }
+    let unfinished = orig_journal.as_ref().is_some_and(|j| {
+        matches!(
+            j.stage,
+            Stage::Preparing | Stage::Registering | Stage::Repairing
+        )
+    });
     let mut lines: Vec<String> = Vec::new();
     if let Some(prev) = &orig_journal
         && prev.stage != Stage::Done
@@ -2856,8 +2871,14 @@ fn register_core<O: Os>(
         match verdict {
             Verdict::Eligible(plan) => {
                 let old_entry = find_entry(&journal, &fresh.guid).cloned();
-                let new_entry =
-                    entry_from_plan(&fresh.guid, &plan, &fresh, old_entry.clone(), &run_id);
+                let new_entry = entry_from_plan(
+                    &fresh.guid,
+                    &plan,
+                    &fresh,
+                    old_entry.clone(),
+                    unfinished,
+                    &run_id,
+                );
                 let adopted_new_entry = old_entry.is_none();
                 let needs_list_write = plan.needs_modes_write || plan.needs_composite_write;
                 // An existing ownership entry with no list write and an existing context key

@@ -4706,6 +4706,22 @@ fn from_installer_does_not_believe_a_rollbacks_flag_after_the_microphone_was_rem
 }
 
 #[test]
+fn a_rollback_takes_back_an_apo_its_run_put_back_over_a_pending_uninstall() {
+    let mut fake = reinstalled_over_a_pending_uninstall();
+    let before = fake.endpoints[0].composite_efx.clone();
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_ne!(fake.endpoints[0].composite_efx, before);
+
+    let report = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, before);
+    assert!(fake.state.as_ref().is_none_or(|s| !s.registered));
+}
+
+#[test]
 fn no_run_short_of_time_begins_an_audiosrv_restart() {
     let short = || Deadline::starting_now(Duration::from_secs(60));
     let restart = Options {
