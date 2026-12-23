@@ -2316,6 +2316,14 @@ fn a_refused_microphone_is_said_and_tried_again_every_five_seconds() {
     beats(&mut h, 909, 1, nobody);
     let tried = h.fake().capture_listened.len();
     assert!((6..=7).contains(&tried), "{tried}");
+    // Nor does opening the page again and again have it tried any sooner.
+    for _ in 0..8 {
+        h.send(UiToAudio::KeepInputAwake(false));
+        h.send(UiToAudio::KeepInputAwake(true));
+        beats(&mut h, 25, 1, nobody);
+    }
+    let again = h.fake().capture_listened.len() - tried;
+    assert!(again <= 2, "{again} in 6.6 s");
     // Allowed: heard at the next.
     *h.fake().capture_listening.lock().unwrap() = Listening::Open;
     beats(&mut h, 200, 1, only_crossfx);

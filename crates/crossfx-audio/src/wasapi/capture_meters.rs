@@ -190,7 +190,10 @@ pub(crate) struct CaptureMetersView {
     listener: Option<Box<dyn CaptureListener>>,
     /// When the listener was first seen open.
     open_since: Option<Instant>,
-    /// The last refusal, and when.
+    /// The microphone the meters were last wanted of.
+    target: Option<String>,
+    /// Its last refusal, and when: kept when the page goes, so that opening it again and again
+    /// does not try any sooner.
     refused: Option<(ListenRefusal, Instant)>,
     /// The microphone was open and brought no meters.
     no_answer: bool,
@@ -287,6 +290,10 @@ impl<S: System> Engine<S> {
             return;
         }
         self.capture_meters.last_read = Some(now);
+        if self.capture_meters.target.as_deref() != Some(target.as_str()) {
+            self.capture_meters.target = Some(target.clone());
+            self.capture_meters.refused = None;
+        }
         let now_ft = self.system.now_filetime();
         // The ordinary object's first: what a RAW stream gets is another program's own choice.
         let meters = [false, true].into_iter().find_map(|raw| {
@@ -337,12 +344,14 @@ impl<S: System> Engine<S> {
     }
 
     /// The microphone is let go of and the meters fall silent. What was learnt of an effect
-    /// without meters is kept.
+    /// without meters, and the last refusal, are kept.
     pub(super) fn leave_capture_meters(&mut self, why: &str) {
         self.capture_meters.close_listener(why);
         self.silence_capture_meters();
         self.capture_meters = CaptureMetersView {
             old_effect: self.capture_meters.old_effect,
+            target: self.capture_meters.target.take(),
+            refused: self.capture_meters.refused,
             ..CaptureMetersView::default()
         };
     }
