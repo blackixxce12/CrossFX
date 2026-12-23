@@ -802,6 +802,43 @@ fn restore_or_remove_entry(
     }
 }
 
+/// The entries of `list` that are not ours, in their order.
+fn foreign_entries(list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+        .cloned()
+        .collect()
+}
+
+fn same_entries(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// What removal puts back where the composite list still is what we wrote: the prior list, unless
+/// that would drop another program's effect. A `repair` of 1.2.0-1.2.2 that moved us back to the
+/// front took over entries added since the registration into `composite_written` but left the
+/// prior without them, so such a journal must not be followed to the letter: the foreign entries
+/// of what we wrote win. The one list we wrote foreign entries into ourselves is the copy of the
+/// vendor's single list (prior `None`), which goes as a whole.
+fn restored_composite(entry: &EndpointEntry, fresh: &EndpointSnapshot) -> Option<Vec<String>> {
+    let foreign = foreign_entries(&entry.composite_written);
+    if foreign.is_empty() {
+        return entry.composite_prior.clone();
+    }
+    match &entry.composite_prior {
+        Some(prior) if same_entries(prior, &foreign) => Some(prior.clone()),
+        Some(_) => Some(foreign),
+        None => {
+            // By length: the vendor may have changed its own single list since it was copied.
+            let is_single_copy = matches!(
+                normalized_list(&fresh.single_efx),
+                Ok(Some(single)) if foreign_entries(&single).len() == foreign.len()
+            );
+            (!is_single_copy).then_some(foreign)
+        }
+    }
+}
+
 fn entry_from_plan(
     guid: &str,
     plan: &EligiblePlan,
@@ -814,6 +851,14 @@ fn entry_from_plan(
         // carries our CLSID or the prior matches; update the written list when we write again.
         if plan.needs_composite_write {
             if entry.composite_prior == plan.composite_prior || plan.already_listed {
+                // Only moved to the front: the prior stays. But if another program has changed
+                // its entries since, the recorded prior no longer is what removal should leave.
+                let foreign = foreign_entries(&plan.composite_planned);
+                if plan.already_listed
+                    && !same_entries(&foreign, &foreign_entries(&entry.composite_written))
+                {
+                    entry.composite_prior = (!foreign.is_empty()).then_some(foreign);
+                }
                 entry.composite_written = plan.composite_planned.clone();
             } else {
                 entry.composite_prior = plan.composite_prior.clone();
@@ -1022,8 +1067,9 @@ fn revert_context_if_created<O: Os>(os: &mut O, guid: &str) -> bool {
 }
 
 /// CAS-unhook one endpoint from its journal entry (phase 1 of removal, and total rollback of a
-/// registration). Restores the prior value exactly when the current list equals what we wrote, or
-/// removes only our CLSID when another program has changed the list since. Restores the modes list
+/// registration). Restores the prior value when the current list equals what we wrote
+/// ([`restored_composite`]), or removes only our CLSID when another program has changed the list
+/// since. Restores the modes list
 /// only when we created it and it still equals what we wrote. Reads and verifies every step.
 enum UnhookError {
     Read,
@@ -1046,7 +1092,7 @@ fn cas_unhook_entry<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<bool, Un
         let has_ours = list_contains_clsid(current);
         let mut target: Option<Option<Vec<String>>> = None;
         if *current == entry.composite_written {
-            target = Some(entry.composite_prior.clone());
+            target = Some(restored_composite(entry, &fresh));
         } else if has_ours {
             let filtered: Vec<String> = current
                 .iter()

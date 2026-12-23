@@ -4372,3 +4372,103 @@ fn records_of_earlier_versions_still_lead_to_the_right_installer_decision() {
         &[]
     ));
 }
+
+// -------------------------------------------------------------------------------------------------
+// Another program's effect added after the registration (R2-4)
+// -------------------------------------------------------------------------------------------------
+
+/// One endpoint with the composite and single lists given (modes present, vendors registered).
+fn endpoint_with_lists(composite: Option<&[&str]>, single: Option<&[&str]>) -> FakeOs {
+    let list = |values: Option<&[&str]>| match values {
+        Some(values) => FxValue::Present(values.iter().map(|v| (*v).to_owned()).collect()),
+        None => FxValue::Absent,
+    };
+    let mut fake = one_endpoint_fake();
+    fake.endpoints[0].composite_efx = list(composite);
+    fake.endpoints[0].single_efx = list(single);
+    fake.endpoints[0].efx_modes = FxValue::Present(vec![MODE_DEFAULT.to_owned()]);
+    fake.machine_clsids.insert(VENDOR.to_owned());
+    fake.machine_clsids.insert(OTHER.to_owned());
+    fake
+}
+
+fn set_composite_list(fake: &mut FakeOs, values: &[&str]) {
+    fake.endpoints[0].composite_efx =
+        FxValue::Present(values.iter().map(|v| (*v).to_owned()).collect());
+}
+
+#[test]
+fn removal_keeps_an_effect_another_program_added_before_a_repair() {
+    type Row<'a> = (
+        Option<&'a [&'a str]>, // composite before CrossFX
+        Option<&'a [&'a str]>, // single list
+        &'a [&'a str],         // composite another program left
+        Option<&'a [&'a str]>, // composite after the removal
+    );
+    let rows: [Row<'_>; 5] = [
+        (
+            Some(&[VENDOR]),
+            None,
+            &[OTHER, CLSID, VENDOR],
+            Some(&[OTHER, VENDOR]),
+        ),
+        (None, None, &[OTHER, CLSID], Some(&[OTHER])),
+        // The vendor's entry gone, another in its place.
+        (Some(&[VENDOR]), None, &[OTHER, CLSID], Some(&[OTHER])),
+        // Our copy of the single list, only reordered: the whole value was ours.
+        (None, Some(&[VENDOR]), &[VENDOR, CLSID], None),
+        // The same copy with another program's entry added: that one stays, with the copy.
+        (
+            None,
+            Some(&[VENDOR]),
+            &[OTHER, CLSID, VENDOR],
+            Some(&[OTHER, VENDOR]),
+        ),
+    ];
+    for (before, single, changed, after) in rows {
+        let mut fake = endpoint_with_lists(before, single);
+        assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+        set_composite_list(&mut fake, changed);
+        let report = repair(&mut fake, &opts_repair(false, false));
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert!(
+            matches!(&fake.endpoints[0].composite_efx, FxValue::Present(list) if list[0] == CLSID)
+        );
+        let report = remove(&mut fake, &opts_remove(true, false));
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        let expected = after.map_or(FxValue::Absent, |values| {
+            FxValue::Present(values.iter().map(|v| (*v).to_owned()).collect())
+        });
+        assert_eq!(
+            fake.endpoints[0].composite_efx, expected,
+            "{before:?} {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn removal_does_not_follow_the_lossy_prior_of_an_earlier_versions_repair() {
+    // What a 1.2.0-1.2.2 repair recorded over [OTHER, OUR, VENDOR]: written with OTHER, the prior
+    // without it. The list is in order now, so no repair of this version touches the entry.
+    for (prior, foreign) in [
+        (Some(vec![VENDOR.to_owned()]), vec![OTHER, VENDOR]),
+        (None, vec![OTHER]),
+    ] {
+        let mut fake = endpoint_with_lists(None, None);
+        assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+        let mut written = vec![CLSID];
+        written.extend(&foreign);
+        set_composite_list(&mut fake, &written);
+        let journal = fake.journal.as_mut().unwrap();
+        journal.version = "1.2.2".into();
+        journal.endpoints[0].composite_prior = prior;
+        journal.endpoints[0].composite_written = written.iter().map(|v| (*v).into()).collect();
+        assert!(validate_journal(journal));
+        let report = remove(&mut fake, &opts_remove(true, false));
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert_eq!(
+            fake.endpoints[0].composite_efx,
+            FxValue::Present(foreign.iter().map(|v| (*v).to_owned()).collect())
+        );
+    }
+}
