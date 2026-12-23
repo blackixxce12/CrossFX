@@ -12,7 +12,8 @@
 //!   + voice chain, `echo_cancel` on), voice-only (voice chain, no canceller: `echo_cancel` off, or
 //!     a reference stream in a format the canceller does not take) and delayed bit-exact
 //!     pass-through at the same latency (disengaged, budget expired, mid-lock disengage). All
-//!     three have the same locked latency.
+//!     three have the same latency at any moment. It is the one told to Windows at the lock,
+//!     unless the denoiser or the dereverberation is switched within the lock.
 //! * Disengaged/stale lock: direct bit-exact pass-through with latency 0 for the whole lock; an
 //!   engage arriving during it takes effect at the next lock.
 //! * Out-of-scope formats (not float32 16–192 kHz 1–2 channels) and non-processing modes: direct
@@ -68,7 +69,8 @@ enum Source {
     Full,
 }
 
-/// An interleaved fixed-capacity delay line (`depth` frames).
+/// An interleaved delay line of `depth` frames, which may change while it runs: the line keeps
+/// everything of the last [`MAX_LATENCY_FRAMES`], so a new depth reads real sound at once.
 struct DelayLine {
     buf: Vec<f32>,
     channels: usize,
@@ -90,30 +92,25 @@ impl DelayLine {
 
     fn clear(&mut self, channels: usize, depth: usize) {
         self.channels = channels.clamp(1, MAX_MIC_CHANNELS);
-        self.depth = depth.min(MAX_LATENCY_FRAMES);
+        self.set_depth(depth);
         self.frame = 0;
         self.buf.fill(0.0);
+    }
+
+    /// Change the depth within a stream, keeping what the line holds.
+    fn set_depth(&mut self, depth: usize) {
+        self.depth = depth.min(MAX_LATENCY_FRAMES - 1);
     }
 
     /// Transform `frames` interleaved frames in place into the signal delayed by `depth` frames.
     fn process_in_place(&mut self, data: &mut [f32], frames: usize) {
         let ch = self.channels;
-        if self.depth == 0 || ch == 0 {
-            return;
-        }
-        let depth = self.depth.min(MAX_LATENCY_FRAMES);
-        for f in 0..frames {
-            let idx = self.frame * ch;
-            let pos = f * ch;
-            for c in 0..ch {
-                if pos + c < data.len() {
-                    std::mem::swap(&mut data[pos + c], &mut self.buf[idx + c]);
-                }
-            }
-            self.frame += 1;
-            if self.frame >= depth {
-                self.frame = 0;
-            }
+        for frame in data.chunks_exact_mut(ch).take(frames) {
+            let write = self.frame * ch;
+            let read = (self.frame + MAX_LATENCY_FRAMES - self.depth) % MAX_LATENCY_FRAMES * ch;
+            self.buf[write..write + ch].copy_from_slice(frame);
+            frame.copy_from_slice(&self.buf[read..read + ch]);
+            self.frame = (self.frame + 1) % MAX_LATENCY_FRAMES;
         }
     }
 }
@@ -367,7 +364,7 @@ impl CaptureShell {
         }
         let engine_latency = self.engine.as_ref().map_or(0, InputEngine::latency_frames);
         let total_latency = aec_latency.saturating_add(engine_latency);
-        if total_latency > MAX_LATENCY_FRAMES {
+        if total_latency >= MAX_LATENCY_FRAMES {
             return LockInfo {
                 unsupported_format: true,
                 ..LockInfo::default()
@@ -442,6 +439,14 @@ impl CaptureShell {
             latency_frames: total_latency,
             locked_engaged: true,
         }
+    }
+
+    /// The latency of the canceller and of the voice chain as it is set now, in frames.
+    fn chain_latency(&self) -> usize {
+        let canceller = self.canceller.as_ref();
+        let engine = self.engine.as_ref();
+        canceller.map_or(0, EchoCanceller::latency_frames)
+            + engine.map_or(0, InputEngine::latency_frames)
     }
 
     /// The source an engaged blob asks for. A reference stream the canceller cannot take costs
@@ -522,6 +527,12 @@ impl CaptureShell {
             }
             self.applied_params = Some(params);
             self.applied_capped = cap;
+        }
+        // The denoiser and the dereverberation add to the chain's latency when they are switched
+        // on. Windows was told the latency of the lock and cannot be told another, but the
+        // unprocessed sound can stay in step with the processed: it moves while it is not heard.
+        if self.current != Source::Bypass {
+            self.bypass.set_depth(self.chain_latency());
         }
 
         // Feed the far end for this microphone block before the microphone reaches the canceller.
@@ -1023,5 +1034,45 @@ mod tests {
         assert!(output.iter().all(|s| s.is_finite()));
         assert!(shell.in_scope());
         assert_eq!(locked_latency, info.latency_frames);
+    }
+
+    /// R1-8: the denoiser delays the voice by 20 ms more once it is switched on, and the
+    /// unprocessed sound that takes its place on a disengage must be as late, or it jumps.
+    #[test]
+    fn the_unprocessed_sound_follows_the_chains_latency_within_a_lock() {
+        let mut shell = CaptureShell::try_new().expect("shell");
+        let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+        eff.budget_frames = u64::MAX;
+        let info = shell.lock_format(48_000.0, 1, 4, true, true, Some(&eff), (false, false, 0, 1));
+        assert!(info.locked_engaged, "{info:?}");
+        let mut time = 1.0;
+        let mut sent = Vec::new();
+        let mut got = Vec::new();
+        let mut run = |shell: &mut CaptureShell, blob: &ApoCaptureBlob, blocks: usize| {
+            for _ in 0..blocks {
+                // Every sample is another number: a delay is seen to the frame.
+                let start = sent.len();
+                sent.extend((start..start + 480).map(|n| n as f32 * 1e-6));
+                let mut output = [0.0_f32; 480];
+                let input = &sent[start..];
+                time += 0.01;
+                let _ = unsafe {
+                    shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, blob, time)
+                };
+                got.extend_from_slice(&output);
+            }
+        };
+        run(&mut shell, &eff, 10);
+        eff.params.rnnoise = true;
+        run(&mut shell, &eff, 20);
+        eff.engaged = false;
+        run(&mut shell, &eff, 20);
+        let last = sent.len() - 1;
+        assert_eq!(got[last], sent[last - info.latency_frames - 960]);
+        assert_eq!(
+            shell.latency_frames(),
+            info.latency_frames,
+            "as told at the lock"
+        );
     }
 }
