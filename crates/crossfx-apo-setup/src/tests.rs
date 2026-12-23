@@ -4472,3 +4472,67 @@ fn removal_does_not_follow_the_lossy_prior_of_an_earlier_versions_repair() {
         );
     }
 }
+
+// -------------------------------------------------------------------------------------------------
+// A failed repair of a registered microphone (R2-6)
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_failed_repair_leaves_a_registered_microphone_as_it_was() {
+    type Fault = fn(&mut FakeOs);
+    let faults: [(&str, Fault); 4] = [
+        ("context keys", |fake| {
+            fake.fail_context_for = Some(MIC_GUID.to_owned());
+        }),
+        ("task", |fake| fake.fail_install_repair_task = true),
+        // Another program reset the mode list, so this repair has something to write.
+        ("journal", |fake| {
+            fake.capture_endpoints[0].capture_modes = FxValue::Absent;
+            fake.fail_write_journal_at = Some(fake.journal_writes + 1);
+        }),
+        ("task after a list write", |fake| {
+            fake.capture_endpoints[0].capture_modes = FxValue::Absent;
+            fake.fail_install_repair_task = true;
+        }),
+    ];
+    for (name, fault) in faults {
+        let mut fake = one_endpoint_fake();
+        fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+        fake.mic_apo_due = Some(MIC_GUID.to_owned());
+        assert_eq!(
+            register(&mut fake, &capture_only_options()).exit,
+            Exit::Changed
+        );
+        assert!(fake.engine_repair_task_present);
+        fault(&mut fake);
+        let journal = fake.journal.clone();
+        let com = fake.capture_com.clone();
+        let mut options = capture_only_options();
+        options.record_id = Some(RUN_B.into());
+        let report = repair(&mut fake, &options);
+        assert_eq!(report.exit, Exit::Failed, "{name}: {:?}", report.lines);
+        assert_microphone_kept(&fake);
+        assert_eq!(fake.capture_com, com, "{name}");
+        assert!(fake.engine_repair_task_present, "{name}");
+        assert!(
+            fake.capture_endpoints[0].context_key_present,
+            "{name}: the context key stays"
+        );
+        if name != "task after a list write" {
+            assert_eq!(fake.journal, journal, "{name}");
+        }
+        // Once the fault has passed, the same repair finishes.
+        fake.clear_faults();
+        let report = repair(&mut fake, &options);
+        assert!(
+            matches!(report.exit, Exit::Changed | Exit::Nothing),
+            "{name}: {:?}",
+            report.lines
+        );
+        assert_microphone_kept(&fake);
+        assert!(matches!(
+            &fake.capture_endpoints[0].capture_modes,
+            FxValue::Present(_)
+        ));
+    }
+}
