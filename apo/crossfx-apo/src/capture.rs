@@ -10,7 +10,7 @@
 //! * Processing runs only in the mode the build constant `MIC_APO` selects (DEFAULT for 1.2.0)
 //!   and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
 //!   other mode / format / lock is bit-exact pass-through. Out-of-scope microphone formats
-//!   (outside float32 16–192 kHz 1–2 channels) are accepted `S_OK` as pass-through and reported
+//!   (outside float32 8–384 kHz 1–2 channels) are accepted `S_OK` as pass-through and reported
 //!   `unsupported_format`.
 //! * `GetEffectsList` reports one non-controllable capture discovery GUID and never an AEC GUID.
 //! * One non-RT watcher thread runs per locked processing-mode object (same hardened lifecycle as
@@ -74,7 +74,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore_Vtbl;
 use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR};
 
 use crate::LIVE;
-use crate::capture_shell::{CaptureShell, MAX_QUANTUM_FRAMES, MAX_RATE, MIN_RATE};
+use crate::capture_shell::{CORE_RATE, CaptureShell, MAX_QUANTUM_FRAMES, MAX_RATE, MIN_RATE};
 
 const CLSID_CAPTURE_APO: GUID = GUID::from_u128(CLSID_CAPTURE_APO_U128);
 const CONTEXT_GUID: GUID = GUID::from_u128(APO_CONTEXT_GUID_U128);
@@ -837,7 +837,7 @@ fn start_watcher(
 
 // ---- format helpers ----------------------------------------------------------------------------
 
-/// Capture format negotiation: float32 16–192 kHz, 1–2 channels is accepted (`S_OK`); anything
+/// Capture format negotiation: float32 8–384 kHz, 1–2 channels is accepted (`S_OK`); anything
 /// else is answered `S_FALSE` with a float32 48 kHz suggestion and the channel count clamped to
 /// 1–2, never a failure HRESULT.
 unsafe fn capture_format_supported(
@@ -1574,8 +1574,10 @@ unsafe fn process_body(
     let mut any_nonzero = false;
     let mut done = 0_usize;
     let total_frames = frames as usize;
+    let most_frames = unsafe { (*shared.shell.get()).as_ref() }
+        .map_or(MAX_QUANTUM_FRAMES, CaptureShell::most_frames);
     while done < total_frames {
-        let chunk = (total_frames - done).min(MAX_QUANTUM_FRAMES);
+        let chunk = (total_frames - done).min(most_frames);
         let in_ptr = if silent_in {
             core::ptr::null()
         } else {
@@ -1909,7 +1911,7 @@ unsafe extern "system" fn aux_remove(this: *mut c_void, input_id: u32) -> HRESUL
 }
 
 unsafe extern "system" fn aux_is_input_format_supported(
-    this: *mut c_void,
+    _this: *mut c_void,
     _requested: *mut c_void,
     supported: *mut *mut c_void,
 ) -> HRESULT {
@@ -1918,10 +1920,9 @@ unsafe extern "system" fn aux_is_input_format_supported(
             return E_POINTER;
         }
         *supported = null_mut();
-        let apo = CaptureApo::base(this, offset_of!(CaptureApo, vtbl_aux));
-        let shared = &(*apo).core;
-        let rate = shared.sample_rate.load(Ordering::Relaxed).max(1) as f32;
-        *supported = crate::mediatype::new_float(1, rate);
+        // The canceller runs at 48 kHz whatever the microphone's rate, which is not even known
+        // yet: Windows adds the reference before it locks the microphone's format.
+        *supported = crate::mediatype::new_float(1, CORE_RATE as f32);
         S_FALSE
     })
 }

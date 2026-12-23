@@ -75,6 +75,12 @@ impl MicApo {
 /// candidate build is `Default` (E1b-AEC M1 passed in DEFAULT, M4/M7/M8/M9 passed).
 pub const MIC_APO: MicApo = MicApo::Default;
 
+/// The sample rates the microphone effect processes, in Hz. Its voice chain and canceller always
+/// run at 48 kHz; any other rate is converted on the way in and back on the way out.
+pub const APO_CAPTURE_MIN_RATE: u32 = 8_000;
+/// See [`APO_CAPTURE_MIN_RATE`].
+pub const APO_CAPTURE_MAX_RATE: u32 = 384_000;
+
 /// Which default device Windows follows for the capture APO's echo reference (E1b-AEC M2's
 /// recorded `ref_role`; unknown reads as console, the documented default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -383,8 +383,15 @@ impl fmt::Debug for EchoCanceller {
     }
 }
 
+/// Whether [`EchoCanceller::new`] takes a stream at `rate` (see [`AecError::SampleRate`]): for a
+/// caller that must know before it builds one.
+#[must_use]
+pub const fn takes_rate(rate: u32) -> bool {
+    rate >= MIN_SAMPLE_RATE && rate <= MAX_SAMPLE_RATE && rate.is_multiple_of(100)
+}
+
 fn check_rate(rate: u32) -> Result<(), AecError> {
-    if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&rate) && rate.is_multiple_of(100) {
+    if takes_rate(rate) {
         Ok(())
     } else {
         Err(AecError::SampleRate(rate))

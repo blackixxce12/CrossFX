@@ -60,6 +60,7 @@ mod tests {
 
     mod capture_core;
     mod capture_pcm;
+    mod capture_rates;
 
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);

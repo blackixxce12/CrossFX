@@ -2,10 +2,14 @@
 //! plan W12-B).
 //!
 //! One persistent shell per COM object. Non-RT (`LockForProcess`) builds or keeps the heavy state
-//! (the `EchoCanceller` once per microphone format, the `InputEngine`, the `Presence` test, the
-//! `FarFifo`, the delay lines) with fallible allocations; `APOProcess` never allocates, locks,
-//! logs or makes a syscall.
+//! (the `EchoCanceller` once per format, the `InputEngine`, the `Presence` test, the `FarFifo`,
+//! the delay lines) with fallible allocations; `APOProcess` never allocates, locks, logs or makes
+//! a syscall.
 //!
+//! * The canceller and the voice chain always run at 48 kHz ([`CORE_RATE`]), where the noise
+//!   suppression exists and the thresholds were voiced. A microphone at another rate goes through
+//!   a [`RateBridge`] there and back, whose latency is constant and part of the one reported. At
+//!   48 kHz there is no bridge and the sound is that of 1.2.2 to the bit.
 //! * Engaged lock (blob live and `engaged && power` at `LockForProcess`, format in scope): the
 //!   locked latency is `EchoCanceller::latency_frames() + InputEngine::latency_frames()`, constant
 //!   for the lock. Sources switched with the dip (10 ms out / 20 ms in): full (canceller + presence
@@ -16,7 +20,7 @@
 //!     unless the denoiser or the dereverberation is switched within the lock.
 //! * Disengaged/stale lock: direct bit-exact pass-through with latency 0 for the whole lock; an
 //!   engage arriving during it takes effect at the next lock.
-//! * Out-of-scope formats (not float32 16–192 kHz 1–2 channels) and non-processing modes: direct
+//! * Out-of-scope formats (not float32 8–384 kHz 1–2 channels) and non-processing modes: direct
 //!   bit-exact pass-through with latency 0 (the lock is accepted S_OK).
 
 #![allow(dead_code)]
@@ -25,21 +29,27 @@ use crossfx_aec::lane::far_end::{FarFeed, FarFifo, delay_hint_ms};
 use crossfx_aec::lane::presence::{Presence, Verdict};
 use crossfx_aec::{AecConfig, EchoCanceller};
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, ApoCaptureBlob, EchoVerdict,
+    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_MAX_RATE,
+    APO_CAPTURE_MIN_RATE, ApoCaptureBlob, EchoVerdict,
 };
 use crossfx_core::messages::{ECHO_GAIN_POLICY, InputDspParams};
 use crossfx_dsp::input::InputEngine;
+
+use crate::resample::RateBridge;
 
 /// Largest frames per APOProcess chunk the shell processes in one pass.
 pub(crate) const MAX_QUANTUM_FRAMES: usize = 2048;
 /// Largest microphone channel count in scope.
 pub(crate) const MAX_MIC_CHANNELS: usize = 2;
-/// Largest delay line depth accepted (frames).
-pub(crate) const MAX_LATENCY_FRAMES: usize = 16_384;
+/// The most frames a delay line holds: the canceller and every stage of the chain take under
+/// 60 ms together, which is 23 000 frames at 384 kHz.
+pub(crate) const MAX_LATENCY_FRAMES: usize = 32_768;
 /// Smallest accepted microphone sample rate.
-pub(crate) const MIN_RATE: f32 = 16_000.0;
+pub(crate) const MIN_RATE: f32 = APO_CAPTURE_MIN_RATE as f32;
 /// Largest accepted microphone sample rate.
-pub(crate) const MAX_RATE: f32 = 192_000.0;
+pub(crate) const MAX_RATE: f32 = APO_CAPTURE_MAX_RATE as f32;
+/// The rate the canceller and the voice chain run at, whatever the microphone's.
+pub(crate) const CORE_RATE: u32 = 48_000;
 
 const FADE_OUT_SECONDS: f32 = 0.010;
 const FADE_IN_SECONDS: f32 = 0.020;
@@ -54,7 +64,7 @@ const CAPTURE_RENDER_LATENCY: core::time::Duration = core::time::Duration::from_
 /// Format state of the locked stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FormatState {
-    /// Float32 16–192 kHz, 1–2 channels.
+    /// Float32 8–384 kHz, 1–2 channels.
     #[default]
     InScope,
     /// Outside the supported scope: direct pass-through, latency 0, `unsupported_format`.
@@ -144,16 +154,24 @@ pub(crate) struct CaptureShell {
     locked_engaged: bool,
     locked_latency: usize,
     canceller: Option<EchoCanceller>,
-    canceller_format: Option<(u32, usize)>,
+    /// The voice's channels and the reference stream's rate the canceller was built for.
+    canceller_format: Option<(usize, u32)>,
     engine: Option<InputEngine>,
-    engine_format: Option<(u32, usize)>,
+    engine_channels: Option<usize>,
+    /// The way to 48 kHz and back; `None` for a microphone that is there already.
+    bridge: Option<RateBridge>,
     presence: Option<Presence>,
     fifo: Option<FarFifo>,
     far_feed: FarFeed,
     ref_bad: bool,
     ref_present: bool,
+    /// The microphone as it came, at the device's rate.
     raw_buf: Vec<f32>,
-    proc_buf: Vec<f32>,
+    /// The voice at 48 kHz: what the canceller and the chain work on.
+    core_buf: Vec<f32>,
+    /// The processed voice back at the device's rate.
+    voice_buf: Vec<f32>,
+    /// What leaves, at the device's rate.
     out_buf: Vec<f32>,
     bypass: DelayLine,
     voice_pad: DelayLine,
@@ -186,7 +204,8 @@ impl CaptureShell {
     pub(crate) fn try_new() -> Result<Self, ()> {
         let len = MAX_QUANTUM_FRAMES * MAX_MIC_CHANNELS;
         let raw_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
-        let proc_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+        let core_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+        let voice_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let out_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let bypass = DelayLine::try_new(MAX_MIC_CHANNELS)?;
         let voice_pad = DelayLine::try_new(MAX_MIC_CHANNELS)?;
@@ -200,14 +219,16 @@ impl CaptureShell {
             canceller: None,
             canceller_format: None,
             engine: None,
-            engine_format: None,
+            engine_channels: None,
+            bridge: None,
             presence: None,
             fifo: None,
             far_feed: FarFeed::new(48_000, 48_000),
             ref_bad: false,
             ref_present: false,
             raw_buf,
-            proc_buf,
+            core_buf,
+            voice_buf,
             out_buf,
             bypass,
             voice_pad,
@@ -273,7 +294,9 @@ impl CaptureShell {
         self.fifo = None;
         self.presence = None;
         self.raw_buf.fill(0.0);
-        self.proc_buf.fill(0.0);
+        self.core_buf.fill(0.0);
+        self.voice_buf.fill(0.0);
+        self.bridge = None;
         self.out_buf.fill(0.0);
         self.bypass.clear(channels, 0);
         self.voice_pad.clear(channels, 0);
@@ -287,14 +310,13 @@ impl CaptureShell {
 
         let (ref_present, ref_float32, ref_rate, ref_channels) = ref_info;
         self.ref_present = ref_present;
-        self.far_feed = FarFeed::new(
-            if ref_present {
-                ref_rate.max(1)
-            } else {
-                rate_u32
-            },
-            rate_u32,
-        );
+        // The stream is asked for at 48 kHz in one channel. Another rate the canceller can take
+        // is no loss; anything else never reaches it.
+        let ref_usable =
+            ref_present && ref_float32 && ref_channels == 1 && crossfx_aec::takes_rate(ref_rate);
+        self.ref_bad = ref_present && !ref_usable;
+        let far_rate = if ref_usable { ref_rate } else { CORE_RATE };
+        self.far_feed = FarFeed::new(far_rate, CORE_RATE);
 
         if !self.in_scope {
             return LockInfo {
@@ -306,8 +328,8 @@ impl CaptureShell {
             return LockInfo::default();
         }
 
-        // Build/reuse the echo canceller once per microphone format (headroom probe first).
-        if self.canceller_format != Some((rate_u32, channels)) {
+        // Build/reuse the echo canceller once per format (headroom probe first).
+        if self.canceller_format != Some((channels, far_rate)) {
             #[cfg(feature = "test-hooks")]
             if crate::test_hooks::take_oom_arm() {
                 return LockInfo {
@@ -321,10 +343,14 @@ impl CaptureShell {
                     ..LockInfo::default()
                 };
             }
-            match EchoCanceller::new(AecConfig::new(rate_u32, channels, 1)) {
+            let config = AecConfig {
+                render_sample_rate: far_rate,
+                ..AecConfig::new(CORE_RATE, channels, 1)
+            };
+            match EchoCanceller::new(config) {
                 Ok(c) => {
                     self.canceller = Some(c);
-                    self.canceller_format = Some((rate_u32, channels));
+                    self.canceller_format = Some((channels, far_rate));
                 }
                 Err(_) => {
                     self.canceller = None;
@@ -336,15 +362,27 @@ impl CaptureShell {
                 }
             }
         }
-        if self.engine_format != Some((rate_u32, channels)) {
-            match InputEngine::try_new(rate, MAX_QUANTUM_FRAMES, channels) {
+        if self.engine_channels != Some(channels) {
+            match InputEngine::try_new(CORE_RATE as f32, MAX_QUANTUM_FRAMES, channels) {
                 Ok(e) => {
                     self.engine = Some(e);
-                    self.engine_format = Some((rate_u32, channels));
+                    self.engine_channels = Some(channels);
                 }
                 Err(()) => {
                     self.engine = None;
-                    self.engine_format = None;
+                    self.engine_channels = None;
+                    return LockInfo {
+                        out_of_memory: true,
+                        ..LockInfo::default()
+                    };
+                }
+            }
+        }
+        if rate_u32 != CORE_RATE {
+            let most = MAX_QUANTUM_FRAMES;
+            match RateBridge::try_new(rate_u32, CORE_RATE, channels, most, most) {
+                Ok(bridge) => self.bridge = Some(bridge),
+                Err(()) => {
                     return LockInfo {
                         out_of_memory: true,
                         ..LockInfo::default()
@@ -362,27 +400,16 @@ impl CaptureShell {
             self.applied_params = Some(params);
             self.applied_capped = true;
         }
-        let engine_latency = self.engine.as_ref().map_or(0, InputEngine::latency_frames);
-        let total_latency = aec_latency.saturating_add(engine_latency);
+        let total_latency = self.chain_latency();
         if total_latency >= MAX_LATENCY_FRAMES {
             return LockInfo {
                 unsupported_format: true,
                 ..LockInfo::default()
             };
         }
-        let far_rate = if ref_present {
-            ref_rate.max(1)
-        } else {
-            rate_u32
-        };
-        let far_channels = if ref_present {
-            ref_channels.clamp(1, 8)
-        } else {
-            1
-        };
-        let packet = ((far_rate / 100) as usize).max(1);
-        let read = ((rate_u32 / 100) as usize).max(1);
-        let far_fifo = match FarFifo::try_new(far_channels, far_rate, packet, read, false) {
+        let packet = (far_rate / 100) as usize;
+        let read = (CORE_RATE / 100) as usize;
+        let far_fifo = match FarFifo::try_new(1, far_rate, packet, read, false) {
             Ok(f) => f,
             Err(()) => {
                 return LockInfo {
@@ -397,18 +424,11 @@ impl CaptureShell {
         let hint = delay_hint_ms(
             CAPTURE_RENDER_LATENCY,
             far_fifo.set_point() / self.far_feed.nominal(),
-            rate_u32,
+            CORE_RATE,
         );
         if let Some(canceller) = self.canceller.as_mut() {
             canceller.set_stream_delay_ms(hint);
-            match Presence::try_new(
-                rate_u32,
-                channels,
-                far_rate,
-                far_channels,
-                aec_latency,
-                hint,
-            ) {
+            match Presence::try_new(CORE_RATE, channels, far_rate, 1, aec_latency, hint) {
                 Ok(p) => self.presence = Some(p),
                 Err(()) => {
                     return LockInfo {
@@ -419,7 +439,6 @@ impl CaptureShell {
             }
         }
         self.fifo = Some(far_fifo);
-        self.ref_bad = ref_present && !(ref_float32 && ref_channels == 1 && ref_rate == rate_u32);
         self.echo_cancel_on = false;
         self.cap_held = !self.ref_bad;
         self.echo_verdict = EchoVerdict::Unknown;
@@ -441,12 +460,17 @@ impl CaptureShell {
         }
     }
 
-    /// The latency of the canceller and of the voice chain as it is set now, in frames.
+    /// The latency of the canceller, of the voice chain as it is set now and of the way to their
+    /// rate and back, in frames of the device.
     fn chain_latency(&self) -> usize {
         let canceller = self.canceller.as_ref();
         let engine = self.engine.as_ref();
-        canceller.map_or(0, EchoCanceller::latency_frames)
-            + engine.map_or(0, InputEngine::latency_frames)
+        let core = canceller.map_or(0, EchoCanceller::latency_frames)
+            + engine.map_or(0, InputEngine::latency_frames);
+        match self.bridge.as_ref() {
+            Some(bridge) => bridge.latency() + bridge.device_frames(core),
+            None => core,
+        }
     }
 
     /// The source an engaged blob asks for. A reference stream the canceller cannot take costs
@@ -459,7 +483,14 @@ impl CaptureShell {
         }
     }
 
-    /// Run one chunk of up to [`MAX_QUANTUM_FRAMES`] frames from `input` to `output` through the
+    /// The most frames one [`Self::process_raw`] takes at the locked rate.
+    pub(crate) fn most_frames(&self) -> usize {
+        self.bridge
+            .as_ref()
+            .map_or(MAX_QUANTUM_FRAMES, RateBridge::max_device)
+    }
+
+    /// Run one chunk of up to [`Self::most_frames`] frames from `input` to `output` through the
     /// engaged lock. The caller guarantees the buffers hold `frames * channels` f32 samples and
     /// that this is an engaged, in-scope lock (`locked_engaged()`), so the chunk is processed
     /// internally and the output written without aliasing input. Returns whether any output
@@ -535,12 +566,33 @@ impl CaptureShell {
             self.bypass.set_depth(self.chain_latency());
         }
 
+        // Load the raw input into `raw_buf` (zeros when the input is silent or null).
+        if silent || input.is_null() {
+            self.raw_buf[..total].fill(0.0);
+        } else {
+            // SAFETY: caller guarantees `frames * channels` readable f32 samples at `input`.
+            unsafe { core::ptr::copy_nonoverlapping(input, self.raw_buf.as_mut_ptr(), total) };
+        }
+        // The bridge runs whatever is heard, so that its frame counts never start anew.
+        let (core_frames, core_behind) = match self.bridge.as_mut() {
+            Some(bridge) => (
+                bridge.enter(&self.raw_buf[..total], frames, &mut self.core_buf),
+                bridge.core_behind(),
+            ),
+            None => {
+                self.core_buf[..total].copy_from_slice(&self.raw_buf[..total]);
+                (frames, 0.0)
+            }
+        };
+        let core_total = core_frames * ch;
+
         // Feed the far end for this microphone block before the microphone reaches the canceller.
         if (self.current == Source::Full || target == Source::Full)
             && let Some(fifo) = self.fifo.as_mut()
         {
-            self.far_feed.pieces(frames, |now_frames, behind| {
-                let far = fifo.read(now_secs, Some(now_secs - behind), now_frames);
+            self.far_feed.pieces(core_frames, |now_frames, behind| {
+                let recorded = now_secs - behind - core_behind;
+                let far = fifo.read(now_secs, Some(recorded), now_frames);
                 if let Some(presence) = self.presence.as_mut() {
                     presence.far(far);
                 }
@@ -550,47 +602,49 @@ impl CaptureShell {
             });
         }
 
-        // Load the raw input into `raw_buf` (zeros when the input is silent or null).
-        if silent || input.is_null() {
-            self.raw_buf[..total].fill(0.0);
-        } else {
-            // SAFETY: caller guarantees `frames * channels` readable f32 samples at `input`.
-            unsafe { core::ptr::copy_nonoverlapping(input, self.raw_buf.as_mut_ptr(), total) };
-        }
-
         // Bypass path: always advance the locked-latency delay line with the raw input.
         self.out_buf[..total].copy_from_slice(&self.raw_buf[..total]);
         self.bypass
             .process_in_place(&mut self.out_buf[..total], frames);
 
         let producing = self.current;
-        if producing != Source::Bypass {
-            self.proc_buf[..total].copy_from_slice(&self.raw_buf[..total]);
+        if producing == Source::Bypass {
+            self.core_buf[..core_total].fill(0.0);
+        } else {
             if producing == Source::Full {
                 if let Some(presence) = self.presence.as_mut() {
-                    presence.capture_in(&self.raw_buf[..total]);
+                    presence.capture_in(&self.core_buf[..core_total]);
                 }
                 if let Some(canceller) = self.canceller.as_mut() {
-                    canceller.process_capture(&mut self.proc_buf[..total]);
+                    canceller.process_capture(&mut self.core_buf[..core_total]);
                 }
                 if let Some(presence) = self.presence.as_mut() {
-                    presence.capture_out(&self.proc_buf[..total]);
+                    presence.capture_out(&self.core_buf[..core_total]);
                 }
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(true);
-                    engine.process(&mut self.proc_buf[..total], ch);
+                    engine.process(&mut self.core_buf[..core_total], ch);
                 }
                 self.processed_frames = self.processed_frames.saturating_add(frames as u64);
             } else {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(false);
-                    engine.process(&mut self.proc_buf[..total], ch);
+                    engine.process(&mut self.core_buf[..core_total], ch);
                 }
                 self.voice_pad
-                    .process_in_place(&mut self.proc_buf[..total], frames);
+                    .process_in_place(&mut self.core_buf[..core_total], core_frames);
                 self.processed_frames = self.processed_frames.saturating_add(frames as u64);
             }
-            self.out_buf[..total].copy_from_slice(&self.proc_buf[..total]);
+        }
+        match self.bridge.as_mut() {
+            Some(bridge) => {
+                let core = &self.core_buf[..core_total];
+                bridge.leave(core, core_frames, &mut self.voice_buf[..total]);
+            }
+            None => self.voice_buf[..total].copy_from_slice(&self.core_buf[..total]),
+        }
+        if producing != Source::Bypass {
+            self.out_buf[..total].copy_from_slice(&self.voice_buf[..total]);
             // Mute ramp on processed sources only (bypass stays bit-exact).
             let want_muted = blob.params.mute;
             for f in 0..frames {
@@ -813,7 +867,7 @@ mod tests {
     #[test]
     fn unsupported_format_is_flagged_in_scope_false() {
         let mut shell = CaptureShell::try_new().expect("shell");
-        let info = shell.lock_format(8_000.0, 1, 4, true, false, None, (false, false, 0, 1));
+        let info = shell.lock_format(7_999.0, 1, 4, true, false, None, (false, false, 0, 1));
         assert!(info.unsupported_format);
         assert_eq!(info.latency_frames, 0);
         assert!(!shell.in_scope());
@@ -889,10 +943,10 @@ mod tests {
             true,
             true,
             Some(&eff),
-            (true, true, 44_100, 2),
+            (true, true, 44_100, 1),
         );
         assert!(info.locked_engaged, "{info:?}");
-        let fifo = FarFifo::try_new(2, 44_100, 441, 480, false).expect("fifo");
+        let fifo = FarFifo::try_new(1, 44_100, 441, 480, false).expect("fifo");
         let feed = FarFeed::new(44_100, 48_000);
         let new_hint = delay_hint_ms(
             CAPTURE_RENDER_LATENCY,
@@ -901,7 +955,8 @@ mod tests {
         );
         assert_eq!(shell.delay_hint_ms(), Some(new_hint));
         assert_eq!(shell.presence_lag_ms(), new_hint);
-        assert!(shell.reference_bad());
+        // The canceller takes a reference at another rate than its own.
+        assert!(!shell.reference_bad());
     }
 
     #[test]
@@ -917,7 +972,7 @@ mod tests {
             true,
             true,
             Some(&eff),
-            (true, true, 44_100, 1),
+            (true, true, 48_000, 2),
         );
         assert!(info.locked_engaged, "{info:?}");
         assert!(shell.reference_bad());
