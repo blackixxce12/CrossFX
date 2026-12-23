@@ -990,6 +990,12 @@ pub(crate) trait System {
     /// Non-elevated shared-mode Initialize-only capture probe for the load watchdog (§4.4):
     /// never starts a stream, never reads microphone sound.
     fn probe_capture_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe;
+    /// The same Initialize-only question asked of a playback endpoint, for the render load
+    /// watchdog: whether an ordinary shared stream can be opened there now. Never starts a stream,
+    /// never plays anything.
+    fn probe_render_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe;
+    /// The process the Windows audio service runs in; `None` when it cannot be read.
+    fn audio_service_pid(&mut self) -> Option<u32>;
     /// Write the encoded capture control blob into the endpoint's CAPX `User` store (capture
     /// FMTID, PID 2).
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
@@ -1738,6 +1744,16 @@ impl System for Windows {
             .unwrap_or(capture_apo::SharedCaptureProbe::Unavailable)
     }
 
+    fn probe_render_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe {
+        // The probe asks nothing about the direction: a client of the endpoint's own mix format,
+        // shared, initialised and dropped.
+        self.probe_capture_shared(endpoint_id)
+    }
+
+    fn audio_service_pid(&mut self) -> Option<u32> {
+        apo::current_audiosrv_pid()
+    }
+
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
         apo::write_capture_blob_with(&self.enumerator, endpoint_id, bytes)
     }
@@ -2291,13 +2307,23 @@ pub(crate) struct Engine<S: System> {
     /// Whether the synthetic meters currently hold non-silent APO meter data (so stale/missing
     /// meters or a stopped effect zero them once).
     apo_meters_active: bool,
-    /// Since when the APO target has played audio without a fresh Processing heartbeat: the
+    /// Since when the APO target has played audio without the effect ever showing itself: the
     /// negative load verdict's timer (rev 4 R4-D39; SEC-1).
     apo_playing_without_hb_since: Option<Instant>,
     /// The last "is anything playing to the target?" session check: throttled to
     /// [`apo::APO_HEARTBEAT_POLL`], reset on engage/target change.
     apo_watchdog_playing_at: Option<Instant>,
     apo_watchdog_playing: bool,
+    /// When the shared probe before the negative load verdict succeeded: the verdict waits one
+    /// more heartbeat poll and playing check after it.
+    apo_load_probed_at: Option<Instant>,
+    /// The endpoints the effect is known to have loaded on, by a fresh heartbeat of any state, each
+    /// with the audio service's process then. What plays there without a heartbeat bypasses the
+    /// effect (an exclusive stream) and says nothing about its registration. Forgotten with the
+    /// registration, on `RefreshApo` and when the audio service restarts.
+    apo_load_evidence: Vec<(String, Option<u32>)>,
+    /// Heartbeats written before this FILETIME are of the effect that evidence was forgotten for.
+    apo_load_evidence_from: u64,
     /// Retry gate after a failed CAPX write.
     apo_retry_at: Option<Instant>,
     /// When the APO facts are probed again periodically.
@@ -2508,6 +2534,9 @@ impl<S: System> Engine<S> {
             apo_playing_without_hb_since: None,
             apo_watchdog_playing_at: None,
             apo_watchdog_playing: false,
+            apo_load_probed_at: None,
+            apo_load_evidence: Vec::new(),
+            apo_load_evidence_from: 0,
             apo_retry_at: None,
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
@@ -3457,7 +3486,28 @@ impl<S: System> Engine<S> {
         self.apo_facts = facts;
         self.apo_registered = probe.registered;
         self.apo_listed = probe.listed;
+        let listed = &self.apo_listed;
+        self.apo_load_evidence
+            .retain(|(id, _)| listed.iter().any(|listed| listed == id));
+        if !self.apo_load_evidence.is_empty()
+            && let Some(service) = self.system.audio_service_pid()
+            && self
+                .apo_load_evidence
+                .iter()
+                .any(|(_, then)| then.is_some_and(|then| then != service))
+        {
+            // The restarted service builds every graph anew, with whatever is registered now.
+            self.forget_apo_load_evidence();
+        }
         changed
+    }
+
+    /// Forget where the effect was seen loaded, and the heartbeats written so far with it.
+    fn forget_apo_load_evidence(&mut self) {
+        self.apo_load_evidence.clear();
+        self.apo_load_evidence_from = self.system.now_filetime();
+        self.apo_playing_without_hb_since = None;
+        self.apo_load_probed_at = None;
     }
 
     /// Remove our CLSID from `ids` (path U, SEC-1), logging each failure and the summary.
@@ -3526,6 +3576,8 @@ impl<S: System> Engine<S> {
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;
         self.apo_watchdog_playing = false;
+        self.apo_load_probed_at = None;
+        self.forget_apo_load_evidence();
         self.devices_dirty = true;
         self.reprobe_apo_facts();
         self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
@@ -3810,6 +3862,7 @@ impl<S: System> Engine<S> {
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;
         self.apo_watchdog_playing = false;
+        self.apo_load_probed_at = None;
         self.apo_retry_at = None;
         self.apo_session.last_write_error = None;
         self.write_silent_apo_meters();
@@ -4021,6 +4074,13 @@ impl<S: System> Engine<S> {
         self.apo_heartbeat_processing = heartbeat
             .as_ref()
             .is_some_and(|hb| apo::heartbeat_processing(hb, now_ft));
+        if self.apo_heartbeat_fresh
+            && heartbeat.is_some_and(|hb| hb.written_at >= self.apo_load_evidence_from)
+            && !self.apo_loaded_on(target)
+        {
+            let service = self.system.audio_service_pid();
+            self.apo_load_evidence.push((target.to_owned(), service));
+        }
         if self.apo_heartbeat_processing {
             self.apo_playing_without_hb_since = None;
             if self.apo_load_failed {
@@ -4077,28 +4137,38 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The load watchdog (rev 4 R4-D39; SEC-1): while the target really plays audio, the target
-    /// must produce a fresh Processing heartbeat within [`apo::APO_LOAD_TIMEOUT`]; otherwise the
-    /// verdict is negative and path U removes our CLSID from every listed endpoint.
+    /// Whether the effect was seen loaded on `target` ([`Self::apo_load_evidence`]).
+    fn apo_loaded_on(&self, target: &str) -> bool {
+        self.apo_load_evidence.iter().any(|(id, _)| id == target)
+    }
+
+    /// The load watchdog (rev 4 R4-D39; SEC-1): while the target plays audio, the effect must have
+    /// shown itself there within [`apo::APO_LOAD_TIMEOUT`]; otherwise the verdict is negative and
+    /// path U removes our CLSID from every listed endpoint.
     ///
-    /// While the effect reports fresh Processing there is nothing to watch: return before any COM
-    /// call. A terminal heartbeat state (`unsupported_format`, `out_of_memory`, the obsolete
-    /// `fxsound_endpoint`) — fresh or stale, for this engagement — proves the effect loaded and
-    /// deliberately passes through, so it is not negative load evidence either; only a missing,
-    /// stale or `pass_through`/`disengaged` non-Processing heartbeat while the target plays for
-    /// [`apo::APO_LOAD_TIMEOUT`] is. The playing check is throttled to
-    /// [`apo::APO_HEARTBEAT_POLL`] and uses one session enumeration.
+    /// A session plays the same whatever its stream's mode, and an exclusive stream goes past every
+    /// effect: playback with no heartbeat proves nothing by itself. So the verdict needs an effect
+    /// that never showed itself — any fresh heartbeat since its registration, `pass_through` and
+    /// `disengaged` included, or a terminal state (`unsupported_format`, `out_of_memory`, the
+    /// obsolete `fxsound_endpoint`), proves it loaded — and an endpoint that opens in shared mode
+    /// ([`System::probe_render_shared`]): one held exclusively, or that does not open at all, is no
+    /// evidence, and is asked again after another timeout. After a probe that opened, the verdict
+    /// waits one [`apo::APO_HEARTBEAT_POLL`] more, for a heartbeat of the effect the probe itself
+    /// loaded, and for an exclusive stream that ended just before it to stop counting as playing.
+    ///
+    /// With the effect known to be loaded there is nothing to watch: return before any COM call.
+    /// The playing check is throttled to [`apo::APO_HEARTBEAT_POLL`] and uses one session
+    /// enumeration.
     fn tend_apo_load_watchdog(&mut self, target: &str, now: Instant) {
-        if self.apo_heartbeat_processing {
+        let loaded = self.apo_heartbeat_processing
+            || self.apo_loaded_on(target)
+            || self
+                .apo_last_heartbeat
+                .as_ref()
+                .is_some_and(apo::heartbeat_terminal);
+        if loaded {
             self.apo_playing_without_hb_since = None;
-            return;
-        }
-        if self
-            .apo_last_heartbeat
-            .as_ref()
-            .is_some_and(apo::heartbeat_terminal)
-        {
-            self.apo_playing_without_hb_since = None;
+            self.apo_load_probed_at = None;
             return;
         }
         let due = self
@@ -4114,13 +4184,31 @@ impl<S: System> Engine<S> {
         }
         if !self.apo_watchdog_playing {
             self.apo_playing_without_hb_since = None;
+            self.apo_load_probed_at = None;
             return;
         }
         let since = *self.apo_playing_without_hb_since.get_or_insert(now);
         if now.saturating_duration_since(since) < apo::APO_LOAD_TIMEOUT {
             return;
         }
+        let Some(probed) = self.apo_load_probed_at else {
+            let answer = self.system.probe_render_shared(target);
+            if answer == capture_apo::SharedCaptureProbe::Shared {
+                self.apo_load_probed_at = Some(now);
+            } else {
+                log::debug!(
+                    "APO mode: {target} plays without a heartbeat, but does not open in shared \
+                     mode ({answer:?}): no load verdict"
+                );
+                self.apo_playing_without_hb_since = None;
+            }
+            return;
+        };
+        if now.saturating_duration_since(probed) < apo::APO_HEARTBEAT_POLL {
+            return;
+        }
         self.apo_playing_without_hb_since = None;
+        self.apo_load_probed_at = None;
         self.apo_negative_load_verdict(target, now);
     }
 
@@ -4130,7 +4218,7 @@ impl<S: System> Engine<S> {
     fn apo_negative_load_verdict(&mut self, target: &str, now: Instant) {
         self.last_now = now;
         log::warn!(
-            "APO mode: no fresh Processing heartbeat while {target} plays for {:?}: marking the \
+            "APO mode: no heartbeat of the effect while {target} plays for {:?}: marking the \
              APO not loaded and removing {CLSID} from the endpoints (path U)",
             apo::APO_LOAD_TIMEOUT,
             CLSID = crossfx_core::apo::CLSID_RENDER_APO
@@ -4141,7 +4229,7 @@ impl<S: System> Engine<S> {
         if !ids.iter().any(|id| id == target) {
             ids.push(target.to_owned());
         }
-        self.run_path_u(&ids, "playback without a Processing heartbeat");
+        self.run_path_u(&ids, "playback without a heartbeat");
         self.reprobe_apo_facts();
         self.resolve_mode();
         self.publish_apo_status(now, true);
@@ -4240,6 +4328,7 @@ impl<S: System> Engine<S> {
                         self.apo_playing_without_hb_since = None;
                         self.apo_watchdog_playing_at = None;
                         self.apo_watchdog_playing = false;
+                        self.apo_load_probed_at = None;
                         log::info!("APO mode: engaged on {}", self.friendly_name(&target));
                         self.publish_apo_status(now, true);
                     }

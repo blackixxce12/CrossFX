@@ -847,7 +847,9 @@ fn negative_load_verdict_runs_path_u_falls_back_and_shows_not_loaded() {
     h.forget();
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL); // the throttled playing check sees playback and starts the timer
-    h.tick(apo::APO_LOAD_TIMEOUT);
+    h.tick(apo::APO_LOAD_TIMEOUT); // the shared probe opens the endpoint
+    assert!(h.fake().apo_removed_clsid.is_empty());
+    h.tick(apo::APO_HEARTBEAT_POLL); // and still no heartbeat, with the playback going on
     assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
     assert!(h.engine.apo_load_failed);
     let writes: Vec<(String, ApoControlBlob)> = std::mem::take(&mut h.fake().apo_writes);
@@ -984,6 +986,7 @@ fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
+    h.tick(apo::APO_HEARTBEAT_POLL);
     assert!(h.engine.apo_load_failed);
     assert!(!h.engine.apo_session.engaged);
     // RefreshApo clears the verdict; the fake still reports the removed registration.
@@ -1177,34 +1180,137 @@ fn unsupported_format_and_out_of_memory_heartbeats_are_not_negative_load_evidenc
     h.tick(Duration::from_secs(10));
     assert!(h.fake().apo_removed_clsid.is_empty());
     assert!(h.engine.apo_session.engaged);
+}
 
-    // A fresh pass_through while the target plays is negative after the 5 s timeout.
+/// Ticks of the watchdog's poll for `by`, as the control thread runs, never one jump.
+fn run_for(h: &mut Harness, by: Duration) {
+    let end = h.now + by;
+    while h.now < end {
+        h.tick(apo::APO_HEARTBEAT_POLL);
+    }
+}
+
+fn show(h: &mut Harness, state: ApoAckState) {
     let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
-    h.tick(apo::APO_HEARTBEAT_POLL);
-    h.tick(apo::APO_LOAD_TIMEOUT);
-    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-    assert!(h.engine.apo_load_failed);
+    h.fake()
+        .apo_heartbeats
+        .insert(speakers().id, heartbeat(state, 1, now_ft));
 }
 
 #[test]
-fn fresh_disengaged_heartbeat_is_negative_load_evidence_too() {
+fn an_effect_seen_loaded_is_never_unregistered_by_playback_that_bypasses_it() {
+    // An exclusive player takes the device after the effect processed, or showed itself loaded in
+    // any other state: the session plays on, the last heartbeat goes stale.
+    for state in [
+        ApoAckState::Processing,
+        ApoAckState::PassThrough,
+        ApoAckState::Disengaged,
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        show(&mut h, state);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        show(&mut h, ApoAckState::PassThrough);
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(60));
+        assert!(h.fake().apo_removed_clsid.is_empty(), "{state:?}");
+        assert!(!h.engine.apo_load_failed);
+        assert!(h.engine.apo_session.engaged);
+        assert_eq!(h.fake().render_shared_probes_asked, 0);
+    }
+}
+
+#[test]
+fn an_endpoint_held_exclusively_from_the_start_gives_no_load_verdict() {
+    for answer in [
+        capture_apo::SharedCaptureProbe::Exclusive,
+        capture_apo::SharedCaptureProbe::Unavailable,
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.fake().render_shared_probe = answer;
+        h.start();
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(60));
+        assert!(h.fake().apo_removed_clsid.is_empty(), "{answer:?}");
+        assert!(!h.engine.apo_load_failed);
+        assert!(h.engine.apo_session.engaged);
+        let asked = h.fake().render_shared_probes_asked;
+        assert!((2..=12).contains(&asked), "once a timeout: {asked}");
+        // Shared playback the effect is still missing from is a verdict again.
+        h.fake().render_shared_probe = capture_apo::SharedCaptureProbe::Shared;
+        run_for(&mut h, Duration::from_secs(6));
+        assert_eq!(h.fake().apo_removed_clsid, [speakers().id]);
+    }
+}
+
+#[test]
+fn the_shared_probe_can_show_the_effect_loaded_or_the_playback_over() {
+    // The probe's own shared graph loads the effect, which writes its heartbeat.
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();
-    let _ = take_writes(&mut h);
-    h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::Disengaged, 1, now_ft),
-    );
+    h.fake().playing.insert(speakers().id, vec![42]);
     h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
-    assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-    assert!(h.engine.apo_load_failed);
+    assert_eq!(h.fake().render_shared_probes_asked, 1);
+    show(&mut h, ApoAckState::PassThrough);
+    run_for(&mut h, Duration::from_secs(30));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+
+    // The exclusive stream ended just before the probe, which therefore opened.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.tick(apo::APO_LOAD_TIMEOUT);
+    assert_eq!(h.fake().render_shared_probes_asked, 1);
+    h.fake().playing.clear();
+    run_for(&mut h, Duration::from_secs(30));
+    assert!(h.fake().apo_removed_clsid.is_empty());
+}
+
+#[test]
+fn load_evidence_is_forgotten_on_refresh_a_service_restart_and_a_new_registration() {
+    let refresh: fn(&mut Harness) = |h| h.send(UiToAudio::RefreshApo);
+    let restart: fn(&mut Harness) = |h| h.fake().service_pid = Some(901);
+    let register: fn(&mut Harness) = |h| {
+        let listed = std::mem::take(&mut h.fake().apo_probe.listed);
+        h.tick(apo::APO_PROBE_PERIOD);
+        h.fake().apo_probe.listed = listed;
+    };
+    for (what, forget) in [
+        ("refresh", refresh),
+        ("restart", restart),
+        ("register", register),
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        show(&mut h, ApoAckState::PassThrough);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        assert_eq!(h.engine.apo_load_evidence.len(), 1);
+        // Past the old heartbeat's freshness for a registration that merely came back.
+        h.tick(Duration::from_secs(6));
+        assert_eq!(
+            h.engine.apo_load_evidence.len(),
+            1,
+            "it outlives the heartbeat"
+        );
+        forget(&mut h);
+        h.tick(apo::APO_PROBE_PERIOD);
+        assert!(h.engine.apo_load_evidence.is_empty(), "{what}");
+        h.fake().playing.insert(speakers().id, vec![42]);
+        run_for(&mut h, Duration::from_secs(6));
+        assert_eq!(h.fake().apo_removed_clsid, [speakers().id], "{what}");
+    }
+
+    // A heartbeat still fresh, but written before the refresh, is the old effect's.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    show(&mut h, ApoAckState::PassThrough);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    h.send(UiToAudio::RefreshApo);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert!(h.engine.apo_heartbeat_fresh);
+    assert!(h.engine.apo_load_evidence.is_empty());
 }
 
 #[test]
@@ -1226,14 +1332,12 @@ fn watchdog_skips_com_while_processing_and_throttles_the_playing_check() {
         0,
         "a healthy Processing heartbeat must return before any COM session enumeration"
     );
-    // Not processing while playing: the playing check runs at most every 200 ms, one session
+    // No heartbeat while playing: the playing check runs at most every 200 ms, one session
     // enumeration each time.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.fake().sessions_asked = 0;
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
     h.tick(apo::APO_HEARTBEAT_POLL);
     let first = h.fake().sessions_asked;
     assert_eq!(first, 1);
@@ -1542,11 +1646,6 @@ fn mixed_healthy_disabled_or_pack_listing_and_runnable_unlisted_endpoint_is_not_
 fn watchdog_does_not_repeat_the_session_check_on_the_same_instant() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.fake().playing.insert(speakers().id.clone(), vec![42]);
-    let now_ft = h.fake().filetime;
-    h.fake().apo_heartbeats.insert(
-        speakers().id.clone(),
-        heartbeat(ApoAckState::PassThrough, 1, now_ft),
-    );
     h.fake().sessions_asked = 0;
     h.start();
     assert_eq!(

@@ -816,7 +816,7 @@ pub(crate) const fn capture_pending_matches(
 
 /// Current `Audiosrv` process id, read-only through the service manager.
 #[allow(unsafe_code)]
-fn current_audiosrv_pid() -> Option<u32> {
+pub(crate) fn current_audiosrv_pid() -> Option<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,

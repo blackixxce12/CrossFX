@@ -202,6 +202,12 @@ struct Fake {
     capture_shared_probe: capture_apo::SharedCaptureProbe,
     /// How often the shared capture probe was asked.
     capture_shared_probes_asked: u32,
+    /// The shared-mode Initialize-only probe answers for playback endpoints, and how often it was
+    /// asked.
+    render_shared_probe: capture_apo::SharedCaptureProbe,
+    render_shared_probes_asked: u32,
+    /// The audio service's process.
+    service_pid: Option<u32>,
     /// Capture blob writes the engine made, in order: the endpoint and the decoded blob.
     capture_writes: Vec<(String, crossfx_core::apo::ApoCaptureBlob)>,
     /// Capture heartbeats the capture CAPX `Volatile` store answers per endpoint.
@@ -874,6 +880,15 @@ impl System for Fake {
         self.capture_shared_probe
     }
 
+    fn probe_render_shared(&mut self, _: &str) -> capture_apo::SharedCaptureProbe {
+        self.render_shared_probes_asked += 1;
+        self.render_shared_probe
+    }
+
+    fn audio_service_pid(&mut self) -> Option<u32> {
+        self.service_pid
+    }
+
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
         self.capture_write_attempts += 1;
         if let Some(error) = &self.capture_write_error {
@@ -1090,6 +1105,9 @@ fn harness_kept(
             ..capture_apo::CaptureProbe::default()
         },
         capture_shared_probe: capture_apo::SharedCaptureProbe::Shared,
+        render_shared_probe: capture_apo::SharedCaptureProbe::Shared,
+        render_shared_probes_asked: 0,
+        service_pid: Some(900),
         capture_shared_probes_asked: 0,
         capture_writes: Vec::new(),
         capture_heartbeats: HashMap::new(),
