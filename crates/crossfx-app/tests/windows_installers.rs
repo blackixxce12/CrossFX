@@ -1366,6 +1366,14 @@ fn the_installers_carry_the_apo_files_and_actions() {
     ] {
         assert!(iss.contains(wanted), "crossfx.iss lacks {wanted}");
     }
+    // Both uninstallers ask for a restart by one rule: the helper left the removal pending,
+    // whatever its exit code, or a file in use waits for its removal.
+    assert!(routine(&iss, "procedure ApoUninstallStep;").contains(
+        "if RegQueryDWordValue(HKLM64, CrossFxKey + '\\EngineState', 'PendingRemoval', Pending) and\n    (Pending = 1) then\n    UninstallRestart := True;"
+    ));
+    assert_eq!(apo::APO_STATE_KEY, r"SOFTWARE\CrossFX\EngineState");
+    assert!(routine(&iss, "procedure RemoveApoFile(").contains("UninstallRestart := True;"));
+    assert!(actions.contains("if restart_for_the_apo(pending, set_aside) {"));
     // A file in use is renamed before its removal at the next Windows start is queued: queued
     // under its own name it would take the file of a CrossFX installed again before that start.
     let remove_file = routine(&iss, "procedure RemoveApoFile(");

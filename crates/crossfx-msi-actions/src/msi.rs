@@ -30,7 +30,7 @@ use crossfx_hardening::journal;
 use crate::{
     APO_EXIT_PENDING_REMOVAL, APO_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY,
     CUSTOM_ACTION_DATA, DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY,
-    braced_guid, parse_run_start, remove_or_set_aside,
+    braced_guid, is_set_aside, parse_run_start, remove_or_set_aside, restart_for_the_apo,
 };
 
 /// `ERROR_SUCCESS` as a custom action returns it.
@@ -418,16 +418,26 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
 }
 
 /// Asks for a restart at the end of the uninstall (msiexec ends with 3010) when the APO's removal
-/// waits for one: the helper left `PendingRemoval` = 1 in its state key.
+/// waits for one: the helper left `PendingRemoval` = 1 in its state key, or `ApoUnhook` set a file
+/// in use aside ([`is_set_aside`]). The setup program's uninstaller has the same rule
+/// (`ApoUninstallStep` and `RemoveApoFile` in crossfx.iss).
 ///
 /// Scheduled in `InstallExecuteSequence` after `InstallFinalize`, where the deferred `ApoUnhook`
 /// has run; that action cannot ask itself, as Windows Installer lets a deferred one only read
-/// the run modes. Reads one value and writes nothing. Returns `ERROR_SUCCESS` always.
+/// the run modes. Reads one value and the names in the folder, and writes nothing. Returns
+/// `ERROR_SUCCESS` always.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn ApoRestartCheck(install: MSIHANDLE) -> u32 {
     let pending = read_dword(APO_STATE_KEY, APO_PENDING_REMOVAL);
-    if pending == Some(1) {
+    let set_aside = get_property(install, "INSTALLFOLDER")
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .is_some_and(|files| {
+            files
+                .flatten()
+                .any(|file| is_set_aside(&file.file_name().to_string_lossy()))
+        });
+    if restart_for_the_apo(pending, set_aside) {
         // SAFETY: the installation's own handle; a run mode Windows Installer lets an immediate
         // custom action set.
         let status = unsafe { MsiSetMode(install, MSIRUNMODE_REBOOTATEND, true) };
@@ -440,7 +450,9 @@ pub extern "system" fn ApoRestartCheck(install: MSIHANDLE) -> u32 {
     } else {
         log(
             install,
-            &format!("ApoRestartCheck: no restart for the APO ({APO_PENDING_REMOVAL} {pending:?})"),
+            &format!(
+                "ApoRestartCheck: no restart for the APO ({APO_PENDING_REMOVAL} {pending:?}, no file set aside)"
+            ),
         );
     }
     DONE

@@ -40,7 +40,7 @@ type EpCase = (&'static str, Box<dyn Fn(&mut crate::os::EndpointSnapshot)>);
 type FakeCase = (&'static str, Box<dyn Fn(&mut FakeOs)>);
 
 fn deadline() -> Deadline<SystemClock> {
-    Deadline::starting_now(Duration::from_secs(60))
+    Deadline::starting_now(crate::engine::RUN_LIMIT)
 }
 
 fn reg_opts() -> Options {
@@ -4740,6 +4740,202 @@ fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
 // -------------------------------------------------------------------------------------------------
 // The clock corrected while a microphone restart is pending (R3-4)
 // -------------------------------------------------------------------------------------------------
+
+#[test]
+fn from_installer_does_not_believe_a_rollbacks_flag_after_the_microphone_was_removed() {
+    // The .msi rollback of 1.2.1/1.2.2 over a microphone-only journal, then the microphone
+    // removed by that version, which leaves the flag.
+    let mut fake = microphone_only_then_staged_dll();
+    let state = fake.state.as_mut().expect("state");
+    state.registered = true;
+    state.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
+    let mut capture_only = opts_remove(false, false);
+    capture_only.capture_only = true;
+    assert_eq!(remove(&mut fake, &capture_only).exit, Exit::Changed);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered && state.last_outcome == OUTCOME_ROLLED_BACK);
+
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert!(!fake.state.as_ref().expect("state").registered);
+}
+
+#[test]
+fn a_rollback_takes_back_an_apo_its_run_put_back_over_a_pending_uninstall() {
+    let mut fake = reinstalled_over_a_pending_uninstall();
+    let before = fake.endpoints[0].composite_efx.clone();
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_ne!(fake.endpoints[0].composite_efx, before);
+
+    let report = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, before);
+    assert!(fake.state.as_ref().is_none_or(|s| !s.registered));
+}
+
+#[test]
+fn no_run_short_of_time_begins_an_audiosrv_restart() {
+    let short = || Deadline::starting_now(Duration::from_secs(60));
+    let restart = Options {
+        restart_audio: true,
+        ..reg_opts()
+    };
+    // Set-up of the render APO: registered, the restart pending.
+    let mut fake = one_endpoint_fake();
+    let report = crate::engine::register(&mut fake, &short(), &restart);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered && state.restart_pending);
+    // The microphone alone.
+    let mut fake = one_endpoint_fake();
+    fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+    fake.mic_apo_due = Some(MIC_GUID.to_owned());
+    let mut options = capture_only_options();
+    options.restart_audio = true;
+    options.no_restart = false;
+    let report = crate::engine::register(&mut fake, &short(), &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+    assert!(fake.state.as_ref().expect("state").capture_restart_pending);
+    // Removal: it finishes after a Windows restart.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let report = crate::engine::unhook(&mut fake, &short(), &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+}
+
+/// CrossFX with the render APO, uninstalled while sound was playing (exit 3): the files wait for
+/// the finalizer. Then its files are installed again, before Windows restarts.
+fn reinstalled_over_a_pending_uninstall() -> FakeOs {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_sessions.insert(GUID_A.to_owned());
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.state.as_ref().expect("state").pending_remove_files);
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake
+}
+
+#[test]
+fn no_failed_set_up_lets_the_finalizer_delete_the_files_of_a_new_installation() {
+    // `true`: the run ends before it can write the state, and crossfx.exe alone tells.
+    let cases: Vec<(bool, FakeCase)> = vec![
+        (false, ("no failure", Box::new(|_| {}))),
+        (
+            false,
+            (
+                "DLL finalize",
+                Box::new(|f: &mut FakeOs| f.fail_finalize_dll = true),
+            ),
+        ),
+        (
+            false,
+            (
+                "DLL of another machine",
+                Box::new(|f: &mut FakeOs| f.dll_staged_pe_ok = false),
+            ),
+        ),
+        (
+            false,
+            (
+                "no console user",
+                Box::new(|f: &mut FakeOs| f.host.console_user_sid = None),
+            ),
+        ),
+        (
+            false,
+            (
+                "COM read",
+                Box::new(|f: &mut FakeOs| f.fail_read_com = true),
+            ),
+        ),
+        (
+            false,
+            (
+                "endpoint enumeration",
+                Box::new(|f: &mut FakeOs| {
+                    f.fail_list_endpoints_at = Some(f.list_endpoint_calls + 1);
+                }),
+            ),
+        ),
+        (
+            false,
+            (
+                "no playback device",
+                Box::new(|f: &mut FakeOs| f.endpoints.clear()),
+            ),
+        ),
+        (
+            false,
+            (
+                "no playback device, nothing staged",
+                Box::new(|f: &mut FakeOs| {
+                    f.endpoints.clear();
+                    f.dll_staged_present = false;
+                }),
+            ),
+        ),
+        (
+            false,
+            (
+                "list write",
+                Box::new(|f: &mut FakeOs| {
+                    f.fail_composite_write_for = Some(GUID_A.to_owned());
+                }),
+            ),
+        ),
+        (
+            true,
+            (
+                "journal read",
+                Box::new(|f: &mut FakeOs| f.fail_read_journal = true),
+            ),
+        ),
+        (
+            true,
+            (
+                "state write",
+                Box::new(|f: &mut FakeOs| f.fail_write_state = true),
+            ),
+        ),
+    ];
+    for (only_the_app_tells, (name, fault)) in cases {
+        let mut fake = reinstalled_over_a_pending_uninstall();
+        let endpoints = fake.endpoints.clone();
+        let sid = fake.host.console_user_sid.clone();
+        fault(&mut fake);
+        let _ = register(
+            &mut fake,
+            &from_installer_options(DriverOutcome::NotRun, true),
+        );
+        fake.clear_faults();
+        fake.fail_composite_write_for = None;
+        fake.endpoints = endpoints;
+        fake.host.console_user_sid = sid;
+        assert!(!fake.file_cleanup_spawned);
+        fake.app_installed = only_the_app_tells;
+        fake_after_reboot(&mut fake);
+        let report = finalize(&mut fake);
+        assert!(!fake.file_cleanup_spawned, "{name}: {:?}", report.lines);
+    }
+    // The uninstall itself, not followed by an installation: the files go.
+    let mut fake = reinstalled_over_a_pending_uninstall();
+    fake_after_reboot(&mut fake);
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.file_cleanup_spawned);
+}
 
 #[test]
 fn a_clock_correction_does_not_end_a_pending_microphone_restart() {

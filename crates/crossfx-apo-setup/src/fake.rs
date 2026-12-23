@@ -145,6 +145,8 @@ pub struct FakeOs {
     pub fail_schedule_finalize: bool,
     /// Fail `delete_finalize_task` while the task is present.
     pub fail_delete_finalize: bool,
+    /// `crossfx.exe` is in the installation folder.
+    pub app_installed: bool,
     /// Whether `schedule_file_cleanup_after_exit` spawned the fixed cleanup wrapper.
     pub file_cleanup_spawned: bool,
     /// Fail `schedule_file_cleanup_after_exit`.
@@ -253,6 +255,7 @@ impl Default for FakeOs {
             finalize_task_present: false,
             fail_schedule_finalize: false,
             fail_delete_finalize: false,
+            app_installed: false,
             file_cleanup_spawned: false,
             fail_file_cleanup: false,
             capture_endpoints: Vec::new(),
@@ -771,6 +774,10 @@ impl Os for FakeOs {
         }
         self.finalize_task_present = false;
         Ok(())
+    }
+
+    fn app_installed(&mut self) -> bool {
+        self.app_installed
     }
 
     fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
