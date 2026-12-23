@@ -671,16 +671,21 @@ enum ActivationWait {
 
 /// Wait for `event` up to `timeout` in slices of at most [`WAIT_SLICE`], checking the shared stop
 /// flag before and after every slice. Stop wins over a simultaneous completion.
+///
+/// The event stop wakes it by is the session notifications' too, and a wait takes its signal: one
+/// that came meanwhile is given back at the end, so that the thread checks who records sound right
+/// after the activation instead of at its next poll.
 fn wait_activation(event: &WaitEvent, shared: &StreamShared, timeout: Duration) -> ActivationWait {
     let deadline = Instant::now() + timeout;
     let stop_wake = shared.pc.wake_event();
-    loop {
+    let mut notified = false;
+    let outcome = loop {
         if shared.pc.stop_requested() {
-            return ActivationWait::Cancelled;
+            break ActivationWait::Cancelled;
         }
         let now = Instant::now();
         if now >= deadline {
-            return ActivationWait::TimedOut;
+            break ActivationWait::TimedOut;
         }
         let slice = WAIT_SLICE.min(deadline - now);
         let mut events = vec![event];
@@ -690,18 +695,23 @@ fn wait_activation(event: &WaitEvent, shared: &StreamShared, timeout: Duration) 
         match com::wait_any_of(&events, slice) {
             WaitAny::Event(0) => {
                 if shared.pc.stop_requested() {
-                    return ActivationWait::Cancelled;
+                    break ActivationWait::Cancelled;
                 }
-                return ActivationWait::Activated;
+                break ActivationWait::Activated;
             }
             WaitAny::Event(_) => {
+                notified = true;
                 if shared.pc.stop_requested() {
-                    return ActivationWait::Cancelled;
+                    break ActivationWait::Cancelled;
                 }
             }
             WaitAny::TimedOut | WaitAny::Failed => {}
         }
+    };
+    if notified && let Some(wake) = stop_wake.as_deref() {
+        wake.set();
     }
+    outcome
 }
 
 impl From<windows_core::Error> for OpenError {
@@ -1173,6 +1183,32 @@ mod tests {
         assert_eq!(
             wait_activation(&event, &shared, Duration::from_millis(20)),
             ActivationWait::Activated
+        );
+    }
+
+    #[test]
+    fn a_session_notification_during_an_activation_is_not_lost() {
+        let shared = Arc::new(StreamShared::new(false, 1.0));
+        let wake = shared.pc.wake_event().expect("wake event");
+        let event = WaitEvent::new().expect("event");
+        wake.set();
+        assert_eq!(
+            wait_activation(&event, &shared, Duration::from_millis(20)),
+            ActivationWait::TimedOut
+        );
+        assert_eq!(
+            com::wait_any_of(&[wake.as_ref()], Duration::ZERO),
+            WaitAny::Event(0),
+            "the notification still wakes the thread"
+        );
+        // Given back once, and none made up.
+        assert_eq!(
+            wait_activation(&event, &shared, Duration::from_millis(20)),
+            ActivationWait::TimedOut
+        );
+        assert_eq!(
+            com::wait_any_of(&[wake.as_ref()], Duration::ZERO),
+            WaitAny::TimedOut
         );
     }
 
