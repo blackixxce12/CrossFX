@@ -34,6 +34,8 @@ pub mod win;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod tests;
 
 use std::io::Write as _;

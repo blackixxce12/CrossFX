@@ -1,0 +1,809 @@
+//! `crate::settings` through the helper's own verbs, on `FakeOs`: whatever a microphone or an
+//! output held before CrossFX comes back byte for byte, whichever call failed and wherever a run
+//! was cut short.
+
+use std::time::Duration;
+
+use crossfx_core::apo::{CLSID_CAPTURE_APO, MODE_DEFAULT, MODE_RAW, MODE_SPEECH};
+use crossfx_core::apo_vendor::{SYSTEM_CONTAINER, VendorMode};
+use crossfx_hardening::deadline::Deadline;
+
+use crate::capture::capture_endpoint_listed;
+use crate::decide::endpoint_composite_has_clsid;
+use crate::engine::{self, Options, Report};
+use crate::exit::Exit;
+use crate::fake::{FakeOs, bare_endpoint};
+use crate::os::{com_matches, com_present, desired_capture_com_state};
+use crate::settings::{Flow, RawValue, Request, SettingKey, Setup};
+use crate::tests::capture_mic;
+
+const MIC: &str = "{33333333-3333-4333-8333-333333333333}";
+const OTHER_MIC: &str = "{44444444-4444-4444-8444-444444444444}";
+const THIRD_MIC: &str = "{55555555-5555-4555-8555-555555555555}";
+const OUTPUT: &str = "{11111111-1111-4111-8111-111111111111}";
+const V1: &str = "{A060C797-0000-4000-8000-000000000001}";
+const V2: &str = "{a060d0cb-0000-4000-8000-000000000002}";
+const V3: &str = "{A07032BF-0000-4000-8000-000000000003}";
+const DLL: &str = r"C:\Program Files\CrossFX\crossfx_apo.dll";
+
+fn list(ids: &[&str]) -> RawValue {
+    RawValue::multi_sz(&ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>())
+}
+
+/// The same strings as other installers write them: without the final terminator.
+fn odd_list(ids: &[&str]) -> RawValue {
+    let mut value = list(ids);
+    value.bytes.truncate(value.bytes.len() - 2);
+    value
+}
+
+fn system(values: &[(SettingKey, RawValue)], singles: &[(u32, &str)]) -> FakeOs {
+    let mut os = FakeOs::default();
+    let mut mic = capture_mic(MIC);
+    for (pid, clsid) in singles {
+        mic.clsid_lists
+            .insert(*pid, crate::os::FxValue::Present(vec![(*clsid).to_owned()]));
+    }
+    os.capture_endpoints.push(mic);
+    os.endpoints.push(bare_endpoint(OUTPUT));
+    os.mic_apo_due = Some(format!("{{0.0.1.00000000}}.{MIC}"));
+    os.apo_output_due = Some(format!("{{0.0.0.00000000}}.{OUTPUT}"));
+    for clsid in [V1, V2, V3] {
+        os.machine_clsids.insert(clsid.to_owned());
+    }
+    for (key, value) in values {
+        os.put_setting(Flow::Capture, MIC, *key, Some(value.clone()));
+    }
+    os
+}
+
+/// A laptop microphone as Realtek's driver leaves it.
+fn realtek() -> FakeOs {
+    system(
+        &[
+            (SettingKey::ModeList, odd_list(&[V1, V2])),
+            (SettingKey::EndpointList, odd_list(&[V3])),
+            (
+                SettingKey::ModeEffectModes,
+                odd_list(&[MODE_DEFAULT, MODE_SPEECH]),
+            ),
+        ],
+        &[],
+    )
+}
+
+/// A maker that uses only the single values.
+fn singles() -> FakeOs {
+    system(
+        &[(SettingKey::ModeEffectModes, odd_list(&[MODE_DEFAULT]))],
+        &[(5, V1), (6, V2), (7, V3)],
+    )
+}
+
+fn oldest_only() -> FakeOs {
+    system(&[], &[(1, V1), (2, V2)])
+}
+
+fn plain() -> FakeOs {
+    system(
+        &[(SettingKey::ModeEffectModes, odd_list(&[MODE_DEFAULT, MODE_SPEECH]))],
+        &[],
+    )
+}
+
+fn switched_off() -> FakeOs {
+    system(
+        &[
+            (SettingKey::EnhancementsOffFx, RawValue::dword(1)),
+            (SettingKey::ExclusiveAllowed, RawValue::dword(1)),
+        ],
+        &[],
+    )
+}
+
+fn run(os: &mut FakeOs, microphone: Request) -> Report {
+    let options = Options {
+        capture_only: true,
+        setup: Setup {
+            microphone,
+            output: Request::default(),
+        },
+        ..Options::default()
+    };
+    engine::repair(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+}
+
+fn run_output(os: &mut FakeOs, output: Request) -> Report {
+    let options = Options {
+        setup: Setup {
+            microphone: Request::default(),
+            output,
+        },
+        ..Options::default()
+    };
+    engine::repair(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+}
+
+fn remove(os: &mut FakeOs, capture_only: bool) -> Report {
+    let options = Options {
+        capture_only,
+        ..Options::default()
+    };
+    engine::remove(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+}
+
+/// Every value this feature may touch, as it is, and what the lists it only reads hold.
+fn values(os: &mut FakeOs) -> Vec<(Flow, String, SettingKey, Option<RawValue>)> {
+    let mut out = Vec::new();
+    for (flow, guids) in [
+        (
+            Flow::Capture,
+            os.capture_endpoints
+                .iter()
+                .map(|ep| ep.guid.clone())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            Flow::Render,
+            os.endpoints.iter().map(|ep| ep.guid.clone()).collect(),
+        ),
+    ] {
+        for guid in guids {
+            for key in SettingKey::ALL {
+                if key.allowed_on(flow) {
+                    let value = os.setting(flow, &guid, key);
+                    out.push((flow, guid.clone(), key, value));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strings(os: &mut FakeOs, key: SettingKey) -> Vec<String> {
+    os.setting(Flow::Capture, MIC, key)
+        .and_then(|value| value.strings())
+        .unwrap_or_default()
+}
+
+fn assert_clean(os: &mut FakeOs, before: &[(Flow, String, SettingKey, Option<RawValue>)], what: &str) {
+    assert_eq!(values(os), before, "{what}: the values of others");
+    assert_eq!(os.settings_record, None, "{what}: the record");
+    assert!(
+        !os.capture_endpoints.iter().any(capture_endpoint_listed),
+        "{what}: our class"
+    );
+    assert!(!com_present(&os.capture_com), "{what}: COM");
+    assert!(
+        !os.capture_endpoints.iter().any(|ep| ep.context_key_present),
+        "{what}: context"
+    );
+}
+
+/// What must hold at every moment: our class is in a list only while Windows can load it, and
+/// there is a mode for it to run in.
+fn assert_loadable(os: &mut FakeOs, what: &str) {
+    for ep in os.capture_endpoints.clone() {
+        if capture_endpoint_listed(&ep) {
+            assert!(
+                com_matches(&os.capture_com, &desired_capture_com_state(DLL)),
+                "{what}: listed without its class"
+            );
+            assert!(
+                ep.disable_sysfx != crate::os::FxValue::Malformed,
+                "{what}: switch"
+            );
+        }
+    }
+}
+
+const BESIDE: Request = Request {
+    vendor: Some(VendorMode::Beside),
+    raw: None,
+    enhancements: false,
+    exclusive_blocked: None,
+    from_previous_port: false,
+};
+const INSTEAD: Request = Request {
+    vendor: Some(VendorMode::Instead),
+    ..BESIDE
+};
+const PLAIN: Request = Request {
+    vendor: None,
+    ..BESIDE
+};
+const RAW: Request = Request {
+    raw: Some(true),
+    ..PLAIN
+};
+
+type Scenario = (&'static str, fn() -> FakeOs, &'static [Request]);
+
+/// A system and the runs made on it one after the other.
+fn scenarios() -> Vec<Scenario> {
+    const EVERYTHING: Request = Request {
+        vendor: Some(VendorMode::Instead),
+        raw: Some(true),
+        enhancements: true,
+        exclusive_blocked: Some(true),
+        from_previous_port: false,
+    };
+    const RAW_OFF: Request = Request {
+        raw: Some(false),
+        ..PLAIN
+    };
+    const BLOCK: Request = Request {
+        exclusive_blocked: Some(true),
+        ..PLAIN
+    };
+    const ALLOW: Request = Request {
+        exclusive_blocked: Some(false),
+        ..PLAIN
+    };
+    const ENHANCE: Request = Request {
+        enhancements: true,
+        ..PLAIN
+    };
+    vec![
+        ("beside a composite list", realtek, &[BESIDE]),
+        ("instead of a composite list", realtek, &[INSTEAD]),
+        ("beside single values", singles, &[BESIDE]),
+        ("instead of single values", singles, &[INSTEAD]),
+        ("instead of the oldest", oldest_only, &[INSTEAD]),
+        ("beside, then instead", realtek, &[BESIDE, INSTEAD]),
+        ("beside singles, then instead", singles, &[BESIDE, INSTEAD]),
+        ("instead, then beside", singles, &[INSTEAD, BESIDE]),
+        ("instead with everything", realtek, &[INSTEAD, EVERYTHING]),
+        ("everything at once", switched_off, &[EVERYTHING]),
+        ("ordinary, then RAW", plain, &[PLAIN, RAW]),
+        ("RAW on and off", plain, &[RAW, RAW_OFF]),
+        ("exclusive blocked, allowed", switched_off, &[ENHANCE, BLOCK, ALLOW]),
+    ]
+}
+
+#[test]
+fn every_choice_is_carried_out_and_taken_back_byte_for_byte() {
+    for (name, system, runs) in scenarios() {
+        let mut os = system();
+        let before = values(&mut os);
+        for request in runs {
+            let report = run(&mut os, *request);
+            assert_eq!(report.exit, Exit::Changed, "{name}: {:?}", report.lines);
+            assert_loadable(&mut os, name);
+            // Asked again, or repaired: nothing to do.
+            for again in [*request, PLAIN] {
+                let held = values(&mut os);
+                let report = run(&mut os, again);
+                assert_eq!(report.exit, Exit::Nothing, "{name}: {:?}", report.lines);
+                assert_eq!(values(&mut os), held, "{name}");
+            }
+        }
+        assert_eq!(remove(&mut os, true).exit, Exit::Changed, "{name}");
+        assert_clean(&mut os, &before, name);
+    }
+}
+
+#[test]
+fn the_lists_hold_what_was_agreed_to() {
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V1, V2]
+    );
+    assert_eq!(strings(&mut os, SettingKey::EndpointList), [V3]);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT, MODE_SPEECH]
+    );
+    run(&mut os, INSTEAD);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [CLSID_CAPTURE_APO]);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT]
+    );
+    assert_eq!(strings(&mut os, SettingKey::EndpointList), [V3]);
+
+    let mut os = singles();
+    run(&mut os, BESIDE);
+    assert_eq!(strings(&mut os, SettingKey::StreamList), [V1]);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V2]
+    );
+    assert_eq!(strings(&mut os, SettingKey::EndpointList), [V3]);
+    run(&mut os, INSTEAD);
+    assert!(strings(&mut os, SettingKey::StreamList).is_empty());
+    assert!(strings(&mut os, SettingKey::EndpointList).is_empty());
+
+    let mut os = plain();
+    run(&mut os, RAW);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT, MODE_RAW]
+    );
+}
+
+#[test]
+fn a_maker_is_never_joined_without_being_asked() {
+    for system in [realtek, singles, oldest_only] {
+        let mut os = system();
+        let before = values(&mut os);
+        assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing);
+        assert_clean(&mut os, &before, "not asked");
+    }
+    // The oldest effects cannot be chained.
+    let mut os = oldest_only();
+    let before = values(&mut os);
+    assert_eq!(run(&mut os, BESIDE).exit, Exit::Failed);
+    assert_clean(&mut os, &before, "beside the oldest");
+}
+
+/// Every run of every scenario cut short after every changing call, as if the process or the
+/// computer died there; then either the program is removed, or the run is repeated and the
+/// program removed after it.
+#[test]
+fn a_run_cut_short_anywhere_loses_nothing() {
+    for (name, system, runs) in scenarios() {
+        for cut_run in 0..runs.len() {
+            for cut in 0.. {
+                let mut os = system();
+                let before = values(&mut os);
+                for request in &runs[..cut_run] {
+                    run(&mut os, *request);
+                }
+                let start = os.mutations;
+                os.dead_after = Some(start + cut);
+                run(&mut os, runs[cut_run]);
+                let finished = os.mutations <= start + cut;
+                os.clear_faults();
+                let what = format!("{name}, run {cut_run}, cut after {cut}");
+                assert_loadable(&mut os, &what);
+
+                let mut again = os.clone();
+                let report = remove(&mut os, true);
+                assert!(
+                    matches!(report.exit, Exit::Changed | Exit::Nothing),
+                    "{what}: {:?}",
+                    report.lines
+                );
+                assert_clean(&mut os, &before, &what);
+
+                let report = run(&mut again, runs[cut_run]);
+                assert!(
+                    matches!(report.exit, Exit::Changed | Exit::Nothing),
+                    "{what}, repeated: {:?}",
+                    report.lines
+                );
+                let mut whole = system();
+                for request in &runs[..=cut_run] {
+                    run(&mut whole, *request);
+                }
+                assert_eq!(values(&mut again), values(&mut whole), "{what}, repeated");
+                remove(&mut again, true);
+                assert_clean(&mut again, &before, &format!("{what}, repeated"));
+                if finished {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// One changing call fails and the run goes on to clean up after itself.
+#[test]
+fn a_single_failed_write_leaves_the_microphone_as_it_was_or_as_asked() {
+    for (name, system, runs) in scenarios() {
+        for failed_run in 0..runs.len() {
+            for failing in 1.. {
+                let mut os = system();
+                let before = values(&mut os);
+                for request in &runs[..failed_run] {
+                    run(&mut os, *request);
+                }
+                let held = values(&mut os);
+                let start = os.mutations;
+                os.fail_mutation_at = Some(start + failing);
+                run(&mut os, runs[failed_run]);
+                let finished = os.mutations < start + failing;
+                os.clear_faults();
+                let what = format!("{name}, run {failed_run}, call {failing} fails");
+                assert_loadable(&mut os, &what);
+                let mut whole = system();
+                for request in &runs[..=failed_run] {
+                    run(&mut whole, *request);
+                }
+                let now = values(&mut os);
+                assert!(
+                    now == held || now == values(&mut whole),
+                    "{what}: neither the old state nor the new"
+                );
+                remove(&mut os, true);
+                assert_clean(&mut os, &before, &what);
+                if finished {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The removal itself is cut short, then finished by another one.
+#[test]
+fn a_removal_cut_short_anywhere_is_finished_by_the_next() {
+    for (name, system, runs) in scenarios() {
+        for cut in 0.. {
+            let mut os = system();
+            let before = values(&mut os);
+            for request in runs {
+                run(&mut os, *request);
+            }
+            let start = os.mutations;
+            os.dead_after = Some(start + cut);
+            remove(&mut os, true);
+            let finished = os.mutations <= start + cut;
+            os.clear_faults();
+            let what = format!("{name}, removal cut after {cut}");
+            assert_loadable(&mut os, &what);
+            remove(&mut os, true);
+            assert_clean(&mut os, &before, &what);
+            if finished {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn what_somebody_changed_after_us_is_theirs() {
+    // The driver's update wrote its list anew.
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    let newer = list(&[V3]);
+    os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, Some(newer.clone()));
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ExclusiveAllowed,
+        Some(RawValue::dword(0)),
+    );
+    let mut expected = values(&mut os);
+    // The endpoint list and the modes were still ours or untouched: as before CrossFX.
+    let original = values(&mut realtek());
+    for value in &mut expected {
+        if value.2 == SettingKey::ModeEffectModes {
+            *value = original
+                .iter()
+                .find(|other| other.1 == value.1 && other.2 == value.2)
+                .cloned()
+                .expect("the modes");
+        }
+    }
+    let mut repaired = os.clone();
+    remove(&mut os, true);
+    assert_clean(&mut os, &expected, "rewritten by the driver");
+    // A repair takes the new list along, and gives that one back.
+    assert_eq!(run(&mut repaired, PLAIN).exit, Exit::Changed);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V3]
+    );
+    remove(&mut repaired, true);
+    assert_clean(&mut repaired, &expected, "repaired after the driver");
+
+    // Another program put itself into our list.
+    let mut os = realtek();
+    run(&mut os, INSTEAD);
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ModeList,
+        Some(list(&[V3, CLSID_CAPTURE_APO])),
+    );
+    remove(&mut os, true);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V3]);
+
+    // The user switched the enhancements off again, and allowed exclusive control again.
+    let mut os = switched_off();
+    run(
+        &mut os,
+        Request {
+            enhancements: true,
+            exclusive_blocked: Some(true),
+            ..PLAIN
+        },
+    );
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ExclusiveAllowed,
+        Some(RawValue::dword(1)),
+    );
+    let held = values(&mut os);
+    run(&mut os, PLAIN);
+    assert_eq!(values(&mut os), held, "a repair does not switch it back");
+}
+
+/// A helper of 1.2.x, or the engine's emergency unhook, knows nothing of the record: it takes our
+/// class out of the list and deletes a list that is empty then.
+#[test]
+fn an_older_removal_in_between_does_not_lose_the_makers_list() {
+    for (request, left) in [(BESIDE, Some(list(&[V1, V2]))), (INSTEAD, None)] {
+        let mut os = realtek();
+        let before = values(&mut os);
+        run(&mut os, request);
+        os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, left);
+        remove(&mut os, true);
+        let back = strings(&mut os, SettingKey::ModeList);
+        assert_eq!(back, [V1, V2], "{request:?}");
+        if request == INSTEAD {
+            assert_clean(&mut os, &before, "deleted in between");
+        }
+    }
+}
+
+#[test]
+fn a_refused_wish_leaves_a_working_microphone_alone() {
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    let held = values(&mut os);
+    let record = os.settings_record.clone();
+    let report = run(&mut os, RAW);
+    assert_eq!(report.exit, Exit::Failed);
+    assert!(
+        report.lines.iter().any(|l| l.contains("raw_beside_vendor")),
+        "{:?}",
+        report.lines
+    );
+    assert_eq!(values(&mut os), held);
+    assert_eq!(os.settings_record, record);
+    assert!(capture_endpoint_listed(&os.capture_endpoints[0]));
+}
+
+#[test]
+fn a_damaged_record_blocks_changes_but_not_the_removal() {
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    os.settings_record_unreadable = true;
+    let held = values(&mut os);
+    for request in [PLAIN, INSTEAD] {
+        assert_eq!(run(&mut os, request).exit, Exit::Failed);
+        assert_eq!(values(&mut os), held);
+    }
+    let report = remove(&mut os, true);
+    assert_eq!(report.exit, Exit::Changed);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line == crate::settings::UNREADABLE)
+    );
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
+    assert!(!com_present(&os.capture_com));
+
+    // An ordinary microphone needs no record.
+    let mut os = plain();
+    os.settings_record_unreadable = true;
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+}
+
+#[test]
+fn an_endpoint_windows_forgot_is_forgotten_too() {
+    let mut os = realtek();
+    run(&mut os, INSTEAD);
+    os.capture_endpoints.clear();
+    remove(&mut os, true);
+    assert_eq!(os.settings_record, None);
+}
+
+fn two_microphones() -> FakeOs {
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    os.capture_endpoints.push(capture_mic(OTHER_MIC));
+    os
+}
+
+#[test]
+fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
+    let task = |os: &mut FakeOs| {
+        engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
+    };
+    let listed = |os: &FakeOs| -> Vec<bool> {
+        os.capture_endpoints
+            .iter()
+            .map(capture_endpoint_listed)
+            .collect()
+    };
+    // Unplugged: Windows moved on, the app says to keep the first.
+    let mut os = two_microphones();
+    let held = values(&mut os);
+    os.mic_apo_due = Some(OTHER_MIC.to_owned());
+    os.mic_apo_keep = Some(format!("{{0.0.1.00000000}}.{MIC}"));
+    task(&mut os);
+    assert_eq!(values(&mut os), held);
+    assert!(os.engine_repair_task_present);
+    // The other one is set up beside it.
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    assert_eq!(listed(&os), [true, true]);
+    // A failed set-up of a third takes back that one alone.
+    os.capture_endpoints.push(capture_mic(THIRD_MIC));
+    os.mic_apo_due = Some(THIRD_MIC.to_owned());
+    os.mic_apo_keep = Some(format!("{MIC};{OTHER_MIC}"));
+    os.fail_install_repair_task = true;
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Failed);
+    os.clear_faults();
+    assert_eq!(listed(&os), [true, true, false]);
+    assert!(com_present(&os.capture_com));
+    // Another microphone was chosen in CrossFX: the first is given up, its maker's values back.
+    os.mic_apo_due = Some(OTHER_MIC.to_owned());
+    os.mic_apo_keep = Some(String::new());
+    task(&mut os);
+    assert_eq!(listed(&os), [false, true, false]);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
+    // The mode is off: a list left behind spares nothing.
+    os.mic_apo_due = Some(String::new());
+    os.mic_apo_keep = Some(OTHER_MIC.to_owned());
+    task(&mut os);
+    assert_eq!(listed(&os), [false, false, false]);
+    assert!(!com_present(&os.capture_com));
+    // An app of 1.2.x writes no list: only the due one stays, as before.
+    let mut os = two_microphones();
+    os.mic_apo_due = Some(OTHER_MIC.to_owned());
+    task(&mut os);
+    assert_eq!(listed(&os), [false, false]);
+}
+
+#[test]
+fn a_microphone_in_another_port_takes_its_choices_along() {
+    let container = "{54009C57-1234-5678-8001-010203040506}";
+    let moved = || {
+        let mut os = realtek();
+        os.capture_endpoints[0].container_id = Some(container.to_owned());
+        run(
+            &mut os,
+            Request {
+                exclusive_blocked: Some(true),
+                ..INSTEAD
+            },
+        );
+        let mut other = realtek().capture_endpoints.remove(0);
+        other.guid = OTHER_MIC.to_owned();
+        other.container_id = Some(container.to_owned());
+        os.capture_endpoints[0].present = false;
+        os.capture_endpoints.push(other);
+        os.mic_apo_due = Some(OTHER_MIC.to_owned());
+        os.mic_apo_keep = Some(MIC.to_owned());
+        os
+    };
+    let port = Request {
+        from_previous_port: true,
+        ..PLAIN
+    };
+    let mut os = moved();
+    // An ordinary run asks for nothing, so the maker's effects still stand in the way.
+    assert_eq!(run(&mut os.clone(), PLAIN).exit, Exit::Nothing);
+    assert_eq!(run(&mut os, port).exit, Exit::Changed);
+    assert!(os.capture_endpoints.iter().all(capture_endpoint_listed));
+    assert_eq!(
+        os.setting(Flow::Capture, OTHER_MIC, SettingKey::ExclusiveAllowed),
+        Some(RawValue::dword(0))
+    );
+    // Not the same device, still plugged in, or the computer's own container: refused.
+    for change in [
+        |os: &mut FakeOs| os.capture_endpoints[0].present = true,
+        |os: &mut FakeOs| os.capture_endpoints[0].container_id = None,
+        |os: &mut FakeOs| {
+            for ep in &mut os.capture_endpoints {
+                ep.container_id = Some(SYSTEM_CONTAINER.to_owned());
+            }
+        },
+    ] {
+        let mut os = moved();
+        change(&mut os);
+        let held = values(&mut os);
+        assert_eq!(run(&mut os, port).exit, Exit::Failed);
+        assert_eq!(values(&mut os), held);
+    }
+}
+
+fn silent_output() -> FakeOs {
+    let mut os = system(&[], &[]);
+    os.mic_apo_due = None;
+    os.put_setting(
+        Flow::Render,
+        OUTPUT,
+        SettingKey::EnhancementsOffProperties,
+        Some(RawValue::dword(1)),
+    );
+    os
+}
+
+const OUTPUT_ON: Request = Request {
+    enhancements: true,
+    exclusive_blocked: Some(true),
+    ..PLAIN
+};
+
+#[test]
+fn an_outputs_switches_are_changed_for_the_effect_and_given_back() {
+    let mut os = silent_output();
+    let before = values(&mut os);
+    // Not asked: the output stays out of reach.
+    run_output(&mut os, PLAIN);
+    assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+    assert_eq!(values(&mut os), before);
+    let report = run_output(&mut os, OUTPUT_ON);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(endpoint_composite_has_clsid(&os.endpoints[0]));
+    assert_eq!(
+        os.setting(Flow::Render, OUTPUT, SettingKey::EnhancementsOffProperties),
+        Some(RawValue::dword(0))
+    );
+    assert!(os.state.as_ref().is_some_and(|state| state.restart_pending));
+    assert_eq!(run_output(&mut os, OUTPUT_ON).exit, Exit::Nothing);
+    // The microphone's removal is none of the output's business.
+    remove(&mut os, true);
+    assert!(os.settings_record.is_some());
+    assert_eq!(remove(&mut os, false).exit, Exit::Changed);
+    assert_eq!(values(&mut os), before);
+    assert_eq!(os.settings_record, None);
+}
+
+#[test]
+fn an_output_that_cannot_be_set_up_keeps_its_switches() {
+    // Unknown, gone, or not a device of its own.
+    for change in [
+        |os: &mut FakeOs| os.apo_output_due = None,
+        |os: &mut FakeOs| os.apo_output_due = Some("..\\Capture".to_owned()),
+        |os: &mut FakeOs| os.apo_output_due = Some(MIC.to_owned()),
+        |os: &mut FakeOs| os.endpoints[0].enumerator = "ROOT".to_owned(),
+    ] {
+        let mut os = silent_output();
+        change(&mut os);
+        let before = values(&mut os);
+        assert_eq!(run_output(&mut os, OUTPUT_ON).exit, Exit::Refused);
+        assert_eq!(values(&mut os), before);
+        assert_eq!(os.settings_record, None);
+    }
+    // Another reason keeps the effect out: the switches go back at once.
+    let mut os = silent_output();
+    os.endpoints[0].effect_pack_active = crate::os::FxValue::Present(true);
+    let before = values(&mut os);
+    assert_eq!(run_output(&mut os, OUTPUT_ON).exit, Exit::Failed);
+    assert_eq!(values(&mut os), before);
+    assert_eq!(os.settings_record, None);
+}
+
+#[test]
+fn an_outputs_run_cut_short_anywhere_loses_nothing() {
+    for dies in [true, false] {
+        for cut in 0.. {
+            let mut os = silent_output();
+            let before = values(&mut os);
+            if dies {
+                os.dead_after = Some(cut);
+            } else {
+                os.fail_mutation_at = Some(cut + 1);
+            }
+            run_output(&mut os, OUTPUT_ON);
+            let finished = os.mutations <= cut;
+            os.clear_faults();
+            let what = format!("cut after {cut}, dies: {dies}");
+            let report = engine::unhook(
+                &mut os,
+                &Deadline::starting_now(Duration::from_secs(60)),
+                &Options::default(),
+            );
+            assert!(
+                matches!(report.exit, Exit::Changed | Exit::Nothing),
+                "{what}: {:?}",
+                report.lines
+            );
+            assert_eq!(values(&mut os), before, "{what}");
+            assert_eq!(os.settings_record, None, "{what}");
+            if finished {
+                break;
+            }
+        }
+    }
+}
