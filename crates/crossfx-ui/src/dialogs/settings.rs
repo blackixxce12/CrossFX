@@ -4093,7 +4093,7 @@ pub const MIC_CAPTURE_ENHANCEMENTS_OFF: &str = "Audio enhancements are off";
 /// Path `none` when the microphone is otherwise ineligible.
 pub const MIC_CAPTURE_INELIGIBLE: &str = "Not a device CrossFX's effect can use";
 /// Path `none` when the microphone's format is outside the capture APO's scope.
-pub const MIC_CAPTURE_FORMAT: &str = "Format outside 16–192 kHz, 1–2 channels";
+pub const MIC_CAPTURE_FORMAT: &str = "Format outside 8–384 kHz, 1–8 channels";
 /// Path `none` when Windows' audio had too little memory for the effect.
 pub const MIC_CAPTURE_OUT_OF_MEMORY: &str = "Windows' audio had too little memory";
 /// The read-only `Echo reference` value in the capture APO path (`%s` = the reference name or

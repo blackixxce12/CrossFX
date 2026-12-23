@@ -10,7 +10,7 @@
 //! * Processing runs only in the mode the build constant `MIC_APO` selects (DEFAULT for 1.2.0)
 //!   and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
 //!   other mode / format / lock is bit-exact pass-through. Out-of-scope microphone formats
-//!   (outside float32 8–384 kHz 1–2 channels) are accepted `S_OK` as pass-through and reported
+//!   (outside float32 8–384 kHz 1–8 channels) are accepted `S_OK` as pass-through and reported
 //!   `unsupported_format`.
 //! * `GetEffectsList` reports one non-controllable capture discovery GUID and never an AEC GUID.
 //! * One non-RT watcher thread runs per locked processing-mode object (same hardened lifecycle as
@@ -37,8 +37,8 @@ use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128,
     APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CAPTURE_REFERENCE_ID_MAX,
     APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, ApoAckState, ApoCaptureBlob, ApoCaptureHeartbeat,
-    CLSID_CAPTURE_APO_U128, EchoVerdict, MIC_APO, decode_capture_blob, encode_capture_heartbeat,
-    mic_apo_processes,
+    CLSID_CAPTURE_APO_U128, EchoVerdict, MIC_APO, capture_channels_in_scope, decode_capture_blob,
+    encode_capture_heartbeat, mic_apo_processes,
 };
 use triple_buffer::TripleBuffer;
 use windows::Win32::Foundation::{
@@ -60,7 +60,7 @@ use windows::Win32::Media::Audio::Apo::{
     IAudioProcessingObjectNotifications, IAudioProcessingObjectNotifications_Vtbl,
     IAudioProcessingObjectRT, IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects,
     IAudioSystemEffects_Vtbl, IAudioSystemEffects2, IAudioSystemEffects2_Vtbl,
-    IAudioSystemEffects3, IAudioSystemEffects3_Vtbl,
+    IAudioSystemEffects3, IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::Media::Audio::{
     AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER, AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_VOLATILE,
@@ -69,7 +69,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Variant::{VARENUM, VT_BLOB};
+use windows::Win32::System::Variant::{VARENUM, VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore_Vtbl;
 use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR};
 
@@ -853,9 +853,11 @@ fn start_watcher(
 
 // ---- format helpers ----------------------------------------------------------------------------
 
-/// Capture format negotiation: float32 8–384 kHz, 1–2 channels is accepted (`S_OK`); anything
-/// else is answered `S_FALSE` with a float32 48 kHz suggestion and the channel count clamped to
-/// 1–2, never a failure HRESULT.
+/// Capture format negotiation. Windows' engine runs its effects in float32 whatever the device
+/// records in, so any float32 stream is accepted, also one the effect then passes through
+/// (`unsupported_format`): a refusal could cost the user the microphone. Anything else is
+/// answered `S_FALSE` with the same rate, channels and mask in float32, which is what the engine
+/// converts to, and never with a failure HRESULT.
 unsafe fn capture_format_supported(
     opposite: *mut c_void,
     req: *mut c_void,
@@ -868,34 +870,31 @@ unsafe fn capture_format_supported(
     if req.is_null() {
         return E_POINTER;
     }
-    let Some(f) = (unsafe { crate::uncompressed(req) }) else {
-        unsafe { *out = crate::mediatype::new_float(1, 48_000.0) };
+    let usable = |f: &UNCOMPRESSEDAUDIOFORMAT| {
+        f.dwSamplesPerFrame > 0 && f.fFramesPerSecond.is_finite() && f.fFramesPerSecond > 0.0
+    };
+    let suggest = |f: &UNCOMPRESSEDAUDIOFORMAT| {
+        crate::mediatype::new_float_masked(f.dwSamplesPerFrame, f.fFramesPerSecond, f.dwChannelMask)
+    };
+    let Some(f) = (unsafe { crate::uncompressed(req) }).filter(usable) else {
+        unsafe { *out = crate::mediatype::new_float(1, CORE_RATE as f32) };
         return S_FALSE;
     };
-    let rate = f.fFramesPerSecond;
-    let ch = f.dwSamplesPerFrame;
-    let opp_bad = match unsafe { crate::uncompressed(opposite) } {
-        Some(opp) => {
-            opp.dwSamplesPerFrame != ch
-                || !opp.fFramesPerSecond.is_finite()
-                || !rate.is_finite()
-                || (opp.fFramesPerSecond - rate).abs() > 0.5
-        }
-        None => false,
-    };
-    let in_scope = crate::is_float32(&f)
-        && rate.is_finite()
-        && (MIN_RATE..=MAX_RATE).contains(&rate)
-        && (1..=2).contains(&ch)
-        && !opp_bad;
-    if in_scope {
+    // The effect changes neither the rate nor the number of channels.
+    if let Some(other) = unsafe { crate::uncompressed(opposite) }.filter(usable)
+        && (other.dwSamplesPerFrame != f.dwSamplesPerFrame
+            || (other.fFramesPerSecond - f.fFramesPerSecond).abs() > 0.5)
+    {
+        unsafe { *out = suggest(&other) };
+        return S_FALSE;
+    }
+    if crate::is_float32(&f) {
         let mt = ManuallyDrop::new(unsafe { IAudioMediaType::from_raw(req) });
         let owned = (*mt).clone();
         unsafe { *out = owned.into_raw() };
         S_OK
     } else {
-        let suggest_ch = ch.clamp(1, 2);
-        unsafe { *out = crate::mediatype::new_float(suggest_ch, 48_000.0) };
+        unsafe { *out = suggest(&f) };
         S_FALSE
     }
 }
@@ -1272,7 +1271,7 @@ unsafe extern "system" fn cfg_lock(
 
         let in_scope = rate.is_finite()
             && (MIN_RATE..=MAX_RATE).contains(&rate)
-            && (1..=2).contains(&channels);
+            && capture_channels_in_scope(channels);
         let mut locked_engaged = false;
         if processing_mode {
             if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
@@ -1307,7 +1306,7 @@ unsafe extern "system" fn cfg_lock(
                             Some(shell) => shell.lock_format(
                                 rate,
                                 channels as usize,
-                                0,
+                                voice_mask(&nonrt, channels, f_in.dwChannelMask),
                                 processing_mode,
                                 locked_engaged,
                                 effective.as_ref(),
@@ -1373,6 +1372,60 @@ unsafe extern "system" fn cfg_lock(
         let _ = locked_engaged;
         S_OK
     })
+}
+
+/// `PKEY_AudioEndpoint_JackSubType`: what kind of device the endpoint is, as a GUID's text.
+static JACK_SUBTYPE_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1DA5_D803_D492_4EDD_8C23_E0C0_FFEE_7F0E),
+    pid: 8,
+};
+/// `KSNODETYPE_MICROPHONE_ARRAY`.
+const MICROPHONE_ARRAY: &str = "{DFF21BE5-F70F-11D0-B917-00A0C9223196}";
+
+/// The channel mask the voice is chosen by. The channels of a microphone array without a mask
+/// are the same voice from places a few centimetres apart, not a left and a right one: the first
+/// of them is taken alone.
+unsafe fn voice_mask(nonrt: &CaptureNonRt, channels: u32, mask: u32) -> u32 {
+    if channels > 2 && mask == 0 && unsafe { is_microphone_array(nonrt.device) } {
+        crate::capture_shell::FRONT_CENTER
+    } else {
+        mask
+    }
+}
+
+unsafe fn is_microphone_array(device: *mut c_void) -> bool {
+    if device.is_null() {
+        return false;
+    }
+    let mut store: *mut c_void = null_mut();
+    let hr = unsafe {
+        ((*vt::<IMMDevice_Vtbl>(device)).OpenPropertyStore)(device, STGM_READ, &raw mut store)
+    };
+    if hr.is_err() || store.is_null() {
+        return false;
+    }
+    let mut pv = ManuallyDrop::new(PROPVARIANT::default());
+    let hr = unsafe {
+        ((*vt::<IPropertyStore_Vtbl>(store)).GetValue)(
+            store,
+            &raw const JACK_SUBTYPE_KEY,
+            &raw mut *pv,
+        )
+    };
+    let mut array = false;
+    if hr.is_ok() {
+        let inner = unsafe { &*pv.Anonymous.Anonymous };
+        if inner.vt == VT_LPWSTR {
+            let text = unsafe { inner.Anonymous.pwszVal };
+            if !text.is_null() {
+                let text = String::from_utf16_lossy(unsafe { text.as_wide() });
+                array = text.eq_ignore_ascii_case(MICROPHONE_ARRAY);
+            }
+        }
+        let _ = unsafe { PropVariantClear(&raw mut *pv) };
+    }
+    unsafe { com_release(store) };
+    array
 }
 
 fn crossfx_capture_lock_default() -> crate::capture_shell::LockInfo {

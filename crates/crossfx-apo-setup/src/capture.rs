@@ -12,7 +12,8 @@
 
 use crossfx_core::apo::{
     CAPTURE_CLSID_LIST_PIDS, CAPTURE_EMPTY_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, MicApo,
-    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid, capture_mode_list,
+    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid, capture_channels_in_scope,
+    capture_mode_list,
 };
 use serde::Serialize;
 
@@ -460,7 +461,7 @@ pub fn evaluate_capture(
                 reason: "device_format",
             };
         }
-        FxValue::Present(ch) if !(1..=2).contains(&ch) => {
+        FxValue::Present(ch) if !capture_channels_in_scope(ch) => {
             return CaptureVerdict::Ineligible {
                 reason: "device_format",
             };
@@ -1985,7 +1986,14 @@ mod capture_tests {
             }
         );
         let mut m = mic(A);
-        m.format_channels = FxValue::Present(4);
+        for channels in [1, 4, 8] {
+            m.format_channels = FxValue::Present(channels);
+            assert!(!matches!(
+                evaluate_capture(&m, &h, MicApo::Default),
+                CaptureVerdict::Ineligible { .. }
+            ));
+        }
+        m.format_channels = FxValue::Present(9);
         assert_eq!(
             evaluate_capture(&m, &h, MicApo::Default),
             CaptureVerdict::Ineligible {

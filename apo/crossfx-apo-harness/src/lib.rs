@@ -59,6 +59,7 @@ mod tests {
     use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, implement};
 
     mod capture_core;
+    mod capture_formats;
     mod capture_pcm;
     mod capture_rates;
 
@@ -170,6 +171,8 @@ mod tests {
     #[derive(Default)]
     struct StoreState {
         user_blob: Option<Vec<u8>>,
+        /// The endpoint's `PKEY_AudioEndpoint_JackSubType`, where the device has a property store.
+        jack_subtype: Option<&'static str>,
         /// Runs on the user blob just before it is read: CrossFX writing at that very moment.
         before_user_read: Option<fn(&mut Vec<u8>)>,
         volatile_heartbeat: Option<Vec<u8>>,
@@ -219,6 +222,20 @@ mod tests {
                 None
             };
             let mut pv = PROPVARIANT::default();
+            if key.fmtid == GUID::from_u128(0x1DA5_D803_D492_4EDD_8C23_E0C0_FFEE_7F0E)
+                && key.pid == 8
+                && let Some(text) = state.jack_subtype
+            {
+                let units: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+                unsafe {
+                    let mem = CoTaskMemAlloc(units.len() * 2) as *mut u16;
+                    assert!(!mem.is_null());
+                    core::ptr::copy_nonoverlapping(units.as_ptr(), mem, units.len());
+                    (*pv.Anonymous.Anonymous).vt = windows::Win32::System::Variant::VT_LPWSTR;
+                    (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(mem);
+                }
+                return Ok(pv);
+            }
             if let Some(data) = bytes {
                 unsafe {
                     let mem = CoTaskMemAlloc(data.len()) as *mut u8;
@@ -344,7 +361,14 @@ mod tests {
             }
         }
         fn OpenPropertyStore(&self, _stgm: STGM) -> windows_core::Result<IPropertyStore> {
-            Err(E_NOINTERFACE.into())
+            if self.store.lock().unwrap().jack_subtype.is_none() {
+                return Err(E_NOINTERFACE.into());
+            }
+            Ok(FakePropertyStore {
+                volatile: false,
+                state: Arc::clone(&self.store),
+            }
+            .into())
         }
         fn GetId(&self) -> windows_core::Result<PWSTR> {
             let units: Vec<u16> = self.id.encode_utf16().chain(core::iter::once(0)).collect();
@@ -2112,7 +2136,8 @@ mod tests {
         unsafe { suggested.GetUncompressedAudioFormat(&raw mut u) }.expect("uncompressed");
         assert_eq!(u.guidFormatType, SUBTYPE_IEEE_FLOAT);
         assert_eq!(u.dwSamplesPerFrame, 1);
-        assert_eq!(u.fFramesPerSecond, 48_000.0);
+        // The device's own rate: the effect has no other to offer.
+        assert_eq!(u.fFramesPerSecond, 44_100.0);
         drop(suggested);
         drop(apo);
         unsafe { outer_release(outer.cast::<c_void>()) };
@@ -2780,7 +2805,7 @@ mod tests {
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{eeeeeeee-2222-4222-8333-444444444444}";
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
-        let fmt = FakeMediaType::float32(4, 48_000);
+        let fmt = FakeMediaType::float32(9, 48_000);
         let desc = APO_CONNECTION_DESCRIPTOR {
             Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
             pBuffer: 0,

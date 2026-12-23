@@ -34,7 +34,7 @@ impl Aux {
 }
 
 /// Release every interface of `f` and prove the object is gone.
-fn finish(f: Fixture) {
+pub(super) fn finish(f: Fixture) {
     let outer = f.outer;
     drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
     unsafe { outer_release(outer.cast::<c_void>()) };

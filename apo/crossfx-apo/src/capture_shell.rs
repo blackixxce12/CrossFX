@@ -20,7 +20,7 @@
 //!     unless the denoiser or the dereverberation is switched within the lock.
 //! * Disengaged/stale lock: direct bit-exact pass-through with latency 0 for the whole lock; an
 //!   engage arriving during it takes effect at the next lock.
-//! * Out-of-scope formats (not float32 8–384 kHz 1–2 channels) and non-processing modes: direct
+//! * Out-of-scope formats (not float32 8–384 kHz 1–8 channels) and non-processing modes: direct
 //!   bit-exact pass-through with latency 0 (the lock is accepted S_OK).
 
 #![allow(dead_code)]
@@ -29,8 +29,8 @@ use crossfx_aec::lane::far_end::{FarFeed, FarFifo, FarStats, delay_hint_ms};
 use crossfx_aec::lane::presence::{Presence, Verdict};
 use crossfx_aec::{AecConfig, EchoCanceller};
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_MAX_RATE,
-    APO_CAPTURE_MIN_RATE, ApoCaptureBlob, EchoVerdict,
+    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_MAX_CHANNELS,
+    APO_CAPTURE_MAX_RATE, APO_CAPTURE_MIN_RATE, ApoCaptureBlob, EchoVerdict,
 };
 use crossfx_core::messages::{ECHO_GAIN_POLICY, InputDspParams};
 use crossfx_dsp::input::InputEngine;
@@ -40,7 +40,9 @@ use crate::resample::RateBridge;
 /// Largest frames per APOProcess chunk the shell processes in one pass.
 pub(crate) const MAX_QUANTUM_FRAMES: usize = 2048;
 /// Largest microphone channel count in scope.
-pub(crate) const MAX_MIC_CHANNELS: usize = 2;
+pub(crate) const MAX_MIC_CHANNELS: usize = APO_CAPTURE_MAX_CHANNELS as usize;
+/// The most channels the voice is taken from and processed in.
+const MAX_VOICE_CHANNELS: usize = 2;
 /// The most frames a delay line holds: the canceller and every stage of the chain take under
 /// 60 ms together, which is 23 000 frames at 384 kHz.
 pub(crate) const MAX_LATENCY_FRAMES: usize = 32_768;
@@ -64,7 +66,7 @@ const CAPTURE_RENDER_LATENCY: core::time::Duration = core::time::Duration::from_
 /// Format state of the locked stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FormatState {
-    /// Float32 8–384 kHz, 1–2 channels.
+    /// Float32 8–384 kHz, 1–8 channels.
     #[default]
     InScope,
     /// Outside the supported scope: direct pass-through, latency 0, `unsupported_format`.
@@ -77,6 +79,88 @@ enum Source {
     Bypass,
     VoiceOnly,
     Full,
+}
+
+/// `SPEAKER_FRONT_LEFT`, `SPEAKER_FRONT_RIGHT` and `SPEAKER_FRONT_CENTER` of a channel mask.
+const FRONT_LEFT: u32 = 0x1;
+const FRONT_RIGHT: u32 = 0x2;
+pub(crate) const FRONT_CENTER: u32 = 0x4;
+
+/// Which of a device's channels the voice is taken from: one, or a left and a right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoiceChannels {
+    left: usize,
+    right: Option<usize>,
+}
+
+impl VoiceChannels {
+    /// One and two channels are the voice themselves. Of more, the front pair the channel mask
+    /// names, or the one front channel it names; without either, the first two.
+    fn of(channels: usize, mask: u32) -> Self {
+        // A mask's bits stand for the channels in their order.
+        let place = |speaker: u32| {
+            let index = (mask & (speaker - 1)).count_ones() as usize;
+            (mask & speaker != 0 && index < channels).then_some(index)
+        };
+        if channels <= 2 {
+            return Self {
+                left: 0,
+                right: (channels == 2).then_some(1),
+            };
+        }
+        match (place(FRONT_LEFT), place(FRONT_RIGHT), place(FRONT_CENTER)) {
+            (Some(left), Some(right), _) => Self {
+                left,
+                right: Some(right),
+            },
+            (_, _, Some(only)) | (Some(only), None, None) | (None, Some(only), None) => Self {
+                left: only,
+                right: None,
+            },
+            (None, None, None) => Self {
+                left: 0,
+                right: Some(1),
+            },
+        }
+    }
+
+    const fn count(self) -> usize {
+        if self.right.is_some() { 2 } else { 1 }
+    }
+
+    /// Whether the voice is the whole device, channel for channel.
+    const fn is_all_of(self, channels: usize) -> bool {
+        self.count() == channels
+    }
+
+    /// Take the voice out of a device's interleaved frames.
+    fn take(self, channels: usize, device: &[f32], voice: &mut [f32]) {
+        let count = self.count();
+        let frames = device.chunks_exact(channels);
+        for (from, to) in frames.zip(voice.chunks_exact_mut(count)) {
+            to[0] = from[self.left];
+            if let Some(right) = self.right {
+                to[1] = from[right];
+            }
+        }
+    }
+
+    /// Put the voice into every channel of the device: whichever of them a program records, it
+    /// gets the voice. Left and right keep their own; the others get the middle of the two.
+    fn put(self, channels: usize, voice: &[f32], device: &mut [f32]) {
+        let count = self.count();
+        let frames = device.chunks_exact_mut(channels);
+        for (to, from) in frames.zip(voice.chunks_exact(count)) {
+            match self.right {
+                Some(right) => {
+                    to.fill((from[0] + from[1]) * 0.5);
+                    to[self.left] = from[0];
+                    to[right] = from[1];
+                }
+                None => to.fill(from[0]),
+            }
+        }
+    }
 }
 
 /// The oldest a packet's time stamp is believed to be, in seconds.
@@ -162,8 +246,9 @@ impl DelayLine {
         })
     }
 
+    /// Start a stream of `channels`, at most as many as the line was made for.
     fn clear(&mut self, channels: usize, depth: usize) {
-        self.channels = channels.clamp(1, MAX_MIC_CHANNELS);
+        self.channels = channels.clamp(1, self.buf.len() / MAX_LATENCY_FRAMES);
         self.set_depth(depth);
         self.frame = 0;
         self.buf.fill(0.0);
@@ -210,6 +295,7 @@ struct RtBlobState {
 
 pub(crate) struct CaptureShell {
     channels: usize,
+    voice: VoiceChannels,
     sample_rate: f32,
     in_scope: bool,
     processing_mode: bool,
@@ -272,15 +358,17 @@ fn fade_frames(rate: f32, seconds: f32) -> usize {
 impl CaptureShell {
     /// Allocate the RT-only buffers (non-RT, fallible).
     pub(crate) fn try_new() -> Result<Self, ()> {
-        let len = MAX_QUANTUM_FRAMES * MAX_MIC_CHANNELS;
+        // For more channels, `make_room` allocates at the lock that needs it.
+        let len = MAX_QUANTUM_FRAMES * MAX_VOICE_CHANNELS;
         let raw_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let core_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let voice_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let out_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
-        let bypass = DelayLine::try_new(MAX_MIC_CHANNELS)?;
-        let voice_pad = DelayLine::try_new(MAX_MIC_CHANNELS)?;
+        let bypass = DelayLine::try_new(MAX_VOICE_CHANNELS)?;
+        let voice_pad = DelayLine::try_new(MAX_VOICE_CHANNELS)?;
         Ok(Self {
             channels: 2,
+            voice: VoiceChannels::of(2, 0),
             sample_rate: 48_000.0,
             in_scope: true,
             processing_mode: false,
@@ -334,7 +422,7 @@ impl CaptureShell {
         &mut self,
         rate: f32,
         channels: usize,
-        _mask: u32,
+        mask: u32,
         processing_mode: bool,
         locked_engaged: bool,
         blob: Option<&ApoCaptureBlob>,
@@ -349,7 +437,11 @@ impl CaptureShell {
         };
         let rate_u32 = rate.round().max(1.0) as u32;
         let channels = channels.clamp(1, MAX_MIC_CHANNELS);
-        self.channels = channels;
+        let room = self.make_room(channels);
+        // Without the room this lock ends below, before anything is processed.
+        self.channels = if room { channels } else { 1 };
+        self.voice = VoiceChannels::of(self.channels, mask);
+        let voice_channels = self.voice.count();
         self.sample_rate = rate;
         self.processing_mode = processing_mode;
         self.in_scope = rate_ok && channels_ok;
@@ -373,8 +465,8 @@ impl CaptureShell {
         self.voice_buf.fill(0.0);
         self.bridge = None;
         self.out_buf.fill(0.0);
-        self.bypass.clear(channels, 0);
-        self.voice_pad.clear(channels, 0);
+        self.bypass.clear(self.channels, 0);
+        self.voice_pad.clear(voice_channels, 0);
         self.current = Source::Bypass;
         self.target = Source::Bypass;
         self.gain = 1.0;
@@ -408,8 +500,15 @@ impl CaptureShell {
             return LockInfo::default();
         }
 
+        if !room {
+            return LockInfo {
+                out_of_memory: true,
+                ..LockInfo::default()
+            };
+        }
+
         // Build/reuse the echo canceller once per format (headroom probe first).
-        if self.canceller_format != Some((channels, far_rate)) {
+        if self.canceller_format != Some((voice_channels, far_rate)) {
             #[cfg(feature = "test-hooks")]
             if crate::test_hooks::take_oom_arm() {
                 return LockInfo {
@@ -425,12 +524,12 @@ impl CaptureShell {
             }
             let config = AecConfig {
                 render_sample_rate: far_rate,
-                ..AecConfig::new(CORE_RATE, channels, 1)
+                ..AecConfig::new(CORE_RATE, voice_channels, 1)
             };
             match EchoCanceller::new(config) {
                 Ok(c) => {
                     self.canceller = Some(c);
-                    self.canceller_format = Some((channels, far_rate));
+                    self.canceller_format = Some((voice_channels, far_rate));
                 }
                 Err(_) => {
                     self.canceller = None;
@@ -442,11 +541,11 @@ impl CaptureShell {
                 }
             }
         }
-        if self.engine_channels != Some(channels) {
-            match InputEngine::try_new(CORE_RATE as f32, MAX_QUANTUM_FRAMES, channels) {
+        if self.engine_channels != Some(voice_channels) {
+            match InputEngine::try_new(CORE_RATE as f32, MAX_QUANTUM_FRAMES, voice_channels) {
                 Ok(e) => {
                     self.engine = Some(e);
-                    self.engine_channels = Some(channels);
+                    self.engine_channels = Some(voice_channels);
                 }
                 Err(()) => {
                     self.engine = None;
@@ -460,7 +559,7 @@ impl CaptureShell {
         }
         if rate_u32 != CORE_RATE {
             let most = MAX_QUANTUM_FRAMES;
-            match RateBridge::try_new(rate_u32, CORE_RATE, channels, most, most) {
+            match RateBridge::try_new(rate_u32, CORE_RATE, voice_channels, most, most) {
                 Ok(bridge) => self.bridge = Some(bridge),
                 Err(()) => {
                     return LockInfo {
@@ -508,7 +607,7 @@ impl CaptureShell {
         );
         if let Some(canceller) = self.canceller.as_mut() {
             canceller.set_stream_delay_ms(hint);
-            match Presence::try_new(CORE_RATE, channels, far_rate, 1, aec_latency, hint) {
+            match Presence::try_new(CORE_RATE, voice_channels, far_rate, 1, aec_latency, hint) {
                 Ok(p) => self.presence = Some(p),
                 Err(()) => {
                     return LockInfo {
@@ -523,7 +622,7 @@ impl CaptureShell {
         self.cap_held = !self.ref_bad;
         self.echo_verdict = EchoVerdict::Unknown;
         self.bypass.clear(channels, total_latency);
-        self.voice_pad.clear(channels, aec_latency);
+        self.voice_pad.clear(voice_channels, aec_latency);
         self.locked_latency = total_latency;
         self.locked_engaged = true;
         self.current = match blob {
@@ -538,6 +637,24 @@ impl CaptureShell {
             latency_frames: total_latency,
             locked_engaged: true,
         }
+    }
+
+    /// Buffers for a device of `channels` channels (non-RT); `false` when there is no memory.
+    fn make_room(&mut self, channels: usize) -> bool {
+        let len = MAX_QUANTUM_FRAMES * channels;
+        if self.raw_buf.len() >= len {
+            return true;
+        }
+        let room = (|| {
+            let raw_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+            let out_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+            Ok::<_, ()>((raw_buf, out_buf, DelayLine::try_new(channels)?))
+        })();
+        let Ok((raw_buf, out_buf, bypass)) = room else {
+            return false;
+        };
+        (self.raw_buf, self.out_buf, self.bypass) = (raw_buf, out_buf, bypass);
+        true
     }
 
     /// The latency of the canceller, of the voice chain as it is set now and of the way to their
@@ -653,18 +770,27 @@ impl CaptureShell {
             // SAFETY: caller guarantees `frames * channels` readable f32 samples at `input`.
             unsafe { core::ptr::copy_nonoverlapping(input, self.raw_buf.as_mut_ptr(), total) };
         }
+        let voice_ch = self.voice.count();
+        let voice_total = frames * voice_ch;
+        let raw = &self.raw_buf[..total];
+        if self.voice.is_all_of(ch) {
+            self.voice_buf[..total].copy_from_slice(raw);
+        } else {
+            self.voice.take(ch, raw, &mut self.voice_buf[..voice_total]);
+        }
         // The bridge runs whatever is heard, so that its frame counts never start anew.
+        let voice = &self.voice_buf[..voice_total];
         let (core_frames, core_behind) = match self.bridge.as_mut() {
             Some(bridge) => (
-                bridge.enter(&self.raw_buf[..total], frames, &mut self.core_buf),
+                bridge.enter(voice, frames, &mut self.core_buf),
                 bridge.core_behind(),
             ),
             None => {
-                self.core_buf[..total].copy_from_slice(&self.raw_buf[..total]);
+                self.core_buf[..voice_total].copy_from_slice(voice);
                 (frames, 0.0)
             }
         };
-        let core_total = core_frames * ch;
+        let core_total = core_frames * voice_ch;
         // When this chunk's last frame was recorded: by its stamp, or taken for now.
         self.mic_next = self
             .mic_next
@@ -708,13 +834,13 @@ impl CaptureShell {
                 }
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(true);
-                    engine.process(&mut self.core_buf[..core_total], ch);
+                    engine.process(&mut self.core_buf[..core_total], voice_ch);
                 }
                 self.processed_frames = self.processed_frames.saturating_add(frames as u64);
             } else {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(false);
-                    engine.process(&mut self.core_buf[..core_total], ch);
+                    engine.process(&mut self.core_buf[..core_total], voice_ch);
                 }
                 self.voice_pad
                     .process_in_place(&mut self.core_buf[..core_total], core_frames);
@@ -724,12 +850,17 @@ impl CaptureShell {
         match self.bridge.as_mut() {
             Some(bridge) => {
                 let core = &self.core_buf[..core_total];
-                bridge.leave(core, core_frames, &mut self.voice_buf[..total]);
+                bridge.leave(core, core_frames, &mut self.voice_buf[..voice_total]);
             }
-            None => self.voice_buf[..total].copy_from_slice(&self.core_buf[..total]),
+            None => self.voice_buf[..voice_total].copy_from_slice(&self.core_buf[..voice_total]),
         }
         if producing != Source::Bypass {
-            self.out_buf[..total].copy_from_slice(&self.voice_buf[..total]);
+            let voice = &self.voice_buf[..voice_total];
+            if self.voice.is_all_of(ch) {
+                self.out_buf[..total].copy_from_slice(voice);
+            } else {
+                self.voice.put(ch, voice, &mut self.out_buf[..total]);
+            }
             // Mute ramp on processed sources only (bypass stays bit-exact).
             let want_muted = blob.params.mute;
             for f in 0..frames {
@@ -1344,5 +1475,84 @@ mod tests {
         let told = shell.far_diagnostics();
         assert!(told.stamps_used, "{told:?}");
         assert_eq!(told.stats.dropped_frames, 0);
+    }
+
+    #[test]
+    fn the_voice_is_the_front_of_the_channel_mask() {
+        let of = VoiceChannels::of;
+        let pair = |left, right| VoiceChannels {
+            left,
+            right: Some(right),
+        };
+        let one = |left| VoiceChannels { left, right: None };
+        // One and two channels are taken as they are, whatever the mask says.
+        assert_eq!(of(1, 0), one(0));
+        assert_eq!(of(2, FRONT_CENTER), pair(0, 1));
+        // 7.1 and quadraphonic masks, and none at all.
+        assert_eq!(of(8, 0x63f), pair(0, 1));
+        assert_eq!(of(4, 0x33), pair(0, 1));
+        assert_eq!(of(6, 0), pair(0, 1));
+        // Only a centre, after a channel below it or first.
+        assert_eq!(of(3, 0x0004 | 0x0008 | 0x0010), one(0));
+        assert_eq!(of(3, FRONT_RIGHT | 0x0010 | 0x0020), one(0));
+        // Back channels alone say nothing of a voice.
+        assert_eq!(of(4, 0x0630), pair(0, 1));
+    }
+
+    /// The voice reaches every channel, the left and the right one their own, and a disengaged
+    /// device keeps all of its channels to the bit.
+    #[test]
+    fn more_than_two_channels_get_the_voice_in_all_of_them() {
+        for (channels, rate) in [(3, 48_000.0), (4, 48_000.0), (6, 44_100.0), (8, 96_000.0)] {
+            let mut stereo = CaptureShell::try_new().expect("shell");
+            let mut shell = CaptureShell::try_new().expect("shell");
+            let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+            eff.budget_frames = u64::MAX;
+            let none = (false, false, 0, 1);
+            let two = stereo.lock_format(rate, 2, 3, true, true, Some(&eff), none);
+            let all = shell.lock_format(rate, channels, 0, true, true, Some(&eff), none);
+            assert!(all.locked_engaged, "{all:?}");
+            assert_eq!(two.latency_frames, all.latency_frames);
+            let mut noise = 1_u32;
+            let mut sent = Vec::new();
+            let mut got = Vec::new();
+            for block in 0..60_usize {
+                // The last blocks are disengaged, long enough for the fades to end.
+                eff.engaged = block < 30;
+                let time = 1.0 + block as f64 * 0.01;
+                let input: Vec<f32> = (0..480 * channels)
+                    .map(|_| {
+                        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (noise >> 8) as f32 / 1e8
+                    })
+                    .collect();
+                let pair: Vec<f32> = input
+                    .chunks_exact(channels)
+                    .flat_map(|frame| [frame[0], frame[1]])
+                    .collect();
+                let mut output = vec![0.0_f32; 480 * channels];
+                let mut expected = [0.0_f32; 480 * 2];
+                unsafe {
+                    let to = output.as_mut_ptr();
+                    shell.process_raw(input.as_ptr(), to, 480, false, &eff, time);
+                    let to = expected.as_mut_ptr();
+                    stereo.process_raw(pair.as_ptr(), to, 480, false, &eff, time);
+                }
+                if block < 30 {
+                    let frames = output.chunks_exact(channels);
+                    for (frame, pair) in frames.zip(expected.chunks_exact(2)) {
+                        assert_eq!(&frame[..2], pair, "{channels} channels, block {block}");
+                        let middle = (pair[0] + pair[1]) * 0.5;
+                        assert!(frame[2..].iter().all(|sample| *sample == middle));
+                    }
+                }
+                sent.extend_from_slice(&input);
+                got.extend_from_slice(&output);
+            }
+            let end = got.len();
+            let late = all.latency_frames * channels;
+            let last = end - 480 * channels * 4;
+            assert_eq!(got[last..], sent[last - late..end - late]);
+        }
     }
 }

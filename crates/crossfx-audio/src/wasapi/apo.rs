@@ -43,8 +43,8 @@ use crossfx_core::apo::{
     CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO, HARDWARE_ENUMERATORS,
     PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_FX_ENDPOINT,
     PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD,
-    decode_apo_heartbeat, decode_apo_meters, decode_capture_heartbeat, encode_apo_blob,
-    encode_capture_blob,
+    capture_channels_in_scope, decode_apo_heartbeat, decode_apo_meters, decode_capture_heartbeat,
+    encode_apo_blob, encode_capture_blob,
 };
 use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
@@ -1173,7 +1173,7 @@ fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> Capt
             eval.reason = Some("device_format");
             return eval;
         }
-        FxValue::Present(channels) if !(1..=2).contains(&channels) => {
+        FxValue::Present(channels) if !capture_channels_in_scope(channels) => {
             eval.reason = Some("device_format");
             return eval;
         }
@@ -2506,7 +2506,11 @@ mod tests {
         }
         // Format, enhancements, combined Bluetooth, missing FxProperties, broken devnode.
         let mut data = capture_reg_data();
-        data.format_channels = FxValue::Present(4);
+        for channels in [1, 4, 8] {
+            data.format_channels = FxValue::Present(channels);
+            assert_eq!(evaluate_capture_endpoint(&ep, &data).reason, None);
+        }
+        data.format_channels = FxValue::Present(9);
         assert_eq!(
             evaluate_capture_endpoint(&ep, &data).reason,
             Some("device_format")

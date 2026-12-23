@@ -80,6 +80,16 @@ pub const MIC_APO: MicApo = MicApo::Default;
 pub const APO_CAPTURE_MIN_RATE: u32 = 8_000;
 /// See [`APO_CAPTURE_MIN_RATE`].
 pub const APO_CAPTURE_MAX_RATE: u32 = 384_000;
+/// The most channels of a microphone the effect processes. The voice is taken from one or two of
+/// them and written to all; a device with more is passed through.
+pub const APO_CAPTURE_MAX_CHANNELS: u32 = 8;
+
+/// Whether the microphone effect processes a stream of `channels` channels: the one rule for the
+/// effect, for the helper that sets it up and for the engine that offers it.
+#[must_use]
+pub const fn capture_channels_in_scope(channels: u32) -> bool {
+    channels >= 1 && channels <= APO_CAPTURE_MAX_CHANNELS
+}
 
 /// Which default device Windows follows for the capture APO's echo reference (E1b-AEC M2's
 /// recorded `ref_role`; unknown reads as console, the documented default).
