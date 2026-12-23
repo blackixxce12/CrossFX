@@ -1778,3 +1778,59 @@ fn applied_change_generation_advances_on_parameter_change_but_not_on_lease_renew
     assert_eq!(h.engine.apo_applied_change_generation, 3);
     assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 3);
 }
+
+fn output_muted(h: &Harness) -> Option<bool> {
+    h.engine
+        .lanes
+        .output
+        .stream
+        .as_ref()
+        .map(|stream| stream.shared().system_muted())
+}
+
+fn apo_beside_a_cable() -> Harness {
+    let [cable_in, cable_out] = cable();
+    apo_harness(
+        vec![speakers(), microphone(), cable_in, cable_out],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    )
+}
+
+#[test]
+fn a_lane_that_follows_apo_mode_after_a_sleep_is_heard() {
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(Duration::from_secs(3600));
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+}
+
+#[test]
+fn a_mode_changed_in_the_sleep_is_silent_until_the_wake() {
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+    assert!(h.engine.lanes.output.stream.is_none());
+    assert!(
+        h.engine.lanes.output.system_mute,
+        "asleep, the rules of APO mode leave the lane silent"
+    );
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(WAKE_MUTE);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_muted(&h), Some(false));
+}

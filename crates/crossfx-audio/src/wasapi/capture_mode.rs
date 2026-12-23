@@ -1289,6 +1289,7 @@ impl<S: System> Engine<S> {
         }
         self.stop_lane(crossfx_core::DeviceDirection::Input, super::Stop::HandBack);
         let selected = self.capture_probe.selected_id.clone();
+        let asleep = self.asleep_since.is_some();
         {
             let lane = &mut self.lanes.input;
             lane.held = false;
@@ -1297,6 +1298,10 @@ impl<S: System> Engine<S> {
             lane.exclusive = None;
             lane.wake = None;
             lane.wake_mute_until = None;
+            if !asleep {
+                // As in `apply_apo_output_rules`: the cable that follows must not start silent.
+                lane.system_mute = false;
+            }
             lane.missing.clear();
             lane.last_error = None;
             lane.attempts = 0;

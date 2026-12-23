@@ -3796,6 +3796,7 @@ impl<S: System> Engine<S> {
     fn apply_apo_output_rules(&mut self, now: Instant) {
         self.last_now = now;
         self.stop_lane(DeviceDirection::Output, Stop::HandBack);
+        let asleep = self.asleep_since.is_some();
         {
             let lane = &mut self.lanes.output;
             lane.held = false;
@@ -3804,6 +3805,11 @@ impl<S: System> Engine<S> {
             lane.exclusive = None;
             lane.wake = None;
             lane.wake_mute_until = None;
+            if !asleep {
+                // The wait after a wake ends here, with no stream to hear again: the lane that
+                // follows APO mode must not start silent.
+                lane.system_mute = false;
+            }
             lane.missing.clear();
             lane.last_error = None;
             lane.attempts = 0;
