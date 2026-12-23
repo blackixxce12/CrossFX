@@ -651,8 +651,11 @@
            restart-delete for a mapped DLL (ApoUnhook in crossfx_msi_actions.dll, which invokes
            the helper and removes the files); exit 3 is pending removal: the files stay loadable
            and the helper's scheduled finalizer removes them after the Windows restart. On any
-           other failure it leaves them loadable and the install still succeeds. All ARM64 checks
-           are WIX_NATIVE_MACHINE <> 0xAA64 (43620); no action runs there. -->
+           other failure it leaves them loadable and the install still succeeds;
+         - ApoRestartCheck, immediate after InstallFinalize on the same uninstall, asks for a
+           restart at the end when the helper left a pending removal (a deferred action such as
+           ApoUnhook may not set a run mode).
+         All ARM64 checks are WIX_NATIVE_MACHINE <> 0xAA64 (43620); no action runs there. -->
     <CustomAction Id="ApoRunInit" BinaryRef="CrossFxMsiActions" DllEntry="ApoRunInit"
                   Execute="immediate" Return="ignore" />
     <CustomAction Id="ApoRegisterRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
@@ -701,6 +704,12 @@
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="ApoUnhook" Before="FxvadRemove"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+    </InstallExecuteSequence>
+    <CustomAction Id="ApoRestartCheck" BinaryRef="CrossFxMsiActions" DllEntry="ApoRestartCheck"
+                  Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ApoRestartCheck" After="InstallFinalize"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
     </InstallExecuteSequence>
 

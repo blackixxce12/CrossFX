@@ -1328,7 +1328,8 @@ fn the_setup_programs_texts_are_1_2_0s() {
 /// unhook (exit 0/2), a mapped DLL under another name at the next restart, and leaving them
 /// loadable with a pending message on exit 3; the .msi has the matching permanent x64-only
 /// components,
-/// ApoRunInit/ApoRegister/ApoRegisterRollback/ApoUnhook actions (no immediate ApoOutcomeInit:
+/// ApoRunInit/ApoRegister/ApoRegisterRollback/ApoUnhook/ApoRestartCheck actions (no immediate
+/// ApoOutcomeInit:
 /// deferred ApoRegister passes `--run-start=[APORUNSTART]` and the helper reads the deferred
 /// driver step's outcome at execution time, or `--driver-outcome=not_run` without the driver),
 /// runs deferred ApoRegister after FxvadOutcomeEnsure, has the same ARM64 exclusion,
@@ -1442,7 +1443,25 @@ fn the_installers_carry_the_apo_files_and_actions() {
     assert!(!wxs.contains("APODRIVEROUTCOME"));
     // The APO components/actions, FxvadDeclineNote's client-Windows condition (1.2.0), and the
     // three driver package components (1.2.1: never installed on ARM64).
-    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 18);
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 19);
+    // A pending removal asks for a restart in an immediate action after InstallFinalize: a
+    // deferred one (ApoUnhook) may not set a run mode.
+    let restart = tags(&wxs, "Custom")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("ApoRestartCheck"))
+        .expect("ApoRestartCheck sequence entry");
+    assert_eq!(attribute(restart, "After"), Some("InstallFinalize"));
+    assert_eq!(
+        attribute(restart, "Condition"),
+        Some(
+            "REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
+        )
+    );
+    let unhook_code = &actions[actions
+        .find("pub extern \"system\" fn ApoUnhook(")
+        .expect("ApoUnhook")..];
+    let unhook_code = &unhook_code[..unhook_code.find("\n}\n").expect("its end")];
+    assert!(!unhook_code.contains("MsiSetMode"));
     // The deferred ApoRegister runs after the deferred FxvadOutcomeEnsure in the execution script,
     // not only after a SetProperty (SEC-A1); its SetProperty is before the action.
     let deferred_register = tags(&wxs, "Custom")
@@ -1509,6 +1528,7 @@ fn the_installers_carry_the_apo_files_and_actions() {
     );
     for (id, execute, impersonate) in [
         ("ApoRunInit", "immediate", None),
+        ("ApoRestartCheck", "immediate", None),
         ("ApoRegister", "deferred", Some("no")),
         ("ApoRegisterRollback", "rollback", Some("no")),
         ("ApoUnhook", "deferred", Some("no")),

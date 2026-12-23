@@ -871,7 +871,7 @@ function Assert-MsiDriverDecline([string]$name, [hashtable]$facts) {
 #          else; FxvadBundled #1 with the driver, #0 without (D18);
 #   T-B7   1.2.0's APO files in every x64 form (crossfx_apo.dll.new and crossfx-apo-setup.exe),
 #          carrying the APO custom actions (ApoRunInit, ApoRegister, ApoRegisterRollback,
-#          ApoUnhook) in every form; no old 1.1.0 "no APO" rule (R4-D43).
+#          ApoUnhook, ApoRestartCheck) in every form; no old 1.1.0 "no APO" rule (R4-D43).
 function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, [switch]$WithDriver, [switch]$CiServer) {
     foreach ($required in @('crossfx-apo-setup.exe', 'crossfx_apo.dll.new')) {
         if (-not $expected.ContainsKey($required)) {
@@ -893,7 +893,7 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     if (@($binaries | Where-Object { $_ -like 'Wix4UtilCA_*' }).Count -ne 1) {
         throw "T-B4m: $name does not carry WiX's Util custom actions once: $($binaries -join ', ')"
     }
-    foreach ($requiredAction in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
+    foreach ($requiredAction in @('ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook', 'ApoRestartCheck')) {
         if ($actions -cnotcontains $requiredAction) {
             throw "T-B7: $name has no $requiredAction custom action; every 1.2.0 x64 .msi carries the APO actions"
         }

@@ -31,13 +31,16 @@
 //!   APO files only after exit 0 (changed) or 2 (nothing to do), i.e. phase 2 finished. Exit 3
 //!   ([`APO_EXIT_PENDING_REMOVAL`]) is pending removal: the helper and DLL stay loadable and the
 //!   helper's scheduled finalizer finishes and removes them after the next Windows start; the
-//!   same for any other failure.
+//!   same for any other failure;
+//! - [`ApoRestartCheck`], after `InstallFinalize` of an uninstall: asks for a restart at the end
+//!   when the helper left a pending removal ([`APO_PENDING_REMOVAL`]), which the deferred
+//!   `ApoUnhook` cannot (Windows Installer lets a deferred action set no run mode).
 //!
-//! `FxvadRunInit` and `FxvadRestartCheck` read and write nothing else than they say;
+//! `FxvadRunInit` and the two restart checks read and write nothing else than they say;
 //! `FxvadOutcomeEnsure` writes only those two values and only in that case; `ApoRunInit` sets its
-//! two properties and `ApoUnhook` invokes the helper, removes its files after a finished unhook
-//! and requests a restart when the removal is pending. None can fail the installation: each logs
-//! what it did and returns success whatever happened (the package also schedules them with
+//! two properties and `ApoUnhook` invokes the helper and removes its files after a finished
+//! unhook. None can fail the installation: each logs what it did and returns success whatever
+//! happened (the package also schedules them with
 //! `Return="ignore"`). Without `FXVADRUNID` the helper makes its own `RecordId` and the rollback
 //! action is not scheduled; without the restart the helper's outcome still tells CrossFX's first
 //! start that the driver waits for one.
@@ -53,8 +56,8 @@ use std::path::{Path, PathBuf};
 mod msi;
 
 pub use msi::{
-    ApoRunInit, ApoUnhook, FxvadDeclineNote, FxvadDeclinedState, FxvadOutcomeEnsure,
-    FxvadRestartCheck, FxvadRunInit,
+    ApoRestartCheck, ApoRunInit, ApoUnhook, FxvadDeclineNote, FxvadDeclinedState,
+    FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit,
 };
 
 /// The property `FxvadDeclinedState` sets once it has handled (or kept) the declined feature in
@@ -77,6 +80,9 @@ pub const APO_RUN_START_PROPERTY: &str = "APORUNSTART";
 /// `ApoUnhook` never treats it as a finished unhook and never removes the helper/DLL while the
 /// registration is still loadable.
 pub const APO_EXIT_PENDING_REMOVAL: u32 = 3;
+/// The helper's value under `crossfx_core::apo::APO_STATE_KEY`: 1 while a removal waits for a
+/// Windows restart.
+pub const APO_PENDING_REMOVAL: &str = "PendingRemoval";
 /// The one property a deferred action can read: what the package's `SetProperty` of the same name
 /// as the action gave it (`FxvadOutcomeEnsure` gets `[FXVADRUNSTART]`).
 pub const CUSTOM_ACTION_DATA: &str = "CustomActionData";
@@ -237,6 +243,9 @@ mod tests {
         assert!(!wxs.contains("ApoOutcomeInit"));
         assert!(wxs.contains("DllEntry=\"WixQuietExec\" Execute=\"deferred\""));
         assert!(wxs.contains("After=\"FxvadOutcomeEnsure\""));
+        // The value ApoRestartCheck reads is the one the helper writes.
+        let helper = include_str!("../../crossfx-apo-setup/src/win.rs");
+        assert!(helper.contains(&format!("dword(\"{APO_PENDING_REMOVAL}\")")));
     }
 
     #[test]
