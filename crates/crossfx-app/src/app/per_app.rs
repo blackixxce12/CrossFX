@@ -220,10 +220,22 @@ pub(super) fn glide_params(start: &DspParams, target: &DspParams, t: f32) -> Dsp
         );
     }
     if !layout_changed {
-        let n = usize::from(target.num_bands);
-        for i in 0..n {
-            out.band_boost_db[i] =
-                start.band_boost_db[i] + (target.band_boost_db[i] - start.band_boost_db[i]) * t;
+        if t >= 1.0 {
+            return out;
+        }
+        // An equalizer that is off keeps its gains in the snapshot, but nobody hears them: such
+        // a side is flat for the move, and the equalizer runs until the other side has faded.
+        out.eq_on = start.eq_on || target.eq_on;
+        let heard = |side: &DspParams, band: usize| {
+            if side.eq_on {
+                side.band_boost_db[band]
+            } else {
+                0.0
+            }
+        };
+        for i in 0..usize::from(target.num_bands) {
+            let from = heard(start, i);
+            out.band_boost_db[i] = from + (heard(target, i) - from) * t;
         }
         return out;
     }

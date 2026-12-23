@@ -2255,6 +2255,40 @@ fn glide_params_go_flat_through_a_layout_change_and_interpolate_effects() {
     assert!(!layout_changed(&start, &start));
 }
 
+#[test]
+fn a_glide_never_plays_the_curve_of_an_equalizer_that_is_off() {
+    use super::glide_params;
+    let mut off = DspParams {
+        eq_on: false,
+        ..DspParams::default()
+    };
+    off.band_boost_db[0] = 10.0;
+    let mut on = DspParams {
+        eq_on: true,
+        ..DspParams::default()
+    };
+    on.band_boost_db[0] = 4.0;
+    // Off to on: the curve rises from flat, not from the hidden +10 dB.
+    let first = glide_params(&off, &on, 0.05);
+    assert!(first.eq_on);
+    assert!((first.band_boost_db[0] - 0.2).abs() < 1e-5, "{first:?}");
+    // On to off: the curve that is heard fades away before the equalizer goes off.
+    let first = glide_params(&on, &off, 0.05);
+    assert!(first.eq_on);
+    assert!((first.band_boost_db[0] - 3.8).abs() < 1e-5, "{first:?}");
+    let last = glide_params(&on, &off, 0.95);
+    assert!(last.eq_on && (last.band_boost_db[0] - 0.2).abs() < 1e-5);
+    // The end is the target exactly, its hidden gains included.
+    let end = glide_params(&on, &off, 1.0);
+    assert!(!end.eq_on);
+    assert_eq!(end.band_boost_db[0], 10.0);
+    // Off on both sides stays off; on both sides moves as before.
+    assert!(!glide_params(&off, &off, 0.5).eq_on);
+    let mut other = on;
+    other.band_boost_db[0] = 8.0;
+    assert_eq!(glide_params(&on, &other, 0.5).band_boost_db[0], 6.0);
+}
+
 #[cfg(windows)]
 mod windows_rule_tests {
     use super::*;
