@@ -2287,7 +2287,8 @@ end;
 // and before any file is removed; the helper reads the effective-mode record, unhooks, removes
 // its registry traces and restarts Audiosrv by D18 when it may. Only after exit 0 or 2 (phase 2
 // finished) are the APO's files removed -- the final crossfx_apo.dll, the staged .new, the
-// previous .old and the helper -- with RestartReplace for a file still mapped in audiodg. Exit 3
+// previous .old and the helper -- a file still mapped in audiodg through RemoveApoFile's
+// set-aside name. Exit 3
 // is pending removal: phase 1 cleared the lists, COM/context keys wait for a Windows restart and
 // the helper's scheduled finalizer finishes and removes the files after it; the files stay
 // loadable and the note says so. On any other outcome the files stay loadable and the last
@@ -2297,22 +2298,38 @@ var
   // What the last message says about the APO; '' for nothing.
   ApoUninstallNote: String;
 
+// A file in use is renamed first (a mapped DLL can be) and removed under that name at the next
+// Windows start, never under its own: nothing takes the queued removal back, so CrossFX installed
+// again before the restart would lose its new file at that start.
 procedure RemoveApoFile(const Path: String);
+var
+  I: Integer;
+  Aside: String;
 begin
   if not FileExists(Path) then
     Exit;
   if DeleteFile(Path) then
-    Log('Removed ' + Path)
-  else
   begin
-    try
-      // DestFile '': the file is deleted when Windows next starts.
-      RestartReplace(Path, '');
-      Log('Scheduled the removal of ' + Path + ' after the next Windows restart');
-      UninstallRestart := True;
-    except
-      Log('Could not remove ' + Path + ': ' + GetExceptionMessage);
-    end;
+    Log('Removed ' + Path);
+    Exit;
+  end;
+  I := 0;
+  repeat
+    Aside := Path + '.' + IntToStr(I) + '.del';
+    I := I + 1;
+  until not FileExists(Aside);
+  if not RenameFile(Path, Aside) then
+  begin
+    Log('Could not remove or rename ' + Path + '; it stays');
+    Exit;
+  end;
+  try
+    // DestFile '': the file is deleted when Windows next starts.
+    RestartReplace(Aside, '');
+    Log('Renamed ' + Path + ' to ' + Aside + ', to be removed at the next Windows start');
+    UninstallRestart := True;
+  except
+    Log('Could not schedule the removal of ' + Aside + ': ' + GetExceptionMessage);
   end;
 end;
 

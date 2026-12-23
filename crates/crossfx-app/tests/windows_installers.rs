@@ -1325,8 +1325,9 @@ fn the_setup_programs_texts_are_1_2_0s() {
 /// are staged for both x64 installers and never in the stage/.zip; the Inno step registers with
 /// `--from-installer --driver-outcome=... --record-id=...` right after the driver step and
 /// unhooks with `--restart-audio` first on uninstall, removing its files only after a finished
-/// unhook (exit 0/2) with RestartReplace for a mapped DLL and leaving them loadable with a pending
-/// message on exit 3; the .msi has the matching permanent x64-only components,
+/// unhook (exit 0/2), a mapped DLL under another name at the next restart, and leaving them
+/// loadable with a pending message on exit 3; the .msi has the matching permanent x64-only
+/// components,
 /// ApoRunInit/ApoRegister/ApoRegisterRollback/ApoUnhook actions (no immediate ApoOutcomeInit:
 /// deferred ApoRegister passes `--run-start=[APORUNSTART]` and the helper reads the deferred
 /// driver step's outcome at execution time, or `--driver-outcome=not_run` without the driver),
@@ -1356,7 +1357,6 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "ApoUninstallNote := CustomMessage('ApoPendingFinish');",
         "english.ApoPendingFinish=",
         "russian.ApoPendingFinish=",
-        "RestartReplace(Path, '');",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.new'));",
         "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.old'));",
@@ -1365,6 +1365,18 @@ fn the_installers_carry_the_apo_files_and_actions() {
     ] {
         assert!(iss.contains(wanted), "crossfx.iss lacks {wanted}");
     }
+    // A file in use is renamed before its removal at the next Windows start is queued: queued
+    // under its own name it would take the file of a CrossFX installed again before that start.
+    let remove_file = routine(&iss, "procedure RemoveApoFile(");
+    let rename = remove_file
+        .find("if not RenameFile(Path, Aside) then")
+        .expect("the rename");
+    let queue = remove_file
+        .find("RestartReplace(Aside, '');")
+        .expect("the queued removal");
+    assert!(rename < queue);
+    assert!(remove_file[rename..queue].contains("Exit;"));
+    assert!(!iss.contains("RestartReplace(Path"));
     // Exit 3 (pending removal) never removes the helper or DLL; only 0/2 do (SEC-A2).
     let uninstall_routine = routine(&iss, "procedure ApoUninstallStep;");
     assert!(uninstall_routine.contains("Success := (Code = 0) or (Code = 2);"));

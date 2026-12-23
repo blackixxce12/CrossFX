@@ -47,6 +47,9 @@
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 #![cfg(windows)]
 
+use std::io;
+use std::path::{Path, PathBuf};
+
 mod msi;
 
 pub use msi::{
@@ -88,6 +91,42 @@ pub fn braced_guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> String
     )
 }
 
+/// Removes one of the APO's files, or, while it is in use, renames it in its folder (a mapped DLL
+/// can be) and has `queue` delete it under that name at the next Windows start. Never under its
+/// own name: nothing takes the queued deletion back, so CrossFX installed again before the
+/// restart would lose its new file at that start. A file that can be neither removed nor renamed
+/// stays. Returns what was done, for the installation log.
+fn remove_or_set_aside(
+    path: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    queue: impl Fn(&Path) -> io::Result<()>,
+) -> String {
+    let Err(in_use) = remove(path) else {
+        return "removed".to_owned();
+    };
+    let aside = (0_u32..)
+        .map(|n| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{n}.del"));
+            PathBuf::from(name)
+        })
+        .find(|aside| !aside.exists())
+        .unwrap_or_else(|| path.with_extension("del"));
+    if let Err(error) = rename(path, &aside) {
+        return format!("could not be removed ({in_use}) or renamed ({error}); it stays");
+    }
+    let aside_name = aside.file_name().unwrap_or_default().to_string_lossy();
+    match queue(&aside) {
+        Ok(()) => format!(
+            "is in use ({in_use}); renamed to {aside_name}, to be removed at the next restart"
+        ),
+        Err(error) => format!(
+            "is in use ({in_use}); renamed to {aside_name}, whose removal could not be queued ({error})"
+        ),
+    }
+}
+
 /// `FXVADRUNSTART` read back: a FILETIME in decimal, nothing else.
 #[must_use]
 pub fn parse_run_start(text: &str) -> Option<u64> {
@@ -114,6 +153,36 @@ mod tests {
         let zero = braced_guid(0, 0, 0, [0; 8]);
         assert_eq!(zero, "{00000000-0000-0000-0000-000000000000}");
         assert_eq!(zero.len(), 38);
+    }
+
+    #[test]
+    fn a_file_in_use_is_queued_for_removal_only_under_another_name() {
+        use std::cell::RefCell;
+        let path = Path::new(r"Q:\no such folder\crossfx_apo.dll");
+        let busy = || Err(io::Error::from_raw_os_error(5));
+        let calls = RefCell::new(Vec::new());
+        let queue = |queued: &Path| {
+            calls.borrow_mut().push(queued.to_path_buf());
+            Ok(())
+        };
+        let aside = Path::new(r"Q:\no such folder\crossfx_apo.dll.0.del");
+
+        let done = remove_or_set_aside(path, |_| Ok(()), |_, _| panic!("removed already"), queue);
+        assert_eq!(done, "removed");
+        assert!(calls.borrow().is_empty());
+
+        let rename = |from: &Path, to: &Path| {
+            assert_eq!((from, to), (path, aside));
+            Ok(())
+        };
+        let done = remove_or_set_aside(path, |_| busy(), rename, queue);
+        assert!(done.contains("renamed to crossfx_apo.dll.0.del"), "{done}");
+        assert_eq!(calls.take(), [aside]);
+
+        // Neither removed nor renamed: the file's own name is never queued.
+        let done = remove_or_set_aside(path, |_| busy(), |_, _| busy(), queue);
+        assert!(done.contains("it stays"), "{done}");
+        assert!(calls.borrow().is_empty());
     }
 
     #[test]

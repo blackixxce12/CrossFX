@@ -30,6 +30,7 @@ use crossfx_hardening::journal;
 use crate::{
     APO_EXIT_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
     DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
+    remove_or_set_aside,
 };
 
 /// `ERROR_SUCCESS` as a custom action returns it.
@@ -326,8 +327,9 @@ pub extern "system" fn ApoRunInit(install: MSIHANDLE) -> u32 {
 /// lists; COM, context keys and journal wait for a Windows restart, and the helper's scheduled
 /// finalizer will finish and remove the files after the restart): the files stay in place and
 /// loadable and the log says so. On any other helper outcome the files also stay loadable; the
-/// install still succeeds (`Return="ignore"`). A file still mapped (in audiodg) is queued for
-/// deletion at the next restart with `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
+/// install still succeeds (`Return="ignore"`). A file still mapped (in audiodg) is renamed and
+/// queued for deletion at the next restart under that name ([`remove_or_set_aside`]) with
+/// `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
 /// The command line comes in `CustomActionData` (the package's `ApoUnhook` property).
 /// Returns `ERROR_SUCCESS` always.
 #[unsafe(no_mangle)]
@@ -410,37 +412,29 @@ pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
         if !path.exists() {
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => log(install, &format!("ApoUnhook: removed {name}")),
-            Err(error) => {
-                let existing = wide(&path.to_string_lossy());
-                // SAFETY: a NUL-terminated path and a null destination; MoveFileExW only reads
-                // them. A failure is logged, never fails the uninstall.
-                let queued = unsafe {
-                    MoveFileExW(
-                        PCWSTR(existing.as_ptr()),
-                        PCWSTR::null(),
-                        MOVEFILE_DELAY_UNTIL_REBOOT,
-                    )
-                    .is_ok()
-                };
-                if queued {
-                    log(
-                        install,
-                        &format!(
-                            "ApoUnhook: {name} is in use ({error}); removal queued for the next restart"
-                        ),
-                    );
-                } else {
-                    log(
-                        install,
-                        &format!("ApoUnhook: {name} could not be removed or queued ({error})"),
-                    );
-                }
-            }
-        }
+        let done = remove_or_set_aside(
+            &path,
+            |path| std::fs::remove_file(path),
+            |from, to| std::fs::rename(from, to),
+            delete_at_restart,
+        );
+        log(install, &format!("ApoUnhook: {name} {done}"));
     }
     DONE
+}
+
+/// Queues `path` for deletion at the next Windows start.
+fn delete_at_restart(path: &Path) -> std::io::Result<()> {
+    let existing = wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated path and a null destination; MoveFileExW only reads them.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(existing.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
+    .map_err(std::io::Error::from)
 }
 
 /// Splits a command line into the program and its arguments, with double quotes as the only
