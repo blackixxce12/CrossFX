@@ -816,9 +816,11 @@ impl From<OsError> for Refusal {
 pub struct MicrophonePlan {
     /// What to write.
     pub plan: Plan,
-    /// The endpoint with the maker's effects and the switched-off enhancements dealt with: every
+    /// The endpoint with the maker's effects and the switched-off enhancements dealt with. Every
     /// other rule is still judged by `evaluate_capture`.
     pub view: CaptureEndpointSnapshot,
+    /// The modes the microphone's effects run in once this is carried out.
+    pub modes: Vec<String>,
 }
 
 /// Plan a microphone's settings for `choices` and the switches of `request`. Never writes.
@@ -931,6 +933,7 @@ pub fn plan_microphone<O: Os>(
                     .collect::<Vec<_>>(),
             )),
             (SettingKey::ModeList, None) => Some(RawValue::multi_sz(std::slice::from_ref(&ours))),
+            // The same modes, however they are written down: not ours to rewrite.
             (SettingKey::ModeEffectModes, _) if same_ids(&modes, &base_modes) => base.clone(),
             (SettingKey::ModeEffectModes, _) => Some(RawValue::multi_sz(&modes)),
             _ => base.clone(),
@@ -942,6 +945,12 @@ pub fn plan_microphone<O: Os>(
             target,
         });
     }
+    let switched_on = values.iter().any(|value| {
+        matches!(
+            value.key,
+            SettingKey::EnhancementsOffFx | SettingKey::EnhancementsOffProperties
+        ) && value.found != value.target
+    });
     let mut view = ep.clone();
     view.clsid_lists.clear();
     view.composite_mfx = FxValue::Absent;
@@ -949,16 +958,17 @@ pub fn plan_microphone<O: Os>(
         FxValue::Absent
     } else if vendor == Some(VendorMode::Instead) {
         // Our own list replaces the maker's: what it holds does not matter.
-        FxValue::Present(modes)
+        FxValue::Present(modes.clone())
     } else {
         FxValue::Present(base_modes)
     };
-    if request.enhancements && view.disable_sysfx == FxValue::Present(1) {
+    if switched_on && view.disable_sysfx == FxValue::Present(1) {
         view.disable_sysfx = FxValue::Present(0);
     }
     Ok(MicrophonePlan {
         plan: plan_of(record, Flow::Capture, &ep.guid, choices, values),
         view,
+        modes,
     })
 }
 

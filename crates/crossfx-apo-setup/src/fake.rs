@@ -192,8 +192,12 @@ pub struct FakeOs {
     pub mutations: u32,
     /// Fail the changing call of this 1-based number, once.
     pub fail_mutation_at: Option<u32>,
+    /// And the changing call right after that one as well.
+    pub fail_next_too: bool,
     /// The process dies after this many changing calls: every later one fails.
     pub dead_after: Option<u32>,
+    /// Every write of an endpoint value fails, as if Windows denied it.
+    pub fail_write_setting: bool,
 }
 
 impl Default for FakeOs {
@@ -296,7 +300,9 @@ impl Default for FakeOs {
             settings_record_unreadable: false,
             mutations: 0,
             fail_mutation_at: None,
+            fail_next_too: false,
             dead_after: None,
+            fail_write_setting: false,
         }
     }
 }
@@ -311,6 +317,8 @@ impl FakeOs {
     fn gate(&mut self, call: &'static str) -> Result<(), OsError> {
         self.mutations += 1;
         if self.fail_mutation_at == Some(self.mutations)
+            || (self.fail_next_too
+                && self.fail_mutation_at.map(|at| at + 1) == Some(self.mutations))
             || self.dead_after.is_some_and(|last| self.mutations > last)
         {
             return Err(OsError::new(call, 5));
@@ -466,7 +474,9 @@ impl FakeOs {
         self.fail_delete_repair_task = false;
         self.fail_wake_repair_task = false;
         self.fail_mutation_at = None;
+        self.fail_next_too = false;
         self.dead_after = None;
+        self.fail_write_setting = false;
     }
 
     /// Whether every logged call is read-only (no mutating or precondition method).
@@ -485,6 +495,7 @@ impl FakeOs {
                     | "read_mic_apo_keep"
                     | "read_apo_output_due"
                     | "read_setting"
+                    | "read_settings_record"
                     | "read_capture_com_state"
                     | "read_endpoint"
                     | "machine_clsid_registered"
@@ -1006,6 +1017,9 @@ impl Os for FakeOs {
     ) -> Result<(), OsError> {
         self.log(format!("write_setting:{guid}"));
         self.gate("write_setting")?;
+        if self.fail_write_setting {
+            return Err(OsError::new("write_setting", 5));
+        }
         assert!(key.allowed_on(flow), "{key:?} on {flow:?}");
         let there = match flow {
             Flow::Capture => self.capture_endpoints.iter().any(|ep| ep.guid == guid),

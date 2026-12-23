@@ -1064,6 +1064,17 @@ pub fn path_e<O: Os>(
                             "capture: microphone {due_guid} cannot be set up as asked ({reason}); it stays as it was"
                         ));
                         }
+                        Ok((CaptureVerdict::Ineligible { reason }, _))
+                            if !ep.present && capture_endpoint_listed(&ep) =>
+                        {
+                            // Unplugged says nothing about the microphone: it stays set up for
+                            // when it is plugged in again.
+                            registered_guid = Some(due_guid.to_owned());
+                            was_listed = true;
+                            out.lines.push(format!(
+                                "capture: due microphone {due_guid} is not connected ({reason}); it stays as it was"
+                            ));
+                        }
                         Ok((CaptureVerdict::Ineligible { reason }, _)) => {
                             out.lines.push(format!(
                                 "capture: due microphone {due_guid} skipped ({reason})"
@@ -1290,10 +1301,21 @@ fn judge_due<O: Os>(
     journal: Option<&Journal>,
 ) -> Result<(CaptureVerdict, Option<settings::Plan>), OsError> {
     let ordinary = evaluate_capture(ep, host, mic_apo);
+    let existing = journal.and_then(|journal| capture_entry(journal, &ep.guid));
+    // The journal keeps a list as strings. Where that would not bring back what is there now, the
+    // record keeps the bytes, whether or not the user chose anything.
+    let inexact = match &ordinary {
+        CaptureVerdict::Eligible(plan) => journal_would_lose(os, &ep.guid, plan, existing)?,
+        CaptureVerdict::Ineligible { .. } => false,
+    };
     let record = match settings::load(os) {
         Ok(record) => record,
         // Without the record an ordinary registration is still an ordinary one.
-        Err(_) if request.is_empty() && matches!(ordinary, CaptureVerdict::Eligible(_)) => {
+        Err(_)
+            if request.is_empty()
+                && !inexact
+                && matches!(ordinary, CaptureVerdict::Eligible(_)) =>
+        {
             return Ok((ordinary, None));
         }
         Err(error) => return Err(error),
@@ -1320,13 +1342,13 @@ fn judge_due<O: Os>(
     }
     let choices = request.over(start.unwrap_or_default());
     if stored.is_none()
+        && !inexact
         && choices == settings::Choices::default()
         && !request.enhancements
         && request.exclusive_blocked.is_none()
     {
         return Ok((ordinary, None));
     }
-    let existing = journal.and_then(|journal| capture_entry(journal, &ep.guid));
     let planned =
         match settings::plan_microphone(os, &record, ep, existing, choices, &request, mic_apo) {
             Ok(planned) => planned,
@@ -1346,13 +1368,47 @@ fn judge_due<O: Os>(
                 already_listed: capture_endpoint_listed(ep),
                 needs_composite_write: false,
                 modes_prior: None,
-                modes_planned: plan.modes_planned,
+                modes_planned: planned.modes,
                 needs_modes_write: false,
             }),
             Some(planned.plan),
         ),
         refused => (refused, None),
     })
+}
+
+/// Whether an ordinary registration, whose way back is the journal's lists of strings, would not
+/// give back exactly what is there now: the value's type, its terminators, spaces or an empty list
+/// would be lost, or the journal still holds the list from before one that somebody wrote since.
+fn journal_would_lose<O: Os>(
+    os: &mut O,
+    guid: &str,
+    plan: &CapturePlan,
+    existing: Option<&EndpointEntry>,
+) -> Result<bool, OsError> {
+    for (key, written, prior) in [
+        (
+            SettingKey::ModeList,
+            plan.needs_composite_write,
+            &plan.composite_prior,
+        ),
+        (
+            SettingKey::ModeEffectModes,
+            plan.needs_modes_write,
+            &plan.modes_prior,
+        ),
+    ] {
+        if written
+            && os.read_setting(Flow::Capture, guid, key)?
+                != prior.as_deref().map(settings::RawValue::multi_sz)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(plan.needs_modes_write
+        && existing
+            .and_then(|entry| entry.modes_written.as_ref())
+            .is_some_and(|written| Some(written) != plan.modes_prior.as_ref()))
 }
 
 /// A capture endpoint as the search for a device's former port sees it.
@@ -1399,28 +1455,30 @@ fn register_capture_endpoint<O: Os>(
     );
     if let Err(error) = result {
         // Roll back every piece this failed attempt may have written: lists to what this run
-        // found, a newly created context key, capture COM (when it was not already desired), and
-        // the journal itself.
-        let _ = undo_capture_list_writes(os, &ep.guid, plan);
+        // found, a newly created context key, capture COM (when it was not already desired and no
+        // list still needs it), and the journal itself.
+        let mut undone = undo_capture_list_writes(os, &ep.guid, plan).is_ok();
         if let Some(chosen) = chosen {
-            let _ = chosen.undo(os);
-        }
-        if let Some(j) = journal.as_mut() {
-            j.endpoints
-                .retain(|e| !(e.flow == "capture" && e.guid.eq_ignore_ascii_case(&ep.guid)));
+            undone &= chosen.undo(os).is_ok();
         }
         if !context_before
             && let Ok(Some(after)) = os.read_capture_endpoint(&ep.guid)
             && !capture_endpoint_listed(&after)
             && after.context_key_present
         {
-            let _ = os.delete_capture_context_keys(&ep.guid);
+            undone &= os.delete_capture_context_keys(&ep.guid).is_ok();
         }
-        if !com_matches(&com_before, &desired) {
+        if !com_matches(&com_before, &desired)
+            && (undone || !any_capture_reference_left(os).unwrap_or(true))
+        {
             let _ = os.restore_capture_com_state(&com_before);
         }
-        restore_capture_journal_after_failure(os, &journal_before, existed_journal);
-        *journal = journal_before;
+        // The journal written ahead is the only note of what could not be taken back: it stays
+        // for `remove` and the next `repair` then.
+        if undone {
+            restore_capture_journal_after_failure(os, &journal_before, existed_journal);
+            *journal = journal_before;
+        }
         return Err(error);
     }
     result
@@ -1438,7 +1496,6 @@ fn register_capture_endpoint_inner<O: Os>(
     existing_entry: Option<&EndpointEntry>,
     chosen: Option<&settings::Plan>,
 ) -> Result<bool, OsError> {
-    let mut changed = false;
     // Validate DLL path is the compiled-in one (same check as render).
     let desired_dll = decide::dll_path(&host.program_files);
     let dll_str = desired_dll.to_string_lossy().into_owned();
@@ -1448,36 +1505,17 @@ fn register_capture_endpoint_inner<O: Os>(
     let Some(sid) = host.console_user_sid.clone() else {
         return Err(OsError::new("capture console sid", 5));
     };
-    if journal.is_none() {
-        *journal = Some(new_journal(run_id, dll_path));
-    }
-    let j = journal.as_mut().ok_or(OsError::new("capture journal", 5))?;
-    // COM registration (only if not matching desired).
     let desired = desired_capture_com_state(dll_path);
     let current_com = os.read_capture_com_state()?;
-    if !com_matches(&current_com, &desired) {
-        if !j.capture_com_written {
-            j.capture_com_prior = Some(current_com.clone());
-            j.capture_com_written = true;
-        }
-        j.capture_com_changed_by_run = Some(run_id.to_owned());
-        os.write_capture_com(dll_path)?;
-        let after = os.read_capture_com_state()?;
-        if !com_matches(&after, &desired) {
-            if let Some(prior) = j.capture_com_prior.clone() {
-                let _ = os.restore_capture_com_state(&prior);
-            }
-            return Err(OsError::new("capture COM read-back", 13));
-        }
-        changed = true;
-    }
-    // Context keys with protected DACL.
-    let ctx = os.ensure_capture_context_keys(&ep.guid, &sid)?;
-    if ctx.changed {
-        changed = true;
-    }
-    // Idempotent path-E run: nothing to write and nothing changed; do not touch the journal.
-    if !changed
+    let com_stale = !com_matches(&current_com, &desired);
+    let context_existed = os
+        .read_capture_endpoint(&ep.guid)?
+        .ok_or(OsError::new("capture endpoint gone", 2))?
+        .context_key_present;
+    // Idempotent path-E run: nothing to write but, at most, the context key's DACL; do not touch
+    // the journal.
+    if !com_stale
+        && context_existed
         && !plan.needs_composite_write
         && !plan.needs_modes_write
         && existing_entry.is_some()
@@ -1489,13 +1527,26 @@ fn register_capture_endpoint_inner<O: Os>(
             }
         }
     {
-        return Ok(false);
+        return Ok(os.ensure_capture_context_keys(&ep.guid, &sid)?.changed);
     }
-    // Journal entry before writing lists. `context_created` stays true across re-registrations
-    // when we created the key originally (or recreated a deleted one now); a key that existed
-    // before any CrossFX run is never ours to delete.
+    if journal.is_none() {
+        *journal = Some(new_journal(run_id, dll_path));
+    }
+    let j = journal.as_mut().ok_or(OsError::new("capture journal", 5))?;
+    if com_stale {
+        if !j.capture_com_written {
+            j.capture_com_prior = Some(current_com.clone());
+            j.capture_com_written = true;
+        }
+        j.capture_com_changed_by_run = Some(run_id.to_owned());
+    }
+    // The journal comes before everything it describes. `context_created` in particular is
+    // written before the key is made: a run cut short in between would otherwise leave a key that
+    // the next one takes for somebody else's and never deletes. It stays true across
+    // re-registrations when we created the key originally (or recreate a deleted one now); a key
+    // that existed before any CrossFX run is never ours to delete.
     let mut entry = capture_entry_from_plan(&ep.guid, plan, ep, existing_entry, run_id);
-    if !ctx.existed {
+    if !context_existed {
         entry.context_created = true;
         entry.context_prior_existed = false;
     } else if existing_entry.is_none() {
@@ -1513,8 +1564,19 @@ fn register_capture_endpoint_inner<O: Os>(
     }
     j.endpoints
         .retain(|e| !(e.flow == "capture" && e.guid == ep.guid));
-    j.endpoints.push(entry.clone());
+    j.endpoints.push(entry);
     write_capture_journal(os, j)?;
+    let mut changed = false;
+    // COM registration (only if not matching desired), before any list names the class.
+    if com_stale {
+        os.write_capture_com(dll_path)?;
+        if !com_matches(&os.read_capture_com_state()?, &desired) {
+            return Err(OsError::new("capture COM read-back", 13));
+        }
+        changed = true;
+    }
+    // Context keys with protected DACL.
+    changed |= os.ensure_capture_context_keys(&ep.guid, &sid)?.changed;
     if let Some(chosen) = chosen {
         chosen.write_values(os)?;
         changed |= chosen.changes_anything();

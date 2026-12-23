@@ -3648,18 +3648,43 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
     report
 }
 
+/// `EngineState.LastError` of a removal that could not put an output's Windows switches back.
+const OUTPUT_SETTINGS: &str = "output_settings";
+
 /// A removal of the playback effect, with the outputs' changed switches given back first. A switch
 /// that cannot be given back does not keep the effect in place; the run then reports the failure,
-/// and the record stays for the next one.
+/// also when the removal itself only waits for Windows to restart: "pending" would promise that the
+/// rest finishes by itself. The record stays, and so does a pending removal: the next `remove` or
+/// `unhook` tries again, and so does the finalizer.
 fn with_outputs_restored<O: Os>(os: &mut O, removal: impl FnOnce(&mut O) -> Report) -> Report {
     let (changed, lines) = settings::restore_outputs(os);
     let mut report = removal(os);
-    if !lines.is_empty() && matches!(report.exit, Exit::Changed | Exit::Nothing) {
-        report.exit = Exit::Failed;
-    } else if changed && report.exit == Exit::Nothing {
-        report.exit = Exit::Changed;
+    if lines.is_empty() {
+        if changed && report.exit == Exit::Nothing {
+            report.exit = Exit::Changed;
+        }
+        return report;
     }
     report.lines.extend(lines);
+    if matches!(
+        report.exit,
+        Exit::Changed | Exit::Nothing | Exit::PendingRemoval
+    ) {
+        report.lines.push(format!(
+            "failed: CrossFX's effect is taken out{}, but a Windows setting it changed on an output \
+             could not be put back; it is still on record, and the next removal tries again",
+            if report.exit == Exit::PendingRemoval {
+                " (the rest of it goes after Windows restarts)"
+            } else {
+                ""
+            }
+        ));
+        report.exit = Exit::Failed;
+        if let Ok(Some(state)) = os.read_state() {
+            let now = os.now_filetime();
+            let _ = record_finalizer_failure(os, &state, OUTPUT_SETTINGS, now);
+        }
+    }
     report
 }
 
@@ -4511,8 +4536,8 @@ fn journal_without_render(journal: &Journal) -> Option<Journal> {
     (keep && validate_journal(&kept)).then_some(kept)
 }
 
-/// Record a finalizer failure in `EngineState` while keeping the pending removal and the
-/// scheduled task (the next Windows start retries).
+/// Record a failure of the finalizer, or of a removal's last part, in `EngineState` while keeping
+/// a pending removal and the scheduled task (the next Windows start retries).
 fn record_finalizer_failure<O: Os>(
     os: &mut O,
     state: &EngineState,
@@ -4540,11 +4565,13 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
     }
     let capture_remains = crate::capture::capture_registration_present(os);
     // Outputs whose switches the removal itself could not give back.
-    if !settings::recorded(os, Flow::Render).is_empty()
+    let output_failures = if !settings::recorded(os, Flow::Render).is_empty()
         && matches!(os.read_state(), Ok(Some(ref state)) if state.pending_removal)
     {
-        let _ = settings::restore_outputs(os);
-    }
+        settings::restore_outputs(os).1
+    } else {
+        Vec::new()
+    };
     if !capture_remains {
         let capture_final = crate::capture::finalize_cleanup(os);
         if capture_final.failed {
@@ -4603,6 +4630,15 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         );
     }
     let now = os.now_filetime();
+    if !output_failures.is_empty() {
+        let _ = record_finalizer_failure(os, &state, OUTPUT_SETTINGS, now);
+        let mut report = Report::with_lines(Exit::Failed, output_failures);
+        report.lines.push(
+            "finalizer: a Windows setting of an output could not be put back; pending removal kept"
+                .to_owned(),
+        );
+        return report;
+    }
     let endpoints = match os.list_endpoints() {
         Ok(list) => list,
         Err(error) => {

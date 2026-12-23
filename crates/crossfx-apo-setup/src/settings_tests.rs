@@ -86,7 +86,21 @@ fn oldest_only() -> FakeOs {
 
 fn plain() -> FakeOs {
     system(
-        &[(SettingKey::ModeEffectModes, odd_list(&[MODE_DEFAULT, MODE_SPEECH]))],
+        &[(
+            SettingKey::ModeEffectModes,
+            odd_list(&[MODE_DEFAULT, MODE_SPEECH]),
+        )],
+        &[],
+    )
+}
+
+/// A list the journal of 1.2.x can hold without a loss.
+fn tidy() -> FakeOs {
+    system(
+        &[(
+            SettingKey::ModeEffectModes,
+            list(&[MODE_DEFAULT, MODE_SPEECH]),
+        )],
         &[],
     )
 }
@@ -110,7 +124,11 @@ fn run(os: &mut FakeOs, microphone: Request) -> Report {
         },
         ..Options::default()
     };
-    engine::repair(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+    engine::repair(
+        os,
+        &Deadline::starting_now(Duration::from_secs(60)),
+        &options,
+    )
 }
 
 fn run_output(os: &mut FakeOs, output: Request) -> Report {
@@ -121,7 +139,11 @@ fn run_output(os: &mut FakeOs, output: Request) -> Report {
         },
         ..Options::default()
     };
-    engine::repair(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+    engine::repair(
+        os,
+        &Deadline::starting_now(Duration::from_secs(60)),
+        &options,
+    )
 }
 
 fn remove(os: &mut FakeOs, capture_only: bool) -> Report {
@@ -129,7 +151,11 @@ fn remove(os: &mut FakeOs, capture_only: bool) -> Report {
         capture_only,
         ..Options::default()
     };
-    engine::remove(os, &Deadline::starting_now(Duration::from_secs(60)), &options)
+    engine::remove(
+        os,
+        &Deadline::starting_now(Duration::from_secs(60)),
+        &options,
+    )
 }
 
 /// Every value this feature may touch, as it is, and what the lists it only reads hold.
@@ -166,7 +192,11 @@ fn strings(os: &mut FakeOs, key: SettingKey) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn assert_clean(os: &mut FakeOs, before: &[(Flow, String, SettingKey, Option<RawValue>)], what: &str) {
+fn assert_clean(
+    os: &mut FakeOs,
+    before: &[(Flow, String, SettingKey, Option<RawValue>)],
+    what: &str,
+) {
     assert_eq!(values(os), before, "{what}: the values of others");
     assert_eq!(os.settings_record, None, "{what}: the record");
     assert!(
@@ -257,7 +287,11 @@ fn scenarios() -> Vec<Scenario> {
         ("everything at once", switched_off, &[EVERYTHING]),
         ("ordinary, then RAW", plain, &[PLAIN, RAW]),
         ("RAW on and off", plain, &[RAW, RAW_OFF]),
-        ("exclusive blocked, allowed", switched_off, &[ENHANCE, BLOCK, ALLOW]),
+        (
+            "exclusive blocked, allowed",
+            switched_off,
+            &[ENHANCE, BLOCK, ALLOW],
+        ),
     ]
 }
 
@@ -460,7 +494,12 @@ fn what_somebody_changed_after_us_is_theirs() {
     let mut os = realtek();
     run(&mut os, BESIDE);
     let newer = list(&[V3]);
-    os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, Some(newer.clone()));
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ModeList,
+        Some(newer.clone()),
+    );
     os.put_setting(
         Flow::Capture,
         MIC,
@@ -581,10 +620,187 @@ fn a_damaged_record_blocks_changes_but_not_the_removal() {
     assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
     assert!(!com_present(&os.capture_com));
 
-    // An ordinary microphone needs no record.
-    let mut os = plain();
+    // An ordinary microphone needs no record, unless its list could not be given back without.
+    let mut os = tidy();
     os.settings_record_unreadable = true;
     assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    let mut os = plain();
+    os.settings_record_unreadable = true;
+    let held = values(&mut os);
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Failed);
+    assert_eq!(values(&mut os), held);
+    assert!(!capture_endpoint_listed(&os.capture_endpoints[0]));
+}
+
+/// The journal keeps lists as strings; a value those would not give back exactly goes into the
+/// record, and only such a one.
+#[test]
+fn only_a_list_the_journal_would_lose_goes_into_the_record() {
+    let mut os = tidy();
+    let before = values(&mut os);
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    assert_eq!(os.settings_record, None, "an ordinary registration");
+    remove(&mut os, true);
+    assert_clean(&mut os, &before, "ordinary");
+
+    let single = |text: &str| RawValue {
+        kind: 1,
+        ..RawValue::multi_sz(&[text.to_owned()])
+    };
+    for (what, key, value) in [
+        (
+            "no final terminator",
+            SettingKey::ModeEffectModes,
+            odd_list(&[MODE_DEFAULT, MODE_SPEECH]),
+        ),
+        (
+            "spaces",
+            SettingKey::ModeEffectModes,
+            list(&[&format!(" {MODE_DEFAULT} "), MODE_SPEECH]),
+        ),
+        ("an empty list", SettingKey::ModeEffectModes, list(&[])),
+        ("an empty effect list", SettingKey::ModeList, list(&[])),
+        ("another type", SettingKey::ModeEffectModes, single("")),
+    ] {
+        let mut os = system(&[(key, value)], &[]);
+        let before = values(&mut os);
+        let report = run(&mut os, PLAIN);
+        assert_eq!(report.exit, Exit::Changed, "{what}: {:?}", report.lines);
+        assert!(os.settings_record.is_some(), "{what}");
+        assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing, "{what}");
+        assert_eq!(remove(&mut os, true).exit, Exit::Changed, "{what}");
+        assert_clean(&mut os, &before, what);
+    }
+
+    // The driver wrote its list again after the registration; the journal knows the one before.
+    let mut os = tidy();
+    run(&mut os, PLAIN);
+    let newer = list(&[MODE_DEFAULT, MODE_RAW]);
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ModeEffectModes,
+        Some(newer.clone()),
+    );
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT]
+    );
+    remove(&mut os, true);
+    assert_eq!(
+        os.setting(Flow::Capture, MIC, SettingKey::ModeEffectModes),
+        Some(newer)
+    );
+}
+
+/// The microphone of a computer that comes from 1.2.2: only CrossFX's effect and Voice Clarity,
+/// two channels, and a journal as that version wrote it. An update changes nothing about it.
+#[test]
+fn a_microphone_set_up_by_1_2_2_is_left_as_it_is() {
+    let mut os = tidy();
+    {
+        let mic = &mut os.capture_endpoints[0];
+        mic.effect_pack_name = crate::os::FxValue::Present("voice_clarity".to_owned());
+        mic.effect_pack_active = crate::os::FxValue::Present(true);
+        mic.context_key_present = true;
+    }
+    os.capture_context_dacls
+        .insert(MIC.to_owned(), os.host.console_user_sid.clone().unwrap());
+    os.capture_com = desired_capture_com_state(DLL);
+    os.engine_repair_task_present = true;
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ModeList,
+        Some(list(&[CLSID_CAPTURE_APO])),
+    );
+    os.put_setting(
+        Flow::Capture,
+        MIC,
+        SettingKey::ModeEffectModes,
+        Some(list(&[MODE_DEFAULT])),
+    );
+    let journal = format!(
+        r#"{{"schema":1,"version":"1.2.2","run_id":"r","stage":"done",
+        "dll_path":"C:\\Program Files\\CrossFX\\crossfx_apo.dll","capture_com_written":true,
+        "capture_com_prior":null,"capture_com_changed_by_run":"r","com_written":false,
+        "com_prior":null,"com_changed_by_run":null,"com_added_by":null,
+        "engine_state_created_by":null,"journal_created_by":"r","endpoints":[{{"flow":"capture",
+        "guid":"{MIC}","composite_key":"{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},14",
+        "composite_prior":null,"composite_written":["{CLSID_CAPTURE_APO}"],
+        "modes_key":"{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},6",
+        "modes_prior":["{MODE_DEFAULT}","{MODE_SPEECH}"],"modes_written":["{MODE_DEFAULT}"],
+        "context_created":true,"context_prior_existed":false,"added_by":"r"}}]}}"#
+    );
+    os.journal = Some(serde_json::from_str(&journal).expect("a journal of 1.2.2"));
+    let held = values(&mut os);
+    let kept = os.journal.clone();
+    let deadline = || Deadline::starting_now(Duration::from_secs(60));
+    let _ = engine::task_c(&mut os, &deadline());
+    let _ = engine::register(
+        &mut os,
+        &deadline(),
+        &Options {
+            from_installer: true,
+            ..Options::default()
+        },
+    );
+    let report = run(&mut os, PLAIN);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(values(&mut os), held);
+    assert_eq!(os.settings_record, None);
+    let entry = |journal: &Option<crate::os::Journal>| {
+        journal
+            .as_ref()
+            .and_then(|j| j.endpoints.iter().find(|e| e.flow == "capture").cloned())
+    };
+    assert_eq!(entry(&os.journal), entry(&kept));
+    // An explicit choice, and the way back over both notes.
+    assert_eq!(run(&mut os, RAW).exit, Exit::Changed);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT, MODE_RAW]
+    );
+    remove(&mut os, true);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [""; 0]);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT, MODE_SPEECH]
+    );
+}
+
+/// Windows denies a write and then the clean-up after it as well: what was there before stays on
+/// record, in the journal for an ordinary registration, so a later removal still gives it back.
+#[test]
+fn a_clean_up_that_fails_too_leaves_the_way_back() {
+    for (name, system, runs) in scenarios().into_iter().chain([(
+        "ordinary, exact",
+        tidy as fn() -> FakeOs,
+        &[PLAIN] as &'static [Request],
+    )]) {
+        for failing in 1.. {
+            let mut os = system();
+            let before = values(&mut os);
+            for request in &runs[..runs.len() - 1] {
+                run(&mut os, *request);
+            }
+            let start = os.mutations;
+            // Two denied in a row, wherever the second one falls.
+            os.fail_mutation_at = Some(start + failing);
+            os.fail_next_too = true;
+            run(&mut os, runs[runs.len() - 1]);
+            let finished = os.mutations < start + failing;
+            os.clear_faults();
+            let what = format!("{name}, calls {failing} and the next fail");
+            assert_loadable(&mut os, &what);
+            remove(&mut os, true);
+            assert_clean(&mut os, &before, &what);
+            if finished {
+                break;
+            }
+        }
+    }
 }
 
 #[test]
@@ -606,7 +822,7 @@ fn two_microphones() -> FakeOs {
 #[test]
 fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
     let task = |os: &mut FakeOs| {
-        engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
+        let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
     };
     let listed = |os: &FakeOs| -> Vec<bool> {
         os.capture_endpoints
@@ -651,6 +867,24 @@ fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
     os.mic_apo_due = Some(OTHER_MIC.to_owned());
     task(&mut os);
     assert_eq!(listed(&os), [false, false]);
+}
+
+#[test]
+fn the_due_microphone_stays_set_up_while_it_is_unplugged() {
+    for system in [tidy, realtek] {
+        let mut os = system();
+        run(&mut os, BESIDE);
+        let held = values(&mut os);
+        os.capture_endpoints[0].present = false;
+        os.capture_endpoints[0].devnode_working = false;
+        for request in [PLAIN, INSTEAD] {
+            run(&mut os, request);
+            assert_eq!(values(&mut os), held, "{request:?}");
+            assert!(capture_endpoint_listed(&os.capture_endpoints[0]));
+        }
+        assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+        assert_eq!(os.settings_record, None);
+    }
 }
 
 #[test]
@@ -744,9 +978,68 @@ fn an_outputs_switches_are_changed_for_the_effect_and_given_back() {
     // The microphone's removal is none of the output's business.
     remove(&mut os, true);
     assert!(os.settings_record.is_some());
-    assert_eq!(remove(&mut os, false).exit, Exit::Changed);
+    // Without a restart of the audio service the effect's removal only waits for one; the
+    // switches are back already.
+    assert_eq!(remove(&mut os, false).exit, Exit::PendingRemoval);
     assert_eq!(values(&mut os), before);
     assert_eq!(os.settings_record, None);
+}
+
+/// "Pending" would say that the rest finishes by itself. While an output still has a setting of
+/// CrossFX's, the removal has failed, says which, and the next one or the finalizer tries again.
+#[test]
+fn an_output_setting_that_cannot_be_put_back_is_a_failure() {
+    let deadline = || Deadline::starting_now(Duration::from_secs(60));
+    for whole in [false, true] {
+        let mut os = silent_output();
+        let before = values(&mut os);
+        run_output(&mut os, OUTPUT_ON);
+        os.fail_write_setting = true;
+        let removal = |os: &mut FakeOs| {
+            let options = Options {
+                render_only: !whole,
+                ..Options::default()
+            };
+            if whole {
+                engine::unhook(os, &deadline(), &options)
+            } else {
+                engine::remove(os, &deadline(), &options)
+            }
+        };
+        let report = removal(&mut os);
+        assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains(OUTPUT) && line.contains("write_setting"))
+                && report
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("could not be put back")),
+            "{:?}",
+            report.lines
+        );
+        assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+        assert!(os.settings_record.is_some());
+        let state = os.state.clone().expect("the pending removal");
+        assert!(state.pending_removal);
+        assert_eq!(state.last_error, "output_settings");
+        // Asked again: this time it goes, and only the restart is still missing.
+        let mut again = os.clone();
+        again.clear_faults();
+        assert_eq!(removal(&mut again).exit, Exit::PendingRemoval);
+        assert_eq!(values(&mut again), before);
+        assert_eq!(again.settings_record, None);
+        // Or by the finalizer, after Windows restarted; while it cannot, it keeps the removal.
+        os.host.boot_marker += 10_000_000_000;
+        assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Failed);
+        assert!(os.state.as_ref().is_some_and(|state| state.pending_removal));
+        os.clear_faults();
+        assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Changed);
+        assert_eq!(values(&mut os), before);
+        assert_eq!(os.settings_record, None);
+    }
 }
 
 #[test]
@@ -795,7 +1088,10 @@ fn an_outputs_run_cut_short_anywhere_loses_nothing() {
                 &Options::default(),
             );
             assert!(
-                matches!(report.exit, Exit::Changed | Exit::Nothing),
+                matches!(
+                    report.exit,
+                    Exit::Changed | Exit::Nothing | Exit::PendingRemoval
+                ),
                 "{what}: {:?}",
                 report.lines
             );
