@@ -4722,6 +4722,30 @@ fn a_rollback_takes_back_an_apo_its_run_put_back_over_a_pending_uninstall() {
 }
 
 #[test]
+fn a_rollback_keeps_an_apo_its_run_only_put_back_after_the_list_was_cleared() {
+    let mut fake = one_endpoint_fake();
+    let mut options = reg_opts();
+    options.record_id = Some(RUN_A.to_owned());
+    assert_eq!(register(&mut fake, &options).exit, Exit::Changed);
+    let registered = fake.endpoints[0].composite_efx.clone();
+    // An update of the device's driver clears its effects; the upgrade puts the APO back.
+    fake.endpoints[0].composite_efx = FxValue::Absent;
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, registered);
+
+    // The upgrade fails and is rolled back: the APO was set up long before it.
+    let report = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(fake.endpoints[0].composite_efx, registered, "{report:?}");
+    assert!(fake.state.as_ref().expect("state").registered);
+    let journal = fake.journal.as_ref().expect("journal");
+    assert_eq!(journal.endpoints.len(), 1);
+    assert_eq!(journal.endpoints[0].added_by, RUN_A);
+}
+
+#[test]
 fn no_run_short_of_time_begins_an_audiosrv_restart() {
     let short = || Deadline::starting_now(Duration::from_secs(60));
     let restart = Options {
