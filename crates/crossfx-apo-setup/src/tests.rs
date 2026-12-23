@@ -129,6 +129,8 @@ fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {
         capture_modes: FxValue::Absent,
         format_channels: FxValue::Present(2),
         context_key_present: false,
+        container_id: None,
+        present: true,
     }
 }
 

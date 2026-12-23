@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apo;
+pub mod apo_vendor;
 pub mod app_choice;
 pub mod apps;
 pub mod atomic;

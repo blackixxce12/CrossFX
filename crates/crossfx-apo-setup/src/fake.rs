@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use crossfx_hardening::Refusal;
 
+use crate::settings::{Flow, RawValue, Record, RecordRead, SettingKey};
+
 use crate::os::{
     AudiosrvStatus, ComState, ContextResult, DllFinalize, DllStatus, EndpointSnapshot, EngineState,
     FxList, FxValue, HostFacts, Journal, JournalRead, NativeArch, Os, OsError, desired_com_state,
@@ -173,6 +175,23 @@ pub struct FakeOs {
     pub fail_capture_mfx_for: Option<String>,
     /// Fail `list_capture_endpoints` (CAS rescan error handling).
     pub fail_list_capture_endpoints: bool,
+    /// The console user's `mic_apo_keep`.
+    pub mic_apo_keep: Option<String>,
+    /// The console user's `apo_output_due`.
+    pub apo_output_due: Option<String>,
+    /// The exact bytes of endpoint values: the switches live here alone; a list's entry counts
+    /// while it still says what the snapshot's list says.
+    pub raw_settings: BTreeMap<(Flow, String, SettingKey), RawValue>,
+    /// The record of changed endpoint values.
+    pub settings_record: Option<Record>,
+    /// The record is there but not one of ours.
+    pub settings_record_unreadable: bool,
+    /// How many changing calls were made.
+    pub mutations: u32,
+    /// Fail the changing call of this 1-based number, once.
+    pub fail_mutation_at: Option<u32>,
+    /// The process dies after this many changing calls: every later one fails.
+    pub dead_after: Option<u32>,
 }
 
 impl Default for FakeOs {
@@ -267,6 +286,14 @@ impl Default for FakeOs {
             fail_wake_repair_task: false,
             fail_capture_mfx_for: None,
             fail_list_capture_endpoints: false,
+            mic_apo_keep: None,
+            apo_output_due: None,
+            raw_settings: BTreeMap::new(),
+            settings_record: None,
+            settings_record_unreadable: false,
+            mutations: 0,
+            fail_mutation_at: None,
+            dead_after: None,
         }
     }
 }
@@ -276,6 +303,109 @@ use std::path::PathBuf;
 impl FakeOs {
     fn log(&mut self, call: impl Into<String>) {
         self.log.push(call.into());
+    }
+
+    fn gate(&mut self, call: &'static str) -> Result<(), OsError> {
+        self.mutations += 1;
+        if self.fail_mutation_at == Some(self.mutations)
+            || self.dead_after.is_some_and(|last| self.mutations > last)
+        {
+            return Err(OsError::new(call, 5));
+        }
+        Ok(())
+    }
+
+    /// A list value of an endpoint's snapshot, by its settings key.
+    fn typed_list(&mut self, guid: &str, key: SettingKey) -> Option<&mut FxValue<Vec<String>>> {
+        let ep = self.capture_endpoints.iter_mut().find(|e| e.guid == guid)?;
+        Some(match key {
+            SettingKey::ModeList => &mut ep.composite_mfx,
+            SettingKey::ModeEffectModes => &mut ep.capture_modes,
+            SettingKey::StreamList => ep.clsid_lists.entry(13).or_insert(FxValue::Absent),
+            _ => ep.clsid_lists.entry(15).or_insert(FxValue::Absent),
+        })
+    }
+
+    /// `Disable_SysFx` as Windows reads it: `FxProperties` first.
+    fn refresh_disable_sysfx(&mut self, flow: Flow, guid: &str) {
+        let value = [
+            SettingKey::EnhancementsOffFx,
+            SettingKey::EnhancementsOffProperties,
+        ]
+        .iter()
+        .find_map(|key| self.raw_settings.get(&(flow, guid.to_owned(), *key)))
+        .map_or(FxValue::Absent, |value| {
+            value.number().map_or(FxValue::Malformed, FxValue::Present)
+        });
+        match flow {
+            Flow::Capture => {
+                if let Some(ep) = self.capture_endpoints.iter_mut().find(|e| e.guid == guid) {
+                    ep.disable_sysfx = value;
+                }
+            }
+            Flow::Render => {
+                if let Some(ep) = self.find_ep_mut(guid) {
+                    ep.disable_sysfx = value;
+                }
+            }
+        }
+    }
+
+    /// Set an endpoint value as somebody else would, without a trace in the log or the faults.
+    pub fn put_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+        value: Option<RawValue>,
+    ) {
+        if key.is_list() {
+            let typed = match &value {
+                None => FxValue::Absent,
+                Some(value) => value.strings().map_or(FxValue::Malformed, FxValue::Present),
+            };
+            if let Some(list) = self.typed_list(guid, key) {
+                *list = typed.clone();
+            }
+            if key == SettingKey::ModeList
+                && let Some(ep) = self.capture_endpoints.iter_mut().find(|e| e.guid == guid)
+            {
+                ep.clsid_lists.insert(14, typed);
+            }
+        }
+        let id = (flow, guid.to_owned(), key);
+        match value {
+            Some(value) => drop(self.raw_settings.insert(id, value)),
+            None => drop(self.raw_settings.remove(&id)),
+        }
+        if matches!(
+            key,
+            SettingKey::EnhancementsOffFx | SettingKey::EnhancementsOffProperties
+        ) {
+            self.refresh_disable_sysfx(flow, guid);
+        }
+    }
+
+    /// An endpoint value as it is.
+    pub fn setting(&mut self, flow: Flow, guid: &str, key: SettingKey) -> Option<RawValue> {
+        let raw = self
+            .raw_settings
+            .get(&(flow, guid.to_owned(), key))
+            .cloned();
+        if !key.is_list() {
+            return raw;
+        }
+        match self.typed_list(guid, key)?.clone() {
+            FxValue::Absent => None,
+            FxValue::Malformed => Some(raw.unwrap_or(RawValue {
+                kind: 3,
+                bytes: vec![1],
+            })),
+            FxValue::Present(list) => Some(
+                raw.filter(|raw| raw.strings().as_ref() == Some(&list))
+                    .unwrap_or_else(|| RawValue::multi_sz(&list)),
+            ),
+        }
     }
 
     fn find_ep(&self, guid: &str) -> Option<&EndpointSnapshot> {
@@ -332,6 +462,8 @@ impl FakeOs {
         self.fail_install_repair_task = false;
         self.fail_delete_repair_task = false;
         self.fail_wake_repair_task = false;
+        self.fail_mutation_at = None;
+        self.dead_after = None;
     }
 
     /// Whether every logged call is read-only (no mutating or precondition method).
@@ -347,6 +479,9 @@ impl FakeOs {
                     | "list_capture_endpoints"
                     | "read_capture_endpoint"
                     | "read_mic_apo_due"
+                    | "read_mic_apo_keep"
+                    | "read_apo_output_due"
+                    | "read_setting"
                     | "read_capture_com_state"
                     | "read_endpoint"
                     | "machine_clsid_registered"
@@ -530,6 +665,7 @@ impl Os for FakeOs {
 
     fn write_state(&mut self, state: &EngineState) -> Result<(), OsError> {
         self.log("write_state");
+        self.gate("write_state")?;
         if self.fail_write_state {
             return Err(OsError::new("write_state", 5));
         }
@@ -539,6 +675,7 @@ impl Os for FakeOs {
 
     fn delete_state(&mut self) -> Result<(), OsError> {
         self.log("delete_state");
+        self.gate("delete_state")?;
         if self.fail_delete_state {
             return Err(OsError::new("delete_state", 5));
         }
@@ -548,6 +685,7 @@ impl Os for FakeOs {
 
     fn write_journal(&mut self, journal: &Journal) -> Result<(), OsError> {
         self.log("write_journal");
+        self.gate("write_journal")?;
         self.journal_writes += 1;
         if self.fail_write_journal || self.fail_write_journal_at == Some(self.journal_writes) {
             return Err(OsError::new("write_journal", 5));
@@ -559,6 +697,7 @@ impl Os for FakeOs {
 
     fn delete_journal(&mut self) -> Result<(), OsError> {
         self.log("delete_journal");
+        self.gate("delete_journal")?;
         if self.fail_delete_journal {
             return Err(OsError::new("delete_journal", 5));
         }
@@ -569,6 +708,7 @@ impl Os for FakeOs {
 
     fn write_com(&mut self, dll_path: &str) -> Result<(), OsError> {
         self.log("write_com");
+        self.gate("write_com")?;
         if self.fail_write_com {
             return Err(OsError::new("write_com", 5));
         }
@@ -582,6 +722,7 @@ impl Os for FakeOs {
 
     fn restore_com_state(&mut self, prior: &ComState) -> Result<(), OsError> {
         self.log("restore_com_state");
+        self.gate("restore_com_state")?;
         if self.fail_restore_com {
             return Err(OsError::new("restore_com_state", 5));
         }
@@ -591,6 +732,7 @@ impl Os for FakeOs {
 
     fn remove_com(&mut self) -> Result<(), OsError> {
         self.log("remove_com");
+        self.gate("remove_com")?;
         if self.fail_remove_com {
             return Err(OsError::new("remove_com", 5));
         }
@@ -600,6 +742,7 @@ impl Os for FakeOs {
 
     fn set_composite(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
         self.log(format!("set_composite:{guid}"));
+        self.gate("set_composite")?;
         if self.fail_composite_write_for.as_deref() == Some(guid) {
             return Err(OsError::new("set_composite", 5));
         }
@@ -618,6 +761,7 @@ impl Os for FakeOs {
 
     fn delete_composite(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_composite:{guid}"));
+        self.gate("delete_composite")?;
         if self.fail_delete_composite_for.as_deref() == Some(guid) {
             return Err(OsError::new("delete_composite", 5));
         }
@@ -629,6 +773,7 @@ impl Os for FakeOs {
 
     fn set_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
         self.log(format!("set_modes:{guid}"));
+        self.gate("set_modes")?;
         if self.fail_modes_write_for.as_deref() == Some(guid) {
             return Err(OsError::new("set_modes", 5));
         }
@@ -647,6 +792,7 @@ impl Os for FakeOs {
 
     fn delete_modes(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_modes:{guid}"));
+        self.gate("delete_modes")?;
         if self.fail_delete_modes_for.as_deref() == Some(guid) {
             return Err(OsError::new("delete_modes", 5));
         }
@@ -658,6 +804,7 @@ impl Os for FakeOs {
 
     fn set_fx_list(&mut self, guid: &str, list: FxList, values: &[String]) -> Result<(), OsError> {
         self.log(format!("set_fx_list:{guid}"));
+        self.gate("set_fx_list")?;
         if self
             .fail_fx_list_for
             .as_ref()
@@ -679,6 +826,7 @@ impl Os for FakeOs {
 
     fn delete_fx_list(&mut self, guid: &str, list: FxList) -> Result<(), OsError> {
         self.log(format!("delete_fx_list:{guid}"));
+        self.gate("delete_fx_list")?;
         if self
             .fail_fx_list_for
             .as_ref()
@@ -699,6 +847,7 @@ impl Os for FakeOs {
 
     fn ensure_context_keys(&mut self, guid: &str, sid: &str) -> Result<ContextResult, OsError> {
         self.log(format!("ensure_context_keys:{guid}"));
+        self.gate("ensure_context_keys")?;
         if self.fail_context_for.as_deref() == Some(guid) {
             return Err(OsError::new("ensure_context_keys", 5));
         }
@@ -719,6 +868,7 @@ impl Os for FakeOs {
 
     fn delete_context_keys(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_context_keys:{guid}"));
+        self.gate("delete_context_keys")?;
         if self.fail_delete_context_for.as_deref() == Some(guid) {
             return Err(OsError::new("delete_context_keys", 5));
         }
@@ -731,6 +881,7 @@ impl Os for FakeOs {
 
     fn restart_audiosrv(&mut self) -> Result<AudiosrvStatus, OsError> {
         self.log("restart_audiosrv");
+        self.gate("restart_audiosrv")?;
         if self.fail_restart_audio {
             return Err(OsError::new("restart_audiosrv", 5));
         }
@@ -815,6 +966,78 @@ impl Os for FakeOs {
         self.mic_apo_due.clone()
     }
 
+    fn read_mic_apo_keep(&mut self) -> Option<String> {
+        self.log("read_mic_apo_keep");
+        self.mic_apo_keep.clone()
+    }
+
+    fn read_apo_output_due(&mut self) -> Option<String> {
+        self.log("read_apo_output_due");
+        self.apo_output_due.clone()
+    }
+
+    fn read_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+    ) -> Result<Option<RawValue>, OsError> {
+        self.log(format!("read_setting:{guid}"));
+        assert!(key.allowed_on(flow), "{key:?} on {flow:?}");
+        if self.fail_read_endpoint.as_deref() == Some(guid) {
+            return Err(OsError::new("read_setting", 5));
+        }
+        Ok(self.setting(flow, guid, key))
+    }
+
+    fn write_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+        value: Option<&RawValue>,
+    ) -> Result<(), OsError> {
+        self.log(format!("write_setting:{guid}"));
+        self.gate("write_setting")?;
+        assert!(key.allowed_on(flow), "{key:?} on {flow:?}");
+        let there = match flow {
+            Flow::Capture => self.capture_endpoints.iter().any(|ep| ep.guid == guid),
+            Flow::Render => self.find_ep(guid).is_some(),
+        };
+        if !there {
+            return Err(OsError::new("write_setting", 2));
+        }
+        self.put_setting(flow, guid, key, value.cloned());
+        Ok(())
+    }
+
+    fn read_settings_record(&mut self) -> Result<RecordRead, OsError> {
+        self.log("read_settings_record");
+        if self.settings_record_unreadable {
+            return Ok(RecordRead::Unreadable);
+        }
+        Ok(self
+            .settings_record
+            .clone()
+            .map_or(RecordRead::Absent, RecordRead::Present))
+    }
+
+    fn write_settings_record(&mut self, record: &Record) -> Result<(), OsError> {
+        self.log("write_settings_record");
+        self.gate("write_settings_record")?;
+        // Through the text form, as the registry would keep it.
+        let text = serde_json::to_string(record).expect("record text");
+        self.settings_record = Some(serde_json::from_str(&text).expect("record round trip"));
+        Ok(())
+    }
+
+    fn delete_settings_record(&mut self) -> Result<(), OsError> {
+        self.log("delete_settings_record");
+        self.gate("delete_settings_record")?;
+        self.settings_record = None;
+        Ok(())
+    }
+
     fn read_capture_com_state(&mut self) -> Result<ComState, OsError> {
         self.log("read_capture_com_state");
         if self.fail_read_com {
@@ -825,6 +1048,7 @@ impl Os for FakeOs {
 
     fn write_capture_com(&mut self, dll_path: &str) -> Result<(), OsError> {
         self.log("write_capture_com");
+        self.gate("write_capture_com")?;
         if self.fail_write_com {
             return Err(OsError::new("write_capture_com", 5));
         }
@@ -837,6 +1061,7 @@ impl Os for FakeOs {
 
     fn restore_capture_com_state(&mut self, prior: &ComState) -> Result<(), OsError> {
         self.log("restore_capture_com_state");
+        self.gate("restore_capture_com_state")?;
         if self.fail_restore_com {
             return Err(OsError::new("restore_capture_com_state", 5));
         }
@@ -846,6 +1071,7 @@ impl Os for FakeOs {
 
     fn remove_capture_com(&mut self) -> Result<(), OsError> {
         self.log("remove_capture_com");
+        self.gate("remove_capture_com")?;
         if self.fail_remove_com {
             return Err(OsError::new("remove_capture_com", 5));
         }
@@ -855,6 +1081,7 @@ impl Os for FakeOs {
 
     fn set_capture_mfx(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
         self.log(format!("set_capture_mfx:{guid}"));
+        self.gate("set_capture_mfx")?;
         if self.fail_capture_mfx_for.as_deref() == Some(guid) {
             return Err(OsError::new("set_capture_mfx", 5));
         }
@@ -869,6 +1096,7 @@ impl Os for FakeOs {
 
     fn delete_capture_mfx(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_capture_mfx:{guid}"));
+        self.gate("delete_capture_mfx")?;
         let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
             return Err(OsError::new("delete_capture_mfx", 2));
         };
@@ -879,6 +1107,7 @@ impl Os for FakeOs {
 
     fn set_capture_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
         self.log(format!("set_capture_modes:{guid}"));
+        self.gate("set_capture_modes")?;
         let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
             return Err(OsError::new("set_capture_modes", 2));
         };
@@ -888,6 +1117,7 @@ impl Os for FakeOs {
 
     fn delete_capture_modes(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_capture_modes:{guid}"));
+        self.gate("delete_capture_modes")?;
         let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
             return Err(OsError::new("delete_capture_modes", 2));
         };
@@ -901,6 +1131,7 @@ impl Os for FakeOs {
         sid: &str,
     ) -> Result<ContextResult, OsError> {
         self.log(format!("ensure_capture_context_keys:{guid}"));
+        self.gate("ensure_capture_context_keys")?;
         if self.fail_context_for.as_deref() == Some(guid) {
             return Err(OsError::new("ensure_capture_context_keys", 5));
         }
@@ -918,6 +1149,7 @@ impl Os for FakeOs {
 
     fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError> {
         self.log(format!("delete_capture_context_keys:{guid}"));
+        self.gate("delete_capture_context_keys")?;
         if self.fail_delete_context_for.as_deref() == Some(guid) {
             return Err(OsError::new("delete_capture_context_keys", 5));
         }
@@ -930,6 +1162,7 @@ impl Os for FakeOs {
 
     fn install_engine_repair_task(&mut self, console_sid: &str) -> Result<(), OsError> {
         self.log("install_engine_repair_task");
+        self.gate("install_engine_repair_task")?;
         if self.fail_install_repair_task {
             return Err(OsError::new("install_engine_repair_task", 5));
         }
@@ -943,6 +1176,7 @@ impl Os for FakeOs {
 
     fn delete_engine_repair_task(&mut self) -> Result<bool, OsError> {
         self.log("delete_engine_repair_task");
+        self.gate("delete_engine_repair_task")?;
         if self.fail_delete_repair_task && self.engine_repair_task_present {
             return Err(OsError::new("delete_engine_repair_task", 5));
         }

@@ -356,6 +356,17 @@ pub fn fxvad_driver_present(endpoints: &[EndpointSnapshot]) -> bool {
         .any(|ep| ep.devnode_working && fxvad::classify(&device_facts(ep)).is_some())
 }
 
+/// Whether an output is a real playback device of its own, with effects at all: what the two
+/// switches of `repair --output-…` may be changed on. Whether CrossFX's effect fits it is
+/// [`evaluate_endpoint`]'s question, asked once the switches are set.
+#[must_use]
+pub fn is_hardware_output(ep: &EndpointSnapshot) -> bool {
+    on_hardware_bus(&ep.enumerator)
+        && fxvad::classify(&device_facts(ep)).is_none()
+        && !ep.combined_bluetooth
+        && ep.has_fx_properties
+}
+
 /// Evaluate one render endpoint against the EFX-only eligibility rules (rev 4 R4-D36/R4-D41 and
 /// review correction 2). `machine_registered` answers the copy bound: the CLSID is registered
 /// machine-wide under `HKLM\SOFTWARE\Classes\CLSID\{cls}\InprocServer32`.
