@@ -57,6 +57,12 @@ const PROCESS_QUEUE_FRAMES: usize = 9_600;
 const PROCESS_MAX_GAP_FRAMES: i64 = 9_600;
 const PROCESS_STALL_FRAMES: i64 = 960;
 
+/// How far a packet's time stamp may lie from the end of its stream's queue and the packet still
+/// be the queue's next one (3 ms): the performance counter and the clock the packets are cut by
+/// are two, and a frame put in or left out at each rounding of theirs would click. The streams
+/// stay in step with each other within this, and [`PcRingReader`] follows the drift.
+const PROCESS_STAMP_TOLERANCE_FRAMES: i64 = 144;
+
 /// How long a failed process-loopback activation waits before trying that process again, and the
 /// cap of its doubling backoff.
 pub(crate) const RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -926,6 +932,8 @@ impl PcMixSession {
 pub(crate) struct PcPacket {
     pub(crate) start_frame: i64,
     pub(crate) samples: Vec<(f32, f32)>,
+    /// Windows says that frames are missing before this packet: its stamp is taken to the frame.
+    pub(crate) discontinuity: bool,
 }
 
 /// Convert a performance counter stamp (100 ns units, as `GetBuffer` gives it) to a 48 kHz frame
@@ -975,11 +983,12 @@ impl StreamQueue {
         }
     }
 
-    /// Append a packet at its absolute frame position: overlap with what is queued is skipped,
-    /// a gap up to [`PROCESS_MAX_GAP_FRAMES`] becomes silence, a bigger jump or an overflow
+    /// Append a packet at its absolute frame position. One stamped within
+    /// [`PROCESS_STAMP_TOLERANCE_FRAMES`] of the queue's end, with no `discontinuity` before it,
+    /// goes on from there whole; otherwise overlap with what is queued is skipped, a gap up to [`PROCESS_MAX_GAP_FRAMES`] becomes silence, a bigger jump or an overflow
     /// resyncs this stream alone. The queue is capped at [`PROCESS_QUEUE_FRAMES`], dropping its
     /// oldest frames.
-    pub(crate) fn push(&mut self, start_frame: i64, samples: &[(f32, f32)]) {
+    pub(crate) fn push(&mut self, start_frame: i64, samples: &[(f32, f32)], discontinuity: bool) {
         if samples.is_empty() {
             return;
         }
@@ -992,6 +1001,13 @@ impl StreamQueue {
         }
         let mut offset = 0_usize;
         let end = self.end();
+        let start_frame = if !discontinuity
+            && start_frame.saturating_sub(end).saturating_abs() <= PROCESS_STAMP_TOLERANCE_FRAMES
+        {
+            end
+        } else {
+            start_frame
+        };
         if start_frame < end {
             let overlap = end.saturating_sub(start_frame);
             if overlap >= samples.len() as i64 {
@@ -1079,7 +1095,7 @@ impl ProcessMixer {
         };
         let queue = self.queues.entry(pid).or_default();
         for packet in packets {
-            queue.push(packet.start_frame, &packet.samples);
+            queue.push(packet.start_frame, &packet.samples, packet.discontinuity);
         }
         true
     }
@@ -2202,6 +2218,7 @@ mod tests {
         PcPacket {
             start_frame: start,
             samples: vec![value; frames],
+            discontinuity: false,
         }
     }
 
@@ -2261,28 +2278,84 @@ mod tests {
     #[test]
     fn stream_queue_resyncs_overflow_and_gap_independently() {
         let mut queue = StreamQueue::default();
-        queue.push(0, &[(0.1, 0.1); 480]);
+        queue.push(0, &[(0.1, 0.1); 480], false);
         assert_eq!(queue.resyncs, 0);
         // Overlap: duplicate/old frames are skipped.
-        queue.push(240, &[(0.5, 0.5); 480]);
+        queue.push(240, &[(0.5, 0.5); 480], false);
         assert!(queue.resyncs >= 1);
-        // Gap: silence filled.
+        // Gap: silence filled, a short one too where Windows says frames are missing.
         let start = queue.end() + 10;
-        queue.push(start, &[(0.2, 0.2); 480]);
+        queue.push(start, &[(0.2, 0.2); 480], true);
+        assert_eq!(queue.end(), start + 480);
+        let start = queue.end() + PROCESS_STAMP_TOLERANCE_FRAMES + 1;
+        queue.push(start, &[(0.2, 0.2); 480], false);
         assert_eq!(queue.end(), start + 480);
         // Huge gap: resync.
         let before = queue.resyncs;
         let far = start + 100_000;
-        queue.push(far, &[(0.3, 0.3); 480]);
+        queue.push(far, &[(0.3, 0.3); 480], false);
         assert!(queue.resyncs > before);
         assert_eq!(queue.end(), far + 480);
         // Overflow drops oldest frames and counts dropped frames.
         let before_dropped = queue.dropped;
         let next = queue.end();
         let huge = vec![(0.4, 0.4); PROCESS_QUEUE_FRAMES + 100];
-        queue.push(next, &huge);
+        queue.push(next, &huge, false);
         assert!(queue.dropped > before_dropped);
         assert!(queue.frames.len() <= PROCESS_QUEUE_FRAMES);
+    }
+
+    #[test]
+    fn stamps_a_frame_off_neither_lose_a_sample_nor_put_a_silent_one_in() {
+        // A ramp in packets of 480 frames, stamped a frame early or late, and by a clock 50 ppm
+        // off the packets' own (under the tolerance in this second).
+        let jitter = |index: i64| [0_i64, 1, -1, 1, 0, -1][index as usize % 6];
+        let drift = |index: i64| index * 480 * 50 / 1_000_000;
+        for (case, off) in [
+            ("jitter", &jitter as &dyn Fn(i64) -> i64),
+            ("drift", &drift),
+            ("late", &|index| -drift(index)),
+        ] {
+            let mut mixer = ProcessMixer::new();
+            let mut out = Vec::new();
+            for index in 0..100_i64 {
+                let at = index * 480;
+                let samples = (at..at + 480)
+                    .map(|frame| ((frame + 1) as f32, -((frame + 1) as f32)))
+                    .collect();
+                assert!(mixer.apply(
+                    1,
+                    Ok(vec![PcPacket {
+                        start_frame: 1_000 + at + off(index),
+                        samples,
+                        discontinuity: false,
+                    }])
+                ));
+                out.extend_from_slice(mixer.mix(1_000 + at + 480));
+            }
+            assert_eq!(out.len(), 48_000 * 2, "{case}");
+            for (frame, pair) in out.as_chunks::<2>().0.iter().enumerate() {
+                let want = (frame + 1) as f32;
+                assert_eq!(*pair, [want, -want], "{case}: frame {frame}");
+            }
+            assert_eq!(mixer.stream(1).map(|queue| queue.resyncs), Some(0));
+        }
+    }
+
+    #[test]
+    fn stamps_that_drift_past_the_tolerance_are_followed() {
+        let mut queue = StreamQueue::default();
+        let mut corrections = 0;
+        for index in 0..2_000_i64 {
+            // 1000 ppm: 960 frames over the run.
+            let start = index * 480 + index * 480 / 1_000;
+            let end = queue.end();
+            queue.push(start, &[(0.1, 0.1); 480], false);
+            assert!((queue.end() - start - 480).abs() <= PROCESS_STAMP_TOLERANCE_FRAMES);
+            corrections += usize::from(queue.end() != end + 480);
+        }
+        // One each time the tolerance is used up, no more.
+        assert_eq!(corrections, 6);
     }
 
     #[test]
