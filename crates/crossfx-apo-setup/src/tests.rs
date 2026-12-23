@@ -4677,3 +4677,57 @@ fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
     let state = fake.state.as_ref().unwrap();
     assert!(state.registered && !state.pending_removal && !state.removed_by_user);
 }
+
+// -------------------------------------------------------------------------------------------------
+// The clock corrected while a microphone restart is pending (R3-4)
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_clock_correction_does_not_end_a_pending_microphone_restart() {
+    let pending = || {
+        let mut fake = one_endpoint_fake();
+        fake.capture_endpoints = vec![capture_mic(MIC_GUID)];
+        fake.mic_apo_due = Some(MIC_GUID.to_owned());
+        assert_eq!(
+            register(&mut fake, &capture_only_options()).exit,
+            Exit::Changed
+        );
+        assert!(fake.state.as_ref().unwrap().capture_restart_pending);
+        fake
+    };
+    const SECOND: u64 = 10_000_000;
+    // The same Audiosrv, the clock moved by a minute: task C keeps the flag, "start now" restarts.
+    for back in [false, true] {
+        let mut fake = pending();
+        fake.host.boot_marker = if back {
+            fake.host.boot_marker - 60 * SECOND
+        } else {
+            fake.host.boot_marker + 60 * SECOND
+        };
+        let report = engine::task_c(&mut fake, &deadline());
+        assert_ne!(report.exit, Exit::Failed, "{:?}", report.lines);
+        assert!(fake.state.as_ref().unwrap().capture_restart_pending);
+        let mut options = capture_only_options();
+        options.restart_audio = true;
+        let report = repair(&mut fake, &options);
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert_eq!(log_count(&fake, "restart_audiosrv"), 1);
+        assert!(!fake.state.as_ref().unwrap().capture_restart_pending);
+    }
+    // Another Audiosrv, or a marker further off: over.
+    for edit in [
+        |fake: &mut FakeOs| fake.audiosrv.pid += 1,
+        |fake: &mut FakeOs| fake.host.boot_marker += 121 * SECOND,
+    ] {
+        let mut fake = pending();
+        edit(&mut fake);
+        let _ = engine::task_c(&mut fake, &deadline());
+        assert!(!fake.state.as_ref().unwrap().capture_restart_pending);
+    }
+    // The finalizer still tells a reboot within the two minutes from the same boot.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let _ = remove(&mut fake, &opts_remove(false, false));
+    fake.host.boot_marker += 60 * SECOND;
+    assert_eq!(finalize(&mut fake).exit, Exit::Changed);
+}

@@ -20,9 +20,16 @@ use crate::decide::{self, MalformedFx, normalized_list};
 use crate::engine::{VERSION, validate_journal};
 use crate::os::{
     CaptureEndpointSnapshot, EndpointEntry, EngineState, FxValue, HostFacts, JOURNAL_SCHEMA,
-    Journal, JournalRead, Os, OsError, Stage, boot_marker_matches, com_equals_prior, com_matches,
-    com_present, desired_capture_com_state,
+    Journal, JournalRead, Os, OsError, Stage, com_equals_prior, com_matches, com_present,
+    desired_capture_com_state,
 };
+
+/// How far the boot marker of a capture pending flag may be off, in FILETIME ticks: two minutes,
+/// as the app allows for the same fields. The marker is the system clock minus the uptime, so a
+/// clock correction (time synchronization, a change by hand) moves it within one boot. The
+/// Audiosrv process id has to match as well and tells a quick reboot apart; the finalizer, which
+/// has the marker alone, keeps the tight [`boot_marker_matches`](crate::os::boot_marker_matches).
+pub const CAPTURE_BOOT_TOLERANCE: u64 = 1_200_000_000;
 
 /// Whether a capture pending-add flag in `EngineState` belongs to the current boot and Audiosrv
 /// instance. A stored zero pid/boot is treated as matching (conservative pending); when both are
@@ -37,7 +44,8 @@ pub fn capture_restart_pending_active(
 ) -> bool {
     pending
         && (stored_audiosrv_pid == 0 || stored_audiosrv_pid == current_audiosrv_pid)
-        && (stored_boot_id == 0 || boot_marker_matches(stored_boot_id, host.boot_marker))
+        && (stored_boot_id == 0
+            || stored_boot_id.abs_diff(host.boot_marker) <= CAPTURE_BOOT_TOLERANCE)
 }
 
 /// Clear the separate capture pending fields of an existing `EngineState` (never creates it),
