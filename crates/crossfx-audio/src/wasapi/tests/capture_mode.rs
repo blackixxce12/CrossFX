@@ -526,13 +526,19 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
     let _ = take_capture_writes(&mut h);
     // An active capture stream (another process) on the non-RAW microphone.
     h.fake().playing.insert(microphone().id.clone(), vec![9001]);
-    for (state, code) in [
-        (ApoAckState::UnsupportedFormat, "unsupported_format"),
-        (ApoAckState::OutOfMemory, "out_of_memory"),
-        (ApoAckState::ReferenceFormat, "reference_format"),
+    // Without a usable reference, the effect of 1.2 processed nothing; since 1.3.0 only the echo
+    // cancelling is lost, which the count of processed frames tells.
+    for (state, code, processed) in [
+        (ApoAckState::UnsupportedFormat, "unsupported_format", 0),
+        (ApoAckState::OutOfMemory, "out_of_memory", 0),
+        (ApoAckState::ReferenceFormat, "reference_format", 0),
+        (ApoAckState::ReferenceFormat, "reference_format", 480),
     ] {
-        let written = h.fake().filetime;
-        let hb = heartbeat(state, 1, 1, written);
+        let beat = |written| ApoCaptureHeartbeat {
+            processed_frames: processed,
+            ..heartbeat(state, 1, 1, written)
+        };
+        let hb = beat(h.fake().filetime);
         h.fake()
             .capture_heartbeats
             .insert(microphone().id.clone(), hb);
@@ -540,7 +546,7 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
         // Step through the watchdog interval with fresh heartbeats: never negative.
         for _ in 0..30 {
             h.tick(Duration::from_millis(200));
-            let fresh = heartbeat(state, 1, 1, h.fake().filetime);
+            let fresh = beat(h.fake().filetime);
             h.fake()
                 .capture_heartbeats
                 .insert(microphone().id.clone(), fresh);
@@ -550,7 +556,7 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
         let snapshot = h.engine.capture_status_snapshot();
         assert_eq!(snapshot.state, code);
         assert!(snapshot.fresh);
-        assert!(!snapshot.processing);
+        assert_eq!(snapshot.processing, processed > 0);
     }
 }
 

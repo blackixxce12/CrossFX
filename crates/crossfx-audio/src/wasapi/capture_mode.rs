@@ -12,8 +12,7 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::apo::{
-    ApoAckState, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO,
-    CaptureApoHoldOutcome, MIC_APO,
+    ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO, CaptureApoHoldOutcome, MIC_APO,
 };
 use crossfx_core::audio_mode::{InputFacts, MicApoPath, SelectedMicrophone, resolve_input};
 use crossfx_core::messages::{AudioToUi, InputDspParams};
