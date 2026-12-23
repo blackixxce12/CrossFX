@@ -803,30 +803,11 @@ fn check_apo_registration(
                     "capture COM registration exists but no microphone lists CrossFX's microphone effect",
                 );
             }
-            if registration.registered() || registration.capture_registered() {
-                let count = if registration.registered() {
-                    registration.listed_endpoints
-                } else {
-                    registration.capture_listed_endpoints
-                };
-                let mut detail = format!("registered on {count} endpoint(s)");
-                if registration.capture_listed_endpoints > 0 {
-                    let names = if registration.capture_names.is_empty() {
-                        "unknown microphone".to_owned()
-                    } else {
-                        registration.capture_names.join(", ")
-                    };
-                    detail.push_str(&format!("; microphone: {names}"));
-                }
-                return Check::ok(NAME, detail);
-            }
-            if registration.pending_removal {
-                return Check::ok(NAME, "removal pending until Windows restarts");
-            }
-            if registration.not_set_up() {
-                return Check::ok(NAME, "not set up");
-            }
-            if registration.listed_endpoints > 0 {
+            // A broken render effect is said before a sound microphone effect can answer for both.
+            if registration.listed_endpoints > 0
+                && !registration.registered()
+                && !registration.pending_removal
+            {
                 let mut missing = Vec::new();
                 if !registration.com_class {
                     missing.push("the COM class is missing");
@@ -851,11 +832,37 @@ fn check_apo_registration(
                     );
                 }
             }
-            if registration.state_registered {
+            if registration.state_registered
+                && registration.listed_endpoints == 0
+                && !registration.pending_removal
+            {
                 return Check::fail(
                     NAME,
                     "EngineState says registered but no endpoint lists CrossFX's effect",
                 );
+            }
+            if registration.registered() || registration.capture_registered() {
+                let count = if registration.registered() {
+                    registration.listed_endpoints
+                } else {
+                    registration.capture_listed_endpoints
+                };
+                let mut detail = format!("registered on {count} endpoint(s)");
+                if registration.capture_listed_endpoints > 0 {
+                    let names = if registration.capture_names.is_empty() {
+                        "unknown microphone".to_owned()
+                    } else {
+                        registration.capture_names.join(", ")
+                    };
+                    detail.push_str(&format!("; microphone: {names}"));
+                }
+                return Check::ok(NAME, detail);
+            }
+            if registration.pending_removal {
+                return Check::ok(NAME, "removal pending until Windows restarts");
+            }
+            if registration.not_set_up() {
+                return Check::ok(NAME, "not set up");
             }
             if registration.com_class || registration.audio_engine || registration.dll_present {
                 return Check::fail(
@@ -2940,13 +2947,40 @@ pub(crate) mod tests {
             capture_names: vec!["USB Mic".to_owned()],
             ..ApoRegistration::default()
         };
-        let check = check_apo_registration(true, true, Some(Ok(capture_only)));
+        let check = check_apo_registration(true, true, Some(Ok(capture_only.clone())));
         assert_eq!(check.status, Status::Ok);
         assert!(
             check.detail.contains("registered on 1 endpoint") && check.detail.contains("USB Mic"),
             "{}",
             check.detail
         );
+        // A sound microphone effect does not hide a broken render effect.
+        let render_broken = ApoRegistration {
+            audio_engine: true,
+            dll_present: true,
+            listed_endpoints: 2,
+            listed_with_context: 2,
+            ..capture_only.clone()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(render_broken.clone())));
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(
+            check.detail,
+            "listed on 2 endpoint(s) but the COM class is missing"
+        );
+        let state_only = ApoRegistration {
+            state_registered: true,
+            ..capture_only
+        };
+        let check = check_apo_registration(true, true, Some(Ok(state_only)));
+        assert_eq!(check.status, Status::Fail);
+        // While its removal waits for a restart, a half-removed render effect is expected.
+        let removing = ApoRegistration {
+            pending_removal: true,
+            ..render_broken
+        };
+        let check = check_apo_registration(true, true, Some(Ok(removing)));
+        assert_eq!(check.status, Status::Ok);
     }
 
     #[cfg(windows)]
