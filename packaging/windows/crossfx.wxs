@@ -17,7 +17,8 @@
     MsiActionsFile  target\release\crossfx_msi_actions.dll, the custom actions every form installs
                  beside WiX's own: FxvadRunInit and FxvadRestartCheck (immediate), FxvadOutcomeEnsure
                  (deferred), and in 1.2.0 ApoRunInit (immediate), ApoUnhook (deferred): the .msi's
-                 APO actions (R4-D43), never in a .zip
+                 APO actions (R4-D43), and in 1.3.0 the APO's item (ApoCommandLine, ApoOffer,
+                 ApoAnswer, ApoDecide, all immediate); never in a .zip
     ApoDllFile   target\release\crossfx_apo.dll, the render APO every x64 form installs as
                  crossfx_apo.dll.new (R4-D43); never staged, never in the .zip or on ARM64
     ApoHelperFile  target\release\crossfx-apo-setup.exe, the APO helper every x64 form installs;
@@ -236,6 +237,18 @@
            where this version never installs the driver. -->
       <ComponentGroupRef Id="FxvadPackage" />
 <?endif?>
+      <!-- CrossFX's audio effect (APO), 1.3.0: what the user said of it, for ADDLOCAL and REMOVE
+           and for the next upgrade. The APO's files are the main feature's, and whether it is
+           registered is its helper's to say: the feature says neither. Hidden, because Windows
+           Installer can only leave out a feature that this computer cannot have, never show it
+           grey with the reason: the box is on ApoDlg, after the feature page. Level 101, above any
+           INSTALLLEVEL this package uses, so that an installation that says nothing of it leaves
+           the decision to the helper, as 1.2.2 did. -->
+      <Feature Id="ApoEffect" Level="101" Display="hidden" AllowAdvertise="no"
+               Title="CrossFX's audio effect (APO)"
+               Description="Processes the sound inside Windows, without a driver.">
+        <ComponentRef Id="ApoEffectState" />
+      </Feature>
 <?ifdef Fxvad?>
       <!-- FxSound LLC's driver (driver design rev 3, section 3.5): this feature chooses whether
            the driver itself is installed, updated or removed, and has no files of its own since
@@ -386,6 +399,13 @@
                Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620" Permanent="yes">
       <File Id="CrossFxApoDll" Name="crossfx_apo.dll.new"
             Source="$(var.ApoDllFile)" KeyPath="yes" />
+    </Component>
+
+    <!-- ApoEffect's marker: a feature without a component is not published, and Windows Installer
+         would not know its state in a later run. Nothing reads the value. -->
+    <Component Id="ApoEffectState" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\CrossFX" Name="ApoEffectFeature" Type="integer"
+                     Value="1" KeyPath="yes" />
     </Component>
 
     <!-- The executable by name, because the shortcut and the launch at the end point at it; the
@@ -565,7 +585,8 @@
          LocalSystem: the only way to write HKLM from a custom action), so CrossFX shows no reminder
          and an upgrade does not restore the driver. Runs when the feature is absent after this
          run (!FxvadDriver=2) and not being installed (&FxvadDriver<>3), where it could have been
-         offered (not original FxSound, client Windows, x64). A chosen feature is installed by
+         offered (not original FxSound, client Windows, x64). REMOVE may be given in a first
+         installation too, to leave ApoEffect out. A chosen feature is installed by
          FxvadInstall, whose helper clears the marker on success. -->
     <CustomAction Id="FxvadDeclineNote" BinaryRef="CrossFxMsiActions" DllEntry="FxvadDeclineNote"
                   Execute="deferred" Impersonate="no" Return="ignore" />
@@ -586,7 +607,7 @@
       <Custom Action="FxvadDeclinedState" After="MigrateFeatureStates"
               Condition="WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED" />
       <Custom Action="FxvadDeclineNote" Before="InstallFinalize"
-              Condition="NOT REMOVE AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1" />
+              Condition="(NOT REMOVE OR (NOT Installed AND NOT REMOVE~=&quot;ALL&quot;)) AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1" />
     </InstallExecuteSequence>
     <InstallExecuteSequence>
       <Custom Action="FxvadRunInit" Before="InstallInitialize"
@@ -655,7 +676,44 @@
          - ApoRestartCheck, immediate after InstallFinalize on the same uninstall, asks for a
            restart at the end when the helper left a pending removal or a file of the APO in use
            waits for its removal (a deferred action such as ApoUnhook may not set a run mode).
+         The item of 1.3.0 (ApoEffect, ApoDlg) decides which of them run:
+         - ApoCommandLine, immediate in the wizard's sequence, keeps in APOCHOICE what ADDLOCAL and
+           REMOVE said of the item, before the wizard's own features are added to them; ApoOffer
+           and ApoAnswer are the page's;
+         - ApoDecide, immediate after MigrateFeatureStates, makes ApoStep ("register", "remove",
+           "nothing") of it, and ApoSwitch, the end of register's line: - -apo=on, off or keep, or
+           nothing where nothing was said, which is 1.2.2's line. "register" also without a
+           choice, but not while another feature is only being removed (1.2.2's NOT REMOVE).
+           APOCHOICE (on, off) may be given to msiexec itself: unlike ADDLOCAL it leaves the other
+           features to their defaults and to the migration;
+         - ApoRemove, deferred and last, runs the helper's remove verb for the output's APO alone
+           when Modify takes the item away; the microphone's stays. What is playing is not
+           interrupted: the removal then ends after a restart, which ApoRestartCheck asks for.
          All ARM64 checks are WIX_NATIVE_MACHINE <> 0xAA64 (43620); no action runs there. -->
+    <Property Id="APOCHOICE" Secure="yes" />
+    <CustomAction Id="ApoCommandLine" BinaryRef="CrossFxMsiActions" DllEntry="ApoCommandLine"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ApoOffer" BinaryRef="CrossFxMsiActions" DllEntry="ApoOffer"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ApoAnswer" BinaryRef="CrossFxMsiActions" DllEntry="ApoAnswer"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ApoDecide" BinaryRef="CrossFxMsiActions" DllEntry="ApoDecide"
+                  Execute="immediate" Return="ignore" />
+    <InstallUISequence>
+      <Custom Action="ApoCommandLine" After="MigrateFeatureStates" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="ApoDecide" After="MigrateFeatureStates" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+    <SetProperty Id="ApoRemove" Sequence="execute" Before="ApoRemove"
+                 Condition="ApoStep = &quot;remove&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; remove --render-only --restart-audio" />
+    <CustomAction Id="ApoRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ApoRemove" Before="InstallFinalize"
+              Condition="ApoStep = &quot;remove&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+    </InstallExecuteSequence>
     <CustomAction Id="ApoRunInit" BinaryRef="CrossFxMsiActions" DllEntry="ApoRunInit"
                   Execute="immediate" Return="ignore" />
     <CustomAction Id="ApoRegisterRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
@@ -665,36 +723,36 @@
 <?ifdef Fxvad?>
     <SetProperty Id="ApoRegister" Action="SetApoRegister" Sequence="execute"
                  Before="ApoRegister"
-                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
-                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID]" />
+                 Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID][ApoSwitch]" />
     <SetProperty Id="ApoRegisterRollback" Action="SetApoRegisterRollback" Sequence="execute"
                  Before="ApoRegisterRollback"
-                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
                  Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --record-id [APORUNID]" />
     <InstallExecuteSequence>
       <Custom Action="ApoRunInit" Before="InstallInitialize"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
       <Custom Action="ApoRegisterRollback" Before="ApoRegister"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
       <Custom Action="ApoRegister" After="FxvadOutcomeEnsure"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
     </InstallExecuteSequence>
 <?else?>
     <SetProperty Id="ApoRegister" Action="SetApoRegister" Sequence="execute"
                  Before="ApoRegister"
-                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
-                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=not_run --record-id [APORUNID]" />
+                 Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=not_run --record-id [APORUNID][ApoSwitch]" />
     <SetProperty Id="ApoRegisterRollback" Action="SetApoRegisterRollback" Sequence="execute"
                  Before="ApoRegisterRollback"
-                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
                  Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --record-id [APORUNID]" />
     <InstallExecuteSequence>
       <Custom Action="ApoRunInit" Before="InstallInitialize"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
       <Custom Action="ApoRegisterRollback" Before="ApoRegister"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
       <Custom Action="ApoRegister" Before="InstallFinalize"
-              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+              Condition="ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
     </InstallExecuteSequence>
 <?endif?>
     <SetProperty Id="ApoUnhook" Sequence="execute" Before="ApoUnhook"
@@ -710,7 +768,7 @@
                   Execute="immediate" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="ApoRestartCheck" After="InstallFinalize"
-              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+              Condition="((REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE) OR ApoStep = &quot;remove&quot;) AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
     </InstallExecuteSequence>
 
     <!-- The repair before anything is removed (1.1.5; the owner's "the uninstaller lowers the
@@ -803,19 +861,57 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <CustomAction Id="LaunchCrossFX" FileRef="CrossFXExe" ExeCommand="" Return="asyncNoWait" />
 
-    <!-- Without the driver, WixUI_Minimal: the licence on the first page, then the installation,
-         with no page to choose a folder on (see DEFAULTFOLDER above) nor features to choose
-         from. With it, WixUI_FeatureTree: the licence, then the features, where the driver can
-         be left out, and nothing else; no feature has a ConfigurableDirectory, so Windows
-         Installer keeps the Browse button disabled (SelectionBrowse, "not configurable"), and a
-         folder given anyway is refused by the launch condition above. Modify in the list of
-         installed apps brings the same page back, to add or remove the driver later. -->
+    <!-- WixUI_FeatureTree in every form: the licence, then the features, where the driver can be
+         left out in a build that has it, then ApoDlg; no feature has a ConfigurableDirectory, so
+         Windows Installer keeps the Browse button disabled (SelectionBrowse, "not configurable"),
+         and a folder given anyway is refused by the launch condition above. Modify in the list of
+         installed apps brings the same pages back, to add or remove the driver or the APO later.
+
+         ApoDlg shows the APO's box on every computer: where the APO helper says that it cannot be
+         used (ApoOffer, run by the button that opens the page), the box is empty and grey, and the
+         line below it says why. ApoText's own value is for an ApoOffer that did not run. The events
+         added to the standard pages have higher Orders than theirs: of several NewDialog events of
+         one button Windows Installer takes the last. -->
+    <Property Id="ApoText" Value="Not available: this computer could not be checked." />
     <UI>
-<?ifdef Fxvad?>
       <ui:WixUI Id="WixUI_FeatureTree" />
-<?else?>
-      <ui:WixUI Id="WixUI_Minimal" />
-<?endif?>
+      <Dialog Id="ApoDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Install" Type="CheckBox" X="20" Y="60" Width="330" Height="17"
+                 Property="ApoTicked" CheckBoxValue="1"
+                 EnableCondition="ApoOffered" DisableCondition="NOT ApoOffered"
+                 Text="&amp;Install CrossFX's audio effect (APO)">
+          <Publish Property="ApoTouched" Value="1" />
+        </Control>
+        <Control Id="Note" Type="Text" X="32" Y="80" Width="318" Height="40" NoPrefix="yes"
+                 Text="[ApoText]" />
+        <Control Id="About" Type="Text" X="20" Y="128" Width="330" Height="60" NoPrefix="yes"
+                 Text="The audio effect (APO) processes the sound inside Windows, on your own playback devices, without a driver. The effect for a microphone is turned on separately, in CrossFX's Settings." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17"
+                 Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="CustomizeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes"
+                 Text="!(loc.WixUINext)">
+          <Publish Event="DoAction" Value="ApoAnswer" Order="1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes"
+                 Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no"
+                 Text="!(loc.CustomizeDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes"
+                 NoPrefix="yes" Text="{\WixUI_Font_Title}CrossFX's audio effect" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15"
+                 Transparent="yes" NoPrefix="yes" Text="Choose whether to install it." />
+      </Dialog>
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="DoAction" Value="ApoOffer" Order="10" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="ApoDlg" Order="11" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ApoDlg" Order="12"
+               Condition="NOT Installed OR WixUI_InstallMode = &quot;Change&quot;" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchCrossFX"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
     </UI>

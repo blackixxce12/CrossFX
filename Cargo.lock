@@ -770,6 +770,7 @@ dependencies = [
 name = "crossfx-msi-actions"
 version = "1.2.2"
 dependencies = [
+ "crossfx-apo-setup",
  "crossfx-core",
  "crossfx-hardening",
  "windows 0.101.0",

@@ -46,6 +46,7 @@ crossfx-ui = { path = "crates/crossfx-ui" }
 # the driver helper share (driver design rev 3 §3.2 items 5 and 7).
 crossfx-hardening = { path = "crates/crossfx-hardening" }
 crossfx-policy = { path = "crates/crossfx-policy" }
+crossfx-apo-setup = { path = "crates/crossfx-apo-setup" }
 
 egui = "=0.38.0"
 # `clipboard` is the system clipboard, a feature of its own since eframe 0.37: without it what is

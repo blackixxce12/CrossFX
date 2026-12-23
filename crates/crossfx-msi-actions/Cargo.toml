@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "crossfx_msi_actions.dll: the three custom actions of CrossFX's .msi with FxSound LLC's driver (Windows only)"
+description = "crossfx_msi_actions.dll: the custom actions of CrossFX's .msi (Windows only)"
 publish = false
 
 # A DLL Windows Installer loads (`cdylib`), and the same code as a library for the tests (`rlib`).
@@ -16,6 +16,9 @@ crate-type = ["cdylib", "rlib"]
 # Windows only: on every other target the library is empty, so a Linux build and its tests are what
 # they were before this crate (the Linux packages build `--bin crossfx` only).
 [target.'cfg(windows)'.dependencies]
+# What this computer can have of the installers' items: the APO helper's own answer (`offer`), so
+# that the wizard's page has no condition of its own.
+crossfx-apo-setup = { workspace = true }
 # The outcome values' key and names and the restart rule: the one place of them.
 crossfx-core = { workspace = true }
 # The write the helper records its own outcome with, so that the package's record of a failed step

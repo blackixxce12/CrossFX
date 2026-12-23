@@ -429,7 +429,7 @@ function Assert-NoDriverOnSystem([string]$what) {
 }
 
 function Assert-Uninstalled([string]$what) {
-    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime', 'FxvadDeclined', 'FxvadDriverFeature')) {
+    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime', 'FxvadDeclined', 'FxvadDriverFeature', 'ApoEffectFeature')) {
         Assert ($null -eq (Get-HklmValue $crossFxKey $name)) "$what left HKLM\$crossFxKey $name behind"
     }
     Assert-NoDriver $what

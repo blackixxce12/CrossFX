@@ -738,7 +738,9 @@ if ($installers) {
         Write-Host "$CiHelper --version: $(Get-VersionOutput $CiHelper)"
         Assert-HardenedImage $CiHelper -DelayLoaded (Get-HardeningDelayLoaded $root)
     }
-    Assert-HardenedImage $msiActions -AlsoAllowed @('msi.dll')
+    # The DLL asks the APO helper's own code what this computer can have, so it delay-loads the
+    # helper's pair (crates\crossfx-msi-actions\build.rs; a test holds the two lists together).
+    Assert-HardenedImage $msiActions -DelayLoaded (Get-ApoSetupDelayLoaded $root) -AlsoAllowed @('msi.dll')
     # T-B6/T-B7: the APO helper and DLL (R4-D43): a PE32+ x64 image each, no C runtime DLL, the
     # hardened DependentLoadFlags, the APO helper's own delay-loaded pair and asInvoker manifest,
     # its version the tree's, and it refuses --dll by name before doing anything.

@@ -152,13 +152,41 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     $features = @($goodFeatures | Where-Object { $Driver -or $_[1] -ne 'cInf' })
     $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner', 'CrossFxMsiActions')
     $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome',
-        'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook', 'ApoRestartCheck')
+        'ApoRunInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook', 'ApoRestartCheck',
+        'ApoCommandLine', 'ApoOffer', 'ApoAnswer', 'ApoDecide', 'ApoRemove')
     $regLocator = @()
     $upgrade = @()
     $conditions = @()
-    $uiSequence = @()
-    $executeSequence = @()
-    $targets = @{}
+    # The APO's item, the same in every form; WixUI's own events beside the package's.
+    $register = 'ApoStep = "register" AND NOT REMOVE~="ALL" AND WIX_NATIVE_MACHINE <> 43620'
+    $change = 'NOT Installed OR WixUI_InstallMode = "Change"'
+    $uiSequence = @(
+        , @('MigrateFeatureStates', '', '1200')
+        , @('ApoCommandLine', '', '1202')
+    )
+    $executeSequence = @(
+        , @('MigrateFeatureStates', '', '1200')
+        , @('ApoDecide', 'NOT REMOVE~="ALL"', '1202')
+        , @('InstallValidate', '', '1400')
+        , @('ApoRunInit', $register, '1499')
+        , @('ApoRegisterRollback', "$register AND APORUNID", '6596')
+        , @('ApoRegister', $register, '6597')
+        , @('ApoRemove', 'ApoStep = "remove" AND NOT REMOVE~="ALL" AND WIX_NATIVE_MACHINE <> 43620', '6599')
+    )
+    $targets = @{
+        'SetApoRegister' = '"[INSTALLFOLDER]crossfx-apo-setup.exe" register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID][ApoSwitch]'
+        'SetApoRemove' = '"[INSTALLFOLDER]crossfx-apo-setup.exe" remove --render-only --restart-audio'
+    }
+    $events = @(
+        , @('CustomizeDlg', 'Next', 'NewDialog', 'VerifyReadyDlg', '1', '1')
+        , @('CustomizeDlg', 'Next', 'DoAction', 'ApoOffer', '1', '10')
+        , @('CustomizeDlg', 'Next', 'NewDialog', 'ApoDlg', '1', '11')
+        , @('ApoDlg', 'Next', 'DoAction', 'ApoAnswer', '1', '1')
+        , @('ApoDlg', 'Next', 'NewDialog', 'VerifyReadyDlg', '1', '2')
+        , @('ApoDlg', 'Back', 'NewDialog', 'CustomizeDlg', '1', '1')
+        , @('VerifyReadyDlg', 'Back', 'NewDialog', 'CustomizeDlg', $change, '1')
+        , @('VerifyReadyDlg', 'Back', 'NewDialog', 'ApoDlg', $change, '12')
+    )
     if ($Driver) {
         $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck',
             'FxvadOutcomeEnsure', 'FxvadDeclineNote', 'FxvadDeclinedState')
@@ -172,16 +200,14 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
             , @('FxvadDriver', '0', 'NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType <> 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = "#1" AND WIX_UPGRADE_DETECTED))')
             , @('FxvadDriver', '101', 'UILevel < 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType <> 1 OR WIX_NATIVE_MACHINE = 43620 OR (FXVADDECLINED = "#1" AND WIX_UPGRADE_DETECTED)))')
         )
-        $uiSequence = @(
-            , @('MigrateFeatureStates', '', '1200')
+        $uiSequence += @(
             , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1201')
         )
-        $executeSequence = @(
-            , @('MigrateFeatureStates', '', '1200')
+        $executeSequence += @(
             , @('FxvadDeclinedState', 'WIX_UPGRADE_DETECTED AND NOT FXVADDECLINEDHANDLED', '1201')
-            , @('FxvadDeclineNote', 'NOT REMOVE AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1', '6586')
+            , @('FxvadDeclineNote', '(NOT REMOVE OR (NOT Installed AND NOT REMOVE~="ALL")) AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1', '6586')
         )
-        $targets = @{
+        $targets += @{
             'FxvadDeclinedState' = 'FxvadDeclinedState'
             'FxvadDeclineNote' = 'FxvadDeclineNote'
             'SetFxvadRemove' = '"[System64Folder]cmd.exe" /d /s /v:on /c "for %h in ("[INSTALLFOLDER]crossfx-driver-setup.exe") do @(%h remove --dry-run & set e=!errorlevel!& if !e!==0 (%h remove) else if !e!==3 (%h remove) else if !e!==4 (%h forget) else if !e!==15 (%h forget))"'
@@ -193,7 +219,17 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     }
     return @{
         Payload = ConvertTo-MsiPayload (New-Tables $files $features)
-        Features = @('CrossFX') + $(if ($Driver) { @('FxvadDriver') } else { @() })
+        Features = @('CrossFX', 'ApoEffect') + $(if ($Driver) { @('FxvadDriver') } else { @() })
+        FeatureRows = @(
+            , @('CrossFX', '1', '1')
+            , @('ApoEffect', '0', '101')
+        )
+        Events = $events
+        ControlConditions = @(
+            , @('ApoDlg', 'Install', 'Enable', 'ApoOffered')
+            , @('ApoDlg', 'Install', 'Disable', 'NOT ApoOffered')
+        )
+        SecureProperties = @('APOCHOICE', 'FXVADRECORD')
         Binaries = $binaries
         Actions = $actions
         Bundled = @($(if ($Driver) { '#1' } else { '#0' }))
@@ -231,7 +267,7 @@ Test-Case 'T-B4m: FxvadBundled other than the form''s fails' {
 }
 Test-Case 'T-B2: the driver feature in a .msi without the driver fails' {
     $facts = New-Facts
-    $facts.Features = @('CrossFX', 'FxvadDriver')
+    $facts.Features = @('CrossFX', 'ApoEffect', 'FxvadDriver')
     Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B2:' 'features'
 }
 Test-Case 'T-B7: every x64 form carries the APO files and actions, and no old action name is accepted' {
@@ -256,6 +292,60 @@ Test-Case 'T-B7: no false alarm on words that only hold the letters' {
     $facts = New-Facts -Driver
     $facts.Actions = @($facts.Actions) + @('WixCloseApplications', 'Vapour', 'SetApostrophe2')
     Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver
+}
+
+# ---- T-APO: the APO's item in the .msi ----
+
+Test-Case 'T-APO: the item passes in both forms' {
+    Assert-MsiApoItem 'driver.msi' (New-Facts -Driver)
+    Assert-MsiApoItem 'nodriver.msi' (New-Facts)
+}
+Test-Case 'T-APO: a missing action, a shown or conditional feature or an unhanded choice fails' {
+    foreach ($missing in @('ApoCommandLine', 'ApoOffer', 'ApoAnswer', 'ApoDecide', 'ApoRemove')) {
+        $facts = New-Facts
+        $facts.Actions = @($facts.Actions | Where-Object { $_ -ne $missing })
+        Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-APO:' $missing
+    }
+    foreach ($row in @(@('ApoEffect', '4', '101'), @('ApoEffect', '0', '1'))) {
+        $facts = New-Facts
+        $facts.FeatureRows = @(, $row)
+        Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'not hidden at level 101'
+    }
+    $facts = New-Facts
+    $facts.Conditions = @(, @('ApoEffect', '0', 'WINDOWSBUILD < 22000'))
+    Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'condition of the package''s own'
+    $facts = New-Facts
+    $facts.SecureProperties = @('FXVADRECORD')
+    Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'APOCHOICE'
+}
+Test-Case 'T-APO: a choice taken too late, or steps that do not follow it, fail' {
+    foreach ($place in @('1100', '1450')) {
+        $facts = New-Facts
+        $facts.InstallExecuteSequence = @($facts.InstallExecuteSequence | ForEach-Object { if ($_[0] -eq 'ApoDecide') { , @($_[0], $_[1], $place) } else { , $_ } })
+        Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'ApoDecide is not between'
+    }
+    $facts = New-Facts
+    $facts.InstallExecuteSequence = @($facts.InstallExecuteSequence | ForEach-Object { if ($_[0] -eq 'ApoRegister') { , @($_[0], 'NOT REMOVE AND WIX_NATIVE_MACHINE <> 43620', $_[2]) } else { , $_ } })
+    Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'runs ApoRegister on'
+    foreach ($line in @('SetApoRegister', 'SetApoRemove')) {
+        $facts = New-Facts
+        $facts.Targets = $facts.Targets.Clone()
+        $facts.Targets[$line] = '"[INSTALLFOLDER]crossfx-apo-setup.exe" register --from-installer --record-id [APORUNID]'
+        Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' $line
+    }
+}
+Test-Case 'T-APO: a page that is passed by, asks nothing or is not greyed fails' {
+    $facts = New-Facts
+    $facts.Events = @($facts.Events | Where-Object { $_[3] -ne 'ApoDlg' -or $_[0] -ne 'CustomizeDlg' })
+    Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'CustomizeDlg Next leads to ''VerifyReadyDlg'''
+    foreach ($action in @('ApoOffer', 'ApoAnswer')) {
+        $facts = New-Facts
+        $facts.Events = @($facts.Events | ForEach-Object { if ($_[3] -eq $action) { , @($_[0], $_[1], $_[2], $_[3], $_[4], '99') } else { , $_ } })
+        Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' "does not run $action before"
+    }
+    $facts = New-Facts
+    $facts.ControlConditions = @(, @('ApoDlg', 'Install', 'Enable', 'ApoOffered'))
+    Assert-Throws { Assert-MsiApoItem 'nodriver.msi' $facts } 'T-APO:' 'no Disable condition'
 }
 
 # ---- T-DRV: the driver-decline marker, feature migration and exit 15 in the .msi ----
