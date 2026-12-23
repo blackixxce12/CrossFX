@@ -4683,6 +4683,29 @@ fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
 // -------------------------------------------------------------------------------------------------
 
 #[test]
+fn from_installer_does_not_believe_a_rollbacks_flag_after_the_microphone_was_removed() {
+    // The .msi rollback of 1.2.1/1.2.2 over a microphone-only journal, then the microphone
+    // removed by that version, which leaves the flag.
+    let mut fake = microphone_only_then_staged_dll();
+    let state = fake.state.as_mut().expect("state");
+    state.registered = true;
+    state.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
+    let mut capture_only = opts_remove(false, false);
+    capture_only.capture_only = true;
+    assert_eq!(remove(&mut fake, &capture_only).exit, Exit::Changed);
+    let state = fake.state.as_ref().expect("state");
+    assert!(state.registered && state.last_outcome == OUTCOME_ROLLED_BACK);
+
+    let report = register(
+        &mut fake,
+        &from_installer_options(DriverOutcome::Code(0), true),
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert!(!fake.state.as_ref().expect("state").registered);
+}
+
+#[test]
 fn no_run_short_of_time_begins_an_audiosrv_restart() {
     let short = || Deadline::starting_now(Duration::from_secs(60));
     let restart = Options {

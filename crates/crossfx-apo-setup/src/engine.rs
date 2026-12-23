@@ -731,7 +731,9 @@ fn load_journal<O: Os>(os: &mut O) -> JournalLoad {
 /// APO on every playback device of a user who only ever set the microphone up.
 ///
 /// The `.msi` rollback of 1.2.1 and 1.2.2 wrote `Registered = 1` when only microphone entries
-/// remained, so that flag is not believed when the journal knows nothing but microphones.
+/// remained, so that flag is not believed when the journal knows nothing but microphones, nor
+/// when it is still the rollback's own (`LastOutcome = rolled_back`) and the journal has no
+/// entry: the microphone was removed since.
 #[must_use]
 pub fn previous_registration(
     journal: Option<&Journal>,
@@ -743,7 +745,12 @@ pub fn previous_registration(
     }
     let capture_only_journal =
         journal.is_some_and(|j| !j.endpoints.is_empty() && !j.has_render_entries());
-    if state.is_some_and(|s| s.registered) && !capture_only_journal {
+    let no_entries = journal.is_none_or(|j| j.endpoints.is_empty());
+    if state.is_some_and(|s| {
+        s.registered
+            && !capture_only_journal
+            && !(no_entries && s.last_outcome == OUTCOME_ROLLED_BACK)
+    }) {
         return true;
     }
     let pending = state.is_some_and(|s| s.pending_removal);
