@@ -1275,20 +1275,26 @@ fn open_audio_service(access: u32) -> Result<(Scm, Svc), OsError> {
     Ok((scm, Svc(svc)))
 }
 
-fn query_audiosrv() -> Result<AudiosrvStatus, OsError> {
-    let (_scm, svc) = open_audio_service(SERVICE_QUERY_STATUS)?;
-    let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
+fn service_process_status(svc: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, OsError> {
+    // The structure itself is the buffer, so it is aligned for what is read from it.
+    let mut info = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0_u32;
+    // SAFETY: `info` is plain integers, valid for any bytes, and nothing else refers to it while
+    // the slice over exactly its bytes lives.
     unsafe {
-        QueryServiceStatusEx(
-            svc.0,
-            SC_STATUS_PROCESS_INFO,
-            Some(&mut buffer),
-            &raw mut needed,
-        )
+        let bytes = std::slice::from_raw_parts_mut(
+            (&raw mut info).cast::<u8>(),
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        );
+        QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(bytes), &raw mut needed)
     }
     .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
-    let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+    Ok(info)
+}
+
+fn query_audiosrv() -> Result<AudiosrvStatus, OsError> {
+    let (_scm, svc) = open_audio_service(SERVICE_QUERY_STATUS)?;
+    let info = service_process_status(svc.0)?;
     let running = info.dwCurrentState == SERVICE_RUNNING;
     Ok(AudiosrvStatus {
         running,
@@ -2692,7 +2698,8 @@ impl Os for WindowsOs {
             }
         }
         if needed > 0 {
-            let mut buffer = vec![0_u8; needed as usize];
+            // u64 words: the entries hold pointers, a byte buffer need not be aligned for them.
+            let mut buffer = vec![0_u64; (needed as usize).div_ceil(size_of::<u64>())];
             unsafe {
                 EnumDependentServicesW(
                     svc.0,
@@ -2722,18 +2729,7 @@ impl Os for WindowsOs {
             open: Vec::new(),
         };
         restart_services(&mut control, AUDIOSRV, &dependents)?;
-        let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
-        let mut needed_status = 0_u32;
-        unsafe {
-            QueryServiceStatusEx(
-                svc.0,
-                SC_STATUS_PROCESS_INFO,
-                Some(&mut buffer),
-                &raw mut needed_status,
-            )
-        }
-        .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
-        let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+        let info = service_process_status(svc.0)?;
         Ok(AudiosrvStatus {
             running: info.dwCurrentState == SERVICE_RUNNING,
             pid: info.dwProcessId,
