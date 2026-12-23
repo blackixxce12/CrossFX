@@ -1349,7 +1349,7 @@ fn register_early_failure<O: Os>(
         None,
         restart_pending,
         state_before.is_some_and(|s| s.pending_removal),
-        state_before.is_some_and(|s| s.pending_remove_files),
+        false,
         None,
         OUTCOME_FAILED,
         step,
@@ -2110,10 +2110,17 @@ fn register_from_installer<O: Os>(
         }
         JournalLoad::Error(error) => return os_failure("journal read", &error),
     };
-    let state_before = match os.read_state() {
+    let mut state_before = match os.read_state() {
         Ok(state) => state,
         Err(error) => return os_failure("EngineState read", &error),
     };
+    // The files are installed again, however this run ends: the finalizer of an earlier uninstall
+    // must not delete them after the restart. Written first, for many of the ways out below write
+    // no state. A failed write is no reason to stop: the finalizer also looks for crossfx.exe.
+    if let Some(state) = state_before.as_mut().filter(|s| s.pending_remove_files) {
+        state.pending_remove_files = false;
+        let _ = os.write_state(state);
+    }
     let endpoints = match os.list_endpoints() {
         Ok(endpoints) => endpoints,
         Err(error) => return os_failure("endpoint enumeration", &error),
@@ -2586,9 +2593,6 @@ fn register_core<O: Os>(
             |s| s.registered,
         );
         let prior_pending = state_before.as_ref().is_some_and(|s| s.pending_removal);
-        let prior_pending_files = state_before
-            .as_ref()
-            .is_some_and(|s| s.pending_remove_files);
         let registered_by_this_run = if state_before.as_ref().is_none_or(|s| !s.registered) {
             Some(run_id.as_str())
         } else {
@@ -2604,7 +2608,7 @@ fn register_core<O: Os>(
             registered_by_this_run,
             restart_pending,
             prior_pending,
-            prior_pending_files,
+            false,
             None,
             outcome,
             error_final,
@@ -2684,8 +2688,11 @@ fn register_core<O: Os>(
         before.as_ref().is_some_and(|s| s.restart_pending) || replacement_needs_restart
     };
     // Only a registration that succeeds ends a removal pending from before and the user's
-    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends either way: whoever runs
-    // a set-up has the APO files installed (again), so the finalizer must not delete them.
+    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends with every state this
+    // run writes: whoever runs a set-up has the APO files installed (again), so the finalizer must
+    // not delete them. An installer's run has cleared it before anything could fail
+    // (`register_from_installer`); for a run that ends before its first write, the finalizer
+    // itself keeps the files of an installed CrossFX.
     let removal_pending_before = state_before.as_ref().is_some_and(|s| s.pending_removal);
     let write_journal_now =
         |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
@@ -4531,10 +4538,13 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
             "finalizer: the journal could not be deleted; pending removal kept",
         );
     }
+    // The flag is of an uninstall. With crossfx.exe there CrossFX is installed (again), and its
+    // files stay, also when its installer's set-up could not get as far as clearing the flag.
+    let remove_files = state.pending_remove_files && !os.app_installed();
     // Registry cleanup finished. Now update/delete EngineState and remove the scheduled task; only
     // after both succeed is the post-exit file cleanup scheduled (so a failure never leaves a
     // pending state with the helper deleted or an orphan SYSTEM task).
-    let state_was_deleted = if state.pending_remove_files {
+    let state_was_deleted = if remove_files {
         if let Err(error) = os.delete_state() {
             let _ = record_finalizer_failure(os, &state, "state_delete", now);
             return Report::new(
@@ -4608,7 +4618,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         }
         return Report::with_lines(Exit::Failed, lines);
     }
-    if state.pending_remove_files {
+    if remove_files {
         if let Err(error) = os.schedule_file_cleanup_after_exit() {
             // State and task were already cleaned; restore the pending state and the task so the
             // next start retries instead of leaving the uninstall half-finished with files on disk.
@@ -4639,7 +4649,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         );
     } else {
         lines.push(
-            "the APO files were left in place (only an uninstaller-created pending removal removes them)"
+            "the APO files were left in place (only an uninstaller-created pending removal removes them, and only with CrossFX gone)"
                 .to_owned(),
         );
     }

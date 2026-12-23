@@ -4682,6 +4682,130 @@ fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
 // The clock corrected while a microphone restart is pending (R3-4)
 // -------------------------------------------------------------------------------------------------
 
+/// CrossFX with the render APO, uninstalled while sound was playing (exit 3): the files wait for
+/// the finalizer. Then its files are installed again, before Windows restarts.
+fn reinstalled_over_a_pending_uninstall() -> FakeOs {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_sessions.insert(GUID_A.to_owned());
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.state.as_ref().expect("state").pending_remove_files);
+    fake.dll_staged_present = true;
+    fake.dll_staged_pe_ok = true;
+    fake
+}
+
+#[test]
+fn no_failed_set_up_lets_the_finalizer_delete_the_files_of_a_new_installation() {
+    // `true`: the run ends before it can write the state, and crossfx.exe alone tells.
+    let cases: Vec<(bool, FakeCase)> = vec![
+        (false, ("no failure", Box::new(|_| {}))),
+        (
+            false,
+            (
+                "DLL finalize",
+                Box::new(|f: &mut FakeOs| f.fail_finalize_dll = true),
+            ),
+        ),
+        (
+            false,
+            (
+                "DLL of another machine",
+                Box::new(|f: &mut FakeOs| f.dll_staged_pe_ok = false),
+            ),
+        ),
+        (
+            false,
+            (
+                "no console user",
+                Box::new(|f: &mut FakeOs| f.host.console_user_sid = None),
+            ),
+        ),
+        (
+            false,
+            (
+                "COM read",
+                Box::new(|f: &mut FakeOs| f.fail_read_com = true),
+            ),
+        ),
+        (
+            false,
+            (
+                "endpoint enumeration",
+                Box::new(|f: &mut FakeOs| {
+                    f.fail_list_endpoints_at = Some(f.list_endpoint_calls + 1);
+                }),
+            ),
+        ),
+        (
+            false,
+            (
+                "no playback device",
+                Box::new(|f: &mut FakeOs| f.endpoints.clear()),
+            ),
+        ),
+        (
+            false,
+            (
+                "no playback device, nothing staged",
+                Box::new(|f: &mut FakeOs| {
+                    f.endpoints.clear();
+                    f.dll_staged_present = false;
+                }),
+            ),
+        ),
+        (
+            false,
+            (
+                "list write",
+                Box::new(|f: &mut FakeOs| {
+                    f.fail_composite_write_for = Some(GUID_A.to_owned());
+                }),
+            ),
+        ),
+        (
+            true,
+            (
+                "journal read",
+                Box::new(|f: &mut FakeOs| f.fail_read_journal = true),
+            ),
+        ),
+        (
+            true,
+            (
+                "state write",
+                Box::new(|f: &mut FakeOs| f.fail_write_state = true),
+            ),
+        ),
+    ];
+    for (only_the_app_tells, (name, fault)) in cases {
+        let mut fake = reinstalled_over_a_pending_uninstall();
+        let endpoints = fake.endpoints.clone();
+        let sid = fake.host.console_user_sid.clone();
+        fault(&mut fake);
+        let _ = register(
+            &mut fake,
+            &from_installer_options(DriverOutcome::NotRun, true),
+        );
+        fake.clear_faults();
+        fake.fail_composite_write_for = None;
+        fake.endpoints = endpoints;
+        fake.host.console_user_sid = sid;
+        assert!(!fake.file_cleanup_spawned);
+        fake.app_installed = only_the_app_tells;
+        fake_after_reboot(&mut fake);
+        let report = finalize(&mut fake);
+        assert!(!fake.file_cleanup_spawned, "{name}: {:?}", report.lines);
+    }
+    // The uninstall itself, not followed by an installation: the files go.
+    let mut fake = reinstalled_over_a_pending_uninstall();
+    fake_after_reboot(&mut fake);
+    let report = finalize(&mut fake);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert!(fake.file_cleanup_spawned);
+}
+
 #[test]
 fn a_clock_correction_does_not_end_a_pending_microphone_restart() {
     let pending = || {

@@ -17,6 +17,7 @@ use crossfx_core::apo::{
     APO_CONTEXT_GUID, APO_DLL_NAME, APO_JOURNAL_KEY, APO_SETUP_EXE, APO_STATE_KEY,
 };
 use crossfx_core::fxvad::{self, RegValue};
+use crossfx_core::identity::BINARY;
 use crossfx_hardening::Refusal;
 use crossfx_hardening::journal::{self, JournalError, JournalStore, ProtectedKey};
 use crossfx_hardening::lock::{
@@ -2827,6 +2828,15 @@ impl Os for WindowsOs {
         } else {
             Ok(())
         }
+    }
+
+    fn app_installed(&mut self) -> bool {
+        apo_folder().map_or(true, |folder| {
+            folder
+                .join(format!("{BINARY}.exe"))
+                .try_exists()
+                .unwrap_or(true)
+        })
     }
 
     fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
