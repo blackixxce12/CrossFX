@@ -845,8 +845,15 @@ pub(crate) fn current_audiosrv_pid() -> Option<u32> {
         let _ = CloseServiceHandle(service);
     }
     result.ok()?;
-    // SAFETY: `buffer` is sized for SERVICE_STATUS_PROCESS and filled by the query.
-    let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+    // SAFETY: `buffer` is as long as SERVICE_STATUS_PROCESS, plain integers any bytes are valid for,
+    // and was filled by the query; a byte array has no alignment of its own, hence the unaligned
+    // read of a copy.
+    let info = unsafe {
+        buffer
+            .as_ptr()
+            .cast::<SERVICE_STATUS_PROCESS>()
+            .read_unaligned()
+    };
     (info.dwCurrentState == SERVICE_RUNNING && info.dwProcessId != 0).then_some(info.dwProcessId)
 }
 
