@@ -2469,13 +2469,13 @@ mod tests {
             u32Signature: 0,
         };
 
-        // Without auxiliary init data, the collection's last item is the fallback reference.
+        // Without a reference stream there is no reference device to name.
         lock(&f, &f.fmt);
         let hb = wait_capture_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
-        assert_eq!(hb.reference_id_text(), REF);
+        assert_eq!(hb.reference_id_text(), "");
         assert_eq!(hb.ref_rate, 0);
         assert_eq!(hb.ref_channels, 0);
-        unsafe { f.cfg.UnlockForProcess() }.expect("unlock fallback");
+        unsafe { f.cfg.UnlockForProcess() }.expect("unlock without a reference");
 
         // Unaligned aux init data with a two-item collection: its last item becomes the
         // reference id, and the stream format is read from the descriptor.
@@ -2548,7 +2548,7 @@ mod tests {
         let hb = wait_capture_heartbeat(&f.store_state, |hb| {
             hb.state == ApoAckState::ReferenceFormat
         });
-        assert_eq!(hb.reference_id_text(), OTHER);
+        assert_eq!(hb.reference_id_text(), "", "added without a device");
         assert_eq!(hb.ref_rate, 48_000);
         assert_eq!(hb.ref_channels, 2);
         assert!(

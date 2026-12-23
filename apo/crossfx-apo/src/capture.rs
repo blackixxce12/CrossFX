@@ -295,8 +295,6 @@ struct CaptureNonRt {
     applied_minor: u16,
     reference_id: [u16; APO_CAPTURE_REFERENCE_ID_MAX],
     reference_len: u16,
-    fallback_reference_id: [u16; APO_CAPTURE_REFERENCE_ID_MAX],
-    fallback_len: u16,
     ref_format: Option<(bool, u32, usize)>,
     aux_id: u32,
     aux_active: bool,
@@ -322,8 +320,7 @@ impl Default for CaptureNonRt {
             applied_minor: 0,
             reference_id: [0; APO_CAPTURE_REFERENCE_ID_MAX],
             reference_len: 0,
-            fallback_reference_id: [0; APO_CAPTURE_REFERENCE_ID_MAX],
-            fallback_len: 0,
+
             ref_format: None,
             aux_id: 0,
             aux_active: false,
@@ -745,17 +742,9 @@ fn capture_ack_state(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoAckStat
 }
 
 fn build_heartbeat(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoCaptureHeartbeat {
-    let ref_len = if nonrt.reference_len > 0 {
-        usize::from(nonrt.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX)
-    } else {
-        usize::from(nonrt.fallback_len).min(APO_CAPTURE_REFERENCE_ID_MAX)
-    };
+    let ref_len = usize::from(nonrt.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX);
     let mut reference_id = [0_u16; APO_CAPTURE_REFERENCE_ID_MAX];
-    if nonrt.reference_len > 0 {
-        reference_id[..ref_len].copy_from_slice(&nonrt.reference_id[..ref_len]);
-    } else {
-        reference_id[..ref_len].copy_from_slice(&nonrt.fallback_reference_id[..ref_len]);
-    }
+    reference_id[..ref_len].copy_from_slice(&nonrt.reference_id[..ref_len]);
     let (ref_rate, ref_channels) = match nonrt.ref_format {
         Some((_, rate, ch)) if nonrt.aux_active => (rate, ch as u32),
         _ => (0, 0),
@@ -989,8 +978,7 @@ unsafe fn classify_init(cb: usize, p: *const u8) -> CaptureInit {
 }
 
 /// Choose this object's own endpoint from the collection: the single item whose CrossFX context
-/// key exists, else the last item. Also records the last item as a fallback echo reference when
-/// the collection holds more than one device.
+/// key exists, else the last item.
 unsafe fn capture_devices(nonrt: &mut CaptureNonRt, coll: *mut c_void) {
     if coll.is_null() {
         return;
@@ -1001,31 +989,15 @@ unsafe fn capture_devices(nonrt: &mut CaptureNonRt, coll: *mut c_void) {
         return;
     }
     let mut keyed: Vec<u32> = Vec::new();
-    let mut last_id: Option<String> = None;
     for index in 0..n {
         let mut probe: *mut c_void = null_mut();
         if unsafe { ((*cv).Item)(coll, index, &raw mut probe) }.is_err() || probe.is_null() {
             continue;
         }
-        if let Some(text) = device_id(probe) {
-            if crate::user_context_key_exists(&text) {
-                keyed.push(index);
-            }
-            if index == n - 1 {
-                last_id = Some(text);
-            }
+        if device_id(probe).is_some_and(|text| crate::user_context_key_exists(&text)) {
+            keyed.push(index);
         }
         unsafe { com_release(probe) };
-    }
-    if n >= 2
-        && let Some(text) = last_id
-        && crate::watcher::user_key_path(&text, APO_CONTEXT_GUID).is_some()
-    {
-        set_reference_id(
-            &mut nonrt.fallback_reference_id,
-            &mut nonrt.fallback_len,
-            &text,
-        );
     }
     let chosen = crate::choose_collection_index(&keyed, n);
     let mut dev: *mut c_void = null_mut();
@@ -1815,12 +1787,6 @@ unsafe extern "system" fn aec2_desired_reference_properties(
 
 // ---- IApoAuxiliaryInputConfiguration / RT -----------------------------------------------------
 
-#[repr(C)]
-struct AecReferenceInput {
-    apo: APOInitSystemEffects3,
-    stream_properties: u32,
-}
-
 unsafe extern "system" fn aux_add(
     this: *mut c_void,
     input_id: u32,
@@ -1889,11 +1855,15 @@ unsafe extern "system" fn aux_add(
             .ref_channels
             .store(ch.min(u32::MAX as usize) as u32, Ordering::Relaxed);
         shared.ref_packets.store(0, Ordering::Relaxed);
-        if !p_by_data.is_null() && (cb_data_size as usize) >= size_of::<AecReferenceInput>() {
-            // The caller's buffer is not guaranteed to be aligned for `AecReferenceInput`;
-            // read it unaligned after the size check (the COM pointers inside stay valid).
-            let init = core::ptr::read_unaligned(p_by_data.cast::<AecReferenceInput>());
-            let coll = raw_collection(&init.apo.pDeviceCollection);
+        nonrt.reference_len = 0;
+        if !p_by_data.is_null() && (cb_data_size as usize) >= size_of::<APOInitSystemEffects3>() {
+            // Windows passes an `APOInitSystemEffects3` (newer builds may put the stream's
+            // properties after it) whose collection ends with the device the reference is taken
+            // from. The buffer is not guaranteed to be aligned for it;
+            // read it unaligned after the size check (the COM pointers inside stay valid, and
+            // stay the caller's: every one of them is a `ManuallyDrop`).
+            let init = core::ptr::read_unaligned(p_by_data.cast::<APOInitSystemEffects3>());
+            let coll = raw_collection(&init.pDeviceCollection);
             if let Some(id) = last_collection_id(coll) {
                 let CaptureNonRt {
                     reference_id,
@@ -1929,6 +1899,7 @@ unsafe extern "system" fn aux_remove(this: *mut c_void, input_id: u32) -> HRESUL
         nonrt.aux_id = 0;
         nonrt.aux_active = false;
         nonrt.ref_format = None;
+        nonrt.reference_len = 0;
         shared.aux_id.store(0, Ordering::Relaxed);
         shared.ref_rate.store(0, Ordering::Relaxed);
         shared.ref_channels.store(0, Ordering::Relaxed);

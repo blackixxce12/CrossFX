@@ -121,3 +121,55 @@ fn a_lease_renewed_during_the_read_engages_the_lock() {
     unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
     finish(f);
 }
+
+/// R1-5: Windows passes `AddAuxiliaryInput` one `APOInitSystemEffects3` and nothing after it. The
+/// heartbeat names the speakers of that collection, and none at all while there is no reference:
+/// it used to name the last device of `Initialize`'s collection, a microphone.
+#[test]
+fn the_heartbeat_names_the_reference_windows_gave_and_no_other() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const EP: &str = "{0.0.1.00000000}.{f1000000-0003-4111-8111-111111111111}";
+    const OTHER_MIC: &str = "{0.0.1.00000000}.{f1000000-0003-4222-8111-111111111111}";
+    const SPEAKERS: &str = "{0.0.0.00000000}.{f1000000-0003-4333-8111-111111111111}";
+    let _hooks = HooksGuard::watcher_disabled();
+    crossfx_apo_context_keys_reset();
+    let _keys = HooksGuard::context_keys(&[EP]);
+    let f = make_capture_fixture_with(
+        EP,
+        vec![(OTHER_MIC, Arc::new(Mutex::new(StoreState::default())))],
+        MODE_DEFAULT,
+        Some(capture_blob_bytes(true)),
+    );
+    let reference_now = |f: &Fixture| {
+        lock(f, &f.fmt);
+        let hb = wait_capture_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+        unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
+        hb.reference_id_text()
+    };
+    assert_eq!(reference_now(&f), "", "no reference stream");
+
+    let speakers: IMMDeviceCollection = FakeCollection {
+        items: vec![
+            (EP, Arc::new(Mutex::new(StoreState::default()))),
+            (SPEAKERS, Arc::new(Mutex::new(StoreState::default()))),
+        ],
+    }
+    .into();
+    let aux = Aux::of(&f);
+    let fmt = FakeMediaType::float32(1, 48_000);
+    aux.add(1, &aux_init_bytes(&speakers), &fmt)
+        .expect("reference with its device");
+    assert_eq!(reference_now(&f), SPEAKERS);
+
+    aux.remove(1);
+    assert_eq!(reference_now(&f), "", "the reference stream is gone");
+
+    // A reference Windows says nothing about is not the one before it.
+    aux.add(1, &aux_init_bytes(&speakers), &fmt).expect("again");
+    aux.remove(1);
+    aux.add(2, &[], &fmt).expect("reference without a device");
+    assert_eq!(reference_now(&f), "");
+    aux.remove(2);
+    drop(aux);
+    finish(f);
+}
