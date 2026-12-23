@@ -4594,3 +4594,86 @@ fn an_installer_under_smart_app_control_removes_the_microphone_registration_too(
     assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
     assert!(fake.state.as_ref().unwrap().pending_removal);
 }
+
+// -------------------------------------------------------------------------------------------------
+// A failed set-up over a pending removal (R2-8)
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_failed_set_up_leaves_a_pending_removal_to_its_finalizer() {
+    type Fault = fn(&mut FakeOs);
+    let faults: [(&str, Fault); 5] = [
+        ("every endpoint", |fake| {
+            fake.fail_composite_write_for = Some(GUID_A.to_owned());
+        }),
+        ("journal before COM", |fake| {
+            fake.com.threading_model = Some("Free".into());
+            fake.fail_write_journal_at = Some(fake.journal_writes + 1);
+        }),
+        ("COM write", |fake| {
+            fake.com.threading_model = Some("Free".into());
+            fake.fail_write_com = true;
+        }),
+        ("COM read-back", |fake| {
+            fake.com.threading_model = Some("Free".into());
+            fake.corrupt_com_write = true;
+        }),
+        ("journal before the endpoint", |fake| {
+            fake.fail_write_journal_at = Some(fake.journal_writes + 1);
+        }),
+    ];
+    for (name, fault) in faults {
+        let mut fake = one_endpoint_fake();
+        assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+        let report = remove(&mut fake, &opts_remove(false, false));
+        assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+        fault(&mut fake);
+        let report = register(&mut fake, &reg_opts());
+        assert_eq!(report.exit, Exit::Failed, "{name}: {:?}", report.lines);
+        let state = fake.state.as_ref().unwrap();
+        assert!(state.pending_removal, "{name}");
+        assert!(state.removed_by_user, "{name}");
+        assert!(!state.registered, "{name}");
+        assert_eq!(state.last_outcome, OUTCOME_FAILED, "{name}");
+        assert!(fake.finalize_task_present, "{name}");
+
+        // The finalizer of the next start still finds its work and leaves nothing behind.
+        fake.clear_faults();
+        fake_after_reboot(&mut fake);
+        let report = finalize(&mut fake);
+        assert_eq!(report.exit, Exit::Changed, "{name}: {:?}", report.lines);
+        assert_eq!(fake.com, ComState::default(), "{name}");
+        assert!(!fake.endpoints[0].context_key_present, "{name}");
+        assert!(fake.journal.is_none(), "{name}");
+        assert!(!fake.finalize_task_present, "{name}");
+        assert!(fake.state.as_ref().unwrap().removed_by_user, "{name}");
+    }
+    // Uninstalled with the removal pending, installed again before the restart, and the set-up
+    // fails: the finalizer still cleans the registry, but not the files just installed.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    fake.active_sessions.insert(GUID_A.to_owned());
+    let report = unhook(&mut fake, &opts_unhook(None, true, false));
+    assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+    assert!(fake.state.as_ref().unwrap().pending_remove_files);
+    fake.fail_composite_write_for = Some(GUID_A.to_owned());
+    let mut options = reg_opts();
+    options.record_id = Some(RUN_B.into());
+    assert_eq!(register(&mut fake, &options).exit, Exit::Failed);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal && !state.pending_remove_files);
+    fake.clear_faults();
+    fake_after_reboot(&mut fake);
+    assert_eq!(finalize(&mut fake).exit, Exit::Changed);
+    assert_eq!(fake.com, ComState::default());
+    assert!(!fake.file_cleanup_spawned);
+    assert!(fake.dll_final_present);
+
+    // A set-up that succeeds does end the pending removal.
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let _ = remove(&mut fake, &opts_remove(false, false));
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.registered && !state.pending_removal && !state.removed_by_user);
+}

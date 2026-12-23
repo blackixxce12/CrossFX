@@ -2683,6 +2683,10 @@ fn register_core<O: Os>(
     let failure_restart_pending = |before: &Option<EngineState>| {
         before.as_ref().is_some_and(|s| s.restart_pending) || replacement_needs_restart
     };
+    // Only a registration that succeeds ends a removal pending from before and the user's
+    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends either way: whoever runs
+    // a set-up has the APO files installed (again), so the finalizer must not delete them.
+    let removal_pending_before = state_before.as_ref().is_some_and(|s| s.pending_removal);
     let write_journal_now =
         |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
             os.write_journal(journal)?;
@@ -2709,9 +2713,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 OUTCOME_FAILED,
                 "journal_write",
             );
@@ -2739,9 +2743,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 if com_reverted && journal_reverted {
                     OUTCOME_FAILED
                 } else {
@@ -2778,9 +2782,9 @@ fn register_core<O: Os>(
                 state_before.as_ref().is_some_and(|s| s.registered),
                 None,
                 failure_restart_pending(&state_before),
+                removal_pending_before,
                 false,
-                false,
-                Some(false),
+                None,
                 OUTCOME_FAILED,
                 if com_reverted {
                     "com_verify"
@@ -3400,9 +3404,12 @@ fn rollback_run_after_fatal<O: Os>(
         false,
         None,
         state_before.is_some_and(|s| s.restart_pending) || replacement_pending,
+        // A removal this run did not undo is still pending (its scheduled finalizer looks at
+        // this flag, and only it clears COM, the context keys and the journal), and a user's
+        // removal still stands for the next installer. The files are wanted again.
+        state_before.is_some_and(|s| s.pending_removal),
         false,
-        false,
-        Some(false),
+        None,
         outcome,
         error_code,
     );
