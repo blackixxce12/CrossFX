@@ -1876,6 +1876,11 @@ impl SilentMic {
         self.due = Some(due);
         packets
     }
+
+    /// Whether silence stands in for the microphone now.
+    const fn stands_in(&self) -> bool {
+        self.due.is_some()
+    }
 }
 
 /// The stream thread's side of the PC sound: reads the ring and mixes after the chain.
@@ -2161,9 +2166,16 @@ impl Pump {
     ) {
         let frames = self.packet_frames.max(1);
         let length = frames as f64 / f64::from(self.lane.rate().max(1));
+        let stood_in = self.silent_mic.stands_in();
         let packets = self
             .silent_mic
             .packets_due(at, length, heard_packets > 0, pc_active);
+        if !stood_in
+            && self.silent_mic.stands_in()
+            && let Some(pc) = self.pc.as_mut()
+        {
+            pc.session.catch_up(&pc.ring);
+        }
         for _ in 0..packets {
             self.take(dsp, shared, Packet::Silence(frames), None, at, muted);
         }
@@ -2369,6 +2381,42 @@ mod tests {
         assert_eq!(mic.packets_due(5.001, 0.01, false, true), 1);
         // Nor what the thread slept through.
         assert_eq!(mic.packets_due(9.0, 0.01, false, true), 1);
+    }
+
+    #[test]
+    fn the_pc_sound_does_not_lag_after_the_microphone_paused() {
+        // Packets of 10 ms both ways and a wake every millisecond, as `Pump::feed_pc_silence`
+        // runs them. How long each pause is, in milliseconds, and how often one comes.
+        for (pause, every) in [(1_000, 100_000), (80, 100_000), (80, 2_000), (105, 1_500)] {
+            let ring = PcRing::new();
+            let mut session = PcMixSession::new(48_000, 2);
+            session.set_state(true, false);
+            let mut mic = SilentMic::default();
+            let mut since_pause = 0;
+            for ms in 0..20_000 {
+                if ms % 10 == 0 {
+                    ring.push_stereo(&[0.2; 480 * 2]);
+                }
+                let paused = ms >= 1_000 && (ms - 1_000) % every < pause;
+                since_pause = if paused { 0 } else { since_pause + 1 };
+                let heard = !paused && ms % 10 == 5;
+                let stood_in = mic.stands_in();
+                let packets = mic.packets_due(f64::from(ms) / 1000.0, 0.01, heard, true);
+                if !stood_in && mic.stands_in() {
+                    session.catch_up(&ring);
+                    assert!(ring.fill() <= 961, "{pause}/{every}: {}", ring.fill());
+                }
+                for _ in 0..packets + usize::from(heard) {
+                    session.mix(&mut [0.0; 480 * 2], 2, &ring);
+                }
+                // The target and 40 ms, and the packet that came last.
+                assert!(
+                    since_pause < 1_000 || ring.fill() <= 960 + 1_920 + 480,
+                    "{pause}/{every} at {ms} ms: {}",
+                    ring.fill()
+                );
+            }
+        }
     }
 
     #[test]

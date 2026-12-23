@@ -39,6 +39,16 @@ const TARGET_FILL_FRAMES: f64 = 960.0;
 /// rather than played late.
 const MAX_FILL_FRAMES: f64 = 12_000.0;
 
+/// A backlog this far above the target (40 ms) all through [`BACKLOG_SECONDS`] is skipped at once:
+/// what the ring took in while the microphone paused would otherwise keep the PC's sound behind
+/// the voice for the most of a minute, at [`MAX_DRIFT`]. It is the least fill in that time that
+/// counts, so that a microphone that reads in bursts keeps the room its bursts need.
+const BACKLOG_FRAMES: f64 = 1_920.0;
+const BACKLOG_SECONDS: f64 = 0.5;
+
+/// How long the reader fades from the old place to the new one when it skips.
+const SKIP_FADE_SECONDS: f64 = 0.005;
+
 /// The most the reader's rate may be corrected for clock drift: 2000 ppm.
 const MAX_DRIFT: f64 = 0.002;
 
@@ -561,6 +571,12 @@ impl PcRing {
         }
     }
 
+    /// Frames written and not read yet.
+    #[cfg(test)]
+    pub(crate) fn fill(&self) -> usize {
+        self.tail().saturating_sub(self.head())
+    }
+
     fn drop_all(&self) {
         let tail = self.tail();
         self.head.store(tail, Ordering::Release);
@@ -595,6 +611,13 @@ pub(crate) struct PcRingReader {
     avg_error: f64,
     smoothed: bool,
     underruns: u64,
+    /// The least fill since the last look at the backlog, and the frames read since.
+    least_fill: f64,
+    watched: u32,
+    /// The place skipped from, faded out over [`SKIP_FADE_SECONDS`], and the frames left of that.
+    fade_src: f64,
+    fade_left: u32,
+    skips: u64,
 }
 
 impl PcRingReader {
@@ -608,6 +631,11 @@ impl PcRingReader {
             avg_error: 0.0,
             smoothed: false,
             underruns: 0,
+            least_fill: f64::INFINITY,
+            watched: 0,
+            fade_src: 0.0,
+            fade_left: 0,
+            skips: 0,
         }
     }
 
@@ -618,6 +646,8 @@ impl PcRingReader {
         self.avg_error = 0.0;
         self.smoothed = false;
         self.next_src = 0.0;
+        self.watch_anew();
+        self.fade_left = 0;
     }
 
     fn reset_control(&mut self) {
@@ -627,9 +657,62 @@ impl PcRingReader {
         self.smoothed = false;
     }
 
+    fn watch_anew(&mut self) {
+        self.least_fill = f64::INFINITY;
+        self.watched = 0;
+    }
+
     #[cfg(test)]
     pub(crate) fn underruns(&self) -> u64 {
         self.underruns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skips(&self) -> u64 {
+        self.skips
+    }
+
+    fn fade_frames(&self) -> u32 {
+        ((SKIP_FADE_SECONDS * f64::from(self.mic_rate)) as u32).max(1)
+    }
+
+    /// Go on `frames` further, fading over from the place left. What is skipped stays readable
+    /// for the fade: the ring is far longer than any backlog.
+    fn skip(&mut self, ring: &PcRing, frames: f64) {
+        self.fade_src = self.next_src;
+        self.fade_left = self.fade_frames();
+        self.next_src += frames.max(0.0).floor();
+        ring.advance_to(self.next_src.floor() as usize);
+        self.reset_control();
+        self.watch_anew();
+        self.skips = self.skips.saturating_add(1);
+    }
+
+    /// Skip whatever is above the fill target now: the microphone has stopped, the pause is heard
+    /// already, and what came meanwhile is late.
+    pub(crate) fn catch_up(&mut self, ring: &PcRing) {
+        let excess = ring.tail().saturating_sub(ring.head()) as f64 - TARGET_FILL_FRAMES;
+        if excess < 1.0 {
+            return;
+        }
+        if self.primed {
+            self.skip(ring, excess);
+        } else {
+            ring.advance_to(ring.head() + excess as usize);
+        }
+    }
+
+    /// The ring at `position`, between two frames where it falls between them.
+    fn sample(ring: &PcRing, position: f64, tail: usize) -> (f32, f32) {
+        let index = position.floor() as usize;
+        let (l0, r0) = ring.read_frame(index);
+        let (l1, r1) = if index + 1 < tail {
+            ring.read_frame(index + 1)
+        } else {
+            (l0, r0)
+        };
+        let frac = (position - index as f64) as f32;
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
     }
 
     fn step(&mut self, ring: &PcRing, tail: usize) -> f64 {
@@ -679,18 +762,28 @@ impl PcRingReader {
             }
             self.next_src = base;
             self.reset_control();
+            self.watch_anew();
+            self.fade_left = 0;
             self.primed = true;
         }
         if self.next_src < base {
             self.next_src = base;
         }
-        // Drop a backlog too old to be useful: jump to the fill target and let the drift
-        // controller steady the rest.
+        // Drop a backlog too old to be useful, or one that stays: skip to the fill target and let
+        // the drift controller steady the rest.
         if fill > MAX_FILL_FRAMES {
-            self.next_src = (tail as f64 - TARGET_FILL_FRAMES).max(base);
-            ring.advance_to(self.next_src.floor() as usize);
-            self.reset_control();
-            return self.next(ring);
+            self.skip(ring, fill - TARGET_FILL_FRAMES);
+        } else {
+            self.least_fill = self.least_fill.min(fill);
+            self.watched += 1;
+            if f64::from(self.watched) >= BACKLOG_SECONDS * f64::from(self.mic_rate) {
+                let excess = self.least_fill - TARGET_FILL_FRAMES;
+                if excess > BACKLOG_FRAMES {
+                    self.skip(ring, excess);
+                } else {
+                    self.watch_anew();
+                }
+            }
         }
         let index = self.next_src.floor() as usize;
         if index >= tail {
@@ -701,16 +794,19 @@ impl PcRingReader {
             self.reset_control();
             return (0.0, 0.0);
         }
-        let (l0, r0) = ring.read_frame(index);
-        let (l1, r1) = if index + 1 < tail {
-            ring.read_frame(index + 1)
-        } else {
-            (l0, r0)
-        };
-        let frac = (self.next_src - index as f64) as f32;
-        let left = l0 + (l1 - l0) * frac;
-        let right = r0 + (r1 - r0) * frac;
+        let (mut left, mut right) = Self::sample(ring, self.next_src, tail);
         let step = self.step(ring, tail);
+        if self.fade_left > 0 {
+            // Unless the producer has written over it since (a stall of this thread's).
+            if tail.saturating_sub(self.fade_src.floor() as usize) < RING_CAPACITY_FRAMES {
+                let old = self.fade_left as f32 / self.fade_frames() as f32;
+                let (l, r) = Self::sample(ring, self.fade_src, tail);
+                left += (l - left) * old;
+                right += (r - right) * old;
+            }
+            self.fade_src += step;
+            self.fade_left -= 1;
+        }
         self.next_src += step;
         let advance = self.next_src.floor().clamp(base, tail as f64) as usize;
         ring.advance_to(advance);
@@ -910,6 +1006,14 @@ impl PcMixSession {
     /// still ramping down), so even a silent microphone packet counts as sound and wakes the lane.
     pub(crate) fn wants_stream(&self) -> bool {
         !self.is_inactive()
+    }
+
+    /// The microphone has stopped and silence begins to stand in for it: the PC's sound that came
+    /// while that was found out is skipped, so that it does not lag from here on.
+    pub(crate) fn catch_up(&mut self, ring: &PcRing) {
+        if !self.is_inactive() {
+            self.reader.catch_up(ring);
+        }
     }
 
     /// While inactive, keep discarding stale PC audio without touching any sample.
@@ -1902,6 +2006,72 @@ mod tests {
             "few underruns: {}",
             reader.underruns()
         );
+    }
+
+    #[test]
+    fn a_backlog_that_stays_is_skipped_without_a_click_and_a_burst_is_not() {
+        let step = 2.0 * std::f64::consts::PI * 437.0 / 48_000.0;
+        let sine = |from: usize, frames: usize| -> Vec<f32> {
+            (from..from + frames)
+                .flat_map(|frame| [(0.5 * (frame as f64 * step).sin()) as f32; 2])
+                .collect()
+        };
+        // How much the reader takes at a time, and for how long it pauses once.
+        for (burst, pause, skips) in [(480, 5_280, 1), (480, 1_440, 0), (4_800, 0, 0)] {
+            let ring = PcRing::new();
+            let mut reader = PcRingReader::new(PC_SOURCE_RATE);
+            let mut written = 0;
+            let mut write = |ring: &PcRing, frames: usize| {
+                for _ in 0..frames / 480 {
+                    ring.push_stereo(&sine(written, 480));
+                    written += 480;
+                }
+            };
+            write(&ring, 960);
+            let mut out = Vec::new();
+            for round in 0..(5 * 48_000 / burst) {
+                if round == 2 * 48_000 / burst {
+                    write(&ring, pause);
+                }
+                write(&ring, burst);
+                for _ in 0..burst {
+                    out.push(reader.next(&ring).0);
+                }
+                if round == 3 * 48_000 / burst {
+                    let most = (TARGET_FILL_FRAMES + BACKLOG_FRAMES) as usize;
+                    assert!(ring.fill() <= most, "{burst}/{pause}: {}", ring.fill());
+                }
+            }
+            assert_eq!(reader.skips(), skips, "{burst}/{pause}");
+            assert_eq!(reader.underruns(), 0, "{burst}/{pause}");
+            // The sine's own steepest step, and what the fade adds to it.
+            let most = 0.5 * step as f32 * 1.01 + 1.0 / reader.fade_frames() as f32;
+            for pair in out.windows(2) {
+                assert!(
+                    (pair[1] - pair[0]).abs() <= most,
+                    "{burst}/{pause}: a click"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catching_up_skips_to_the_target_whether_reading_or_not_yet() {
+        for primed in [true, false] {
+            let ring = PcRing::new();
+            let mut reader = PcRingReader::new(PC_SOURCE_RATE);
+            if primed {
+                ring.push_stereo(&vec![0.1; 1_000 * 2]);
+                let _ = reader.next(&ring);
+            }
+            ring.push_stereo(&vec![0.1; 5_000 * 2]);
+            reader.catch_up(&ring);
+            assert!(ring.fill().abs_diff(TARGET_FILL_FRAMES as usize) <= 1);
+            // Nothing to skip at the target.
+            let before = ring.fill();
+            reader.catch_up(&ring);
+            assert_eq!(ring.fill(), before);
+        }
     }
 
     #[test]
