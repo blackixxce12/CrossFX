@@ -65,6 +65,14 @@ impl ModeRecordWriter {
         self.last.as_ref()
     }
 
+    /// The `mic_apo_due` last written or read; empty when nothing is due, or nothing was written.
+    #[must_use]
+    pub fn mic_apo_due(&self) -> &str {
+        self.last
+            .as_ref()
+            .map_or("", |last| last.mic_apo_due.as_str())
+    }
+
     /// Mirror a saved choice before the engine has resolved an effective entry: an existing
     /// record keeps its `effective`/`effective_at` and only updates `audio_mode` and
     /// `mic_apo_due`; without one nothing is written yet (never `effective=""` before the first

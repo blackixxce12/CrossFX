@@ -9,9 +9,9 @@ use crossfx_core::DeviceDirection;
 use crossfx_core::apo::ApoMicrophoneSnapshot;
 use crossfx_core::apo::MicApo;
 use crossfx_core::audio_mode::{
-    ApoFacts, CrossfxDriverFacts, DriverState, Edition, InputFacts, InputResolution, ModeFacts,
-    Resolution, SelectedMicrophone, UpgradeNotice, input_capture_system_supported, resolve,
-    resolve_input,
+    ApoFacts, CrossfxDriverFacts, DriverState, Edition, InputFacts, InputPath, InputReason,
+    InputResolution, ModeFacts, Resolution, SelectedMicrophone, UpgradeNotice,
+    input_capture_system_supported, resolve, resolve_input,
 };
 use crossfx_core::messages::{AudioToUi, UiToAudio};
 use crossfx_core::{AudioInputMode, AudioMode, PLATFORM};
@@ -1894,7 +1894,9 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
             .map(|record| record.mic_apo_due.as_str()),
         Some("{11111111-1111-4111-8111-111111111111}")
     );
-    // Ineligible microphone (vendor effects): due cleared and task woken.
+    // The microphone the user picked cannot have the effect (vendor effects): due cleared and task
+    // woken.
+    a.users_microphone = capture_snapshot("", "", None).endpoint;
     let vendor = InputFacts {
         selected: SelectedMicrophone::Ineligible {
             reason: "vendor_effects",
@@ -2401,7 +2403,9 @@ fn capture_due_is_kept_during_input_setup_and_cleared_on_switch_or_ineligible() 
         DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
         wakes_before + 1
     );
-    // Ineligible microphone with explicit APO: genuinely unavailable fallback, due cleared.
+    // The user's microphone ineligible with explicit APO: genuinely unavailable fallback, nothing
+    // due. Known once the snapshot that names it is there.
+    a.users_microphone = Some(mic_id.to_owned());
     let wakes = DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
     let vendor = InputFacts {
         selected: SelectedMicrophone::Ineligible {
@@ -2410,6 +2414,11 @@ fn capture_due_is_kept_during_input_setup_and_cleared_on_switch_or_ineligible() 
         ..needs_setup
     };
     tell_input(&mut a, &AudioInputMode::Apo, vendor);
+    assert_eq!(a.mic_apo_due(), None);
+    let state = InputReason::NoCable.code();
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none", state, None,
+    ))));
     assert_eq!(a.mic_apo_due(), Some(String::new()));
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), wakes);
 }
@@ -2645,8 +2654,9 @@ fn startup_resolution_then_capture_snapshot_never_clears_a_stored_due_with_an_em
         Some(stored)
     );
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
-    // A different eligible microphone -> updated and wakes.
+    // A different eligible microphone the user picked -> updated and wakes.
     snap.endpoint = Some("{0.0.1.00000000}.{33333333-3333-4333-8333-333333333333}".to_owned());
+    a.users_microphone.clone_from(&snap.endpoint);
     a.receive(AudioToUi::ApoMicrophone(Some(snap)));
     assert_eq!(
         a.mode_record
@@ -2753,8 +2763,8 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
         assert_eq!(stored(&a), "");
         assert_eq!(wakes(), 1);
     }
-    // Following Windows' default is the same: with no microphone left it waits; only another
-    // live one that Windows makes the default takes the place, one registration at a time.
+    // With no microphone left it waits; another live one takes the place when the user picks it,
+    // one registration at a time.
     let mut a = start(&AudioInputMode::Apo);
     tell_input(&mut a, &AudioInputMode::Apo, unplugged);
     a.receive(gone());
@@ -2764,6 +2774,7 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0));
     let mut snapshot = capture_snapshot("none", "not_set_up", None);
     snapshot.endpoint = Some(format!("{{0.0.1.00000000}}.{other}"));
+    a.users_microphone.clone_from(&snapshot.endpoint);
     a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
     assert_eq!((stored(&a).as_str(), wakes()), (other, 1));
     // The processing switched off.
@@ -2874,6 +2885,125 @@ fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto(
     };
     tell_input(&mut a, &AudioInputMode::Auto, pc_sound);
     assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+}
+
+#[test]
+fn a_microphone_windows_moved_to_takes_nothing_from_the_one_that_is_registered() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    const HEADSET: &str = "{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}";
+    const BUILT_IN: &str = "{0.0.1.00000000}.{44444444-4444-4444-8444-444444444444}";
+    let guid = |id: &str| crossfx_core::apo::canonical_endpoint_guid(id).expect("an endpoint id");
+    let stored = |a: &App| a.mode_record.mic_apo_due().to_owned();
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let facts = |selected| InputFacts {
+        output_apo: true,
+        selected,
+        ..base_input_facts()
+    };
+    // The resolution first, then the snapshot, as the engine sends the two.
+    let on = |a: &mut App, mode: &AudioInputMode, id: &str, selected| {
+        let resolution = tell_input(a, mode, facts(selected));
+        let (path, state) = match resolution.path {
+            InputPath::None(reason) => ("none", reason.code()),
+            path => (path.key(), "engaged"),
+        };
+        let mut snapshot = capture_snapshot(path, state, None);
+        snapshot.endpoint = Some(id.to_owned());
+        a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+    };
+    let registered = SelectedMicrophone::Eligible { registered: true };
+    let others = [
+        SelectedMicrophone::Eligible { registered: false },
+        SelectedMicrophone::Ineligible {
+            reason: "vendor_effects",
+        },
+        SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        },
+    ];
+    let start = |mode: &AudioInputMode| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.wake_capture_task = count_due_wake;
+        a.settings.audio_mode = AudioMode::Apo;
+        a.settings.audio_input_mode = mode.clone();
+        a.settings.input_enabled = true;
+        a.settings.power = true;
+        a.state.devices = [HEADSET, BUILT_IN]
+            .map(|id| crossfx_core::AudioDevice {
+                id: 0,
+                name: id.to_owned(),
+                description: id.to_owned(),
+                is_default: false,
+                direction: crossfx_core::DeviceDirection::Input,
+                form_factor: String::new(),
+                is_virtual: false,
+            })
+            .to_vec();
+        tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+        on(&mut a, mode, HEADSET, registered);
+        assert_eq!(
+            stored(&a),
+            guid(HEADSET),
+            "nothing was due: the first one is"
+        );
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        a
+    };
+    for mode in [AudioInputMode::Apo, AudioInputMode::Auto] {
+        for other in others {
+            for picked in [None, Some(HEADSET)] {
+                // The headset, picked in CrossFX or not, is unplugged and Windows moves to the
+                // built-in microphone, and back.
+                let mut a = start(&mode);
+                a.users_microphone = picked.map(str::to_owned);
+                on(&mut a, &mode, BUILT_IN, other);
+                assert_eq!(
+                    (stored(&a), wakes()),
+                    (guid(HEADSET), 0),
+                    "{mode:?} {other:?} {picked:?}"
+                );
+                on(&mut a, &mode, HEADSET, registered);
+                assert_eq!((stored(&a), wakes()), (guid(HEADSET), 0));
+            }
+            // The user picks the built-in one themselves: that decides, whatever it can have.
+            let mut a = start(&mode);
+            a.handle(&[crossfx_ui::state::UiAction::SelectInput(1)]);
+            assert_eq!((stored(&a), wakes()), (guid(HEADSET), 0), "not there yet");
+            on(&mut a, &mode, BUILT_IN, other);
+            let due = match other {
+                SelectedMicrophone::Eligible { .. } => guid(BUILT_IN),
+                _ => String::new(),
+            };
+            assert_eq!((stored(&a), wakes()), (due, 1), "{mode:?} {other:?}");
+        }
+        // Or sets the effect up while Windows is on it, from either tab.
+        for input in [false, true] {
+            let mut a = start(&mode);
+            a.apo_spawn = |_, _, _, _| Some(crossbeam_channel::bounded(1).1);
+            on(&mut a, &mode, BUILT_IN, others[0]);
+            if input {
+                a.start_input_apo_set_up();
+            } else {
+                a.start_apo_set_up();
+            }
+            assert_eq!(
+                (stored(&a), wakes()),
+                (guid(BUILT_IN), 1),
+                "{mode:?} {input}"
+            );
+        }
+        // The output's repair says nothing of a microphone that cannot have the effect.
+        let mut a = start(&mode);
+        a.apo_spawn = |_, _, _, _| Some(crossbeam_channel::bounded(1).1);
+        on(&mut a, &mode, BUILT_IN, others[1]);
+        a.start_apo_repair();
+        a.apo_busy = false;
+        a.note_mode_record();
+        assert_eq!((stored(&a), wakes()), (guid(HEADSET), 0));
+    }
 }
 
 // ---- 1.2.1: the Audio input tab's controller, status, watch and helper actions ---------------

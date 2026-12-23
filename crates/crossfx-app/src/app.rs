@@ -809,6 +809,10 @@ pub struct App {
     /// resolution or capture snapshot arrives, so the stale pre-setup resolution cannot clear
     /// the registration the helper just wrote.
     apo_completion_pending: bool,
+    /// The microphone endpoint the user's own word is on in this run: the one they picked last, or
+    /// the one selected as they started a set-up, repair or removal of its effect. Only that word
+    /// moves or clears `mic_apo_due` over a microphone; one Windows made the default does not.
+    users_microphone: Option<String>,
     /// Notice A10 was already raised this run (once per run, APO effective with microphone
     /// processing off).
     apo_calls_notified: bool,
@@ -1008,6 +1012,7 @@ impl App {
             apo_run: None,
             apo_busy: false,
             apo_completion_pending: false,
+            users_microphone: None,
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new_loaded(persist && cfg!(windows)),
         };
@@ -3494,6 +3499,9 @@ impl App {
             self.note_lane_devices();
         }
         self.settings.set_device_name(direction, &name);
+        if direction == DeviceDirection::Input {
+            self.users_microphone = Some(name.clone());
+        }
         // Picking a device switches its lane on, and says nothing about the other lane: the
         // engine runs both, and choosing speakers leaves the microphone as it was. Recorded so
         // the next start attaches it again.
@@ -4190,6 +4198,7 @@ impl App {
             apo_run: None,
             apo_busy: false,
             apo_completion_pending: false,
+            users_microphone: None,
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new(false),
         };

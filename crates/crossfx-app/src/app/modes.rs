@@ -216,8 +216,8 @@ impl App {
     /// The selected microphone endpoint the capture APO is due on (`mic_apo_due`, plan 2.2):
     /// the bare braced endpoint GUID (helper canonical), or the empty string when it is known not
     /// due. `None` means it is not known: the engine has not reported any capture snapshot yet
-    /// (startup ordering, before the first `ApoMicrophone`), or the selected microphone is not
-    /// connected. The caller must then preserve the stored record and never clear a registration.
+    /// (startup ordering, before the first `ApoMicrophone`), the selected microphone is not
+    /// connected, or Windows and not the user chose it. The caller must then preserve the stored record and never clear a registration.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
         if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
@@ -266,6 +266,26 @@ impl App {
             return None;
         }
         let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
+        // Windows moves its default microphone by itself, and the lane follows it: that decides
+        // nothing about the registration the user made on another one (V-B-2). Only the user's own
+        // word on a microphone, a pick or a set-up, moves the record there, or clears it when that
+        // microphone cannot have the effect.
+        let users = selected.is_some() && self.users_microphone.as_deref() == selected;
+        let unfit = matches!(
+            resolution.facts.selected,
+            SelectedMicrophone::Ineligible { reason }
+                if apo_reason == Some(InputReason::from_endpoint_code(reason))
+        );
+        // The resolution comes before the snapshot: until the two agree, the reason may be another
+        // microphone's than the one the snapshot names.
+        let agree = snapshot.path == resolution.path.key()
+            && resolution
+                .path
+                .reason()
+                .is_none_or(|reason| snapshot.state == reason.code());
+        if unfit && apo_expected && !(users && agree) {
+            return None;
+        }
         // While an APO helper runs or waits for its resolution, the engine can briefly lose
         // the audio service, microphone or eligibility; do not clear the stored due then,
         // since waking task C on that transient would remove the registration the helper just
@@ -332,7 +352,12 @@ impl App {
             return None;
         };
         match crossfx_core::apo::canonical_endpoint_guid(endpoint) {
-            Some(guid) => Some(guid),
+            Some(guid) => {
+                // An empty or unreadable record names no microphone to keep.
+                let recorded =
+                    crossfx_core::apo::canonical_endpoint_guid(self.mode_record.mic_apo_due());
+                (users || recorded.is_none_or(|recorded| recorded == guid)).then_some(guid)
+            }
             None => cleared(),
         }
     }
