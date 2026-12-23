@@ -1679,3 +1679,263 @@ fn applied_change_generation_advances_on_parameter_change_but_not_on_lease_renew
     assert_eq!(h.engine.apo_applied_change_generation, 3);
     assert_eq!(h.engine.apo_status_snapshot().applied_change_generation, 3);
 }
+
+// ---- presets by application in APO mode (R2, 1.3) ------------------------------------------------
+
+fn app(binary: &str) -> crossfx_core::AppKey {
+    crossfx_core::AppKey {
+        binary: binary.to_owned(),
+        name: String::new(),
+        flatpak: String::new(),
+    }
+}
+
+fn gaming_rule(binary: &str) -> UiToAudio {
+    use crossfx_core::messages::{AppRoute, RouteParams};
+    UiToAudio::SetAppRoutes(vec![AppRoute {
+        direction: DeviceDirection::Output,
+        app: app(binary),
+        preset: "Gaming".to_owned(),
+        params: RouteParams::Output(DspParams::default()),
+        chain: String::new(),
+    }])
+}
+
+/// A session that plays, without a meter: active counts as heard.
+fn playing_session(pid: u32) -> crate::wasapi::SessionSound {
+    crate::wasapi::SessionSound {
+        pid,
+        active: true,
+        meter: None,
+    }
+}
+
+/// Every word on who is in force, by program name.
+fn told_in_force(h: &mut Harness) -> Vec<Option<String>> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::AppInForce(app) => Some(app.map(|app| app.binary)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The effect's heartbeat on `endpoint`, fresh from now.
+fn beat(h: &mut Harness, endpoint: &str, state: ApoAckState) {
+    let now = h.fake().filetime;
+    h.fake()
+        .apo_heartbeats
+        .insert(endpoint.to_owned(), heartbeat(state, 1, now));
+}
+
+/// Ticks of 200 ms, the heartbeat on `endpoint` renewed as the effect does while it is locked.
+fn run_beating(h: &mut Harness, endpoint: &str, state: ApoAckState, ticks: u32) {
+    for _ in 0..ticks {
+        beat(h, endpoint, state);
+        h.tick(Duration::from_millis(200));
+    }
+}
+
+/// APO mode on the speakers with a rule for game.exe, which plays there and is processed.
+fn game_in_force(mut h: Harness) -> Harness {
+    let target = speakers().id;
+    h.start();
+    h.fake().names.insert(100, "game.exe".to_owned());
+    h.fake()
+        .app_sessions
+        .insert(target.clone(), vec![playing_session(100)]);
+    h.send(gaming_rule("game.exe"));
+    run_beating(&mut h, &target, ApoAckState::Processing, 3);
+    assert_eq!(told_in_force(&mut h), vec![Some("game.exe".to_owned())]);
+    h
+}
+
+#[test]
+fn apo_mode_watches_the_real_target_and_puts_a_processed_application_in_force() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.tick(Duration::from_millis(200));
+    assert_eq!(h.fake().watched_apps, Some(speakers().id));
+
+    let mut h = game_in_force(simple_apo(AudioMode::Apo, &[speakers().id.as_str()]));
+    // A stream that stops gives way as in the lane modes: 10 s of quiet.
+    h.fake().app_sessions.clear();
+    run_beating(&mut h, &speakers().id, ApoAckState::Processing, 45);
+    assert!(told_in_force(&mut h).is_empty(), "still within 10 s");
+    run_beating(&mut h, &speakers().id, ApoAckState::Processing, 10);
+    assert_eq!(told_in_force(&mut h), vec![None]);
+}
+
+#[test]
+fn apo_mode_ignores_an_application_the_effect_does_not_hear_but_lists_it() {
+    let target = speakers().id;
+    let mut h = simple_apo(AudioMode::Apo, &[target.as_str()]);
+    h.start();
+    h.forget();
+    h.fake().names.insert(100, "game.exe".to_owned());
+    h.fake()
+        .app_sessions
+        .insert(target.clone(), vec![playing_session(100)]);
+    h.fake().playback_meters_asked = 0;
+    h.send(gaming_rule("game.exe"));
+    // Exclusive or RAW sound only: the effect is loaded and reports that it processes nothing.
+    run_beating(&mut h, &target, ApoAckState::UnsupportedFormat, 10);
+    let messages = h.messages();
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, AudioToUi::AppInForce(_))),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            AudioToUi::AppStreams(list) if list.iter().any(|s| s.app.binary == "game.exe")
+        )),
+        "it plays, and the Applications list says so: {messages:?}"
+    );
+    assert_eq!(h.fake().playback_meters_asked, 0, "no meter is of use");
+    // The effect starts to hear it: now the rule is in force.
+    run_beating(&mut h, &target, ApoAckState::Processing, 3);
+    assert_eq!(told_in_force(&mut h), vec![Some("game.exe".to_owned())]);
+    // A short loss of processing (a format change) keeps it; a long one gives way.
+    run_beating(&mut h, &target, ApoAckState::UnsupportedFormat, 5);
+    run_beating(&mut h, &target, ApoAckState::Processing, 2);
+    assert!(told_in_force(&mut h).is_empty());
+    run_beating(&mut h, &target, ApoAckState::UnsupportedFormat, 55);
+    assert_eq!(told_in_force(&mut h), vec![None]);
+}
+
+#[test]
+fn another_crossfx_process_on_the_real_device_is_no_application() {
+    let target = speakers().id;
+    let mut h = simple_apo(AudioMode::Apo, &[target.as_str()]);
+    h.start();
+    h.forget();
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .expect("the test has a program name");
+    h.fake().names.insert(100, own);
+    h.fake()
+        .app_sessions
+        .insert(target.clone(), vec![playing_session(100)]);
+    run_beating(&mut h, &target, ApoAckState::Processing, 3);
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::AppStreams(_)))
+    );
+}
+
+#[test]
+fn a_new_apo_target_moves_the_watch_and_keeps_the_choice() {
+    let mut h = game_in_force(apo_harness(
+        vec![speakers(), headphones(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones().id.as_str()],
+    ));
+    h.send(UiToAudio::SelectDevice {
+        direction: DeviceDirection::Output,
+        node_name: headphones().id,
+    });
+    // The game's stream follows the default a moment later.
+    run_beating(&mut h, &headphones().id, ApoAckState::Disengaged, 5);
+    assert_eq!(h.fake().watched_apps, Some(headphones().id));
+    h.fake().app_sessions.clear();
+    h.fake()
+        .app_sessions
+        .insert(headphones().id, vec![playing_session(100)]);
+    run_beating(&mut h, &headphones().id, ApoAckState::Processing, 60);
+    assert!(
+        told_in_force(&mut h).is_empty(),
+        "neither the move nor the time after it changed the preset"
+    );
+}
+
+#[test]
+fn power_off_removal_and_detach_end_the_apo_choice_and_sleep_freezes_it() {
+    let make = || game_in_force(simple_apo(AudioMode::Apo, &[speakers().id.as_str()]));
+
+    let mut h = make();
+    h.send(UiToAudio::SetAsDefault {
+        direction: DeviceDirection::Output,
+        want: false,
+    });
+    h.tick(Duration::from_millis(200));
+    assert_eq!(told_in_force(&mut h), vec![None], "power off");
+    assert_eq!(h.fake().watched_apps, None);
+
+    let mut h = make();
+    h.send(UiToAudio::DisengageApo);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(
+        told_in_force(&mut h),
+        vec![None],
+        "the APO is being removed"
+    );
+    assert_eq!(h.fake().watched_apps, None);
+
+    let mut h = make();
+    h.send(UiToAudio::DetachLane(DeviceDirection::Output));
+    assert_eq!(told_in_force(&mut h), vec![None], "detached");
+
+    let mut h = make();
+    h.send(UiToAudio::SystemSleeping(true));
+    h.tick(Duration::from_secs(20));
+    assert!(told_in_force(&mut h).is_empty(), "asleep: frozen");
+    h.send(UiToAudio::SystemSleeping(false));
+    run_beating(&mut h, &speakers().id, ApoAckState::Processing, 20);
+    assert!(told_in_force(&mut h).is_empty(), "awake: the same choice");
+}
+
+#[test]
+fn an_apo_that_does_not_engage_holds_the_choice_for_three_seconds_then_nobody() {
+    let mut h = game_in_force(simple_apo(AudioMode::Apo, &[speakers().id.as_str()]));
+    let now = h.now;
+    h.engine.disengage_apo(now, "a test");
+    // Nothing engages it again in this test: the writer is not run.
+    h.engine
+        .update_app_presets(now + Duration::from_millis(200));
+    h.engine
+        .update_app_presets(now + Duration::from_millis(3_100));
+    assert!(told_in_force(&mut h).is_empty(), "held");
+    h.engine
+        .update_app_presets(now + Duration::from_millis(3_200));
+    assert_eq!(told_in_force(&mut h), vec![None]);
+    // Engaged again: observed afresh, on the same device.
+    run_beating(&mut h, &speakers().id, ApoAckState::Processing, 4);
+    assert_eq!(told_in_force(&mut h), vec![Some("game.exe".to_owned())]);
+    assert_eq!(h.fake().watched_apps, Some(speakers().id));
+}
+
+#[test]
+fn leaving_apo_mode_and_coming_back_moves_the_watch() {
+    let mut h = game_in_force(apo_harness(
+        vec![speakers(), microphone(), fxsound()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    ));
+    // The effect acknowledges the disengaged blob, so the lane may start at once.
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundOther));
+    let now = h.fake().filetime;
+    h.fake().apo_heartbeats.insert(
+        speakers().id,
+        heartbeat(ApoAckState::Disengaged, u32::MAX, now),
+    );
+    for _ in 0..15 {
+        h.tick(Duration::from_millis(200));
+    }
+    assert_eq!(told_in_force(&mut h), vec![None]);
+    assert_eq!(h.fake().watched_apps, Some(fxsound().id));
+
+    h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+    run_beating(&mut h, &speakers().id, ApoAckState::Processing, 5);
+    assert_eq!(h.fake().watched_apps, Some(speakers().id));
+    assert_eq!(told_in_force(&mut h), vec![Some("game.exe".to_owned())]);
+}

@@ -1330,7 +1330,8 @@ pub enum AudioToUi {
     /// route changes (`docs/0.4.0-apps.md`; [`AppStream`] says which streams count). The full
     /// list each time, so the Applications list is always what the graph holds and never an
     /// accumulation of changes. On Windows, where there are no routes, it lists the applications
-    /// playing into the output lane's virtual device (direction `Output`, `route: None`), sent
+    /// playing into the output lane's virtual device or, in APO mode, to the real device the effect
+    /// runs on (direction `Output`, `route: None`), sent
     /// when that set changes.
     AppStreams(Vec<AppStream>),
     /// The application whose own preset is in force on Windows, or `None` for the user's own

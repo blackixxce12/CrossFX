@@ -2562,6 +2562,53 @@ mod windows_rule_tests {
         );
     }
 
+    /// R2 (1.3): in APO mode the rule works as in the lane modes. The parameters the APO writer
+    /// puts into the effect's blob are the engine's, so they carry the glide and its target.
+    #[test]
+    fn a_rule_glides_and_reports_itself_in_apo_mode_too() {
+        let (mut app, engine, _dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let mut resolution = crossfx_core::audio_mode::resolve(
+            &crossfx_core::AudioMode::Cable,
+            &crossfx_core::audio_mode::ModeFacts::default(),
+        );
+        resolution.chosen = crossfx_core::AudioMode::Apo;
+        resolution.effective = Some(crossfx_core::audio_mode::Entry::Apo);
+        resolution.unavailable = None;
+        app.audio_mode = Some(resolution);
+        app.state.output_active = true;
+        let t = Instant::now();
+        app.receive_at(
+            AudioToUi::AppStreams(vec![AppStream {
+                id: 100,
+                direction: OUT,
+                app: battlefield(),
+                route: None,
+            }]),
+            t,
+        );
+        force(&mut app, Some(battlefield()), t);
+        assert!(app.apps.glide.is_some(), "the parameters glide");
+        app.advance_glide(t + Duration::from_millis(1_000));
+        let params = engine.params().expect("published");
+        assert!((params.effect(Effect::Bass) - 0.6).abs() < 0.02);
+
+        let status = run_line(&mut app, &["--status"]);
+        assert!(!status.failed, "{}", status.stderr);
+        assert!(
+            status.stdout.contains("app rule: Gaming"),
+            "{}",
+            status.stdout
+        );
+        let list = run_line(&mut app, &["--list-apps"]);
+        assert!(!list.failed, "{}", list.stderr);
+        assert!(list.stdout.contains("Battlefield 6"), "{}", list.stdout);
+        let set = run_line(&mut app, &["--app-preset=Battlefield 6=Music"]);
+        assert!(!set.failed, "{}", set.stderr);
+        assert_eq!(app.app_rule_preset(), Some("Music"));
+        assert_eq!(heard(&app), Some("Music"), "a rule change acts at once");
+    }
+
     #[test]
     fn command_line_undo_overwrite_and_preset_replies_speak_the_rule() {
         let (mut app, _engine, _dir) = started();
