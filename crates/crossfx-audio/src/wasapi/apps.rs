@@ -250,38 +250,17 @@ impl<S: System> Engine<S> {
         }
         let now_ms = self.app_presets.clock_now(now);
 
-        // Frozen, or a failed listing still within its 3 s: hold the choice and the streams; the
-        // chooser is told it is frozen so no timer runs.
-        if lane.frozen
-            || self
-                .app_presets
-                .failed_since
-                .is_some_and(|since| now.saturating_duration_since(since) < LISTING_FAILURE_HOLD)
-        {
-            let rules = self.app_presets.rules.clone();
-            let input = ChoiceInput {
-                rules: &rules,
-                plays: &[],
-                front: None,
-                enabled: true,
-                frozen: true,
-            };
-            let _ = self.app_presets.chooser.observe(now_ms, &input);
+        if lane.frozen {
+            self.hold_choice(now_ms);
             return;
         }
         let has_rules = self.app_presets.rules.iter().any(|rule| rule.has_preset);
         let Some(sessions) = self.system.playback_sessions(&endpoint, has_rules) else {
-            if self.app_presets.failed_since.is_none() {
-                self.app_presets.failed_since = Some(now);
-                let rules = self.app_presets.rules.clone();
-                let input = ChoiceInput {
-                    rules: &rules,
-                    plays: &[],
-                    front: None,
-                    enabled: true,
-                    frozen: true,
-                };
-                let _ = self.app_presets.chooser.observe(now_ms, &input);
+            // Held for its 3 s, and asked again at every tick meanwhile: one failure that passes
+            // costs one tick.
+            let since = *self.app_presets.failed_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < LISTING_FAILURE_HOLD {
+                self.hold_choice(now_ms);
             } else if !self.app_presets.gave_up {
                 // The 3 s are up: nobody, and no streams, until the sessions can be listed again.
                 self.app_presets.gave_up = true;
@@ -374,6 +353,19 @@ impl<S: System> Engine<S> {
                 .map_or(key, |(known, ..)| known.clone())
         });
         self.report_app_presets(in_force, streams);
+    }
+
+    /// Hold the choice and the streams while the lane is frozen or its sessions cannot be listed:
+    /// the chooser is told it is frozen, so that no timer of its runs.
+    fn hold_choice(&mut self, now_ms: u64) {
+        let input = ChoiceInput {
+            rules: &self.app_presets.rules,
+            plays: &[],
+            front: None,
+            enabled: true,
+            frozen: true,
+        };
+        let _ = self.app_presets.chooser.observe(now_ms, &input);
     }
 
     /// Stop watching the output lane's sessions for presets by application and tell the GUI nobody
