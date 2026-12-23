@@ -17,6 +17,7 @@ use crossfx_core::apo::{
     APO_CONTEXT_GUID, APO_DLL_NAME, APO_JOURNAL_KEY, APO_SETUP_EXE, APO_STATE_KEY,
 };
 use crossfx_core::fxvad::{self, RegValue};
+use crossfx_core::identity::BINARY;
 use crossfx_hardening::Refusal;
 use crossfx_hardening::journal::{self, JournalError, JournalStore, ProtectedKey};
 use crossfx_hardening::lock::{
@@ -74,7 +75,8 @@ use windows::Win32::System::Services::{
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, QueryServiceStatusEx, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE, SERVICE_CONTROL_STOP,
     SERVICE_ENUMERATE_DEPENDENTS, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE,
@@ -1330,39 +1332,113 @@ fn wait_service(svc: SC_HANDLE, target: u32, timeout: Duration) -> Result<(), Os
     }
 }
 
-fn request_stop(handle: SC_HANDLE) -> Result<(), OsError> {
-    let mut status = SERVICE_STATUS::default();
-    match unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) } {
-        Ok(()) => {}
-        Err(error) => {
-            let code = code_of(&error);
-            // ERROR_SERVICE_NOT_ACTIVE (1062): already stopped, fine.
-            if code != 1062 {
-                return Err(OsError::new("ControlService(STOP)", code));
-            }
-        }
-    }
-    Ok(())
+/// Whether a service that answered STOP with the error `code` may stop all the same, so that this
+/// run has to see to its start: `ERROR_SERVICE_NOT_ACTIVE` (1062), it is stopped already;
+/// `ERROR_SERVICE_REQUEST_TIMEOUT` (1053), it was too busy to answer within 30 s but may have the
+/// request and stop later; `ERROR_SERVICE_CANNOT_ACCEPT_CTRL` (1061), it is stopping or starting.
+fn may_stop_after(code: u32) -> bool {
+    matches!(code, 1053 | 1061 | 1062)
 }
 
-fn start_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
-    match unsafe { StartServiceW(handle, None) } {
-        Ok(()) => {}
-        Err(error) => {
-            let code = code_of(&error);
-            // ERROR_SERVICE_ALREADY_RUNNING (1056): already running, fine.
-            if code != 1056 {
-                return Err(OsError::new("StartServiceW", code));
+fn request_stop(handle: SC_HANDLE) -> Result<(), OsError> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) }.or_else(|error| {
+        let code = code_of(&error);
+        if may_stop_after(code) {
+            Ok(())
+        } else {
+            Err(OsError::new("ControlService(STOP)", code))
+        }
+    })
+}
+
+/// One service and the time spent on it (a trait so that the waits below are tested without a
+/// service and without waiting).
+trait ServiceProbe {
+    /// The service's current state (`SERVICE_STOPPED` and so on).
+    fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError>;
+    /// `StartServiceW`; the error is its code.
+    fn start(&mut self) -> Result<(), u32>;
+    /// Wait a moment and return the time since the probe was made.
+    fn pause(&mut self) -> Duration;
+}
+
+/// Wait until a service told to stop has stopped: up to `limit`, and up to `stopping_limit` while
+/// it says that it is stopping, for it cannot be started before it has.
+fn settle_service(probe: &mut impl ServiceProbe, limit: Duration, stopping_limit: Duration) {
+    while let Ok(state) = probe.state() {
+        let limit = if state == SERVICE_STOP_PENDING {
+            stopping_limit
+        } else {
+            limit
+        };
+        if state == SERVICE_STOPPED || probe.pause() >= limit {
+            return;
+        }
+    }
+}
+
+/// Start a service and wait up to `limit` until it runs. `ERROR_SERVICE_ALREADY_RUNNING` (1056)
+/// is also the answer of one that is still stopping, so a service seen stopped is started again
+/// until the limit.
+fn start_until_running(probe: &mut impl ServiceProbe, limit: Duration) -> Result<(), OsError> {
+    loop {
+        match probe.start() {
+            Ok(()) | Err(1056) => {}
+            Err(code) => return Err(OsError::new("StartServiceW", code)),
+        }
+        loop {
+            let state = probe.state()?;
+            if state == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if probe.pause() >= limit {
+                return Err(OsError::new("wait_service_state", 1460));
+            }
+            if state == SERVICE_STOPPED {
+                break;
             }
         }
     }
-    wait_service(handle, SERVICE_RUNNING.0, timeout)
+}
+
+/// [`ServiceProbe`] on an open service handle.
+struct ScmProbe {
+    handle: SC_HANDLE,
+    since: Instant,
+}
+
+impl ScmProbe {
+    fn new(handle: SC_HANDLE) -> Self {
+        Self {
+            handle,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl ServiceProbe for ScmProbe {
+    fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError> {
+        let mut status = SERVICE_STATUS::default();
+        unsafe { QueryServiceStatus(self.handle, &raw mut status) }
+            .map_err(|error| os_error("QueryServiceStatus", &error))?;
+        Ok(status.dwCurrentState)
+    }
+
+    fn start(&mut self) -> Result<(), u32> {
+        unsafe { StartServiceW(self.handle, None) }.map_err(|error| code_of(&error))
+    }
+
+    fn pause(&mut self) -> Duration {
+        std::thread::sleep(Duration::from_millis(100));
+        self.since.elapsed()
+    }
 }
 
 /// The service control calls of the Audiosrv restart, by service name (a trait so that the order
 /// and the recovery of [`restart_services`] are tested without touching a service).
 trait ServiceControl {
-    /// Send STOP. `Ok` means the service is stopping or stopped.
+    /// Send STOP. `Ok` means the service is stopping or stopped, or may yet stop.
     fn request_stop(&mut self, name: &str) -> Result<(), OsError>;
     /// Wait until it is stopped, within the normal limit.
     fn wait_stopped(&mut self, name: &str) -> Result<(), OsError>;
@@ -1458,13 +1534,20 @@ impl ServiceControl for ScmControl<'_> {
 
     fn settle(&mut self, name: &str) {
         if let Ok(handle) = self.handle(name) {
-            let _ = wait_service(handle, SERVICE_STOPPED.0, Duration::from_secs(20));
+            settle_service(
+                &mut ScmProbe::new(handle),
+                Duration::from_secs(20),
+                Duration::from_secs(40),
+            );
         }
     }
 
     fn start(&mut self, name: &str) -> Result<(), OsError> {
         let limit = if name == AUDIOSRV { 15 } else { 10 };
-        start_service(self.handle(name)?, Duration::from_secs(limit))
+        start_until_running(
+            &mut ScmProbe::new(self.handle(name)?),
+            Duration::from_secs(limit),
+        )
     }
 }
 
@@ -2872,6 +2955,15 @@ impl Os for WindowsOs {
         }
     }
 
+    fn app_installed(&mut self) -> bool {
+        apo_folder().map_or(true, |folder| {
+            folder
+                .join(format!("{BINARY}.exe"))
+                .try_exists()
+                .unwrap_or(true)
+        })
+    }
+
     fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError> {
         let folder = apo_folder()?;
         // Fixed system wrapper: cmd.exe from System32 waits a few seconds (for this process to
@@ -3416,11 +3508,13 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        FINALIZE_TASK_SDDL, ServiceControl, clear_old_dll, clear_old_dll_with,
-        endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml, restart_services,
-        sessions_can_observe,
+        FINALIZE_TASK_SDDL, SERVICE_RUNNING, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP_PENDING,
+        SERVICE_STOPPED, ServiceControl, ServiceProbe, clear_old_dll, clear_old_dll_with,
+        endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml, may_stop_after,
+        restart_services, sessions_can_observe, settle_service, start_until_running,
     };
     use crate::os::{BOOT_MARKER_TOLERANCE, OsError, boot_marker_matches};
+    use std::time::Duration;
 
     #[test]
     fn the_finalizer_task_and_file_cleanup_strings_are_fixed_and_uninjectable() {
@@ -3564,6 +3658,82 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// A service whose state changes with time: the state from each second on. Every pause is a
+    /// second; a start of a stopped service makes it run, one of any other is refused with 1056.
+    struct TimedService {
+        states: Vec<(u64, SERVICE_STATUS_CURRENT_STATE)>,
+        now: u64,
+    }
+
+    impl TimedService {
+        fn new(states: &[(u64, SERVICE_STATUS_CURRENT_STATE)]) -> Self {
+            Self {
+                states: states.to_vec(),
+                now: 0,
+            }
+        }
+
+        fn current(&self) -> SERVICE_STATUS_CURRENT_STATE {
+            self.states
+                .iter()
+                .rfind(|(from, _)| *from <= self.now)
+                .expect("a state from 0 on")
+                .1
+        }
+    }
+
+    impl ServiceProbe for TimedService {
+        fn state(&mut self) -> Result<SERVICE_STATUS_CURRENT_STATE, OsError> {
+            Ok(self.current())
+        }
+        fn start(&mut self) -> Result<(), u32> {
+            if self.current() != SERVICE_STOPPED {
+                return Err(1056);
+            }
+            self.states = vec![(0, SERVICE_RUNNING)];
+            Ok(())
+        }
+        fn pause(&mut self) -> Duration {
+            self.now += 1;
+            Duration::from_secs(self.now)
+        }
+    }
+
+    #[test]
+    fn a_service_that_stops_late_is_waited_for_and_started_again() {
+        let secs = Duration::from_secs;
+        // Every answer after which the service may still stop counts as a stop; a refusal does not.
+        for code in [1053, 1061, 1062] {
+            assert!(may_stop_after(code), "{code}");
+        }
+        for code in [5, 1051, 1052] {
+            assert!(!may_stop_after(code), "{code}");
+        }
+        // Stopping for longer than the normal limit: waited for while it says so.
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING), (30, SERVICE_STOPPED)]);
+        settle_service(&mut service, secs(20), secs(40));
+        assert_eq!(service.now, 30);
+        // Still running after a stop it did not answer: waited for up to the normal limit.
+        let mut service = TimedService::new(&[(0, SERVICE_RUNNING), (12, SERVICE_STOPPED)]);
+        settle_service(&mut service, secs(20), secs(40));
+        assert_eq!(service.now, 12);
+        for (state, limit) in [(SERVICE_RUNNING, 20), (SERVICE_STOP_PENDING, 40)] {
+            let mut service = TimedService::new(&[(0, state)]);
+            settle_service(&mut service, secs(20), secs(40));
+            assert_eq!(service.now, limit);
+        }
+        // The start comes while it is still stopping ("already running"): it is started again.
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING), (5, SERVICE_STOPPED)]);
+        assert!(start_until_running(&mut service, secs(15)).is_ok());
+        assert_eq!(service.current(), SERVICE_RUNNING);
+        let mut service = TimedService::new(&[(0, SERVICE_STOP_PENDING)]);
+        assert!(start_until_running(&mut service, secs(15)).is_err());
+        assert_eq!(service.now, 15);
+        let mut service = TimedService::new(&[(0, SERVICE_RUNNING)]);
+        assert!(start_until_running(&mut service, secs(15)).is_ok());
+        assert_eq!(service.now, 0);
     }
 
     fn restart(fail: &[&'static str]) -> (FakeServices, Result<(), OsError>) {

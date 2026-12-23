@@ -859,6 +859,11 @@ pub trait Os {
     /// # Errors
     /// The task exists and could not be deleted.
     fn delete_finalize_task(&mut self) -> Result<(), OsError>;
+    /// Whether CrossFX itself is installed: `crossfx.exe` is in the folder of the APO files. The
+    /// uninstallers remove it (or queue it for the restart, which Windows does before any task
+    /// starts), so with it there the APO files belong to an installation. `true` when it cannot be
+    /// told: files left behind do less harm than files missing.
+    fn app_installed(&mut self) -> bool;
     /// Schedule the fixed file cleanup after this process exits (uninstaller-created pending
     /// removal): a system command wrapper (`cmd.exe` from System32) waits briefly and
     /// deletes the fixed APO files under `<ProgramFiles>\CrossFX` — `crossfx-apo-setup.exe`,

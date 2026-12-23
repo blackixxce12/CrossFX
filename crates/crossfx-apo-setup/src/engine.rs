@@ -56,6 +56,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Run time limit of a mutating run (`deadline` + watchdog in the entry point).
 pub const RUN_LIMIT: Duration = Duration::from_secs(120);
 
+/// What a run must have left of [`RUN_LIMIT`] to begin an Audiosrv restart. A service that answers
+/// late (30 s), stops late (15 s, then 40 s more) and starts late (15 s) takes 100 s, and the
+/// watchdog, 10 s behind the limit, ends the process whatever it is doing: between the stop and
+/// the start that would leave the computer without sound. With less time the restart stays
+/// pending, as while something plays.
+const RESTART_RESERVE: Duration = Duration::from_secs(90);
+
+fn time_to_restart(deadline: &Deadline<SystemClock>) -> bool {
+    deadline.remaining() >= RESTART_RESERVE
+}
+
 /// Options of a mutating verb.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -725,7 +736,9 @@ fn load_journal<O: Os>(os: &mut O) -> JournalLoad {
 /// APO on every playback device of a user who only ever set the microphone up.
 ///
 /// The `.msi` rollback of 1.2.1 and 1.2.2 wrote `Registered = 1` when only microphone entries
-/// remained, so that flag is not believed when the journal knows nothing but microphones.
+/// remained, so that flag is not believed when the journal knows nothing but microphones, nor
+/// when it is still the rollback's own (`LastOutcome = rolled_back`) and the journal has no
+/// entry: the microphone was removed since.
 #[must_use]
 pub fn previous_registration(
     journal: Option<&Journal>,
@@ -737,7 +750,12 @@ pub fn previous_registration(
     }
     let capture_only_journal =
         journal.is_some_and(|j| !j.endpoints.is_empty() && !j.has_render_entries());
-    if state.is_some_and(|s| s.registered) && !capture_only_journal {
+    let no_entries = journal.is_none_or(|j| j.endpoints.is_empty());
+    if state.is_some_and(|s| {
+        s.registered
+            && !capture_only_journal
+            && !(no_entries && s.last_outcome == OUTCOME_ROLLED_BACK)
+    }) {
         return true;
     }
     let pending = state.is_some_and(|s| s.pending_removal);
@@ -844,17 +862,26 @@ fn restored_composite(entry: &EndpointEntry, fresh: &EndpointSnapshot) -> Option
     }
 }
 
+/// The journal entry for writing `plan` on the endpoint. `unfinished`: `old_entry` is of a
+/// registration that was interrupted, which this run finishes.
 fn entry_from_plan(
     guid: &str,
     plan: &EligiblePlan,
     fresh: &EndpointSnapshot,
     old_entry: Option<EndpointEntry>,
+    unfinished: bool,
     run_id: &str,
 ) -> EndpointEntry {
     if let Some(mut entry) = old_entry {
         // Existing ownership record: keep its earliest prior and creator where the list still
         // carries our CLSID or the prior matches; update the written list when we write again.
         if plan.needs_composite_write {
+            if !plan.already_listed && !unfinished {
+                // Our CLSID was gone (a removal waiting for a restart, another program) and this
+                // run puts it back, so a rollback of this run takes it out again. A write that an
+                // interrupted run announced and never made stays that run's.
+                entry.added_by = run_id.to_owned();
+            }
             if entry.composite_prior == plan.composite_prior || plan.already_listed {
                 // Only moved to the front: the prior stays. But if another program has changed
                 // its entries since, the recorded prior no longer is what removal should leave.
@@ -1354,7 +1381,7 @@ fn register_early_failure<O: Os>(
         None,
         restart_pending,
         state_before.is_some_and(|s| s.pending_removal),
-        state_before.is_some_and(|s| s.pending_remove_files),
+        false,
         None,
         OUTCOME_FAILED,
         step,
@@ -1586,7 +1613,7 @@ fn path_e_with_capture<O: Os>(
                 }
             }
         }
-        if !original_blocks && !os.active_render_sessions(&affected) {
+        if !original_blocks && time_to_restart(deadline) && !os.active_render_sessions(&affected) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     report_restart = true;
@@ -1926,7 +1953,7 @@ fn capture_only_path_e<O: Os>(
             false
         };
         let active = !affected.is_empty() && os.active_capture_sessions(&affected);
-        if !original_blocks && !active && !render_active {
+        if !original_blocks && !active && !render_active && time_to_restart(deadline) {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -2218,10 +2245,17 @@ fn register_from_installer<O: Os>(
         }
         JournalLoad::Error(error) => return os_failure("journal read", &error),
     };
-    let state_before = match os.read_state() {
+    let mut state_before = match os.read_state() {
         Ok(state) => state,
         Err(error) => return os_failure("EngineState read", &error),
     };
+    // The files are installed again, however this run ends: the finalizer of an earlier uninstall
+    // must not delete them after the restart. Written first, for many of the ways out below write
+    // no state. A failed write is no reason to stop: the finalizer also looks for crossfx.exe.
+    if let Some(state) = state_before.as_mut().filter(|s| s.pending_remove_files) {
+        state.pending_remove_files = false;
+        let _ = os.write_state(state);
+    }
     let endpoints = match os.list_endpoints() {
         Ok(endpoints) => endpoints,
         Err(error) => return os_failure("endpoint enumeration", &error),
@@ -2662,7 +2696,10 @@ fn register_core<O: Os>(
             let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
             let affected_guids =
                 collect_affected_guids_opt(&initial_endpoints, existing_journal.as_ref());
-            if !original_blocks && !os.active_render_sessions(&affected_guids) {
+            if !original_blocks
+                && time_to_restart(deadline)
+                && !os.active_render_sessions(&affected_guids)
+            {
                 match os.restart_audiosrv() {
                     Ok(status) => {
                         restart_performed = true;
@@ -2694,9 +2731,6 @@ fn register_core<O: Os>(
             |s| s.registered,
         );
         let prior_pending = state_before.as_ref().is_some_and(|s| s.pending_removal);
-        let prior_pending_files = state_before
-            .as_ref()
-            .is_some_and(|s| s.pending_remove_files);
         let registered_by_this_run = if state_before.as_ref().is_none_or(|s| !s.registered) {
             Some(run_id.as_str())
         } else {
@@ -2712,7 +2746,7 @@ fn register_core<O: Os>(
             registered_by_this_run,
             restart_pending,
             prior_pending,
-            prior_pending_files,
+            false,
             None,
             outcome,
             error_final,
@@ -2771,6 +2805,12 @@ fn register_core<O: Os>(
     } else if journal_was_new {
         journal.engine_state_created_by = None;
     }
+    let unfinished = orig_journal.as_ref().is_some_and(|j| {
+        matches!(
+            j.stage,
+            Stage::Preparing | Stage::Registering | Stage::Repairing
+        )
+    });
     let mut lines: Vec<String> = Vec::new();
     if let Some(prev) = &orig_journal
         && prev.stage != Stage::Done
@@ -2792,8 +2832,11 @@ fn register_core<O: Os>(
         before.as_ref().is_some_and(|s| s.restart_pending) || replacement_needs_restart
     };
     // Only a registration that succeeds ends a removal pending from before and the user's
-    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends either way: whoever runs
-    // a set-up has the APO files installed (again), so the finalizer must not delete them.
+    // `RemovedByUser`; a failed one leaves both. `PendingRemoveFiles` ends with every state this
+    // run writes: whoever runs a set-up has the APO files installed (again), so the finalizer must
+    // not delete them. An installer's run has cleared it before anything could fail
+    // (`register_from_installer`); for a run that ends before its first write, the finalizer
+    // itself keeps the files of an installed CrossFX.
     let removal_pending_before = state_before.as_ref().is_some_and(|s| s.pending_removal);
     let write_journal_now =
         |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
@@ -2936,8 +2979,14 @@ fn register_core<O: Os>(
         match verdict {
             Verdict::Eligible(plan) => {
                 let old_entry = find_entry(&journal, &fresh.guid).cloned();
-                let new_entry =
-                    entry_from_plan(&fresh.guid, &plan, &fresh, old_entry.clone(), &run_id);
+                let new_entry = entry_from_plan(
+                    &fresh.guid,
+                    &plan,
+                    &fresh,
+                    old_entry.clone(),
+                    unfinished,
+                    &run_id,
+                );
                 let adopted_new_entry = old_entry.is_none();
                 let needs_list_write = plan.needs_modes_write || plan.needs_composite_write;
                 // An existing ownership entry with no list write and an existing context key
@@ -3333,7 +3382,10 @@ fn register_core<O: Os>(
     let mut aud_after = aud;
     if will_try_restart {
         let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
-        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+        if !original_blocks
+            && time_to_restart(deadline)
+            && !os.active_render_sessions(&affected_guids)
+        {
             match os.restart_audiosrv() {
                 Ok(status) => {
                     restart_performed = true;
@@ -3856,6 +3908,7 @@ fn removal<O: Os>(
         // Empty guids is uncertain (pending removal/tampered journal): fail closed without asking.
         if !original_blocks
             && !affected_guids.is_empty()
+            && time_to_restart(deadline)
             && !os.active_render_sessions(&affected_guids)
         {
             match os.restart_audiosrv() {
@@ -4671,10 +4724,13 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
             "finalizer: the journal could not be deleted; pending removal kept",
         );
     }
+    // The flag is of an uninstall. With crossfx.exe there CrossFX is installed (again), and its
+    // files stay, also when its installer's set-up could not get as far as clearing the flag.
+    let remove_files = state.pending_remove_files && !os.app_installed();
     // Registry cleanup finished. Now update/delete EngineState and remove the scheduled task; only
     // after both succeed is the post-exit file cleanup scheduled (so a failure never leaves a
     // pending state with the helper deleted or an orphan SYSTEM task).
-    let state_was_deleted = if state.pending_remove_files {
+    let state_was_deleted = if remove_files {
         if let Err(error) = os.delete_state() {
             let _ = record_finalizer_failure(os, &state, "state_delete", now);
             return Report::new(
@@ -4748,7 +4804,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         }
         return Report::with_lines(Exit::Failed, lines);
     }
-    if state.pending_remove_files {
+    if remove_files {
         if let Err(error) = os.schedule_file_cleanup_after_exit() {
             // State and task were already cleaned; restore the pending state and the task so the
             // next start retries instead of leaving the uninstall half-finished with files on disk.
@@ -4779,7 +4835,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         );
     } else {
         lines.push(
-            "the APO files were left in place (only an uninstaller-created pending removal removes them)"
+            "the APO files were left in place (only an uninstaller-created pending removal removes them, and only with CrossFX gone)"
                 .to_owned(),
         );
     }
