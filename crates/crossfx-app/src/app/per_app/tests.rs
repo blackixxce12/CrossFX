@@ -3076,6 +3076,68 @@ mod windows_rule_tests {
     }
 
     #[test]
+    fn a_rule_that_ended_on_a_failed_stash_gives_the_own_preset_back_after_the_autosave() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Left,
+            PowerOff,
+        }
+        for end in [End::Left, End::PowerOff] {
+            let (mut app, _engine, dir) = started();
+            select_output(&mut app, "Gaming");
+            app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "RulePreset");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            block_autosave(dir.path());
+            match end {
+                End::Left => force(&mut app, None, t + Duration::from_millis(100)),
+                End::PowerOff => app.end_rule_on_power_off(t + Duration::from_millis(100)),
+            }
+            assert!(app.apps.rule_stash_failed, "{end:?}");
+            assert_eq!(app.app_rule_in_force(), None, "{end:?}");
+            assert_eq!(heard(&app), Some("RulePreset"), "{end:?}");
+            assert_eq!(app.rule_deadline(t), None, "{end:?}: nothing to retry yet");
+            // The disk is writable again: the next autosave keeps the edits, and the user's own
+            // preset is back without another rule or a pick.
+            std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+            if end == End::PowerOff {
+                app.state.power = false;
+            }
+            let due = app.autosave_due.expect("an edit is due to autosave");
+            app.poll_audio_at(due + Duration::from_secs(1));
+            app.poll_audio_at(due + Duration::from_secs(5));
+            assert_eq!(heard(&app), Some("Music"), "{end:?}");
+            assert_eq!(app.settings().output_preset, "Music", "{end:?}");
+            assert!(!app.apps.own_preset_due, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_pick_after_a_failed_stash_is_the_users_own_and_nothing_takes_it_back() {
+        let (mut app, _engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.apps.last_auto_switch = None;
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        block_autosave(dir.path());
+        force(&mut app, None, t + Duration::from_millis(100));
+        assert!(app.apps.own_preset_due);
+        std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+        select_output(&mut app, "Volume Boost");
+        app.poll_audio_at(t + Duration::from_secs(90));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.settings().output_preset, "Volume Boost");
+        assert!(!app.apps.own_preset_due);
+        assert_eq!(app.rule_deadline(t + Duration::from_secs(91)), None);
+    }
+
+    #[test]
     fn a_failed_stash_giving_way_clears_on_ordinary_undo_and_preset_select() {
         #[derive(Clone, Copy, Debug)]
         enum Action {
