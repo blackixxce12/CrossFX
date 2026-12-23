@@ -10,6 +10,7 @@
 //!   value, no elevation) and the two-phase `register`, `repair`, `remove`, `unhook` flows on
 //!   [`os::Os`], with the write-ahead journal, CAS restore, rollback by run id, SEC-10 DLL
 //!   finalization and the D18 Audiosrv restart rule;
+//! - [`offer`]: what the installers may offer on this computer (the read-only verb `offer`);
 //! - [`win`]: the real Windows calls (never called by tests); [`os`]: the trait and its data;
 //! - `fake` and `tests`: the in-memory system and the fault-injection tests.
 //!
@@ -27,6 +28,7 @@ pub mod cli;
 pub mod decide;
 pub mod engine;
 pub mod exit;
+pub mod offer;
 pub mod os;
 pub mod win;
 
@@ -47,6 +49,9 @@ use crate::exit::Exit;
 
 /// The watchdog's margin over the run's step-checked deadline.
 const WATCHDOG_MARGIN: Duration = Duration::from_secs(10);
+
+/// `offer`'s whole time limit.
+const OFFER_LIMIT: Duration = Duration::from_secs(20);
 
 /// The watchdog's line, written without the stdout lock before `TerminateProcess`.
 const WATCHDOG_LINE: &str =
@@ -70,10 +75,12 @@ fn options_of(command: &Command) -> Option<Options> {
             restart_audio,
             no_restart,
             capture_only,
+            apo,
         } => Some(Options {
             from_installer: *from_installer,
             driver_outcome: *driver_outcome,
             run_start: *run_start,
+            apo: *apo,
             record_id: record_id.clone(),
             restart_audio: *restart_audio,
             no_restart: *no_restart,
@@ -148,6 +155,29 @@ fn run(command: Command, os: &mut win::WindowsOs) -> ExitCode {
                 ExitCode::from(Exit::Failed.code())
             }
         },
+        Command::Offer => {
+            // The installer's page waits for the answer.
+            let watchdog = Watchdog::arm(OFFER_LIMIT, || {
+                win::emergency_line("the time limit was reached inside a system call");
+                win::terminate_now(u32::from(Exit::TimeLimit.code()));
+            });
+            let answer = offer::apo_offer_here();
+            watchdog.disarm();
+            match answer {
+                Ok(offer) => {
+                    print(&[format!(
+                        "crossfx-apo-setup {}: what the installer may offer",
+                        env!("CARGO_PKG_VERSION")
+                    )]);
+                    print(&offer.lines());
+                    ExitCode::from(Exit::Changed.code())
+                }
+                Err(error) => {
+                    eprintln!("crossfx-apo-setup: this computer could not be checked: {error}");
+                    ExitCode::from(Exit::Failed.code())
+                }
+            }
+        }
         Command::Finalize => {
             let deadline = Deadline::starting_now(engine::RUN_LIMIT);
             let watchdog = Watchdog::arm(engine::RUN_LIMIT + WATCHDOG_MARGIN, || {
@@ -210,7 +240,7 @@ pub fn main_entry() -> ExitCode {
         }
     };
     if !command.is_mutating() {
-        // `plan`/`status` never need COM (they read the registry only) and no elevation/place.
+        // `plan`/`status`/`offer` never need COM (they read the registry only) and no elevation/place.
         let mut os = win::WindowsOs::new();
         return run(command, &mut os);
     }
