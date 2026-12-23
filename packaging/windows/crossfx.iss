@@ -2335,6 +2335,7 @@ end;
 
 procedure ApoUninstallStep;
 var
+  Pending: Cardinal;
   Code: Integer;
   Lines: TArrayOfString;
   Success: Boolean;
@@ -2364,6 +2365,10 @@ begin
   end
   else
     Log('The APO step: the helper did not start; the APO files stay loadable');
+  // As the .msi's ApoRestartCheck: a removal left pending needs the restart whatever the exit code.
+  if RegQueryDWordValue(HKLM64, CrossFxKey + '\EngineState', 'PendingRemoval', Pending) and
+    (Pending = 1) then
+    UninstallRestart := True;
   if not Success then
   begin
     if ApoUninstallNote = '' then

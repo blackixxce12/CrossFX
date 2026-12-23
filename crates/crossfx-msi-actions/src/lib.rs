@@ -53,6 +53,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE};
+
 mod msi;
 
 pub use msi::{
@@ -133,6 +135,20 @@ fn remove_or_set_aside(
     }
 }
 
+/// Whether a file name is one [`remove_or_set_aside`] gives: a file of the APO that Windows
+/// removes at its next start.
+fn is_set_aside(name: &str) -> bool {
+    [APO_DLL_NAME, APO_SETUP_EXE]
+        .iter()
+        .any(|file| name.starts_with(file) && name.ends_with(".del"))
+}
+
+/// Whether an uninstall ends with a request for a restart: the removal itself waits for one
+/// (`pending_removal`, the helper's value), or only a file that was in use does.
+fn restart_for_the_apo(pending_removal: Option<u32>, set_aside: bool) -> bool {
+    pending_removal == Some(1) || set_aside
+}
+
 /// `FXVADRUNSTART` read back: a FILETIME in decimal, nothing else.
 #[must_use]
 pub fn parse_run_start(text: &str) -> Option<u64> {
@@ -184,6 +200,16 @@ mod tests {
         let done = remove_or_set_aside(path, |_| busy(), rename, queue);
         assert!(done.contains("renamed to crossfx_apo.dll.0.del"), "{done}");
         assert_eq!(calls.take(), [aside]);
+        // ApoRestartCheck knows the file by its name and asks for the restart it needs.
+        assert!(is_set_aside("crossfx_apo.dll.0.del"));
+        assert!(is_set_aside("crossfx_apo.dll.old.12.del"));
+        assert!(is_set_aside("crossfx-apo-setup.exe.0.del"));
+        for name in ["crossfx_apo.dll", "crossfx_apo.dll.old", "notes.del"] {
+            assert!(!is_set_aside(name), "{name}");
+        }
+        assert!(restart_for_the_apo(Some(1), false));
+        assert!(restart_for_the_apo(None, true));
+        assert!(!restart_for_the_apo(None, false) && !restart_for_the_apo(Some(0), false));
 
         // Neither removed nor renamed: the file's own name is never queued.
         let done = remove_or_set_aside(path, |_| busy(), |_, _| busy(), queue);
