@@ -2025,12 +2025,24 @@ impl Lane {
 /// Leaving APO for a lane mode waits for the effect to acknowledge the disengaged blob before
 /// the output lane starts its stream again (TECH-11): a fresh heartbeat with
 /// `applied_generation >= generation` and a state other than Processing, or
-/// [`apo::APO_DISENGAGE_WAIT`] at most.
+/// [`apo::APO_DISENGAGE_WAIT`] at most — the rest of the engaged lease while the blob could not be
+/// written, since the effect processes on until then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ApoDisengage {
-    since: Instant,
+    until: Instant,
     generation: u32,
     endpoints: Vec<String>,
+    /// The endpoint the effect ran on, while the disengaged blob is not written there.
+    unwritten: Option<String>,
+}
+
+/// The endpoints a disengaged blob could not be written to, tried again until it is or the lease
+/// of the engaged one before it is up: from then on the effect has disengaged by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApoDisengageRetry {
+    endpoints: Vec<String>,
+    next: Instant,
+    until: Instant,
 }
 
 /// What one run of a lane's rules chose, and what it spent choosing it.
@@ -2330,6 +2342,8 @@ pub(crate) struct Engine<S: System> {
     apo_next_probe: Instant,
     /// The disengage acknowledgement waited for while leaving APO for a lane mode (TECH-11).
     apo_disengage_pending: Option<ApoDisengage>,
+    /// The disengaged blob's failed writes ([`Self::retry_apo_disengage`]).
+    apo_disengage_retry: Option<ApoDisengageRetry>,
     /// Set by [`UiToAudio::DisengageApo`] while the app runs the remove helper: disengage and do
     /// not re-engage until `RefreshApo` clears it, even though the resolution still says APO.
     apo_suspended: bool,
@@ -2540,6 +2554,7 @@ impl<S: System> Engine<S> {
             apo_retry_at: None,
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
+            apo_disengage_retry: None,
             apo_suspended: false,
             capture_probe: capture_apo::CaptureProbe::default(),
             capture_path: None,
@@ -3878,21 +3893,84 @@ impl<S: System> Engine<S> {
     }
 
     /// Write a disengaged blob to `endpoints` with the next generation, stamping the session as
-    /// disengaged. Returns the generation written.
+    /// disengaged. A failed write is tried again ([`Self::retry_apo_disengage`]). Returns the
+    /// generation written.
     fn write_disengage(&mut self, endpoints: &[String], params: &DspParams, now: Instant) -> u32 {
         let now_ft = self.system.now_filetime();
         let blob = self.apo_session.next_blob(false, *params, now_ft);
         let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+        let mut failed = Vec::new();
         for id in endpoints {
             if let Err(error) = self.system.write_apo_blob(id, &bytes) {
                 log::warn!("APO mode: could not write the disengaged blob to {id}: {error}");
+                failed.push(id.clone());
             }
         }
+        let lease = Duration::from_millis(u64::from(crossfx_core::apo::APO_LEASE_MS));
+        let engaged_until = self
+            .apo_session
+            .last_push
+            .filter(|_| self.apo_session.engaged)
+            .map(|at| at + lease);
+        self.apo_disengage_retry =
+            engaged_until
+                .filter(|_| !failed.is_empty())
+                .map(|until| ApoDisengageRetry {
+                    endpoints: failed,
+                    next: now + Duration::from_millis(200),
+                    until,
+                });
         let generation = blob.generation;
         self.apo_session.record_write(None, blob, now);
         self.reset_apo_runtime_status();
         self.apo_last_change_generation = generation;
         generation
+    }
+
+    /// Write the disengaged blob again where it could not be written, every 200 ms while the
+    /// session stays disengaged and the engaged lease before it runs.
+    fn retry_apo_disengage(&mut self, now: Instant) {
+        let Some(mut retry) = self.apo_disengage_retry.take() else {
+            return;
+        };
+        let Some(blob) = self.apo_session.last_blob.filter(|blob| !blob.engaged) else {
+            return;
+        };
+        if now >= retry.until {
+            return;
+        }
+        if now >= retry.next {
+            retry.next = now + Duration::from_millis(200);
+            let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+            let mut written = Vec::new();
+            retry
+                .endpoints
+                .retain(|id| match self.system.write_apo_blob(id, &bytes) {
+                    Ok(()) => {
+                        written.push(id.clone());
+                        false
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "APO mode: writing the disengaged blob to {id} again failed: {error}"
+                        );
+                        true
+                    }
+                });
+            if let Some(pending) = self.apo_disengage_pending.as_mut()
+                && pending
+                    .unwritten
+                    .as_ref()
+                    .is_some_and(|id| written.contains(id))
+            {
+                // The effect has it now: the ordinary wait for its acknowledgement.
+                pending.unwritten = None;
+                pending.until = pending.until.min(now + apo::APO_DISENGAGE_WAIT);
+            }
+        }
+        if !retry.endpoints.is_empty() {
+            self.apo_disengage_retry = Some(retry);
+        }
     }
 
     /// Disengage the APO at once (power off, detach, sleep, shutdown, the original FxSound,
@@ -3919,6 +3997,7 @@ impl<S: System> Engine<S> {
     fn leave_apo(&mut self, wait_for_lane: bool, now: Instant) {
         self.last_now = now;
         let was_engaged = self.apo_session.engaged || self.apo_session.active_endpoint.is_some();
+        let active = self.apo_session.active_endpoint.clone();
         let endpoints = self.apo_disengage_endpoints(None);
         let generation = if was_engaged {
             let params = self.drain_apo_output_events();
@@ -3934,10 +4013,22 @@ impl<S: System> Engine<S> {
             None
         };
         if wait_for_lane && let Some(generation) = generation {
+            // Only where the effect ran, and only while that device is there: one that went plays
+            // nothing, and the write to it fails for good.
+            let retry = self.apo_disengage_retry.as_ref();
+            let unwritten = active.filter(|active| {
+                retry.is_some_and(|retry| retry.endpoints.contains(active))
+                    && self.endpoints.iter().any(|endpoint| endpoint.id == *active)
+            });
+            let bounded = now + apo::APO_DISENGAGE_WAIT;
+            let until = retry
+                .filter(|_| unwritten.is_some())
+                .map_or(bounded, |retry| bounded.max(retry.until));
             self.apo_disengage_pending = Some(ApoDisengage {
-                since: now,
+                until,
                 generation,
                 endpoints,
+                unwritten,
             });
             self.lanes.output.needs_rules = self.lanes.output.enabled;
         }
@@ -3946,7 +4037,7 @@ impl<S: System> Engine<S> {
 
     /// Check the disengage acknowledgement while leaving APO for a lane (TECH-11): a fresh
     /// heartbeat with `applied_generation >= generation` and a state other than Processing ends
-    /// the wait; so does [`apo::APO_DISENGAGE_WAIT`], with a warning. Once done the output lane's
+    /// the wait; so does its end ([`ApoDisengage`]), with a warning. Once done the output lane's
     /// rules run again.
     fn check_apo_disengage_ack(&mut self, now: Instant) {
         let Some(pending) = self.apo_disengage_pending.clone() else {
@@ -3962,13 +4053,12 @@ impl<S: System> Engine<S> {
                 break;
             }
         }
-        let timed_out = now.saturating_duration_since(pending.since) >= apo::APO_DISENGAGE_WAIT;
+        let timed_out = now >= pending.until;
         if acknowledged || timed_out {
             if timed_out && !acknowledged {
                 log::warn!(
-                    "APO mode: the effect did not acknowledge the disengage within {:?}; \
-                     starting the output lane anyway",
-                    apo::APO_DISENGAGE_WAIT
+                    "APO mode: the effect did not acknowledge the disengage in time; starting the \
+                     output lane anyway"
                 );
             }
             self.apo_disengage_pending = None;
@@ -4251,6 +4341,9 @@ impl<S: System> Engine<S> {
     /// lane-mode stages and do not run in APO mode (1.2.0 scope); the mute bit travels in `params`.
     fn sync_apo(&mut self, now: Instant) {
         self.last_now = now;
+        // Before the early return: a stale engaged blob must not outlive a transient failure, in
+        // whatever mode the engine is by now.
+        self.retry_apo_disengage(now);
         if !self.apo_effective() && !self.apo_session.engaged {
             self.apo_heartbeat_fresh = false;
             self.apo_heartbeat_processing = false;

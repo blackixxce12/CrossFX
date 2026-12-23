@@ -1950,3 +1950,123 @@ fn a_default_the_user_moves_off_the_effect_s_device_stays_there_with_a_ranking_t
     }
     assert_eq!(moved(&h), []);
 }
+
+fn engaged_writes(h: &mut Harness) -> Vec<(String, bool)> {
+    take_writes(h)
+        .into_iter()
+        .map(|(id, blob)| (id, blob.engaged))
+        .collect()
+}
+
+#[test]
+fn a_failed_disengaged_write_is_retried_until_the_lease_is_up() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    let _ = take_writes(&mut h);
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    assert!(!h.engine.apo_session.engaged);
+    let attempts = h.fake().apo_write_attempts;
+    h.tick(Duration::from_millis(199));
+    assert_eq!(h.fake().apo_write_attempts, attempts);
+    h.tick(Duration::from_millis(1));
+    assert_eq!(h.fake().apo_write_attempts, attempts + 1);
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    assert_eq!(engaged_writes(&mut h), [(speakers().id, false)]);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(engaged_writes(&mut h), [], "written once");
+
+    // Nothing to stop once the effect's own lease has run out.
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.fake().apo_write_error = Some("gone".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    h.tick(Duration::from_millis(u64::from(APO_LEASE_MS)));
+    assert!(h.engine.apo_disengage_retry.is_none());
+    // And an engagement in between is never undone by an old retry.
+    h.fake().apo_write_error = None;
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    h.fake().apo_write_error = None;
+    let _ = take_writes(&mut h);
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    h.tick(Duration::from_millis(400));
+    assert_eq!(engaged_writes(&mut h).last(), Some(&(speakers().id, true)));
+    assert!(h.engine.apo_session.engaged);
+}
+
+#[test]
+fn a_lane_waits_out_the_lease_of_an_effect_it_could_not_disengage() {
+    // Never written: the lane starts once the effect has stopped by itself.
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    let lease = Duration::from_millis(u64::from(APO_LEASE_MS));
+    h.tick(lease - Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.tick(Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_some());
+
+    // Written on a retry: the ordinary bounded wait from there.
+    let mut h = apo_beside_a_cable();
+    h.start();
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    h.tick(apo::APO_DISENGAGE_WAIT - Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_none());
+    h.tick(Duration::from_millis(1));
+    assert!(h.engine.lanes.output.stream.is_some());
+
+    // The effect's device is unplugged: nothing plays there, and nothing waits for its lease.
+    let headphones = headphones();
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![
+            speakers(),
+            headphones.clone(),
+            microphone(),
+            cable_in,
+            cable_out,
+        ],
+        all_roles(&headphones.id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[headphones.id.as_str()],
+    );
+    h.start();
+    assert!(h.engine.apo_session.engaged);
+    h.fake().apo_write_error = Some("no such device".to_owned());
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != headphones.id);
+    *h.fake().defaults.get_mut(OUT) = all_roles(&speakers().id);
+    h.fake().apo_probe = usable_probe(&[]);
+    h.send(UiToAudio::RescanDevices);
+    assert!(h.engine.apo_disengage_pending.is_some());
+    h.tick(apo::APO_DISENGAGE_WAIT);
+    assert!(h.engine.apo_disengage_pending.is_none());
+}
