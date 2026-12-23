@@ -4039,15 +4039,20 @@ impl<S: System> Engine<S> {
 
     /// Check the disengage acknowledgement while leaving APO for a lane (TECH-11): a fresh
     /// heartbeat with `applied_generation >= generation` and a state other than Processing ends
-    /// the wait; so does its end ([`ApoDisengage`]), with a warning. Once done the output lane's
-    /// rules run again.
+    /// the wait; so does its end ([`ApoDisengage`]), with a warning. While the blob is not written
+    /// where the effect ran, another endpoint's answer says nothing of the effect that still
+    /// processes there. Once done the output lane's rules run again.
     fn check_apo_disengage_ack(&mut self, now: Instant) {
         let Some(pending) = self.apo_disengage_pending.clone() else {
             return;
         };
         let now_ft = self.system.now_filetime();
         let mut acknowledged = false;
-        for id in &pending.endpoints {
+        for id in pending
+            .endpoints
+            .iter()
+            .filter(|_| pending.unwritten.is_none())
+        {
             if let Some(hb) = self.system.read_apo_heartbeat(id)
                 && apo::heartbeat_acknowledges_disengage(&hb, now_ft, pending.generation)
             {

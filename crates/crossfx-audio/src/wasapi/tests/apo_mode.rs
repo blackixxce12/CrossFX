@@ -2072,6 +2072,51 @@ fn a_lane_waits_out_the_lease_of_an_effect_it_could_not_disengage() {
 }
 
 #[test]
+fn another_endpoints_answer_does_not_end_the_wait_for_the_effect_that_still_runs() {
+    let headphones = headphones();
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![
+            speakers(),
+            headphones.clone(),
+            microphone(),
+            cable_in,
+            cable_out,
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones.id.as_str()],
+    );
+    h.start();
+    assert_eq!(
+        h.engine.apo_session.active_endpoint.as_deref(),
+        Some(speakers().id.as_str())
+    );
+    h.fake().apo_write_error = Some("CAPX busy".to_owned());
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    // The headphones got the blob and their effect answers; the speakers' has not heard of it.
+    let generation = h.engine.apo_session.generation;
+    let answer = |h: &mut Harness, id: &str, state, generation| {
+        let now_ft = h.fake().filetime;
+        h.fake()
+            .apo_heartbeats
+            .insert(id.to_owned(), heartbeat(state, generation, now_ft));
+    };
+    answer(&mut h, &headphones.id, ApoAckState::Disengaged, generation);
+    h.tick(Duration::from_millis(100));
+    assert!(h.engine.lanes.output.stream.is_none());
+    assert!(h.engine.apo_disengage_pending.is_some());
+
+    // Written on a retry, and answered.
+    h.fake().apo_write_error = None;
+    h.tick(Duration::from_millis(200));
+    answer(&mut h, &speakers().id, ApoAckState::Disengaged, generation);
+    h.tick(Duration::from_millis(10));
+    assert!(h.engine.lanes.output.stream.is_some());
+}
+
+#[test]
 fn the_original_fxsound_keeps_the_default_it_claims_while_it_runs() {
     let mut h = apo_harness(
         vec![speakers(), fxsound(), microphone()],
