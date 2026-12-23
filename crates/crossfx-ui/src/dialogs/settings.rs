@@ -63,7 +63,7 @@ use super::{
     draw_wrapped, link, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ModesPane};
+use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane};
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
@@ -1330,7 +1330,10 @@ impl SettingsState {
                 "vendor_effects" => tr(MIC_CAPTURE_VENDOR_EFFECTS),
                 "enhancements_off" => tr(MIC_CAPTURE_ENHANCEMENTS_OFF),
                 "effect_pack" => tr("An effect pack of Windows is in use"),
-                "ineligible" | "malformed_fx" => tr(MIC_CAPTURE_INELIGIBLE),
+                "ineligible" | "malformed_fx" => crate::modes::input_reason_of(
+                    crossfx_core::audio_mode::InputReason::Ineligible,
+                    self.modes.microphone.as_deref(),
+                ),
                 "device_format" | "unsupported_format" => tr(MIC_CAPTURE_FORMAT),
                 "out_of_memory" => tr(MIC_CAPTURE_OUT_OF_MEMORY),
                 "windows_10" => tr("Windows 11 only"),
@@ -1351,15 +1354,24 @@ impl SettingsState {
     /// incomplete, not loaded or waiting for a restart: one confirmation and UAC, like entry 1.
     #[must_use]
     pub fn capture_setup_action(&self) -> Option<SettingsAction> {
+        Some(match self.capture_setup_primary()? {
+            ApoPrimary::SetUp => SettingsAction::InputApoSetUp,
+            ApoPrimary::Restore | ApoPrimary::StartNow => SettingsAction::InputApoRepair,
+        })
+    }
+
+    /// Which of the selector's primary actions the capture APO's button is, for the state it is
+    /// in: the two are out of use at the same times ([`ModesPane::primary_disabled`]).
+    #[must_use]
+    pub fn capture_setup_primary(&self) -> Option<ApoPrimary> {
         let snapshot = self.capture_microphone.as_ref()?;
         if snapshot.path != "none" || !self.capture_pane_active() {
             return None;
         }
         match snapshot.state.as_str() {
-            "not_set_up" => Some(SettingsAction::InputApoSetUp),
-            "not_registered" | "not_loaded" | "restart_pending" => {
-                Some(SettingsAction::InputApoRepair)
-            }
+            "not_set_up" => Some(ApoPrimary::SetUp),
+            "not_registered" | "not_loaded" => Some(ApoPrimary::Restore),
+            "restart_pending" => Some(ApoPrimary::StartNow),
             _ => None,
         }
     }
@@ -4090,8 +4102,6 @@ pub const MIC_CAPTURE_NOT_REGISTERED: &str = "Not set up, press Repair";
 pub const MIC_CAPTURE_VENDOR_EFFECTS: &str = "Has the maker's own effects";
 /// Path `none` with audio enhancements off.
 pub const MIC_CAPTURE_ENHANCEMENTS_OFF: &str = "Audio enhancements are off";
-/// Path `none` when the microphone is otherwise ineligible.
-pub const MIC_CAPTURE_INELIGIBLE: &str = "Not a device CrossFX's effect can use";
 /// Path `none` when the microphone's format is outside the capture APO's scope.
 pub const MIC_CAPTURE_FORMAT: &str = "Format outside 16–192 kHz, 1–2 channels";
 /// Path `none` when Windows' audio had too little memory for the effect.
@@ -4590,12 +4600,22 @@ fn microphone_pane(
                 let label = state
                     .capture_setup_label()
                     .unwrap_or_else(|| tr(APO_SET_UP));
-                let button = echo_reference_row_rect(pane);
-                if TextButton::new(&label)
-                    .show(ui, button, palette, id.with("capture-setup"))
-                    .clicked()
-                {
+                let row = echo_reference_row_rect(pane);
+                let primary = state.capture_setup_primary();
+                let disabled = primary.is_some_and(|it| state.modes.primary_disabled(it));
+                let button = TextButton::new(&label).enabled(!disabled).show(
+                    ui,
+                    row,
+                    palette,
+                    id.with("capture-setup"),
+                );
+                if button.clicked() && !disabled {
                     response.push(action);
+                }
+                if !state.settings.hide_help_tooltips
+                    && let Some(tip) = primary.and_then(|it| state.modes.primary_tip(it))
+                {
+                    let _ = button.on_hover_text(tip);
                 }
             } else if state.capture_echo_value().is_some() {
                 let row = echo_reference_row_rect(pane);
@@ -10343,6 +10363,72 @@ mod tests {
             let calibrate = at(CALIBRATE_MICROPHONE).expect("there");
             let asked = window.click(&state, calibrate.center());
             assert_eq!(asked.is_empty(), grey, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn the_capture_setup_button_is_out_of_use_when_the_selectors_is() {
+        use crate::views::testing::texts;
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        use crossfx_core::audio_mode::{ApoFacts, ModeFacts, resolve};
+        let facts = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        for (snapshot, action, runs_beside_the_original) in [
+            ("not_set_up", SettingsAction::InputApoSetUp, true),
+            ("not_registered", SettingsAction::InputApoRepair, false),
+            ("not_loaded", SettingsAction::InputApoRepair, false),
+            ("restart_pending", SettingsAction::InputApoRepair, false),
+        ] {
+            for (busy, original) in [(false, false), (true, false), (false, true)] {
+                let mut state = microphone_state();
+                state.platform = Platform::WINDOWS;
+                state.has_microphone = true;
+                state.settings.audio_mode = AudioMode::Apo;
+                state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
+                state.settings.input_enabled = true;
+                state.capture_apo_supported = true;
+                state.modes = ModesPane {
+                    resolution: Some(resolve(&AudioMode::Apo, &facts)),
+                    apo_busy: busy,
+                    original_running: original,
+                    ..ModesPane::default()
+                };
+                state.capture_microphone = Some(ApoMicrophoneSnapshot {
+                    path: "none".to_owned(),
+                    state: snapshot.to_owned(),
+                    ..ApoMicrophoneSnapshot::default()
+                });
+                let label = state.capture_setup_label().expect("a button");
+                let mut window = Window::new(ThemeMode::Dark);
+                window.frame(&state, Vec::new());
+                let drawn = texts(&window.frame(&state, Vec::new()).1);
+                let button = drawn
+                    .iter()
+                    .find(|(text, ..)| *text == label)
+                    .expect("drawn")
+                    .1;
+                let asked = window.click(&state, button.center());
+                if busy || (original && !runs_beside_the_original) {
+                    assert!(asked.is_empty(), "{snapshot} {busy} {original}: {asked:?}");
+                } else {
+                    assert_eq!(
+                        asked,
+                        std::slice::from_ref(&action),
+                        "{snapshot} {busy} {original}"
+                    );
+                }
+            }
         }
     }
 

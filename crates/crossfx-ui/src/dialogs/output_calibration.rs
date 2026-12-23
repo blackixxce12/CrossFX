@@ -631,7 +631,17 @@ impl<'a> OutputCalibrationDialog<'a> {
         let chrome =
             DialogChrome::titled(&tr(TITLE)).show(ui, outer, palette, assets, id.with("chrome"));
         response.push_if(chrome.close_clicked, OcAction::Close);
-        response.push_if(ui.input(|i| i.key_pressed(Key::Escape)), OcAction::Escape);
+        // Escape in a delay being typed or in the open microphone list is that control's: it
+        // gives the value or the list up, and the window with its unsaved work stays. The list is
+        // still open here, before it is drawn; a text field has lost the focus already when the
+        // frame begins, so the frame before says whether one had it.
+        let typing_id = id.with("typing");
+        let taken = ui.data(|data| data.get_temp::<bool>(typing_id)) == Some(true)
+            || egui::Popup::is_any_open(ui.ctx());
+        response.push_if(
+            !taken && ui.input(|i| i.key_pressed(Key::Escape)),
+            OcAction::Escape,
+        );
         let content = chrome.content;
         let mut page = Page {
             ui,
@@ -670,6 +680,8 @@ impl<'a> OutputCalibrationDialog<'a> {
         if let Some(message) = view.message.as_ref().or(socket.as_ref()) {
             page.message(message);
         }
+        let typing = ui.ctx().text_edit_focused();
+        ui.data_mut(|data| data.insert_temp(typing_id, typing));
         response
     }
 }
@@ -2138,6 +2150,94 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert_eq!(actions, [OcAction::Escape]);
+    }
+
+    #[test]
+    fn escape_in_a_field_or_an_open_list_leaves_the_window_open() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        use egui::{Event, Modifiers, PointerButton};
+        let escape = || Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for page in [OcPage::Delays, OcPage::Measure] {
+            let view = sample(page);
+            let ctx = super::super::tests::test_context();
+            let mut assets = AssetCache::new();
+            let mut frame = |events: Vec<Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, view.window_size())),
+                    events,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                let mut output = ctx.run_ui(input, |ui| {
+                    let outer = Rect::from_min_size(egui::Pos2::ZERO, view.window_size());
+                    actions = OutputCalibrationDialog::new(&view)
+                        .show(
+                            ui,
+                            outer,
+                            Palette::new(ThemeMode::Dark),
+                            &mut assets,
+                            "test",
+                        )
+                        .actions;
+                });
+                let texts: Vec<(String, Rect)> = std::mem::take(&mut output.shapes)
+                    .into_iter()
+                    .filter_map(|clipped| match clipped.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.text().to_owned(),
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                output.drop_without_applying_deltas();
+                (actions, texts)
+            };
+            frame(vec![]);
+            let (_, texts) = frame(vec![]);
+            let wanted = if page == OcPage::Delays {
+                "1.25"
+            } else {
+                "Microphone (USB)"
+            };
+            let pos = texts
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .unwrap_or_else(|| panic!("{wanted} in {texts:?}"))
+                .1
+                .center();
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos)]);
+            frame(vec![press(true)]);
+            frame(vec![press(false)]);
+            frame(vec![]);
+            assert!(
+                ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx),
+                "{page:?}: the control took the click"
+            );
+            let (actions, _) = frame(vec![escape()]);
+            assert!(
+                !actions.contains(&OcAction::Escape),
+                "{page:?}: {actions:?}"
+            );
+            frame(vec![]);
+            assert!(!ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx));
+            // With the control let go of, Escape is the window's again.
+            let (actions, _) = frame(vec![escape()]);
+            assert_eq!(actions, [OcAction::Escape], "{page:?}");
+        }
     }
 
     /// The delay page with eight channels, and the measurement page in its timing, bass and

@@ -306,6 +306,22 @@ impl App {
         if run.input && matches!(run.command, ApoCommand::Register | ApoCommand::Repair) {
             self.apo_input_setup = true;
         }
+        // A set-up or a repair registers the capture APO on the microphone in use now, and a
+        // removal in the Audio input tab is that microphone's: the user's word on it, whoever
+        // chose it. Not on one that cannot have the effect: nothing is decided about it here.
+        if (run.input || run.command != ApoCommand::Remove)
+            && self.audio_input.as_ref().is_some_and(|resolution| {
+                matches!(
+                    resolution.facts.selected,
+                    crossfx_core::audio_mode::SelectedMicrophone::Eligible { .. }
+                )
+            })
+        {
+            self.users_microphone = self
+                .apo_microphone
+                .as_ref()
+                .and_then(|snapshot| snapshot.endpoint.clone());
+        }
         // Path E finds its due capture microphone in `HKCU\Software\CrossFX\Mode`: write it
         // synchronously before the helper starts (plan 2.2, and 1.2.1 input setup).
         self.note_mode_record();

@@ -573,6 +573,75 @@ fn select_preset_refuses_modified_current_and_envelope_violations_without_changi
 }
 
 #[test]
+fn a_preset_is_checked_against_the_equalizer_that_is_heard() {
+    let mut fixture = fresh_fixture();
+    let factory = fixture.dir.path().join("factory");
+    for (name, eq_on, boost) in [
+        ("Hidden boost", false, 12.0),
+        ("Heard boost", true, 12.0),
+        ("Heard step", true, 3.0),
+        ("Heard cut", true, -12.0),
+        ("Off", false, 0.0),
+    ] {
+        let mut preset = preset_with_bass(name, 0.0);
+        preset.eq_on = eq_on;
+        for band in &mut preset.eq_bands {
+            band.boost_db = boost;
+        }
+        crossfx_preset::save(&preset, &factory.join(format!("{name}.fac"))).expect("save preset");
+    }
+    let app = &mut fixture.app;
+    app.presets.rescan();
+    app.refresh_preset_list();
+    let pick = |app: &mut App, name: &str| {
+        let at = app
+            .state
+            .presets
+            .iter()
+            .position(|preset| preset.name == name)
+            .expect("listed");
+        app.handle(&[UiAction::SelectPreset(at)]);
+    };
+    let select = |name: &str| McpOp::SelectPreset {
+        preset: name.to_owned(),
+    };
+    // The equalizer is off and its gains are +12 dB: nobody hears them, so a preset that plays
+    // the same gains is a raise of 12 dB, by either way of selecting it.
+    pick(app, "Hidden boost");
+    assert_eq!(ok(app, McpOp::GetStatus)["eq_bands"][0]["gain_db"], 12.0);
+    let refused = error(app, select("Heard boost"));
+    assert_eq!(refused.code, McpErrorCode::Refused);
+    app.state.devices = vec![
+        device("cap.speakers", "Speakers", true),
+        device("cap.headphones", "Headphones", false),
+    ];
+    app.state.selected_output = Some(0);
+    app.devices_seen = true;
+    app.settings.remember_device_preset(
+        "cap.headphones",
+        "Headphones",
+        "Heard boost",
+        "headphone",
+        DeviceDirection::Output,
+    );
+    let refused = error(
+        app,
+        McpOp::SelectOutputDevice {
+            device: "Headphones".to_owned(),
+        },
+    );
+    assert_eq!(refused.code, McpErrorCode::Refused);
+    // What the tools report stays the gains as set.
+    assert_eq!(ok(app, McpOp::GetStatus)["eq_bands"][0]["gain_db"], 12.0);
+    assert_eq!(ok(app, select("Heard step"))["preset"], "Heard step");
+    // Taking heard cuts away is a raise too; hiding a boost is not.
+    pick(app, "Heard cut");
+    assert_eq!(error(app, select("Off")).code, McpErrorCode::Refused);
+    pick(app, "Heard boost");
+    assert_eq!(ok(app, select("Hidden boost"))["preset"], "Hidden boost");
+}
+
+#[test]
 fn select_output_device_checks_readiness_envelope_and_matches_only_outputs() {
     let mut fixture = fresh_fixture();
     let app = &mut fixture.app;

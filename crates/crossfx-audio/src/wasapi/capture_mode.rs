@@ -11,6 +11,7 @@
 
 use std::time::{Duration, Instant};
 
+use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
     ApoAckState, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CLSID_CAPTURE_APO,
     CaptureApoHoldOutcome, MIC_APO,
@@ -22,6 +23,7 @@ use super::capture_apo::{
     self, CAPTURE_DISENGAGE_BOUND, CAPTURE_LOAD_TIMEOUT, CaptureHeartbeatView, CaptureProbe,
 };
 use super::{Engine, System};
+use crate::devices;
 
 /// The calibration wizard's hold on the capture blob: the disengaged blob's generation, the
 /// lock counter observed before disengagement (a new lock must be seen), and the outcome once
@@ -48,32 +50,68 @@ fn path_label(path: MicApoPath) -> &'static str {
 }
 
 impl<S: System> Engine<S> {
-    /// The microphone the user picked, the settings' remembered one, or the followed default, if
-    /// it is listed now.
+    /// The microphone the effect is for: the one the user picked, the settings' remembered one,
+    /// or the followed default, if it is listed now.
+    ///
+    /// Never a virtual cable or a device of CrossFX's own, by whichever of the three it is named:
+    /// the default is CrossFX's own cable while the input lane stands on it, and the settings may
+    /// have kept a cable picked before there was an effect. No effect can be on one, so it says
+    /// nothing about which microphone the user speaks into, and that is the lane's to say
+    /// ([`Self::lanes_microphone`]).
     fn capture_selected_microphone_id(&self) -> Option<String> {
-        let listed = |id: &str| {
-            !id.is_empty()
-                && self.endpoints.iter().any(|endpoint| {
-                    endpoint.direction == crossfx_core::DeviceDirection::Input && endpoint.id == id
-                })
-        };
-        let picked = self
+        let picked = match self
             .memory
-            .get(crossfx_core::DeviceDirection::Input)
+            .get(DeviceDirection::Input)
             .user_selected
-            .as_str();
-        if !picked.is_empty() {
-            return listed(picked).then(|| picked.to_owned());
+            .as_str()
+        {
+            "" => self.saved.input.as_str(),
+            picked => picked,
+        };
+        let named = if picked.is_empty() {
+            self.defaults.get(DeviceDirection::Input).main()?
+        } else {
+            picked
+        };
+        // CrossFX's own recording endpoints are among them: every one is a virtual device's.
+        if self.virtual_inputs.contains(named) {
+            return self.lanes_microphone();
         }
-        if !self.saved.input.is_empty() {
-            return listed(&self.saved.input).then(|| self.saved.input.clone());
+        self.endpoints
+            .iter()
+            .any(|endpoint| endpoint.direction == DeviceDirection::Input && endpoint.id == named)
+            .then(|| named.to_owned())
+    }
+
+    /// The real microphone the input lane processes, or the one its rules would choose
+    /// ([`devices::choose_device`]) were there no virtual device to choose; `None` with no real
+    /// microphone.
+    fn lanes_microphone(&self) -> Option<String> {
+        let real = self.offered_infos(|endpoint| {
+            endpoint.direction == DeviceDirection::Input && endpoint.virtual_kind().is_none()
+        });
+        let lane = &self.lanes.input;
+        let processed = lane.target.as_ref().filter(|target| {
+            lane.stream
+                .as_ref()
+                .is_some_and(|stream| !stream.plan().capture_only)
+                && real.iter().any(|device| device.name == **target)
+        });
+        if let Some(target) = processed {
+            return Some(target.clone());
         }
-        let defaults = self.defaults.get(crossfx_core::DeviceDirection::Input);
-        let main = defaults
-            .main_role()
-            .and_then(|role| defaults.get(role))
-            .unwrap_or("");
-        listed(main).then(|| main.to_owned())
+        devices::choose_device(
+            &real,
+            DeviceDirection::Input,
+            "",
+            self.users_default(DeviceDirection::Input, &real).as_deref(),
+            // No device is a newcomer to a question asked anew each time.
+            &[],
+            self.memory.get(DeviceDirection::Input),
+            self.preference.get(DeviceDirection::Input),
+        )
+        .ok()
+        .map(|selection| selection.target)
     }
 
     fn read_capture_probe(&mut self, selected_id: Option<&str>) -> CaptureProbe {

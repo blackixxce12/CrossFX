@@ -1960,3 +1960,150 @@ fn auto_input_follows_only_effective_or_setting_up_output_apo() {
     assert!(!h.engine.capture_session.engaged);
     assert!(take_capture_writes(&mut h).is_empty());
 }
+
+/// An APO machine with VB-CABLE, `inputs` its microphones, whose recording default is `default`
+/// and whose settings save `saved` (a cable by its name there, with `is_cable`).
+fn cabled_harness(inputs: &[Endpoint], default: &str, saved: &str, is_cable: bool) -> Harness {
+    let mut endpoints = vec![speakers()];
+    endpoints.extend(inputs.iter().cloned());
+    let mut h = harness_with(
+        endpoints,
+        all_roles(&speakers().id),
+        all_roles(default),
+        &StartOptions {
+            audio_mode: AudioMode::Apo,
+            audio_input_mode: crossfx_core::AudioInputMode::Apo,
+            input_device: saved.to_owned(),
+            input_device_is_cable: is_cable,
+            ..StartOptions::default()
+        },
+    );
+    h.fake().apo_probe = render_probe(&[speakers().id.as_str()]);
+    h.fake().capture_probe = mic_probe(&microphone().id);
+    h
+}
+
+fn selected_id(h: &Harness) -> Option<&str> {
+    h.engine.capture_probe.selected_id.as_deref()
+}
+
+#[test]
+fn a_cable_is_never_the_effects_microphone_by_whichever_way_it_is_named() {
+    let [_, cable_out] = cable();
+    let mic = microphone();
+    let inputs = [cable_out.clone(), mic.clone()];
+
+    // Picked in this run.
+    let mut h = cabled_harness(&inputs, &mic.id, "", false);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: cable_out.id.clone(),
+        direction: IN,
+    });
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()), "picked");
+    assert_eq!(
+        h.engine.lanes.input.target.as_deref(),
+        Some(mic.id.as_str())
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.endpoint.as_deref(), Some(mic.id.as_str()));
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        !writes.is_empty(),
+        "the effect works on the real microphone"
+    );
+    assert!(writes.iter().all(|(id, _)| *id == mic.id), "{writes:?}");
+
+    // Saved by the settings.
+    let mut h = cabled_harness(&inputs, &mic.id, &cable_out.id, true);
+    h.start();
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()), "saved");
+
+    // Windows' default, nothing picked.
+    let mut h = cabled_harness(&inputs, &cable_out.id, "", false);
+    h.start();
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()), "the default");
+}
+
+#[test]
+fn a_saved_cable_that_was_uninstalled_leaves_the_lanes_microphone_and_an_unplugged_one_none() {
+    let mic = microphone();
+    let [_, cable_out] = cable();
+    let mut h = cabled_harness(std::slice::from_ref(&mic), &mic.id, &cable_out.id, true);
+    h.start();
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()));
+    // Uninstalled under a running CrossFX, with no word of the settings about it.
+    let mut h = cabled_harness(
+        &[cable_out.clone(), mic.clone()],
+        &mic.id,
+        &cable_out.id,
+        false,
+    );
+    h.start();
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != cable_out.id);
+    h.engine.devices_dirty = true;
+    let now = h.now;
+    h.engine.settle(now);
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()));
+    // A microphone the user picked that is not there is waited for, as ever.
+    let mut h = cabled_harness(std::slice::from_ref(&mic), &mic.id, &mic2().id, false);
+    h.start();
+    assert_eq!(selected_id(&h), None);
+}
+
+#[test]
+fn the_effects_microphone_beside_a_cable_is_the_one_the_lanes_rules_choose() {
+    let [_, cable_out] = cable();
+    let inputs = [cable_out.clone(), microphone(), mic2()];
+    for best in [microphone(), mic2()] {
+        // The default, behind a picked cable.
+        let mut h = cabled_harness(&inputs, &best.id, &cable_out.id, true);
+        h.start();
+        assert_eq!(selected_id(&h), Some(best.id.as_str()), "the default");
+        // The user's ranking, whatever the default.
+        let mut h = cabled_harness(&inputs, &cable_out.id, &cable_out.id, true);
+        h.start();
+        h.send(UiToAudio::SetDevicePriority {
+            direction: IN,
+            names: vec![cable_out.id.clone(), best.id.clone()],
+            new_devices_first: false,
+        });
+        h.send(UiToAudio::SelectDevice {
+            node_name: cable_out.id.clone(),
+            direction: IN,
+        });
+        assert_eq!(selected_id(&h), Some(best.id.as_str()), "the ranking");
+    }
+    // An ordinary microphone the user picked stays, whatever the default is.
+    let mut h = cabled_harness(&inputs, &cable_out.id, "", false);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: mic2().id,
+        direction: IN,
+    });
+    assert_eq!(selected_id(&h), Some(mic2().id.as_str()));
+}
+
+#[test]
+fn with_a_cable_as_the_only_input_there_is_no_microphone() {
+    let [_, cable_out] = cable();
+    let mut h = cabled_harness(
+        std::slice::from_ref(&cable_out),
+        &cable_out.id,
+        &cable_out.id,
+        true,
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: cable_out.id.clone(),
+        direction: IN,
+    });
+    assert_eq!(selected_id(&h), None);
+    assert_eq!(h.engine.capture_probe.selected, None);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.endpoint, None);
+    assert_ne!(snapshot.state, "ineligible");
+    assert!(take_capture_writes(&mut h).is_empty());
+}

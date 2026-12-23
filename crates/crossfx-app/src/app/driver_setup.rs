@@ -216,6 +216,13 @@ impl DriverTools {
             original_process_override: None,
         }
     }
+
+    /// Whether the helper that removes CrossFX's driver runs now.
+    pub(super) fn removing(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.verb == DriverHelperVerb::Remove)
+    }
 }
 
 impl App {
@@ -934,7 +941,14 @@ impl App {
                 self.settings.seen_external_fxsound = false;
                 self.clear_queued_driver_offer();
                 self.persist_settings();
-                self.driver_setup.quiet_loss = true;
+                // Only while the loss is still to come: once a resolution has moved off the driver
+                // there is nothing left to keep quiet, and an armed flag would swallow the next,
+                // unrelated loss.
+                self.driver_setup.quiet_loss = self
+                    .audio_mode
+                    .as_ref()
+                    .and_then(|resolution| resolution.effective)
+                    == Some(Entry::FxsoundCrossfx);
                 if self.settings.audio_mode == AudioMode::FxsoundCrossfx {
                     self.set_audio_mode(AudioMode::Auto);
                 }
@@ -1569,6 +1583,59 @@ mod tests {
         wait_idle(&mut app);
         assert!(!app.driver_busy());
         assert_eq!(*count.lock().expect("count"), 1);
+    }
+
+    #[test]
+    fn a_removal_from_the_window_raises_no_loss_notice_while_its_helper_runs() {
+        if !PLATFORM.audio_modes {
+            return;
+        }
+        for choice in [AudioMode::Auto, AudioMode::FxsoundCrossfx] {
+            let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let runner = move |request: DriverHelperRequest| {
+                if request.verb == DriverHelperVerb::Remove {
+                    entered_tx.send(()).expect("entered");
+                    let _ = release_rx.recv();
+                }
+                DriverRunResult::Exited(0)
+            };
+            let with_driver = facts_with(Some(DriverState::Working), false, None);
+            let without_driver = facts_with(None, false, None);
+            let mut app = start_with(with_driver, both(), runner);
+            app.settings.audio_mode = choice.clone();
+            app.receive(AudioToUi::AudioMode(resolve(&choice, &with_driver)));
+            app.state.dismiss_notification();
+            app.start_driver_remove();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while entered_rx.try_recv().is_err() {
+                assert!(Instant::now() < deadline, "the removal did not start");
+                std::thread::sleep(Duration::from_millis(2));
+                app.poll_audio_at(Instant::now());
+            }
+            // The device is gone while the helper still works: neither N4 nor N7.
+            app.receive(AudioToUi::AudioMode(resolve(&choice, &without_driver)));
+            assert_eq!(app.state.notification, None, "{choice:?}");
+            release_tx.send(()).expect("release");
+            wait_idle(&mut app);
+            assert_eq!(
+                app.state.notification.as_deref(),
+                Some(tr(DRIVER_REMOVED_NOTICE).as_str())
+            );
+            // The loss was seen already, so nothing is left armed: a driver installed later and
+            // lost by itself is said.
+            assert!(!app.driver_setup.quiet_loss, "{choice:?}");
+            app.receive(AudioToUi::AudioMode(resolve(
+                &AudioMode::Auto,
+                &with_driver,
+            )));
+            app.state.dismiss_notification();
+            app.receive(AudioToUi::AudioMode(resolve(
+                &AudioMode::Auto,
+                &without_driver,
+            )));
+            assert!(app.state.notification.is_some(), "{choice:?}");
+        }
     }
 
     #[test]
