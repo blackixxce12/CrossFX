@@ -1588,28 +1588,30 @@ fn routine<'a>(iss: &'a str, head: &str) -> &'a str {
 fn the_setup_programs_driver_step_holds() {
     let iss = text("crossfx.iss");
     assert!(iss.contains("#define HelperSha256 GetSHA256OfFile(HelperFile)"));
-    assert!(iss.contains("HelperSha256 = '{#HelperSha256}';"));
+    assert!(iss.contains("  HelperSha256 = '{#HelperSha256}';"));
+    assert!(iss.contains("#define ApoHelperSha256 GetSHA256OfFile(ApoHelperFile)"));
+    assert!(iss.contains("  ApoHelperSha256 = '{#ApoHelperSha256}';"));
     let elevated = routine(&iss, "function RunPlanElevated(");
     for wanted in [
         "DeleteFile(Helper);",
-        "ExtractTemporaryFile('crossfx-driver-setup.exe');",
+        "ExtractTemporaryFile(Exe);",
         "TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);",
         "Hash := GetSHA256OfStream(Stream);",
-        "if CompareText(Hash, HelperSha256) <> 0 then",
-        "ExecAndCaptureOutput(Helper, 'plan --summary'",
+        "if CompareText(Hash, Sha256) <> 0 then",
+        "ExecAndCaptureOutput(Helper, Params, ExpandConstant('{tmp}')",
         "Stream.Free;",
     ] {
         assert!(elevated.contains(wanted), "RunPlanElevated lacks {wanted}");
     }
     assert_eq!(
-        iss.matches("ExecAndCaptureOutput(Helper, 'plan --summary'")
+        iss.matches("ExecAndCaptureOutput(Helper, Params, ExpandConstant('{tmp}')")
             .count(),
         1,
         "the plan runs elevated outside RunPlanElevated"
     );
     let plan = routine(&iss, "function RunPlan(");
     assert!(plan.contains("if Started and FileExists(OutFile) then"));
-    assert!(plan.contains("Result := RunPlanElevated(Helper, Code, Lines);"));
+    assert!(plan.contains("Result := RunPlanElevated(Exe, Sha256, Who, Params, Code, Lines);"));
     let owned = routine(&iss, "function OwnedOnlyWanted: Boolean;");
     assert!(owned.contains(
         "(PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)))"
@@ -1676,7 +1678,9 @@ fn the_setup_programs_driver_step_holds() {
     );
     // The silent install that does not ask for the driver still runs the read-only plan.
     let decide = routine(&iss, "procedure DecidePlan;");
-    let plan_at = decide.find("RunPlan(Code, Lines)").expect("RunPlan");
+    let plan_at = decide
+        .find("RunPlan('crossfx-driver-setup.exe', HelperSha256, 'driver', 'plan --summary', Code, Lines)")
+        .expect("RunPlan");
     assert!(
         decide
             .find("if not Asked then\n    Exit;")
@@ -1819,7 +1823,7 @@ fn the_labels_filled_at_run_time_get_the_height_of_their_text() {
             at + 1
         );
     }
-    assert_eq!(filled, 3, "the reason, the driver's text and the last page");
+    assert_eq!(filled, 3, "the reason, the tasks' text and the last page");
 }
 
 /// The CI-only legs (T-C3, T-C4) look for what crossfx-core names and run only on a throw-away
@@ -2138,6 +2142,84 @@ const LOCAL_SCRATCH: [(&str, &str, &str); 5] = [
 /// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and
 /// every place of the code that writes into the local folder is one of the files above, so that a
 /// new file cannot slip past the policy.
+/// The APO's task: shown by every setup program on every computer, and what it may do there is the
+/// helper's word alone (`crossfx-apo-setup offer`; its lines, reasons and `--apo` words are pinned in
+/// that crate, `offer.rs` and `cli.rs`), which the script asks in the one way it asks a helper before anything is installed.
+#[test]
+fn the_setup_programs_apo_task_is_the_helpers_to_offer() {
+    let iss = text("crossfx.iss");
+    let common = outside_fxvad(&iss);
+    assert!(common.contains(
+        "\nName: \"apo\"; Description: \"{code:ApoTaskText}\"; GroupDescription: \
+         \"{cm:ApoGroup}\"; Flags: unchecked\n"
+    ));
+    assert!(iss.find("\nName: \"fxvad\";") < iss.find("\nName: \"apo\";"));
+    assert!(common.contains(
+        "\nSource: \"{#ApoHelperFile}\"; DestName: \"crossfx-apo-setup.exe\"; Flags: dontcopy \
+         noencryption\n"
+    ));
+
+    // The keys the script reads are the ones the helper writes, about the item of the task's name.
+    let ask = routine(&common, "procedure AskOffer(");
+    assert!(ask.contains("RunPlan(Exe, Sha256, Who, 'offer', Code, Lines) and (Code = 0)"));
+    for key in ["offered", "reason", "installed", "default"] {
+        assert!(
+            ask.contains(&format!("PlanValue(Lines, Offer.Item + '.{key}', 'any')")),
+            "AskOffer does not read {key}"
+        );
+    }
+    assert!(routine(&common, "function ApoTaskText(").contains(
+        "Apo.Item := 'apo';\n    AskOffer('crossfx-apo-setup.exe', ApoHelperSha256, 'APO', Apo);"
+    ));
+    // Every reason has its words, and the script has no condition of its own.
+    let reason = routine(&common, "function OfferTaskText(");
+    for code in [
+        "windows_10",
+        "arm64",
+        "not_x64",
+        "smart_app_control",
+        "console_sid_missing",
+        "no_device",
+    ] {
+        assert!(
+            reason.contains(&format!("Offer.Reason = '{code}'")),
+            "{code}"
+        );
+    }
+    assert!(!iss.contains("22000"));
+
+    // Refused: empty and grey each time the page comes up, whatever ticked it before.
+    let show = routine(&common, "procedure ShowOffer(");
+    let empty = show
+        .find("TasksList.Checked[I] := Ticked and Offer.Offered;")
+        .expect("the box");
+    let grey = show
+        .find("TasksList.ItemEnabled[I] := Offer.Offered;")
+        .expect("the item");
+    assert!(empty < grey);
+    let page = routine(&common, "procedure ShowTasksPage;");
+    assert!(page.ends_with("  end;\n  ShowApoTask;\n"), "{page}");
+    assert!(
+        routine(&common, "procedure CurPageChanged(")
+            .contains("    SetTaskDefaults;\n    if not WizardSilent then\n      ShowTasksPage;\n")
+    );
+
+    // The choice goes to the helper in its own words, and nothing where nothing was said.
+    let choice = routine(&common, "function ApoChoice: String;");
+    for word in ["on", "off", "keep"] {
+        assert!(choice.contains(&format!("' --apo={word}'")), "{word}");
+    }
+    assert!(choice.contains("begin\n  Result := '';\n  if WizardSilent then"));
+    assert!(choice.contains("else if not Apo.Offered then\n    Result := ' --apo=keep'"));
+    assert!(
+        routine(&common, "procedure ApoInstallStep;").contains("Params := Params + ApoChoice;")
+    );
+    assert!(
+        iss.contains("The effect for a microphone is turned on separately, in CrossFX's Settings."),
+        "the task does not say that the microphone effect is Settings' own"
+    );
+}
+
 #[test]
 fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
     let source = |path: &str| {
