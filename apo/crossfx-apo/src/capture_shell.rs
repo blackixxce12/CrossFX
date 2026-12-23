@@ -9,10 +9,10 @@
 //! * Engaged lock (blob live and `engaged && power` at `LockForProcess`, format in scope): the
 //!   locked latency is `EchoCanceller::latency_frames() + InputEngine::latency_frames()`, constant
 //!   for the lock. Sources switched with the dip (10 ms out / 20 ms in): full (canceller + presence
-//!   + voice chain, `echo_cancel` on), voice-only (voice chain, no canceller, `echo_cancel` off)
-//!     and delayed bit-exact pass-through at the same latency (disengaged, budget expired, mid-lock
-//!     disengage, or a wrong-format reference while `echo_cancel` is on). All three have the same
-//!     locked latency.
+//!   + voice chain, `echo_cancel` on), voice-only (voice chain, no canceller: `echo_cancel` off, or
+//!     a reference stream in a format the canceller does not take) and delayed bit-exact
+//!     pass-through at the same latency (disengaged, budget expired, mid-lock disengage). All
+//!     three have the same locked latency.
 //! * Disengaged/stale lock: direct bit-exact pass-through with latency 0 for the whole lock; an
 //!   engage arriving during it takes effect at the next lock.
 //! * Out-of-scope formats (not float32 16–192 kHz 1–2 channels) and non-processing modes: direct
@@ -431,14 +431,7 @@ impl CaptureShell {
         self.locked_latency = total_latency;
         self.locked_engaged = true;
         self.current = match blob {
-            Some(b) if b.echo_cancel => {
-                if self.ref_bad {
-                    Source::Bypass
-                } else {
-                    Source::Full
-                }
-            }
-            Some(_) => Source::VoiceOnly,
+            Some(b) => self.source_for(b.echo_cancel),
             None => Source::Bypass,
         };
         self.target = self.current;
@@ -448,6 +441,16 @@ impl CaptureShell {
             out_of_memory: false,
             latency_frames: total_latency,
             locked_engaged: true,
+        }
+    }
+
+    /// The source an engaged blob asks for. A reference stream the canceller cannot take costs
+    /// the echo cancelling only: the voice chain runs without it.
+    const fn source_for(&self, echo_cancel: bool) -> Source {
+        if echo_cancel && !self.ref_bad {
+            Source::Full
+        } else {
+            Source::VoiceOnly
         }
     }
 
@@ -503,15 +506,7 @@ impl CaptureShell {
             self.echo_verdict = EchoVerdict::Unknown;
         }
         let target = if desired {
-            if blob.echo_cancel {
-                if self.ref_bad {
-                    Source::Bypass
-                } else {
-                    Source::Full
-                }
-            } else {
-                Source::VoiceOnly
-            }
+            self.source_for(blob.echo_cancel)
         } else {
             Source::Bypass
         };

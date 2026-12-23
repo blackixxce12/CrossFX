@@ -168,7 +168,8 @@ impl CaptureApoSession {
 pub(crate) struct CaptureHeartbeatView {
     /// Fresh at `now`: non-zero pid, written_at non-zero, not future, at most 5 s old.
     pub fresh: bool,
-    /// Load evidence: fresh, processing mode and `state == Processing`.
+    /// Load evidence: fresh, processing mode, and the voice chain runs
+    /// ([`ApoCaptureHeartbeat::chain_runs`]).
     pub processing: bool,
     /// Fresh terminal state (`unsupported_format`, `out_of_memory`, `reference_format`): loaded,
     /// deliberately not processing (not negative load evidence).
@@ -196,6 +197,7 @@ pub(crate) fn heartbeat_view(
     let expected = processing_mode_code(mic_apo);
     let processing = heartbeat.processing_at_mode(now_ft, expected);
     let terminal = fresh
+        && !heartbeat.chain_runs()
         && matches!(
             heartbeat.state,
             ApoAckState::UnsupportedFormat
@@ -222,6 +224,7 @@ pub(crate) fn heartbeat_acknowledges_disengage(
     let reached = heartbeat.applied_generation.wrapping_sub(generation) < 0x8000_0000;
     heartbeat.fresh_at(now_ft)
         && reached
+        && !heartbeat.chain_runs()
         && matches!(
             heartbeat.state,
             ApoAckState::PassThrough
@@ -693,12 +696,21 @@ mod tests {
             (ApoAckState::Disengaged, false),
         ] {
             hb.state = state;
+            // The effect of 1.2 processed nothing in any of these.
+            hb.processed_frames = 0;
             let v = heartbeat_view(&hb, ft, MicApo::Default);
             assert!(
                 v.fresh && !v.processing && v.terminal == terminal,
                 "{state:?}"
             );
         }
+        // Since 1.3.0 an unusable reference costs the echo cancelling, not the voice chain: the
+        // microphone is processed, and a hold must not take it for untouched.
+        hb.state = ApoAckState::ReferenceFormat;
+        hb.processed_frames = 50;
+        let v = heartbeat_view(&hb, ft, MicApo::Default);
+        assert!(v.fresh && v.processing && !v.terminal);
+        assert!(!heartbeat_acknowledges_disengage(&hb, ft, 0));
         hb.state = ApoAckState::Processing;
         assert!(!heartbeat_acknowledges_disengage(
             &ApoCaptureHeartbeat {

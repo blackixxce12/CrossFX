@@ -729,7 +729,8 @@ fn capture_ack_state(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoAckStat
             .is_some_and(|b| b.engaged && b.params.power)
         && shared.lease_budget.load(Ordering::Relaxed) > 0;
     if live {
-        if nonrt.ref_bad {
+        // The voice chain runs either way: this says that the echo cancelling asked for does not.
+        if nonrt.ref_bad && nonrt.last_published.is_some_and(|b| b.echo_cancel) {
             ApoAckState::ReferenceFormat
         } else {
             ApoAckState::Processing

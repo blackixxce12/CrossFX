@@ -1631,11 +1631,23 @@ impl ApoCaptureHeartbeat {
         }
     }
 
+    /// Whether the voice chain runs: `Processing`, or `ReferenceFormat`, which since 1.3.0 costs
+    /// the echo cancelling only. The effect of 1.2 passed the microphone through in that state;
+    /// its count of processed frames stays at zero and tells the two apart.
+    #[must_use]
+    pub fn chain_runs(&self) -> bool {
+        match self.state {
+            ApoAckState::Processing => true,
+            ApoAckState::ReferenceFormat => self.processed_frames > 0,
+            _ => false,
+        }
+    }
+
     /// Load evidence for the build's processing mode code (`0` DEFAULT, `1` COMMUNICATIONS for
-    /// the communications-only gate outcome): fresh, that mode, `state == Processing`.
+    /// the communications-only gate outcome): fresh, that mode, and the voice chain runs.
     #[must_use]
     pub fn processing_at_mode(&self, now_filetime: u64, mode: u32) -> bool {
-        self.fresh_at(now_filetime) && self.mode == mode && self.state == ApoAckState::Processing
+        self.fresh_at(now_filetime) && self.mode == mode && self.chain_runs()
     }
 }
 

@@ -919,9 +919,7 @@ impl<S: System> Engine<S> {
         if outcome.is_none() && now.saturating_duration_since(hold.since) >= CAPTURE_DISENGAGE_BOUND
         {
             outcome = Some(match fresh {
-                Some(heartbeat)
-                    if heartbeat.state == ApoAckState::Processing && !is_new_lock(&heartbeat) =>
-                {
+                Some(heartbeat) if heartbeat.chain_runs() && !is_new_lock(&heartbeat) => {
                     CaptureApoHoldOutcome::MicrophoneInUse
                 }
                 _ => CaptureApoHoldOutcome::CouldNotConfirm,

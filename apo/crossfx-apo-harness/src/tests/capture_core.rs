@@ -173,3 +173,53 @@ fn the_heartbeat_names_the_reference_windows_gave_and_no_other() {
     drop(aux);
     finish(f);
 }
+
+/// Lock with a stereo reference, which the canceller does not take, and give the state and the
+/// loudest sample of the last of 40 blocks.
+fn with_an_unusable_reference(ep: &'static str, echo_cancel: bool) -> (ApoAckState, f32) {
+    let blob = encode_capture_blob(&ApoCaptureBlob {
+        engaged: true,
+        generation: 11,
+        renewed_at: now_ft(),
+        lease_ms: APO_LEASE_MS,
+        echo_cancel,
+        params: InputDspParams {
+            mute: true,
+            ..InputDspParams::default()
+        },
+        minor: 0,
+        budget_frames: 0,
+    });
+    let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));
+    let aux = Aux::of(&f);
+    aux.add(1, &[], &FakeMediaType::float32(2, 48_000))
+        .expect("a stereo reference");
+    lock(&f, &f.fmt);
+    let state = wait_capture_heartbeat(&f.store_state, |_| true).state;
+    let input = [0.25_f32; 480];
+    let mut output = [0.0_f32; 480];
+    for _ in 0..40 {
+        run_block(&f, &input, &mut output, 480, BUFFER_VALID);
+    }
+    unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
+    aux.remove(1);
+    drop(aux);
+    finish(f);
+    (state, output.iter().fold(0.0, |most, s| most.max(s.abs())))
+}
+
+/// R1-2: without a usable reference the echo stays, but the voice chain runs, and the
+/// microphone's mute with it: 1.2.2 passed the raw microphone through, muted or not.
+#[test]
+fn an_unusable_reference_leaves_the_voice_chain_running() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _hooks = HooksGuard::watcher_disabled();
+    const EP: &str = "{0.0.1.00000000}.{f1000000-0004-4111-8111-111111111111}";
+    let (state, loudest) = with_an_unusable_reference(EP, true);
+    assert_eq!(state, ApoAckState::ReferenceFormat);
+    assert_eq!(loudest, 0.0, "a muted microphone is silent");
+    // Nobody asked for the canceller, so nothing is missing.
+    let (state, loudest) = with_an_unusable_reference(EP, false);
+    assert_eq!(state, ApoAckState::Processing);
+    assert_eq!(loudest, 0.0);
+}
