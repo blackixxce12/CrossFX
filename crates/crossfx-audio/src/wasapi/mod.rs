@@ -4586,6 +4586,22 @@ impl<S: System> Engine<S> {
                 log::info!(
                     "APO mode: {node_name} is not a registered hardware output; the target stays"
                 );
+                let told = self.lanes.output.attached.clone();
+                if !self.lanes.output.enabled {
+                    // Picking a device switches the lane on, whichever device it then plays to.
+                    log::info!("enabling the output lane");
+                    self.lanes.output.enabled = true;
+                    self.apply_rules(DeviceDirection::Output, now);
+                }
+                self.publish_attachment(DeviceDirection::Output);
+                if self.lanes.output.attached == told {
+                    // The app shows the pick until the lane answers for it, and nothing about the
+                    // lane changed: told again where it stands.
+                    self.notify(AudioToUi::Attached {
+                        direction: DeviceDirection::Output,
+                        node_name: told,
+                    });
+                }
             }
             return;
         }

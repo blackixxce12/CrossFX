@@ -1834,3 +1834,54 @@ fn a_mode_changed_in_the_sleep_is_silent_until_the_wake() {
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(output_muted(&h), Some(false));
 }
+
+#[test]
+fn a_pick_apo_mode_cannot_take_is_answered_with_the_device_it_stays_on() {
+    let headphones = headphones();
+    let mut h = apo_harness(
+        vec![speakers(), headphones.clone(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    );
+    h.start();
+    let attached = |h: &Harness| -> Vec<Option<String>> {
+        h.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AudioToUi::Attached {
+                    direction: DeviceDirection::Output,
+                    node_name,
+                } => Some(node_name),
+                _ => None,
+            })
+            .collect()
+    };
+    let pick = |h: &mut Harness| {
+        h.send(UiToAudio::SelectDevice {
+            node_name: headphones.id.clone(),
+            direction: OUT,
+        });
+    };
+    let _ = attached(&h);
+    pick(&mut h);
+    assert_eq!(attached(&h), [Some(speakers().id)]);
+    pick(&mut h);
+    assert_eq!(
+        attached(&h),
+        [Some(speakers().id)],
+        "every pick is answered"
+    );
+    assert!(h.engine.apo_session.engaged);
+    assert_ne!(h.engine.memory.get(OUT).user_selected, headphones.id);
+
+    // With the lane off the pick switches it on, on the device the effect is set up on.
+    h.send(UiToAudio::DetachLane(OUT));
+    assert_eq!(attached(&h), [None]);
+    assert!(!h.engine.apo_session.engaged);
+    pick(&mut h);
+    assert_eq!(attached(&h), [Some(speakers().id)]);
+    assert!(h.engine.lanes.output.enabled);
+    assert!(h.engine.apo_session.engaged);
+}
