@@ -215,9 +215,9 @@ impl App {
 
     /// The selected microphone endpoint the capture APO is due on (`mic_apo_due`, plan 2.2):
     /// the bare braced endpoint GUID (helper canonical), or the empty string when it is known not
-    /// due. `None` means the engine has not reported any capture snapshot yet (startup ordering,
-    /// before the first `ApoMicrophone`): the caller must preserve the stored record and never
-    /// clear a registration on that race.
+    /// due. `None` means it is not known: the engine has not reported any capture snapshot yet
+    /// (startup ordering, before the first `ApoMicrophone`), or the selected microphone is not
+    /// connected. The caller must then preserve the stored record and never clear a registration.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
         if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
@@ -242,6 +242,20 @@ impl App {
         let setting_up_input = self.apo_input_setup || self.apo_input_completion;
         let chosen_apo = self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
             || resolution.chosen.chosen() == AudioInputMode::Apo;
+        // The selected microphone is not connected right now (a USB microphone unplugged, or not
+        // there yet at a start) and nothing else rules the capture APO out. That is not a
+        // decision against it: its registration stays in the registry with the device's key, and
+        // waking task C here would remove what only another administrator prompt can put back.
+        // An `apo` choice keeps it even while a free cable stands in; `auto` only where it would
+        // use the APO once the microphone is back.
+        let either_cable = self.settings.audio_input_mode.chosen() == AudioInputMode::Cable
+            || resolution.chosen.chosen() == AudioInputMode::Cable;
+        if resolution.status(InputEntry::Apo).reason == Some(InputReason::NoMicrophone)
+            && !either_cable
+            && (chosen_apo || (resolution.facts.output_apo && !resolution.facts.cable_free))
+        {
+            return None;
+        }
         let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
         // While an APO helper runs or waits for its resolution, the engine can briefly lose
         // the audio service, microphone or eligibility; do not clear the stored due then,
@@ -294,7 +308,9 @@ impl App {
             return cleared();
         }
         let Some(endpoint) = selected else {
-            return cleared();
+            // The resolution has the microphone and the snapshot, which comes after it, does not
+            // yet (it was just plugged in): which one it is follows at once.
+            return None;
         };
         match crossfx_core::apo::canonical_endpoint_guid(endpoint) {
             Some(guid) => Some(guid),

@@ -2657,6 +2657,108 @@ fn startup_resolution_then_capture_snapshot_never_clears_a_stored_due_with_an_em
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+#[test]
+fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let stored = |a: &App| {
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.clone())
+            .unwrap_or_default()
+    };
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let connected = InputFacts {
+        output_apo: true,
+        ..base_input_facts()
+    };
+    let unplugged = InputFacts {
+        selected: SelectedMicrophone::None,
+        ..connected
+    };
+    let unplugged_with_cable = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..unplugged
+    };
+    let gone = || {
+        let mut snapshot = capture_snapshot("none", "no_microphone", None);
+        snapshot.endpoint = None;
+        AudioToUi::ApoMicrophone(Some(snapshot))
+    };
+    let start = |mode: &AudioInputMode| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.wake_capture_task = count_due_wake;
+        a.settings.audio_mode = AudioMode::Apo;
+        a.settings.audio_input_mode = mode.clone();
+        a.settings.input_enabled = true;
+        a.settings.power = true;
+        tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+        tell_input(&mut a, mode, connected);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "apo", "engaged", None,
+        ))));
+        assert_eq!(stored(&a), mic_guid);
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        a
+    };
+    for (mode, away) in [
+        (AudioInputMode::Apo, unplugged),
+        (AudioInputMode::Apo, unplugged_with_cable),
+        (AudioInputMode::Auto, unplugged),
+    ] {
+        let mut a = start(&mode);
+        tell_input(&mut a, &mode, away);
+        assert_eq!(a.mic_apo_due(), None, "{mode:?}: not known while unplugged");
+        a.receive(gone());
+        assert_eq!(a.mic_apo_due(), None);
+        assert_eq!(stored(&a), mic_guid, "{mode:?}: the record is kept");
+        assert_eq!(wakes(), 0, "{mode:?}: nothing is removed");
+        // Plugged in again: the same microphone, still nothing to remove.
+        tell_input(&mut a, &mode, connected);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "apo", "engaged", None,
+        ))));
+        assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
+        assert_eq!(wakes(), 0);
+    }
+    // What does decide against the APO still clears it, unplugged or not: the cable chosen, a
+    // free cable under `auto`, another output under `auto`, the PC's sound along with the
+    // microphone, and the processing switched off.
+    for (mode, away) in [
+        (AudioInputMode::Cable, unplugged),
+        (AudioInputMode::Auto, unplugged_with_cable),
+        (
+            AudioInputMode::Auto,
+            InputFacts {
+                output_apo: false,
+                ..unplugged
+            },
+        ),
+        (
+            AudioInputMode::Apo,
+            InputFacts {
+                pc_sound_in_mic: true,
+                ..unplugged
+            },
+        ),
+    ] {
+        let mut a = start(&AudioInputMode::Apo);
+        a.settings.audio_input_mode = mode.clone();
+        tell_input(&mut a, &mode, away);
+        assert_eq!(a.mic_apo_due(), Some(String::new()), "{mode:?} {away:?}");
+        assert_eq!(stored(&a), "");
+        assert_eq!(wakes(), 1);
+    }
+    let mut a = start(&AudioInputMode::Apo);
+    tell_input(&mut a, &AudioInputMode::Apo, unplugged);
+    a.settings.input_enabled = false;
+    assert_eq!(a.mic_apo_due(), Some(String::new()));
+}
+
 // ---- 1.2.1: the Audio input tab's controller, status, watch and helper actions ---------------
 
 #[test]
