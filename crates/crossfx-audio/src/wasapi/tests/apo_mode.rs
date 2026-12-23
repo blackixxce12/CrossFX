@@ -2070,3 +2070,52 @@ fn a_lane_waits_out_the_lease_of_an_effect_it_could_not_disengage() {
     h.tick(apo::APO_DISENGAGE_WAIT);
     assert!(h.engine.apo_disengage_pending.is_none());
 }
+
+#[test]
+fn the_original_fxsound_keeps_the_default_it_claims_while_it_runs() {
+    let mut h = apo_harness(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str()],
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    assert!(h.engine.apo_session.engaged);
+    h.forget();
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    for role in [Role::Console, Role::Multimedia] {
+        h.fake().defaults.output.set(role, Some(fxsound().id));
+        h.event(Event::DefaultChanged {
+            direction: OUT,
+            role,
+            id: Some(fxsound().id),
+        });
+    }
+    assert!(h.engine.original.is_some());
+    for _ in 0..30 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    let moved = |h: &Harness| {
+        h.did()
+            .into_iter()
+            .filter(|did| matches!(did, Did::SetDefault(..)))
+            .count()
+    };
+    assert_eq!(moved(&h), 0, "{:?}", h.did());
+    assert!(!h.engine.apo_session.engaged);
+
+    // Quit without giving it back: the device the user picked has the sound again.
+    h.fake().original = None;
+    h.tick(ORIGINAL_EVERY);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        h.defaults(OUT).get(Role::Multimedia),
+        Some(speakers().id.as_str())
+    );
+    assert!(h.engine.apo_session.engaged);
+}

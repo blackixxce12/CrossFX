@@ -3795,7 +3795,9 @@ impl<S: System> Engine<S> {
             // A default whose new endpoint is not listed yet may be the user's next pick: left
             // where it went until that is decided ([`Self::decide_default`]).
             let undecided = !self.pending.get(DeviceDirection::Output).is_empty();
-            if self.asleep_since.is_none() && !undecided {
+            // The original FxSound claims the default for its own device while it runs: written
+            // back here on every beat, the two would fight over it.
+            if self.asleep_since.is_none() && !undecided && self.original.is_none() {
                 for role in [Role::Console, Role::Multimedia] {
                     let current = self.defaults.get(DeviceDirection::Output).get(role);
                     if current != Some(user.as_str()) {
