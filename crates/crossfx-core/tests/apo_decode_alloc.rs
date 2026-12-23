@@ -72,6 +72,7 @@ fn decoding_any_wire_value_allocates_nothing() {
                 sound: ProbeSound::Front,
                 listening: Listening::Speakers,
                 step: 0,
+                volume_db: 0.0,
             }),
         },
         ..ApoControlBlob::default()

@@ -14,7 +14,7 @@
 //! | 332 | 56 | the speakers: polarity mask `u32`, 13 levels `f32` dB |
 //! | 388 | 52 | the delays: 13 × `f32` ms |
 //! | 440 | 76 | the room cuts: count `u8`, 3 reserved, 6 × (fc, gain, Q `f32`) |
-//! | 516 | 32 | the test sound: window's generation `u32`, id `u64`, sound, two arguments, listening, step, three positions `u8`, 12 reserved |
+//! | 516 | 32 | the test sound: window's generation `u32`, id `u64`, sound, two arguments, listening, step, three positions `u8`, volume `f32` dB, 8 reserved |
 //!
 //! A writer uses it only when there is something in it ([`ApoStages::is_empty`]), and an effect
 //! that knows only v1.1 or v1.0 ignores it, so an old effect plays the presets as before.
@@ -22,8 +22,10 @@
 //! **Every part is read fail-closed on its own**, as the settings are (`crate::calibration`): one
 //! value out of range switches that part off, never clamps it. The effect runs in `audiodg.exe`,
 //! which any program of the user can write to through the same store, so the limits are checked
-//! here and not trusted from the writer. The loudness of the test sound is not on the wire at all:
-//! only who listens and how often "Louder" was pressed, from which the effect works out the cap.
+//! here and not trusted from the writer. The loudness of the test sound is not on the wire: only who
+//! listens, how often "Louder" was pressed and where the device's volume stands, from which the
+//! effect works out a gain that no value of theirs lifts over the lane's own limits
+//! (`crossfx_dsp::probe::effect_gain_db`).
 
 use crate::apo::{APO_BLOB_BODY_LEN_V1_1, APO_BLOB_HEADER_LEN};
 use crate::calibration::{
@@ -51,8 +53,11 @@ const FLAG_PROBE: u32 = 1 << 8;
 /// FILETIME ticks (100 ns) in one second.
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
+/// The lowest volume an arm carries, dB: a device's slider at the bottom.
+pub const APO_PROBE_LOWEST_VOLUME_DB: f32 = -100.0;
+
 /// The calibration window's test sound as the effect is asked for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ApoProbeArm {
     /// When it was asked for (UTC `FILETIME`), and its identity: the engine never gives two
     /// requests the same moment, so an effect that has played or refused an id never plays it
@@ -64,6 +69,9 @@ pub struct ApoProbeArm {
     pub sound: ProbeSound,
     pub listening: Listening,
     pub step: u8,
+    /// The device's own volume when it was asked for, dB, `0.0` when it is not known. The effect
+    /// plays in front of that volume and cannot see it.
+    pub volume_db: f32,
 }
 
 impl ApoProbeArm {
@@ -210,6 +218,7 @@ impl ApoStages {
                 // 0 is "none", so a position is written one up.
                 *slot = position.map_or(0, |position| position.index() as u8 + 1);
             }
+            probe[20..24].copy_from_slice(&arm.volume_db.to_le_bytes());
         }
         out.extend_from_slice(&probe);
         debug_assert_eq!(out.len() - start, APO_BLOB_STAGES_EXT_LEN);
@@ -369,6 +378,11 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
             Listening::Headphones
         },
         step: *bytes.get(16)?,
+        // Unknown is full volume: the effect then turns nothing up for it.
+        volume_db: match f32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?) {
+            volume if volume.is_finite() => volume.clamp(APO_PROBE_LOWEST_VOLUME_DB, 0.0),
+            _ => 0.0,
+        },
     })
 }
 
@@ -399,24 +413,26 @@ pub struct ApoProbeStatus {
     /// [`ApoProbeArm::generation`].
     pub generation: u32,
     pub phase: ProbePhase,
+    /// "Louder" would change nothing: only the device's own volume makes it louder.
+    pub slider_limits: bool,
     /// UTC `FILETIME` when it was written.
     pub written_at: u64,
 }
 
 impl ApoProbeStatus {
-    /// It as the lane's report. The effect does not know the device's own volume, so whether the
-    /// slider rather than the cap set the loudness is the engine's to say.
+    /// It as the lane's report.
     #[must_use]
     pub const fn report(&self) -> ProbeReport {
         ProbeReport {
             generation: self.generation,
             phase: self.phase,
-            slider_limits: false,
+            slider_limits: self.slider_limits,
         }
     }
 }
 
-/// Encode the report: magic, schema, pid, lock serial, id (8), generation, phase, written_at (8).
+/// Encode the report: magic, schema, pid, lock serial, id (8), generation, phase (its low byte;
+/// bit 8 is `slider_limits`), written_at (8).
 /// Little-endian.
 #[must_use]
 pub fn encode_apo_probe(status: &ApoProbeStatus) -> [u8; APO_PROBE_LEN] {
@@ -435,7 +451,8 @@ pub fn encode_apo_probe(status: &ApoProbeStatus) -> [u8; APO_PROBE_LEN] {
         ProbePhase::Dropped => 4,
         ProbePhase::Muted => 5,
     };
-    out[28..32].copy_from_slice(&phase.to_le_bytes());
+    let state = phase | u32::from(status.slider_limits) << 8;
+    out[28..32].copy_from_slice(&state.to_le_bytes());
     out[32..40].copy_from_slice(&status.written_at.to_le_bytes());
     out
 }
@@ -457,7 +474,8 @@ pub fn decode_apo_probe(bytes: &[u8]) -> Option<ApoProbeStatus> {
         lock_serial: word(12)?,
         id: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
         generation: word(24)?,
-        phase: match word(28)? {
+        slider_limits: word(28)? & 0x100 != 0,
+        phase: match word(28)? & 0xFF {
             0 => ProbePhase::Idle,
             1 => ProbePhase::Waiting,
             2 => ProbePhase::Playing,
@@ -534,6 +552,7 @@ mod tests {
                 }),
                 listening: Listening::Speakers,
                 step: 3,
+                volume_db: -12.5,
             }),
         }
     }
@@ -595,6 +614,7 @@ mod tests {
                     sound,
                     listening: Listening::Headphones,
                     step: 9,
+                    volume_db: 0.0,
                 }),
                 ..ApoStages::default()
             };
@@ -706,6 +726,14 @@ mod tests {
             Some(Listening::Headphones),
             "an unknown listener is the quiet one"
         );
+        for (volume, read) in [(6.0, 0.0), (f32::NAN, 0.0), (-500.0, -100.0), (-3.0, -3.0)] {
+            assert_eq!(
+                damaged(536, volume.to_le_bytes())
+                    .probe
+                    .map(|arm| arm.volume_db),
+                Some(read)
+            );
+        }
     }
 
     #[test]
@@ -741,6 +769,7 @@ mod tests {
             sound: ProbeSound::Front,
             listening: Listening::Headphones,
             step: 0,
+            volume_db: 0.0,
         };
         assert!(arm.may_start(100 * second, 50 * second));
         assert!(arm.may_start(103 * second, 100 * second));
@@ -789,6 +818,7 @@ mod tests {
             id: 0x0102_0304_0506_0708,
             generation: 9,
             phase: ProbePhase::Ended,
+            slider_limits: true,
             written_at: 11,
         };
         let mut bytes = Vec::new();
@@ -798,7 +828,7 @@ mod tests {
         }
         bytes.extend_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
         bytes.extend_from_slice(&9_u32.to_le_bytes());
-        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&0x103_u32.to_le_bytes());
         bytes.extend_from_slice(&11_u64.to_le_bytes());
         assert_eq!(encode_apo_probe(&status).as_slice(), bytes);
         assert_eq!(decode_apo_probe(&bytes), Some(status));

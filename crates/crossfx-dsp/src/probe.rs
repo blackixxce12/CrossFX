@@ -105,6 +105,31 @@ pub fn cap_db(listening: Listening, step: u8) -> f32 {
     (listening.first_cap_db() + STEP_DB * f32::from(step)).min(listening.highest_cap_db())
 }
 
+/// The gain, in dB, of a test sound the render APO plays, whose cap is [`cap_db`] of `listening` and
+/// `step`; and whether "Louder" would change nothing.
+///
+/// The output lane plays behind the volume the user hears, at the lower of slider and cap. The
+/// effect stands in front of the device's own volume, so at a low slider the cap alone would be
+/// turned down once more, and the quiet sounds of the headphones' row could not be heard at all. It
+/// is therefore turned up by what the volume takes away — but never over the headphones' highest
+/// cap, the quietest limit there is, unless the cap itself allows more. Windows does not document
+/// where in the engine a device's software volume stands: with that bound the sound keeps within the
+/// lane's limits even if it stood in front of the effect, and whatever `volume_db` claims.
+#[must_use]
+pub fn effect_gain_db(listening: Listening, step: u8, volume_db: f32) -> (f32, bool) {
+    let volume = if volume_db.is_finite() {
+        volume_db.min(0.0)
+    } else {
+        0.0
+    };
+    let gain = |step: u8| {
+        let cap = cap_db(listening, step);
+        (cap - volume).min(cap.max(Listening::Headphones.highest_cap_db()))
+    };
+    let now = gain(step);
+    (now, gain(listening.last_step()) <= now)
+}
+
 /// Each channel's gain for the probe: `slider_ch / max(slider) × min(max(slider), cap) ×
 /// balance_ch` (design §4.1). `sliders` are the lane's own volume per channel, linear, at most
 /// unity; `balance` CrossFX's Balance on each channel's side. Muted, or with every slider at 0,
@@ -902,6 +927,53 @@ mod tests {
             probe.process(chunk, channels);
         }
         out
+    }
+
+    #[test]
+    fn the_effect_s_gain_keeps_within_the_lane_s_limits_whatever_the_volume_claims() {
+        for listening in [Listening::Headphones, Listening::Speakers] {
+            let highest = listening.highest_cap_db();
+            for step in 0..=u8::MAX {
+                for volume in [
+                    0.0,
+                    -3.0,
+                    -20.0,
+                    -100.0,
+                    f32::MIN,
+                    40.0,
+                    f32::NAN,
+                    f32::NEG_INFINITY,
+                ] {
+                    let (gain, _) = effect_gain_db(listening, step, volume);
+                    let cap = cap_db(listening, step);
+                    assert!(gain <= highest, "{listening:?} {step} {volume}: {gain}");
+                    assert!(gain <= cap.max(-28.0));
+                    assert!(gain >= cap, "never quieter than the cap alone");
+                    if volume.is_finite() {
+                        assert!(gain + volume.min(0.0) <= cap + 1e-3, "what is heard");
+                    }
+                }
+            }
+        }
+        // At full volume it is the cap; at −10 dB the headphones' first sound is heard as in a lane.
+        assert_eq!(
+            effect_gain_db(Listening::Headphones, 0, 0.0),
+            (-46.0, false)
+        );
+        assert_eq!(
+            effect_gain_db(Listening::Headphones, 0, -10.0),
+            (-36.0, false)
+        );
+        // The bound reached: only the slider makes it louder.
+        assert_eq!(
+            effect_gain_db(Listening::Headphones, 0, -30.0),
+            (-28.0, true)
+        );
+        assert_eq!(
+            effect_gain_db(Listening::Speakers, 0, -30.0),
+            (-28.0, false)
+        );
+        assert_eq!(effect_gain_db(Listening::Speakers, 200, -30.0), (0.0, true));
     }
 
     #[test]

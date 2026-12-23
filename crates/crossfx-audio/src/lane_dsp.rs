@@ -86,7 +86,7 @@
 //! # A sound its program cut off
 //!
 //! In front of the boost and the chain, the music lanes soften the end of a sound that stops in the
-//! middle of its wave, and the start of the next one ([`crate::soft_stop`]): while the power is on,
+//! middle of its wave, and the start of the next one ([`crossfx_dsp::soft_stop`]): while the power is on,
 //! and not while «Like the original FxSound LLC» asks for the original's sound
 //! ([`DspCompat::Windows`]). Otherwise the block goes on as it came. A pair that fades in from
 //! silence starts that stage afresh, so a start is softened once; and where its first block begins
@@ -119,20 +119,21 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    CalibrationSpec, Listening, MeasureKind, OutputCalibration, POSITIONS, PROBE_FLOWING,
-    PROBE_START_LIMIT, Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound, TimingSpec,
+    CalibrationSpec, Listening, MeasureKind, OutputCalibration, PROBE_FLOWING, PROBE_START_LIMIT,
+    Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound,
 };
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
+use crossfx_dsp::calibrated::StageDesign as LaneCalibration;
 use crossfx_dsp::probe::{Probe, ProbeKind};
-use crossfx_dsp::room::{RoomDesigned, RoomEq};
+use crossfx_dsp::room::RoomEq;
+use crossfx_dsp::soft_stop::SoftStop;
 use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChainSpec, ChannelSide, InputEngine};
 use triple_buffer::{Input, Output, TripleBuffer};
 
 use crate::LANE_CHANNELS as CHANNELS;
 use crate::per_direction::PerDirection;
-use crate::soft_stop::SoftStop;
 use crate::{DEFAULT_SAMPLE_RATE, MAX_CHANNELS, MAX_QUANTUM_FRAMES, MIN_CHANNELS};
 
 /// How long a new pair takes to rise from silence to its volume: inside the 20–50 ms the review
@@ -1727,49 +1728,6 @@ impl ChainHandover {
 /// under a pair (Linux) changes the calibration with the volume.
 ///
 /// Main loop or control thread only: it allocates.
-/// What the output lane reads of its device's calibration ([`CalibrationFeed`]): the spec, and the
-/// profile designed for the lane's rate on the control side (design §3.2), so that the audio
-/// thread only swaps banks. `generation` counts the writes: the lane compares it alone.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LaneCalibration {
-    pub(crate) spec: CalibrationSpec,
-    pub(crate) designed: Option<crossfx_dsp::correction::Designed>,
-    /// Delay frames per position, already normalised to the earliest channel (design §3.2):
-    /// designed for the lane's rate here on the control side. `None` when nothing is delayed.
-    pub(crate) delays: Option<[u32; POSITIONS]>,
-    /// The room cuts designed for the lane's rate (design §3.3). `None` when there are none.
-    pub(crate) room: Option<RoomDesigned>,
-    pub(crate) generation: u64,
-}
-
-/// The delay frames of a timing part at `rate` for the lane's `layout`: each position rounded to
-/// its nearest frame, the earliest position's delay subtracted from all, so adding the same
-/// delay to every channel adds no latency (design §3.2). `None` when nothing is delayed.
-fn delay_frames(
-    timing: &TimingSpec,
-    rate: f64,
-    layout: crossfx_core::calibration::Layout,
-) -> Option<[u32; POSITIONS]> {
-    let rate = rate.max(1.0);
-    let round = |ms: f32| -> u32 { (f64::from(ms) * rate / 1000.0).round().max(0.0) as u32 };
-    let in_layout: Vec<Position> = layout.positions().iter().flatten().copied().collect();
-    let positions: Vec<Position> = if in_layout.is_empty() {
-        Position::ALL.to_vec()
-    } else {
-        in_layout
-    };
-    let earliest = positions
-        .iter()
-        .map(|position| round(timing.delays_ms[position.index()]))
-        .min()
-        .unwrap_or(0);
-    let mut frames = [0_u32; POSITIONS];
-    for (slot, &ms) in frames.iter_mut().zip(&timing.delays_ms) {
-        *slot = round(ms).saturating_sub(earliest);
-    }
-    frames.iter().any(|&frame| frame > 0).then_some(frames)
-}
-
 pub(crate) struct CalibrationFeed {
     writer: Input<LaneCalibration>,
     table: Vec<OutputCalibration>,
@@ -1943,45 +1901,8 @@ impl CalibrationFeed {
             spec.preview = true;
             spec.compare = *compare;
         }
-        let designed = match (spec.profile, self.rate) {
-            // The same profile at the same rate: designed already.
-            (Some(profile), Some(rate))
-                if self.written.spec.profile == Some(profile)
-                    && self
-                        .written
-                        .designed
-                        .is_some_and(|designed| designed.rate == rate) =>
-            {
-                self.written.designed
-            }
-            (Some(profile), Some(rate)) => {
-                Some(crossfx_dsp::correction::Designed::for_rate(&profile, rate))
-            }
-            _ => None,
-        };
-        let delays = match (spec.timing, self.rate) {
-            (Some(timing), Some(rate)) => delay_frames(&timing, rate, self.layout),
-            _ => None,
-        };
-        let room = match (spec.room, self.rate) {
-            (Some(room), Some(rate)) => {
-                let designed = RoomDesigned::for_rate(&room, rate);
-                (!designed.is_neutral()).then_some(designed)
-            }
-            _ => None,
-        };
-        if spec != self.written.spec
-            || designed != self.written.designed
-            || delays != self.written.delays
-            || room != self.written.room
-        {
-            self.written = LaneCalibration {
-                spec,
-                designed,
-                delays,
-                room,
-                generation: self.written.generation + 1,
-            };
+        if let Some(next) = self.written.next(spec, self.rate, self.layout) {
+            self.written = next;
             self.writer.write(self.written);
         }
     }

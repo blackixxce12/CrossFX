@@ -166,7 +166,8 @@ fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
     put_u32(&mut out, 17); // the window's generation
     put_u64(&mut out, 0x01DC_0102_0304_0506); // id
     out.extend_from_slice(&[4, 0, 0, 1, 3, 2, 3, 0]);
-    out.extend_from_slice(&[0; 12]);
+    put_f32(&mut out, -18.5); // the device's volume
+    out.extend_from_slice(&[0; 8]);
     assert_eq!(out.len(), 952);
 
     let decoded = decode_apo_blob(&out).expect("fixed vector decodes");
@@ -216,6 +217,7 @@ fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
             }),
             listening: Listening::Speakers,
             step: 3,
+            volume_db: -18.5,
         })
     );
     assert_eq!(encode_apo_blob(&decoded), out);

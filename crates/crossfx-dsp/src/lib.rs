@@ -8,6 +8,7 @@
 
 pub mod analysis;
 pub mod biquad;
+pub mod calibrated;
 pub mod correction;
 pub mod effects;
 pub mod engine;
@@ -19,6 +20,7 @@ pub mod preset;
 pub mod probe;
 pub mod room;
 pub mod smooth;
+pub mod soft_stop;
 pub mod speakers;
 pub mod spectrum;
 
