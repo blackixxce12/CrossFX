@@ -2120,19 +2120,14 @@ fn register_from_installer<O: Os>(
     };
     let existing = previous_registration(journal.as_ref(), state_before.as_ref(), &endpoints);
     if host.sac_enforcing {
-        if !existing {
-            return Report::new(
-                Exit::Nothing,
-                "installer no-op: Smart App Control enforcing; nothing changed",
-            );
-        }
-        return sac_cleanup(
+        return sac_from_installer(
             os,
             deadline,
             &host,
-            state_before.as_ref(),
+            state_before,
             journal,
             &endpoints,
+            existing,
         );
     }
     let saved_mode = crate::decide::SavedAudioMode::from_saved(os.saved_audio_mode());
@@ -2223,6 +2218,69 @@ fn finalize_dll_for_capture<O: Os>(os: &mut O, host: &HostFacts) -> Report {
         Exit::Changed,
         "render APO not registered; replaced the APO DLL for the microphone, restart pending",
     )
+}
+
+/// `register --from-installer` under an enforcing Smart App Control, which blocks the DLL of both
+/// APOs: the microphone's registration goes at once (its lists, COM class, context keys and task;
+/// no Audiosrv restart), the render one through [`sac_cleanup`] when there is one. Neither may be
+/// left pointing audio at a class that cannot load.
+fn sac_from_installer<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    host: &HostFacts,
+    mut state_before: Option<EngineState>,
+    mut journal: Option<Journal>,
+    endpoints: &[EndpointSnapshot],
+    existing_render: bool,
+) -> Report {
+    let mut capture_lines: Vec<String> = Vec::new();
+    let mut capture_failed = false;
+    if crate::capture::capture_registration_present(os) {
+        let cap = crate::capture::cleanup_for_removal(os, None, true);
+        capture_failed = cap.failed;
+        capture_lines = cap.lines;
+        capture_lines.push(
+            if cap.failed {
+                "Smart App Control enforcing: the microphone registration could not be removed completely"
+            } else {
+                "Smart App Control enforcing: removed the microphone registration"
+            }
+            .to_owned(),
+        );
+        // The cleanup rewrote both records; the render cleanup must not write the old ones back.
+        journal = match load_journal(os) {
+            JournalLoad::Valid(journal) => Some(journal),
+            JournalLoad::Absent => None,
+            JournalLoad::Tampered | JournalLoad::Error(_) => {
+                capture_lines.push("failed: the journal could not be read again".to_owned());
+                return Report::with_lines(Exit::Failed, capture_lines);
+            }
+        };
+        state_before = match os.read_state() {
+            Ok(state) => state,
+            Err(error) => return os_failure("EngineState read", &error),
+        };
+    }
+    let mut report = if existing_render {
+        sac_cleanup(
+            os,
+            deadline,
+            host,
+            state_before.as_ref(),
+            journal,
+            endpoints,
+        )
+    } else {
+        Report::new(
+            Exit::Nothing,
+            "installer no-op: Smart App Control enforcing; the render APO is not registered",
+        )
+    };
+    report.lines.extend(capture_lines);
+    if capture_failed {
+        report.exit = Exit::Failed;
+    }
+    report
 }
 
 /// SAC enforcing upgrade cleanup (`register --from-installer` with a previous registration):

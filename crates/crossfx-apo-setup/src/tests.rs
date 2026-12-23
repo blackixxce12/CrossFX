@@ -4536,3 +4536,61 @@ fn a_failed_repair_leaves_a_registered_microphone_as_it_was() {
         ));
     }
 }
+
+// -------------------------------------------------------------------------------------------------
+// Smart App Control and the microphone (R2-7)
+// -------------------------------------------------------------------------------------------------
+
+fn assert_microphone_gone(fake: &FakeOs) {
+    assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+    assert_eq!(fake.capture_com, ComState::default());
+    assert!(!fake.capture_endpoints[0].context_key_present);
+    assert!(!fake.engine_repair_task_present);
+    if let Some(journal) = &fake.journal {
+        assert!(journal.endpoints.iter().all(|e| e.flow != "capture"));
+        assert!(!journal.capture_com_written);
+    }
+}
+
+#[test]
+fn an_installer_under_smart_app_control_removes_the_microphone_registration_too() {
+    let options = from_installer_options(DriverOutcome::NotRun, true);
+    // The microphone alone.
+    let mut fake = microphone_only_then_staged_dll();
+    fake.host.sac_enforcing = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_microphone_gone(&fake);
+    assert_render_untouched(&fake);
+    assert_eq!(log_count(&fake, "restart_audiosrv"), 0);
+
+    // With the render APO: both, and the render part still waits for its phase 2.
+    let mut fake = register_render_and_capture();
+    fake.host.sac_enforcing = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_microphone_gone(&fake);
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert!(com_present(&fake.com));
+    let state = fake.state.as_ref().unwrap();
+    assert!(state.pending_removal);
+    assert!(!state.capture_restart_pending);
+    assert_eq!(fake.journal.as_ref().unwrap().stage, Stage::Removing);
+
+    // With the render APO removed by the user (no previous render registration).
+    let mut fake = microphone_only_then_staged_dll();
+    fake.state.as_mut().unwrap().removed_by_user = true;
+    fake.host.sac_enforcing = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert_microphone_gone(&fake);
+
+    // A microphone that cannot be cleaned is a failure, and the render cleanup still runs.
+    let mut fake = register_render_and_capture();
+    fake.host.sac_enforcing = true;
+    fake.fail_list_capture_endpoints = true;
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(fake.endpoints[0].composite_efx, FxValue::Absent);
+    assert!(fake.state.as_ref().unwrap().pending_removal);
+}
