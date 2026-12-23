@@ -2851,8 +2851,10 @@ impl App {
     ///
     /// A stash that cannot be written is said, while the window is still there to say it: the
     /// stash on the way out fails the same way and can only log, so a user who quits next would
-    /// otherwise lose the edits without a word. Once per burst of edits: only the next edit
-    /// starts the clock again.
+    /// otherwise lose the edits without a word. Only the next edit starts the clock again, so it
+    /// is said once per burst of edits — except while the user's own preset waits for the stash
+    /// ([`App::own_preset_due_here`]): then it is tried, and said, every [`AUTOSAVE_INTERVAL`]
+    /// until it succeeds or the edits are undone.
     fn autosave_unsaved_presets(&mut self) {
         for lane in DeviceDirection::ALL {
             if let Some(preset) = self.unsaved_lane_preset(lane) {

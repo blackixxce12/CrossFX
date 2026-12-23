@@ -276,6 +276,59 @@ impl Attention {
 /// on its way across the rows moves on every frame and never lies still this long.
 const LOOK_REST: f32 = 0.15;
 
+/// What the keyboard did last in the selector, kept between frames.
+#[derive(Debug, Clone, Copy, Default)]
+struct Keyboard {
+    /// The widget with the focus, anywhere in the window.
+    focus: Option<Id>,
+    /// When it got the focus, or a row was pressed last.
+    since: f64,
+    /// The place of the row that had the focus last.
+    row: Option<usize>,
+    /// Whether the focus came to that row from one below it.
+    up: bool,
+}
+
+impl Keyboard {
+    /// Bring the record kept under `id` up to this frame, with the place of the row that has the
+    /// focus and whether a row was pressed.
+    fn follow(ui: &Ui, id: Id, focused: Option<usize>, pressed: bool) -> Self {
+        let mut keys: Self = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+        let focus = ui.memory(|memory| memory.focused());
+        // None in the middle of a frame is the focus on its way from one widget to the next.
+        if (focus.is_some() && focus != keys.focus) || pressed {
+            keys.focus = focus;
+            keys.since = ui.input(|input| input.time);
+        }
+        if focused.is_some() && focused != keys.row {
+            keys.up = focused < keys.row;
+            keys.row = focused;
+        }
+        ui.data_mut(|data| data.insert_temp(id, keys));
+        keys
+    }
+
+    /// The row the pointer is on and the row with the focus, as far as each counts: the one used
+    /// last. A pointer that merely lies on a row does not take the panel and the buttons away from
+    /// the row the keyboard is on, nor does the focus a click left on a row take them back while
+    /// the pointer goes about the selector.
+    fn settle<E>(
+        self,
+        ui: &Ui,
+        hovered: Option<E>,
+        focused: Option<E>,
+        pointer_inside: bool,
+    ) -> (Option<E>, Option<E>) {
+        let leads = ui.input(|input| {
+            input.time - self.since < f64::from(input.pointer.time_since_last_movement())
+        });
+        (
+            hovered.filter(|_| !leads),
+            focused.filter(|_| leads || !pointer_inside),
+        )
+    }
+}
+
 /// What one frame says about which row the panel and the buttons keep once the pointer and the
 /// focus have gone on from the rows to the buttons below them.
 struct Look<E> {
@@ -285,7 +338,8 @@ struct Look<E> {
     pressed: Option<E>,
     remembered: Option<E>,
     /// The user's own choice waits for its action button, which the panel shows at rest: the
-    /// focus passing over the other rows does not take it away.
+    /// focus passing down over the other rows does not take it away. Going back up to a row does:
+    /// that row is what the user went back for.
     holds: bool,
     /// Whether the pointer or the focus is anywhere in the selector.
     inside: bool,
@@ -426,6 +480,7 @@ pub fn show(
     let selected = modes_pane.selected(chosen);
     let explicit = ModesPane::offers_auto(chosen);
     let mut attention = Attention::default();
+    let mut focused_at = None;
     let mut pressed = None;
     let mut picked = None;
     let mut reset = false;
@@ -448,9 +503,13 @@ pub fn show(
         }
         if row.has_focus() {
             attention.focused = Some(entry);
+            focused_at = Some(index);
         }
         if row.clicked() {
             pressed = Some(entry);
+            // A finger leaves no pointer behind and a screen reader's click no focus: the row
+            // keeps its buttons by having the focus.
+            row.request_focus();
         }
         if selectable && row.clicked() {
             picked = Some(entry);
@@ -487,6 +546,14 @@ pub fn show(
     // stays in the selector — so that the buttons of an entry that is not the selected one can be
     // reached from its row. Else the selected entry's, or that of a chosen APO that waits for its
     // action.
+    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
+    let pointer_inside = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| group.contains(pos));
+    let mut focus_inside = attention.focused.is_some();
+    let keys = Keyboard::follow(ui, id.with("keyboard"), focused_at, pressed.is_some());
+    (attention.hovered, attention.focused) =
+        keys.settle(ui, attention.hovered, attention.focused, pointer_inside);
     let remembered_id = id.with("looked-at");
     let remembered: Option<Entry> = ui
         .data(|data| data.get_temp::<Option<Entry>>(remembered_id))
@@ -505,7 +572,6 @@ pub fn show(
             Align2::LEFT_CENTER,
         );
     }
-    let mut focus_inside = attention.focused.is_some();
     if explicit {
         let link = link_in(
             ui,
@@ -647,18 +713,15 @@ pub fn show(
 
     // The row looked at is kept while the pointer or the focus is in the selector, and let go
     // of when both have left it.
-    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
-    let pointer_inside = ui
-        .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| group.contains(pos));
     let next = Look {
         hovered: attention.hovered,
         focused: attention.focused,
         pressed,
         remembered,
-        holds: modes_pane
-            .primary_action(modes_pane.panel_entry(chosen, None))
-            .is_some(),
+        holds: !keys.up
+            && modes_pane
+                .primary_action(modes_pane.panel_entry(chosen, None))
+                .is_some(),
         inside: pointer_inside || focus_inside,
     }
     .next(ui, |entry| {
@@ -827,6 +890,7 @@ fn draw_input_pane(
     let explicit = chosen.chosen().entry_input().is_some();
     let mut hovered: Option<InputEntry> = None;
     let mut focused: Option<InputEntry> = None;
+    let mut focused_at = None;
     let mut pressed = None;
     let mut picked = None;
     let mut reset = false;
@@ -849,9 +913,11 @@ fn draw_input_pane(
         }
         if row.has_focus() {
             focused = Some(entry);
+            focused_at = Some(index);
         }
         if row.clicked() {
             pressed = Some(entry);
+            row.request_focus();
         }
         if selectable && row.clicked() {
             picked = Some(entry);
@@ -891,6 +957,13 @@ fn draw_input_pane(
         response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Auto));
     }
 
+    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
+    let pointer_inside = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| group.contains(pos));
+    let mut focus_inside = focused.is_some();
+    let keys = Keyboard::follow(ui, id.with("keyboard"), focused_at, pressed.is_some());
+    let (hovered, focused) = keys.settle(ui, hovered, focused, pointer_inside);
     let remembered_id = id.with("looked-at");
     let remembered: Option<InputEntry> = ui
         .data(|data| data.get_temp::<Option<InputEntry>>(remembered_id))
@@ -908,7 +981,6 @@ fn draw_input_pane(
             Align2::LEFT_CENTER,
         );
     }
-    let mut focus_inside = focused.is_some();
     if explicit {
         let link = link_in(
             ui,
@@ -1026,10 +1098,6 @@ fn draw_input_pane(
         }
     }
 
-    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
-    let pointer_inside = ui
-        .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| group.contains(pos));
     let next = Look {
         hovered,
         focused,
@@ -1037,7 +1105,8 @@ fn draw_input_pane(
         remembered,
         // Only for the APO chosen by the user: where `auto` merely would use it, the cable's
         // "Get VB-CABLE" is as much an answer.
-        holds: chosen.chosen() == AudioInputMode::Apo
+        holds: !keys.up
+            && chosen.chosen() == AudioInputMode::Apo
             && modes_pane.input_panel_entry(chosen, None) == InputEntry::Apo
             && modes_pane.input_primary_action().is_some(),
         inside: pointer_inside || focus_inside,
@@ -1776,6 +1845,91 @@ mod tests {
         assert_eq!(
             harness.key(&input, Key::Enter),
             [SettingsAction::InputApoRepair]
+        );
+    }
+
+    #[test]
+    fn a_tapped_row_keeps_its_button_with_no_pointer_left() {
+        let rects = rects(pane());
+        let mut installable = state(AudioMode::Cable, Some(facts(true, false)));
+        installable.modes.driver_install_available = true;
+        let mut harness = Harness::new();
+        harness.click(&installable, rects.rows[2].center(), PointerButton::Primary);
+        harness.frame(&installable, vec![Event::PointerGone]);
+        for _ in 0..30 {
+            harness.frame(&installable, vec![]);
+        }
+        let texts = harness.frame(&installable, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Install driver"), "{texts:?}");
+
+        // The Audio input tab: the cable's row beside an APO `auto` would set up.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.selected =
+            crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false };
+        let auto = input_state(AudioInputMode::Auto, facts);
+        let mut harness = Harness::new();
+        harness.click(&auto, rects.input_rows[1].center(), PointerButton::Primary);
+        harness.frame(&auto, vec![Event::PointerGone]);
+        for _ in 0..30 {
+            harness.frame(&auto, vec![]);
+        }
+        let texts = harness.frame(&auto, vec![]).texts;
+        let label = NoticeLink::VbCable.label();
+        assert!(texts.contains(&label), "{texts:?}");
+    }
+
+    #[test]
+    fn a_pointer_lying_on_a_row_leaves_the_keyboard_its_own() {
+        let rects = rects(pane());
+        let modes_id = Id::unique("fx_settings_dialog").with("audio-modes");
+        let mut installable = state(AudioMode::Cable, Some(facts(true, false)));
+        installable.modes.driver_install_available = true;
+        let has = |frame: &Frame| frame.texts.iter().any(|t| t == "Install driver");
+        let mut harness = Harness::new();
+        harness.rest(&installable, rects.rows[3].center());
+        harness.focus(&installable, row_id(2));
+        assert!(has(&harness.frame(&installable, vec![])));
+        tab_to(&mut harness, &installable, modes_id.with("action"));
+        assert_eq!(
+            harness.key(&installable, Key::Enter),
+            [SettingsAction::InstallDriver]
+        );
+        // A pointer that moves again is the one that leads.
+        let frame = harness.rest(&installable, rects.rows[3].center() + vec2(1.0, 0.0));
+        assert!(!has(&frame), "{:?}", frame.texts);
+        // Space on the row counts as well, with the focus there all along.
+        harness.focus(&installable, row_id(2));
+        harness.rest(&installable, rects.rows[3].center());
+        harness.key(&installable, Key::Space);
+        assert!(has(&harness.frame(&installable, vec![])));
+    }
+
+    #[test]
+    fn remove_driver_is_reached_with_the_keyboard_beside_a_chosen_apo_that_waits() {
+        let modes_id = Id::unique("fx_settings_dialog").with("audio-modes");
+        let mut waiting_facts = facts(true, true);
+        waiting_facts.apo.restart_pending = true;
+        let mut waiting = state(AudioMode::Apo, Some(waiting_facts));
+        waiting.modes.driver_remove_available = true;
+        let mut harness = Harness::new();
+        // Down over the rows the APO's own action stays; back up to row 3 and down again, the
+        // buttons are row 3's, and no mode was chosen on the way.
+        harness.focus(&waiting, row_id(0));
+        tab_to(&mut harness, &waiting, modes_id.with("action"));
+        harness.focus(&waiting, row_id(3));
+        harness.focus(&waiting, row_id(2));
+        tab_to(&mut harness, &waiting, modes_id.with("remove"));
+        assert_eq!(
+            harness.key(&waiting, Key::Enter),
+            [SettingsAction::RemoveDriver]
+        );
+        // And up to the APO's row for its action.
+        harness.focus(&waiting, row_id(0));
+        tab_to(&mut harness, &waiting, modes_id.with("action"));
+        assert_eq!(
+            harness.key(&waiting, Key::Enter),
+            [SettingsAction::ApoRepair]
         );
     }
 
