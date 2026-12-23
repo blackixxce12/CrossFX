@@ -305,7 +305,8 @@ impl Speakers {
         let ready = rings_ready(&self.buffers);
         let limit = self.max_delay_frames();
         for (channel, slot) in delays.iter_mut().enumerate().take(self.channels) {
-            *slot = if ready {
+            // The original's sound has no delays either: they come apart from the spec.
+            *slot = if ready && !self.original {
                 self.positions[channel].map_or(0, |position| {
                     self.delay_positions[position.index()].min(limit)
                 })
@@ -617,6 +618,28 @@ mod tests {
         let block = run(&mut stage, 16, 2, 0.5);
         assert!(block.iter().all(|&x| x == 0.5));
         assert!(stage.is_transparent());
+
+        // The delays are given apart from the spec, and rest with it, whichever comes first.
+        let mut delays = [0_u32; POSITIONS];
+        delays[Position::FrontRight.index()] = 48;
+        for original_first in [true, false] {
+            let mut stage = Speakers::new(48_000.0, 2);
+            if original_first {
+                stage.set_original(true);
+                stage.set_delays(Some(&delays));
+            } else {
+                stage.set_delays(Some(&delays));
+                stage.set_original(true);
+            }
+            assert_eq!(stage.delays(), &[0, 0]);
+            assert!(stage.is_transparent());
+            stage.set_original(false);
+            assert_eq!(
+                stage.delays(),
+                &[0, 48],
+                "they come back with CrossFX's sound"
+            );
+        }
     }
 
     #[test]
