@@ -23,10 +23,15 @@ mod tests {
     use crossfx_core::apo::{
         APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128, APO_CONTEXT_GUID_U128,
         APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_PID,
-        APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoCaptureBlob, ApoControlBlob,
-        EchoVerdict, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128,
-        MODE_RAW_U128, decode_apo_blob, decode_apo_heartbeat, decode_apo_meters,
-        decode_capture_heartbeat, encode_apo_blob, encode_capture_blob,
+        APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_PROBE_PID, ApoAckState, ApoCaptureBlob,
+        ApoControlBlob, ApoProbeArm, ApoProbeStatus, EchoVerdict, MODE_COMMUNICATIONS_U128,
+        MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_blob,
+        decode_apo_heartbeat, decode_apo_meters, decode_apo_probe, decode_capture_heartbeat,
+        encode_apo_blob, encode_capture_blob,
+    };
+    use crossfx_core::calibration::{
+        CalibrationSpec, FilterKind, Listening, Position, ProbePhase, ProbeSound, ProfileFilter,
+        ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
     };
     use crossfx_core::messages::{DspParams, InputDspParams, ModeReverb};
     use crossfx_dsp::Engine;
@@ -166,6 +171,8 @@ mod tests {
         user_blob: Option<Vec<u8>>,
         volatile_heartbeat: Option<Vec<u8>>,
         volatile_meters: Option<Vec<u8>>,
+        /// Every report about the test sound, in order.
+        probe_reports: Vec<ApoProbeStatus>,
     }
 
     #[implement(IPropertyStore)]
@@ -235,6 +242,9 @@ mod tests {
                     state.volatile_heartbeat = Some(slice.to_vec());
                 } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                     state.volatile_meters = Some(slice.to_vec());
+                } else if self.volatile && params_fmt && key.pid == APO_PROBE_PID {
+                    let report = decode_apo_probe(slice).expect("a report that decodes");
+                    state.probe_reports.push(report);
                 } else if !self.volatile && params_fmt && key.pid == APO_PARAMS_PID {
                     state.user_blob = Some(slice.to_vec());
                 }
@@ -1405,11 +1415,11 @@ mod tests {
         // A blob from a newer APO with the same major and a future minor's tail: the known v1.1
         // prefix must decode, and the heartbeat must report only the minor this build knows.
         let mut future = blob_bytes(true, 1, params);
-        future[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        future[6..8].copy_from_slice(&3_u16.to_le_bytes());
         future.extend_from_slice(&[0x5A; 8]);
         let future_body_len = (future.len() - 16) as u32;
         future[8..12].copy_from_slice(&future_body_len.to_le_bytes());
-        assert_eq!(decode_apo_blob(&future).expect("known prefix").minor, 2);
+        assert_eq!(decode_apo_blob(&future).expect("known prefix").minor, 3);
         let f = make_fixture(
             "{0.0.0.00000000}.{eeeeeeee-1111-2222-3333-444444444444}",
             MODE_DEFAULT,
@@ -1426,8 +1436,13 @@ mod tests {
             "a v1.0 reader reports the known minor, never the future number"
         );
         assert_eq!(
+            hb.known_minor,
             crossfx_core::apo::APO_BLOB_KNOWN_MINOR,
-            crossfx_core::apo::APO_BLOB_MINOR_V1_1
+            "what the writer may use, whatever it used"
+        );
+        assert_eq!(
+            crossfx_core::apo::APO_BLOB_KNOWN_MINOR,
+            crossfx_core::apo::APO_BLOB_MINOR_V1_2
         );
 
         // The blob disappears: the heartbeat forgets the previously applied version.
@@ -1984,6 +1999,154 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    /// Every part of a calibration at once, with as many filters as there may be.
+    fn full_calibration() -> CalibrationSpec {
+        let filters: Vec<ProfileFilter> = (0..crossfx_core::calibration::MOST_FILTERS)
+            .map(|n| ProfileFilter {
+                kind: FilterKind::Peak,
+                fc: 40.0 * 1.35_f32.powi(n as i32),
+                gain_db: if n % 2 == 0 { 2.0 } else { -2.0 },
+                q: 1.0,
+            })
+            .collect();
+        let mut speakers = SpeakerSpec::NEUTRAL;
+        speakers.levels_db[Position::FrontLeft.index()] = -3.0;
+        speakers.invert[Position::FrontRight.index()] = true;
+        let mut timing = TimingSpec::NEUTRAL;
+        timing.delays_ms[Position::FrontRight.index()] = 1.5;
+        CalibrationSpec {
+            profile: Some(ProfileSpec::new(&filters, -6.0).expect("a profile")),
+            speakers: Some(speakers),
+            timing: Some(timing),
+            room: Some(
+                RoomSpec::new(&[RoomCut {
+                    fc: 55.0,
+                    gain_db: -5.0,
+                    q: 4.0,
+                }])
+                .expect("a cut"),
+            ),
+            ..CalibrationSpec::default()
+        }
+    }
+
+    /// Run `blocks` blocks of `input`, none of which may allocate; the loudest sample heard.
+    fn run_blocks(f: &Fixture, input: &[f32], blocks: usize) -> f32 {
+        let frames = (input.len() / 2) as u32;
+        let mut output = vec![0.0_f32; input.len()];
+        let mut peak = 0.0_f32;
+        for block in 0..blocks {
+            let before = crossfx_apo_thread_allocs();
+            run_block(f, input, &mut output, frames, BUFFER_VALID);
+            let after = crossfx_apo_thread_allocs();
+            assert_eq!(after, before, "APOProcess allocated at block {block}");
+            peak = output.iter().fold(peak, |peak, s| peak.max(s.abs()));
+        }
+        peak
+    }
+
+    fn wait_probe(f: &Fixture, id: u64, phase: ProbePhase) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let reports = f.store_state.lock().unwrap().probe_reports.clone();
+            if (reports.last()).is_some_and(|last| last.id == id && last.phase == phase) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {phase:?}: {reports:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_calibration_plays_with_the_power_off_and_a_test_sound_is_played_once_and_reported() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blob = ApoControlBlob {
+            engaged: true,
+            generation: 1,
+            renewed_at: now_ft(),
+            lease_ms: APO_LEASE_MS,
+            params: DspParams {
+                power: false,
+                ..DspParams::default()
+            },
+            ..ApoControlBlob::default()
+        };
+        blob.stages.calibration = full_calibration();
+        let front = |id: u64| ApoProbeArm {
+            id,
+            generation: 77,
+            sound: ProbeSound::Front,
+            listening: Listening::Speakers,
+            step: 0,
+            volume_db: 0.0,
+        };
+        // One left over from before this lock, though a moment ago only.
+        blob.stages.probe = Some(front(now_ft()));
+        std::thread::sleep(Duration::from_millis(5));
+        let publish = |f: &Fixture, blob: &mut ApoControlBlob| {
+            blob.generation += 1;
+            blob.renewed_at = now_ft();
+            f.store_state.lock().unwrap().user_blob = Some(encode_apo_blob(blob));
+            notify_refresh(f);
+        };
+        let f = make_fixture(
+            "{0.0.0.00000000}.{abababab-1111-2222-3333-444444444444}",
+            MODE_DEFAULT,
+            Some(encode_apo_blob(&blob)),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+        assert_eq!(hb.applied_minor, crossfx_core::apo::APO_BLOB_MINOR_V1_2);
+
+        let input: Vec<f32> = (0..960)
+            .map(|i| ((i / 2) as f32 * 0.13).sin() * 0.2)
+            .collect();
+        let silence = vec![0.0_f32; 960];
+        assert!(run_blocks(&f, &input, 20) > 0.05);
+        run_blocks(&f, &silence, 100);
+        // The filters' own tail is some 1e-29 by now.
+        let silent = |f: &Fixture| run_blocks(f, &silence, 200) < 1e-9;
+        assert!(silent(&f), "left over: not played");
+        assert!(f.store_state.lock().unwrap().probe_reports.is_empty());
+
+        // Asked for now: it waits, plays, ends, and says so.
+        let id = now_ft();
+        blob.stages.probe = Some(front(id));
+        publish(&f, &mut blob);
+        run_blocks(&f, &silence, 5);
+        wait_probe(&f, id, ProbePhase::Waiting);
+        assert!(run_blocks(&f, &silence, 60) > 1e-4);
+        wait_probe(&f, id, ProbePhase::Playing);
+        run_blocks(&f, &silence, 300);
+        wait_probe(&f, id, ProbePhase::Ended);
+        // Renewed with the arm still in it, and locked again: it is over.
+        publish(&f, &mut blob);
+        assert!(silent(&f));
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        lock(&f, &f.fmt);
+        run_blocks(&f, &silence, 5);
+        assert!(silent(&f));
+
+        // One from the future plays nothing; one cut off by the graph is reported dropped.
+        blob.stages.probe = Some(front(now_ft() + 600_000_000));
+        publish(&f, &mut blob);
+        assert!(silent(&f));
+        let id = now_ft();
+        blob.stages.probe = Some(front(id));
+        publish(&f, &mut blob);
+        assert!(run_blocks(&f, &silence, 60) > 1e-4);
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        wait_probe(&f, id, ProbePhase::Dropped);
+        let reports = f.store_state.lock().unwrap().probe_reports.clone();
+        assert!(reports.iter().all(|report| report.generation == 77));
+
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
     }
 
     #[test]
