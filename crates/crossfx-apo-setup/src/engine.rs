@@ -207,6 +207,11 @@ pub struct PlanDocument {
     pub capture_endpoints: Vec<crate::capture::CaptureEndpointDocument>,
     /// The capture APO's microphone document (due record, eligibility, planned lists).
     pub microphone: crate::capture::MicrophoneDocument,
+    /// The output `repair --output-…` would be about (`apo_output_due`).
+    pub output_due: Option<String>,
+    /// The record of values changed on the user's word: `absent`, `present`, or `unreadable`
+    /// (damaged or of a newer version: nothing that needs it can be set up).
+    pub settings_record: &'static str,
 }
 
 /// Host facts in the plan JSON.
@@ -297,6 +302,8 @@ pub struct EndpointDocument {
     pub planned_composite: Option<Vec<String>>,
     /// The planned modes list we would create (eligible endpoints only, `None` when left alone).
     pub planned_modes: Option<Vec<String>>,
+    /// The two Windows switches of the output the user can agree to change.
+    pub setup: crate::offers::OutputOffers,
 }
 
 /// The compact readable `EngineState` in the plan JSON (correction 6).
@@ -409,6 +416,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         audio_engine_present: com_state.audio_engine_key_exists,
     };
 
+    let view = crate::offers::record_view(os);
     let mut endpoint_docs = Vec::with_capacity(endpoints.len());
     for (ep, verdict) in endpoints.iter().zip(&decisions) {
         let (eligible, reason, planned_composite, planned_modes) = match verdict {
@@ -432,6 +440,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
             context_key_present: ep.context_key_present,
             planned_composite,
             planned_modes,
+            setup: crate::offers::output_offers(os, ep, &view),
         });
     }
 
@@ -467,7 +476,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
     let last_error = state.as_ref().map(|s| s.last_error.clone());
     let engine_state = state.as_ref().map(EngineStateDocument::from);
     let (capture_endpoints, microphone) =
-        crate::capture::plan_capture(os, &host, crossfx_core::apo::MIC_APO)
+        crate::capture::plan_capture(os, &host, crossfx_core::apo::MIC_APO, &view)
             .map_err(|error| OsError::new("capture plan", error.code))?;
 
     Ok(PlanDocument {
@@ -505,6 +514,11 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         endpoints: endpoint_docs,
         capture_endpoints,
         microphone,
+        output_due: os
+            .read_apo_output_due()
+            .as_deref()
+            .and_then(crossfx_core::apo::canonical_endpoint_guid),
+        settings_record: view.state,
     })
 }
 
@@ -604,6 +618,22 @@ pub fn plan_text(doc: &PlanDocument) -> Vec<String> {
             doc.microphone.listed,
             doc.microphone.restart_pending
         ));
+        if let Some(setup) = &doc.microphone.setup {
+            lines.push(format!(
+                "microphone: maker's effects {} (mode {}, beside {}, instead {}), raw {}, enhancements off {}, exclusive allowed {}, settings record {}",
+                setup.vendor_effects.present,
+                setup.vendor_effects.mode.unwrap_or("-"),
+                setup.vendor_effects.beside,
+                setup.vendor_effects.instead,
+                setup.raw.on,
+                setup.enhancements.off,
+                setup
+                    .exclusive
+                    .allowed
+                    .map_or_else(|| "unknown".into(), |allowed| allowed.to_string()),
+                doc.settings_record
+            ));
+        }
         for ep in &doc.capture_endpoints {
             if ep.eligible {
                 lines.push(format!(
@@ -2404,6 +2434,9 @@ fn sac_from_installer<O: Os>(
         };
     }
     let mut report = if existing_render {
+        // What was switched on an output for the effect goes back with it; what cannot be put
+        // back now is the finalizer's.
+        capture_lines.extend(settings::restore_outputs(os).1);
         sac_cleanup(
             os,
             deadline,

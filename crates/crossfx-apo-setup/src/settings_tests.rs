@@ -914,6 +914,11 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         ..PLAIN
     };
     let mut os = moved();
+    let offer = offers(&mut os);
+    assert_eq!(
+        offer.previous_port.map(|port| port.guid),
+        Some(MIC.to_owned())
+    );
     // An ordinary run asks for nothing, so the maker's effects still stand in the way.
     assert_eq!(run(&mut os.clone(), PLAIN).exit, Exit::Nothing);
     assert_eq!(run(&mut os, port).exit, Exit::Changed);
@@ -935,6 +940,7 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         let mut os = moved();
         change(&mut os);
         let held = values(&mut os);
+        assert_eq!(offers(&mut os).previous_port, None);
         assert_eq!(run(&mut os, port).exit, Exit::Failed);
         assert_eq!(values(&mut os), held);
     }
@@ -981,6 +987,26 @@ fn an_outputs_switches_are_changed_for_the_effect_and_given_back() {
     // Without a restart of the audio service the effect's removal only waits for one; the
     // switches are back already.
     assert_eq!(remove(&mut os, false).exit, Exit::PendingRemoval);
+    assert_eq!(values(&mut os), before);
+    assert_eq!(os.settings_record, None);
+}
+
+#[test]
+fn smart_app_control_takes_the_switches_back_with_the_effect() {
+    let mut os = silent_output();
+    let before = values(&mut os);
+    run_output(&mut os, OUTPUT_ON);
+    os.host.sac_enforcing = true;
+    let report = engine::register(
+        &mut os,
+        &Deadline::starting_now(Duration::from_secs(60)),
+        &Options {
+            from_installer: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:?}", report.lines);
+    assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
     assert_eq!(values(&mut os), before);
     assert_eq!(os.settings_record, None);
 }
@@ -1101,5 +1127,222 @@ fn an_outputs_run_cut_short_anywhere_loses_nothing() {
                 break;
             }
         }
+    }
+}
+
+fn offers(os: &mut FakeOs) -> crate::offers::MicrophoneOffers {
+    os.log.clear();
+    let doc = engine::plan(os).expect("plan");
+    assert!(os.only_read_only_calls(), "{:?}", os.log);
+    let of_due = doc.microphone.setup.expect("the due microphone");
+    let listed = doc
+        .capture_endpoints
+        .iter()
+        .find(|ep| Some(&ep.guid) == doc.microphone.due.as_ref())
+        .expect("its endpoint");
+    assert_eq!(listed.setup, of_due);
+    of_due
+}
+
+/// Every button `plan` offers works, and every one it does not offer is refused: compared with
+/// what `repair` does on the same system.
+#[test]
+fn plan_offers_exactly_what_repair_carries_out() {
+    let mut systems: Vec<(String, FakeOs)> = Vec::new();
+    for (name, system) in [
+        ("tidy", tidy as fn() -> FakeOs),
+        ("plain", plain),
+        ("realtek", realtek),
+        ("singles", singles),
+        ("oldest only", oldest_only),
+        ("switched off", switched_off),
+    ] {
+        systems.push((name.to_owned(), system()));
+        let mut off = system();
+        off.put_setting(
+            Flow::Capture,
+            MIC,
+            SettingKey::EnhancementsOffFx,
+            Some(RawValue::dword(1)),
+        );
+        systems.push((format!("{name}, enhancements off"), off));
+        let mut unloadable = system();
+        unloadable.machine_clsids.clear();
+        systems.push((format!("{name}, classes gone"), unloadable));
+        let mut unplugged = system();
+        unplugged.capture_endpoints[0].present = false;
+        unplugged.capture_endpoints[0].devnode_working = false;
+        systems.push((format!("{name}, unplugged"), unplugged));
+        let mut unreadable = system();
+        unreadable.settings_record_unreadable = true;
+        systems.push((format!("{name}, unreadable record"), unreadable));
+        for request in [BESIDE, INSTEAD, RAW] {
+            let mut done = system();
+            run(&mut done, request);
+            systems.push((format!("{name} after {request:?}"), done));
+        }
+    }
+    for (name, mut os) in systems {
+        let offer = offers(&mut os);
+        let needed = Request {
+            enhancements: offer.enhancements.off,
+            ..PLAIN
+        };
+        let settled = Request {
+            vendor: (offer.vendor_effects.present && offer.vendor_effects.mode.is_none())
+                .then_some(VendorMode::Instead),
+            ..needed
+        };
+        let works = |request: Request| {
+            let mut os = os.clone();
+            run(&mut os, request).exit != Exit::Failed
+                && capture_endpoint_listed(&os.capture_endpoints[0])
+        };
+        if offer.vendor_effects.present {
+            assert_eq!(
+                offer.vendor_effects.beside,
+                works(Request {
+                    vendor: Some(VendorMode::Beside),
+                    raw: offer.raw.on.then_some(false),
+                    ..needed
+                }),
+                "{name}: beside"
+            );
+            assert_eq!(
+                offer.vendor_effects.instead,
+                works(Request {
+                    vendor: Some(VendorMode::Instead),
+                    ..needed
+                }),
+                "{name}: instead"
+            );
+        } else {
+            assert!(!offer.vendor_effects.beside && !offer.vendor_effects.instead);
+            assert_eq!(offer.vendor_effects.mode, None, "{name}");
+        }
+        assert_eq!(
+            offer.raw.available,
+            works(Request {
+                raw: Some(true),
+                ..settled
+            }),
+            "{name}: raw"
+        );
+        assert_eq!(offer.raw.available, offer.raw.reason.is_none(), "{name}");
+        assert_eq!(
+            offer.exclusive.available,
+            works(Request {
+                exclusive_blocked: Some(true),
+                ..settled
+            }),
+            "{name}: exclusive"
+        );
+        if offer.enhancements.off {
+            assert_eq!(
+                offer.enhancements.can_turn_on,
+                works(settled),
+                "{name}: enhancements"
+            );
+        } else {
+            assert!(!offer.enhancements.can_turn_on, "{name}");
+        }
+    }
+}
+
+#[test]
+fn plan_says_what_was_chosen() {
+    // The maker's effects are named also while CrossFX's runs instead of them.
+    let mut os = realtek();
+    let offer = offers(&mut os);
+    assert_eq!(
+        (offer.vendor_effects.present, offer.vendor_effects.mode),
+        (true, None)
+    );
+    assert_eq!(offer.exclusive.allowed, Some(true));
+    for (request, mode) in [(BESIDE, "beside"), (INSTEAD, "instead")] {
+        assert_eq!(run(&mut os, request).exit, Exit::Changed);
+        let offer = offers(&mut os);
+        assert!(offer.vendor_effects.present);
+        assert_eq!(offer.vendor_effects.mode, Some(mode));
+        let doc = engine::plan(&mut os).expect("plan");
+        assert!(doc.microphone.eligible && doc.microphone.listed, "{mode}");
+        assert_eq!(doc.settings_record, "present");
+    }
+    assert_eq!(offers(&mut realtek()).raw.reason, None);
+    let mut beside = realtek();
+    run(&mut beside, BESIDE);
+    assert_eq!(offers(&mut beside).raw.reason, Some("raw_beside_vendor"));
+
+    let mut os = switched_off();
+    let offer = offers(&mut os);
+    assert!(offer.enhancements.off && offer.enhancements.can_turn_on);
+    run(
+        &mut os,
+        Request {
+            raw: Some(true),
+            enhancements: true,
+            exclusive_blocked: Some(true),
+            ..PLAIN
+        },
+    );
+    let offer = offers(&mut os);
+    assert!(offer.raw.on);
+    assert!(!offer.enhancements.off && offer.enhancements.changed_by_crossfx);
+    assert_eq!(offer.exclusive.allowed, Some(false));
+    assert!(offer.exclusive.blocked_by_crossfx);
+    let doc = engine::plan(&mut os).expect("plan");
+    assert_eq!(
+        doc.microphone.planned_modes,
+        Some(vec![MODE_DEFAULT.to_owned(), MODE_RAW.to_owned()])
+    );
+
+    // A record that cannot be used is said, and the choices that need it are not offered.
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    os.settings_record_unreadable = true;
+    let doc = engine::plan(&mut os).expect("plan");
+    assert_eq!(doc.settings_record, "unreadable");
+    assert_eq!(doc.microphone.reason, Some("settings_unreadable"));
+    assert!(doc.microphone.listed);
+
+    let json = serde_json::to_value(engine::plan(&mut realtek()).expect("plan")).expect("json");
+    assert_eq!(
+        json["microphone"]["setup"],
+        serde_json::json!({
+            "connected": true,
+            "vendor_effects": {"present": true, "mode": null, "beside": true, "instead": true},
+            "raw": {"on": false, "available": true, "reason": null},
+            "enhancements": {"off": false, "can_turn_on": false, "changed_by_crossfx": false},
+            "exclusive": {"allowed": true, "blocked_by_crossfx": false, "available": true},
+            "previous_port": null
+        })
+    );
+    assert_eq!(json["microphone"]["kept"], serde_json::json!([]));
+    assert_eq!(json["output_due"], OUTPUT);
+}
+
+#[test]
+fn plan_offers_an_outputs_switches_as_repair_changes_them() {
+    let output = |os: &mut FakeOs| engine::plan(os).expect("plan").endpoints[0].setup.clone();
+    let mut os = silent_output();
+    let before = output(&mut os);
+    assert!(before.enhancements.off && before.enhancements.can_turn_on);
+    assert_eq!(before.exclusive.allowed, Some(true));
+    assert!(before.exclusive.available);
+    run_output(&mut os, OUTPUT_ON);
+    let after = output(&mut os);
+    assert!(!after.enhancements.off && after.enhancements.changed_by_crossfx);
+    assert_eq!(after.exclusive.allowed, Some(false));
+    assert!(after.exclusive.blocked_by_crossfx);
+    for change in [
+        |os: &mut FakeOs| os.endpoints[0].enumerator = "ROOT".to_owned(),
+        |os: &mut FakeOs| os.endpoints[0].effect_pack_active = crate::os::FxValue::Present(true),
+        |os: &mut FakeOs| os.settings_record_unreadable = true,
+    ] {
+        let mut os = silent_output();
+        change(&mut os);
+        let offer = output(&mut os);
+        assert!(!offer.enhancements.can_turn_on && !offer.exclusive.available);
+        assert_ne!(run_output(&mut os, OUTPUT_ON).exit, Exit::Changed);
     }
 }

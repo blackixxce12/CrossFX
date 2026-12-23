@@ -27,6 +27,7 @@ pub mod cli;
 pub mod decide;
 pub mod engine;
 pub mod exit;
+pub mod offers;
 pub mod os;
 pub mod settings;
 pub mod win;

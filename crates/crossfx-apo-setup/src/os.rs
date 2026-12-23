@@ -991,8 +991,8 @@ pub trait Os {
         key: SettingKey,
         value: Option<&RawValue>,
     ) -> Result<(), OsError>;
-    /// The administrators-only record of the changed endpoint values, read without creating its
-    /// key.
+    /// The record of the changed endpoint values, read without creating its key. Only
+    /// administrators may write it; anybody may read it, so `plan` works without elevation.
     ///
     /// # Errors
     /// The registry read failed.

@@ -4,9 +4,11 @@
 //! an output as well.
 //!
 //! # The record
-//! `HKLM\SOFTWARE\CrossFX\EndpointSettings` (administrators only), next to the journal and apart
-//! from it: the journal's format refuses unknown fields, so a field for this in it would make the
-//! journal unreadable for an older helper, and that helper must still be able to unhook. The
+//! `HKLM\SOFTWARE\CrossFX\EndpointSettings`, next to the journal and apart from it: the journal's
+//! format refuses unknown fields, so a field for this in it would make the journal unreadable for
+//! an older helper, and that helper must still be able to unhook. Only administrators may write
+//! the record; users may read it, as they may the endpoint values it repeats, so that `plan`
+//! can say without elevation what was chosen and which of the maker's effects are set aside. The
 //! record holds, per endpoint, the user's choices and for every value we changed what was there
 //! before — its registry type and bytes, not an interpretation of them.
 //!
@@ -178,8 +180,10 @@ impl RawValue {
         }
         let units: Vec<u16> = self
             .bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         units
             .split(|&unit| unit == 0)
@@ -223,8 +227,10 @@ mod hex_bytes {
             return Err(D::Error::custom("half a byte"));
         }
         digits
-            .chunks_exact(2)
-            .map(|pair| u8::try_from(pair[0] * 16 + pair[1]).map_err(D::Error::custom))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[high, low]| u8::try_from(high * 16 + low).map_err(D::Error::custom))
             .collect()
     }
 }
@@ -401,7 +407,7 @@ impl Record {
     }
 
     /// Whether the record is one this helper may act on: its format, only known values, only our
-    /// own shapes among what we "wrote". (The key is for administrators alone; this guards against
+    /// own shapes among what we "wrote". (Only administrators may write the key; this guards against
     /// a damaged value and a later format, not against an attacker.)
     #[must_use]
     pub fn is_valid(&self) -> bool {

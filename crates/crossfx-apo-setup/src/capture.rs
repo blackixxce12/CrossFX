@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use crate::decide::{self, MalformedFx, normalized_list};
 use crate::engine::{VERSION, validate_journal};
+use crate::offers::{self, MicrophoneOffers};
 use crate::settings::{self, Flow, SettingKey};
 
 use crate::os::{
@@ -1292,7 +1293,7 @@ pub fn path_e<O: Os>(
 ///
 /// # Errors
 /// The record of earlier changes is needed and cannot be used, or a read failed.
-fn judge_due<O: Os>(
+pub(crate) fn judge_due<O: Os>(
     os: &mut O,
     ep: &CaptureEndpointSnapshot,
     host: &HostFacts,
@@ -1412,7 +1413,7 @@ fn journal_would_lose<O: Os>(
 }
 
 /// A capture endpoint as the search for a device's former port sees it.
-fn port_facts(ep: &CaptureEndpointSnapshot) -> PortFacts<'_> {
+pub(crate) fn port_facts(ep: &CaptureEndpointSnapshot) -> PortFacts<'_> {
     PortFacts {
         endpoint: &ep.guid,
         container: ep.container_id.as_deref(),
@@ -2004,6 +2005,8 @@ pub struct CaptureEndpointDocument {
     /// This capture endpoint lists the capture CLSID while its registration waits for Audiosrv to
     /// restart.
     pub restart_pending: bool,
+    /// What the user can agree to beyond the registration, and what they did.
+    pub setup: MicrophoneOffers,
 }
 
 /// Plan/status JSON microphone document.
@@ -2027,6 +2030,10 @@ pub struct MicrophoneDocument {
     pub planned_modes: Option<Vec<String>>,
     /// The due microphone is listed while its registration waits for an Audiosrv restart.
     pub restart_pending: bool,
+    /// The due microphone's [`CaptureEndpointDocument::setup`]; `null` when it is not there.
+    pub setup: Option<MicrophoneOffers>,
+    /// The microphones `mic_apo_keep` names: they stay registered while unplugged.
+    pub kept: Vec<String>,
 }
 
 /// Read-only plan/status capture documents (`capture_endpoints`, `microphone`).
@@ -2034,6 +2041,7 @@ pub fn plan_capture<O: Os>(
     os: &mut O,
     host: &HostFacts,
     mic_apo: MicApo,
+    view: &offers::RecordView,
 ) -> Result<(Vec<CaptureEndpointDocument>, MicrophoneDocument), OsError> {
     let endpoints = os.list_capture_endpoints()?;
     let aud = os.audiosrv_status().unwrap_or_default();
@@ -2066,10 +2074,13 @@ pub fn plan_capture<O: Os>(
         listed: bool,
         planned_composite: Option<Vec<String>>,
         planned_modes: Option<Vec<String>>,
+        setup: Option<MicrophoneOffers>,
     }
     let mut due_eval: Option<DueEval> = None;
     for ep in &endpoints {
-        let verdict = evaluate_capture(ep, host, mic_apo);
+        // With the choices on record: a microphone set up beside its maker's effects is eligible.
+        let verdict = offers::verdict(os, ep, host, mic_apo, &settings::Request::default());
+        let setup = offers::microphone_offers(os, ep, &endpoints, host, mic_apo, view);
         let (eligible, reason, planned_composite, planned_modes) = match verdict {
             CaptureVerdict::Eligible(plan) => (
                 true,
@@ -2090,6 +2101,7 @@ pub fn plan_capture<O: Os>(
                 listed,
                 planned_composite: planned_composite.clone(),
                 planned_modes: planned_modes.clone(),
+                setup: Some(setup.clone()),
             });
         }
         docs.push(CaptureEndpointDocument {
@@ -2104,6 +2116,7 @@ pub fn plan_capture<O: Os>(
             planned_composite,
             planned_modes,
             restart_pending: capture_pending && listed,
+            setup,
         });
     }
     let shipped = mic_apo != MicApo::None;
@@ -2113,6 +2126,7 @@ pub fn plan_capture<O: Os>(
         listed,
         planned_composite,
         planned_modes,
+        setup,
     } = match due_eval {
         Some(found) => found,
         None => {
@@ -2127,6 +2141,7 @@ pub fn plan_capture<O: Os>(
                 listed: false,
                 planned_composite: None,
                 planned_modes: None,
+                setup: None,
             }
         }
     };
@@ -2141,6 +2156,11 @@ pub fn plan_capture<O: Os>(
         planned_composite,
         planned_modes,
         restart_pending,
+        setup,
+        kept: os
+            .read_mic_apo_keep()
+            .map(|text| parse_keep(&text))
+            .unwrap_or_default(),
     };
     Ok((docs, microphone))
 }
@@ -2649,7 +2669,8 @@ mod capture_tests {
             fake.capture_endpoints[0].composite_mfx,
             FxValue::Present(vec![CAPTURE_CLSID.to_owned()])
         );
-        let (_, microphone) = plan_capture(&mut fake, &h, MicApo::Default).expect("plan");
+        let view = offers::record_view(&mut fake);
+        let (_, microphone) = plan_capture(&mut fake, &h, MicApo::Default, &view).expect("plan");
         assert_eq!(microphone.due.as_deref(), Some(A));
         assert!(microphone.listed);
         assert!(microphone.restart_pending);

@@ -1971,9 +1971,14 @@ fn read_capture_endpoint_inner(
     }))
 }
 
-/// Write a text value into an administrators-only key, flush it and read it back.
-fn write_protected_text(path: &str, name: &str, text: String) -> Result<(), OsError> {
-    let mut key = ProtectedKey::open(path, journal::ADMIN_ONLY)
+/// Write a text value into a key only administrators may write, flush it and read it back.
+fn write_protected_text(
+    path: &str,
+    access: journal::KeyAccess,
+    name: &str,
+    text: String,
+) -> Result<(), OsError> {
+    let mut key = ProtectedKey::open(path, access)
         .map_err(|error| journal_error("ProtectedKey::open(journal)", error))?;
     key.write(name, &RegValue::Sz(text.clone()))
         .map_err(|error| journal_error("RegSetValueExW(journal)", error))?;
@@ -2614,7 +2619,7 @@ impl Os for WindowsOs {
     fn write_journal(&mut self, journal: &Journal) -> Result<(), OsError> {
         let json = serde_json::to_string(journal)
             .map_err(|_| OsError::new("serde_json::to_string(journal)", 0))?;
-        write_protected_text(APO_JOURNAL_KEY, JOURNAL_VALUE, json)
+        write_protected_text(APO_JOURNAL_KEY, journal::ADMIN_ONLY, JOURNAL_VALUE, json)
     }
 
     fn delete_journal(&mut self) -> Result<(), OsError> {
@@ -3083,7 +3088,12 @@ impl Os for WindowsOs {
     fn write_settings_record(&mut self, record: &Record) -> Result<(), OsError> {
         let json = serde_json::to_string(record)
             .map_err(|_| OsError::new("serde_json::to_string(endpoint settings)", 0))?;
-        write_protected_text(settings::RECORD_KEY, settings::RECORD_VALUE, json)
+        write_protected_text(
+            settings::RECORD_KEY,
+            journal::RECORD_ACCESS,
+            settings::RECORD_VALUE,
+            json,
+        )
     }
 
     fn delete_settings_record(&mut self) -> Result<(), OsError> {
