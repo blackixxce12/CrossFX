@@ -1226,6 +1226,7 @@ impl App {
         self.poll_effect_setup();
         self.poll_driver_setup(now);
 
+        let was_playing = self.sound_is_processed();
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
             self.drive_calibration(now, &Meters::default(), false);
@@ -1237,7 +1238,6 @@ impl App {
         let shown = engine.meters(self.state.direction);
         let microphone = engine.meters(DeviceDirection::Input);
         let played = engine.meters(DeviceDirection::Output);
-        let was_playing = self.state.audio_active;
         show_meters(&mut self.state, &shown, &microphone);
 
         // Drained first and acted on after, in arrival order, once the engine is no longer
@@ -1261,7 +1261,7 @@ impl App {
         }
         // The tray's processing icon is the logo's and the visualizer's "sound is playing", which
         // no event names: redrawn when it starts or stops, not on every buffer.
-        if self.state.audio_active != was_playing {
+        if self.sound_is_processed() != was_playing {
             self.tray_stale = true;
         }
 
@@ -1280,6 +1280,24 @@ impl App {
             .unwrap_or_default();
         self.drive_output_calibration(probe, now);
         self.hold_microphone_as_needed();
+    }
+
+    /// Whether sound passes through the shown lane's processing, for `--status`'s `audio` and the
+    /// tray's icon: its meters say so ([`UiState::audio_active`]), with one exception. The effect
+    /// on a microphone writes its meters only while the microphone's page is in sight, and it works
+    /// whether or not anybody looks: without them its own word, the lane's status, is taken.
+    pub(crate) fn sound_is_processed(&self) -> bool {
+        use crossfx_core::apo::CaptureMetersState;
+        self.state.audio_active
+            || (self.state.direction == DeviceDirection::Input
+                && lane_running(&self.state, DeviceDirection::Input)
+                && self.apo_microphone.as_ref().is_some_and(|microphone| {
+                    microphone.processing
+                        && !matches!(
+                            microphone.meters,
+                            CaptureMetersState::Live | CaptureMetersState::Listening
+                        )
+                }))
     }
 
     /// Act on one thing the audio thread said. Crate-visible so the tests of what follows from a
@@ -4888,11 +4906,11 @@ impl App {
         };
         crate::tray::TrayState {
             power: self.state.power,
-            // The shown lane's non-silent buffers, as the window's logo, the visualizer and
-            // `--status`'s `audio` read them: the original's one `audio_process_on_` drives all
+            // As `--status`'s `audio`: the shown lane's non-silent buffers, which the window's
+            // logo and the visualizer read too: the original's one `audio_process_on_` drives all
             // of them (`docs/spec/05-controller-model.md`). Not the lane's `audio_state`, which
             // stays `processing` while a paused stream keeps the device running on silence.
-            processing: self.state.audio_active,
+            processing: self.sound_is_processed(),
             theme: self.state.theme,
             theme_preset: self.state.theme_preset,
             output,

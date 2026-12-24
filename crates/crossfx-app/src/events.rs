@@ -2434,4 +2434,58 @@ mod tests {
         assert!(!app.state.audio_active);
         assert_eq!(tray.redrawn(), 0);
     }
+
+    /// Nobody looks at the microphone's page, so the effect inside Windows writes no meters: it
+    /// processes a recording all the same (1.2.2 said `idle`).
+    #[test]
+    fn a_microphone_the_apo_processes_is_not_idle_while_nobody_looks_at_its_meters() {
+        use crossfx_core::apo::{ApoMicrophoneSnapshot, CaptureMetersState};
+        let (mut app, engine, _dir) = started();
+        app.handle(&[crossfx_ui::state::UiAction::SetEditDirection(IN)]);
+        let tray = Recorder::default();
+        engine.set_meters(IN, meters(false));
+        let effect = |processing, meters| {
+            AudioToUi::ApoMicrophone(Some(ApoMicrophoneSnapshot {
+                path: "apo".to_owned(),
+                state: "engaged".to_owned(),
+                engaged: true,
+                fresh: processing,
+                processing,
+                meters,
+                ..ApoMicrophoneSnapshot::default()
+            }))
+        };
+        let shown = |app: &App| {
+            (
+                app.tray_state().processing,
+                crate::commands::status_document(app).audio,
+            )
+        };
+        hear(
+            &mut app,
+            &engine,
+            [
+                status(IN, true, 48_000),
+                effect(true, CaptureMetersState::Off),
+            ],
+        );
+        fan_out(&mut app, &[], Some(&tray));
+        assert_eq!(shown(&app), (true, "processing"));
+        assert!(tray.redrawn() > 0, "the tray is told");
+
+        // With the page in sight the meters are the word, as on every other lane.
+        hear(&mut app, &engine, [effect(true, CaptureMetersState::Live)]);
+        assert_eq!(shown(&app), (false, "idle"));
+
+        // Nobody records any more.
+        hear(
+            &mut app,
+            &engine,
+            [
+                status(IN, false, 48_000),
+                effect(false, CaptureMetersState::Off),
+            ],
+        );
+        assert_eq!(shown(&app), (false, "idle"));
+    }
 }
