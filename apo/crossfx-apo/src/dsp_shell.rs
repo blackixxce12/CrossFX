@@ -1681,6 +1681,61 @@ mod tests {
         }
     }
 
+    fn surround() -> DspShell {
+        let mut shell = DspShell::try_new().expect("shell");
+        shell.lock_format(RATE, 6, 0x3F);
+        shell
+            .probe
+            .claim_from(Box::leak(Box::new(AtomicU64::new(0))));
+        shell
+    }
+
+    fn surround_block(shell: &mut DspShell, control: &RtControl, open: u64) -> Vec<f32> {
+        let mut block = vec![0.0; FRAMES * 6];
+        shell.process_block(&mut block, FRAMES, true, control, open);
+        block
+    }
+
+    #[test]
+    fn the_subwoofer_s_signal_goes_past_what_is_saved_and_no_blob_makes_it_louder() {
+        let play = |kind: MeasureKind, calibrated: bool, step: u8, volume_db: f32| {
+            let mut shell = surround();
+            let spec = if calibrated {
+                calibration()
+            } else {
+                CalibrationSpec::default()
+            };
+            let mut control = control(DspParams::default(), false, spec);
+            control.blob.stages.probe = Some(ApoProbeArm {
+                step,
+                volume_db,
+                ..arm(10, ProbeSound::Measure(kind), Listening::Speakers)
+            });
+            for _ in 0..6 {
+                surround_block(&mut shell, &control, 0);
+            }
+            let heard: Vec<f32> = (0..900)
+                .flat_map(|_| surround_block(&mut shell, &control, 10))
+                .collect();
+            assert_eq!(shell.meters().probe.phase, ProbePhase::Ended);
+            heard
+        };
+        let peak = |heard: &[f32], channel: usize| {
+            (heard.as_chunks::<6>().0.iter()).fold(0.0_f32, |most, at| most.max(at[channel].abs()))
+        };
+        let sub = play(MeasureKind::Sub, false, 0, 0.0);
+        assert_eq!(play(MeasureKind::Sub, true, 0, 0.0), sub);
+        let loudest = play(MeasureKind::Sub, false, u8::MAX, -100.0);
+        let channels = [Some(Position::FrontLeft), None, None];
+        let timing = play(MeasureKind::Timing { channels }, false, u8::MAX, -100.0);
+        for channel in 0..6 {
+            // The front pair's and the subwoofer's; each no louder than one speaker's own.
+            let plays = [0, 1, 3].contains(&channel);
+            assert_eq!(peak(&loudest, channel) > 0.0, plays, "{channel}");
+            assert!(peak(&loudest, channel) <= peak(&timing, 0), "{channel}");
+        }
+    }
+
     #[test]
     fn a_tone_plays_beside_the_hearing_check_and_silence_is_played_and_reported_alike() {
         let run = |spec: CalibrationSpec, down| {
@@ -1717,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tone_the_rate_cannot_carry_and_a_signal_still_to_come_are_dropped() {
+    fn a_tone_the_rate_cannot_carry_and_a_signal_without_its_channel_are_dropped() {
         for (rate, sound) in [
             (
                 16_000.0,

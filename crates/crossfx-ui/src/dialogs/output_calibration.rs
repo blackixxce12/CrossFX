@@ -24,11 +24,13 @@ pub mod catalogue;
 pub mod hearing;
 pub mod mic_file;
 pub mod subwoofer;
+#[cfg(test)]
+mod testing;
 
 pub use catalogue::{CatalogueAction, CatalogueView};
 pub use hearing::{HearingAction, HearingView};
 pub use mic_file::{MicFileAction, MicFileView};
-pub use subwoofer::{SubwooferAction, SubwooferView};
+pub use subwoofer::{SubwooferAction, SubwooferResult, SubwooferView};
 
 use super::{
     DialogChrome, DialogResponse, TextButton, draw_truncated, draw_wrapped, normal_font, small_font,
@@ -228,6 +230,8 @@ pub fn measure_refusal_text(reason: &crossfx_core::calibration::MeasureRefusal) 
         R::SoundModeUnsupported | R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
         R::OutputMuted => tr(SOUND_MUTED),
         R::AboveFull => tr(ABOVE_FULL),
+        R::NoSubwooferChannel => tr(subwoofer::SUB_NO_CHANNEL),
+        R::BluetoothOutput => tr(subwoofer::SUB_BLUETOOTH),
     }
 }
 
@@ -245,6 +249,7 @@ pub fn measure_fault_text(fault: &crossfx_core::calibration::MeasureFault) -> St
         F::GainMoved => tr(FAULT_GAIN),
         F::RepeatMismatch => tr(FAULT_REPEAT),
         F::Interrupted => tr(FAULT_INTERRUPTED),
+        F::WeakBass => tr(subwoofer::SUB_WEAK_BASS),
     }
 }
 
@@ -2068,7 +2073,7 @@ mod tests {
         assert_eq!(channel_label(Some("FL"), 0), "Front left");
     }
 
-    fn sample(page: OcPage) -> OutputCalibrationView {
+    pub(super) fn sample(page: OcPage) -> OutputCalibrationView {
         let names = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
         OutputCalibrationView {
             device: "Speakers (Realtek(R) Audio)".to_owned(),

@@ -46,7 +46,7 @@ use crossfx_core::calibration::{
 };
 
 use crate::biquad::MAX_CHANNELS;
-use crate::measure;
+use crate::{measure, subwoofer};
 
 /// The generator's level, dBFS RMS.
 pub const LEVEL_DBFS: f64 = -14.0;
@@ -299,6 +299,18 @@ impl ProbeKind {
             TONE_CAP_DB
         } else {
             cap_db(listening, step)
+        }
+    }
+
+    /// The most any gain it is armed with counts for, linear, whoever worked the gain out: a tone's
+    /// is [`TONE_CAP_DB`]; no other sound is ever louder than its generator makes it, which for a
+    /// measurement is [`measure::SWEEP_LEVEL_DBFS`] RMS for all the channels playing it together.
+    #[must_use]
+    pub fn most_gain(self) -> f32 {
+        if self.is_tone() {
+            10_f32.powf(TONE_CAP_DB / 20.0)
+        } else {
+            1.0
         }
     }
 
@@ -707,12 +719,8 @@ impl Probe {
             ProbeKind::Measure(_) | ProbeKind::Tone { .. } => Band::Speaker,
         };
         self.kind = kind;
-        // The last word on how loud a tone is: no caller's gain lifts it over its cap.
-        let most = if kind.is_tone() {
-            10_f32.powf(TONE_CAP_DB / 20.0)
-        } else {
-            1.0
-        };
+        // The last word on how loud it is: no caller's gain lifts it over its cap.
+        let most = kind.most_gain();
         self.gains = gains.map(|gain| {
             if gain.is_finite() {
                 gain.clamp(0.0, most)
@@ -805,10 +813,12 @@ impl Probe {
                 let sound = (measure::BASS_LENGTH_SECONDS * self.rate).round() as u32;
                 lead.saturating_add(sound.max(1)).min(self.measure_longest)
             }
-            // A signal still to come (`measure::plays`) is never armed.
-            ProbeKind::Measure(MeasureKind::Full { .. } | MeasureKind::Sub) => {
-                lead.min(self.measure_longest)
+            ProbeKind::Measure(MeasureKind::Sub) => {
+                let sound = (subwoofer::LENGTH_SECONDS * self.rate).round() as u32;
+                lead.saturating_add(sound.max(1)).min(self.measure_longest)
             }
+            // A signal still to come (`measure::plays`) is never armed.
+            ProbeKind::Measure(MeasureKind::Full { .. }) => lead.min(self.measure_longest),
             ProbeKind::Phase { .. } => {
                 (lead + 2 * self.frames.sound + self.frames.gap).min(self.longest)
             }
@@ -918,6 +928,9 @@ impl Probe {
             }
             ProbeKind::Measure(MeasureKind::Bass) => position.map_or(0.0, |position| {
                 f64::from(measure::bass_burst_sample(position, frame, rate)) / bass_channels
+            }),
+            ProbeKind::Measure(MeasureKind::Sub) => position.map_or(0.0, |position| {
+                f64::from(subwoofer::sample(position, frame, rate))
             }),
             _ => 0.0,
         };
@@ -1115,7 +1128,7 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::measure::SWEEP_LEVEL_DBFS;
+    use crate::measure::{SWEEP_LEVEL_DBFS, SWEEP_PEAK_DBFS};
 
     fn gains_at(cap: f32, sliders: &[f32]) -> [f32; MAX_CHANNELS] {
         channel_gains(sliders, &[1.0; MAX_CHANNELS], cap, false)
@@ -1790,6 +1803,7 @@ mod tests {
             channels: [Some(Position::FrontLeft), Some(Position::FrontRight), None],
         });
         let bass = ProbeKind::Measure(MeasureKind::Bass);
+        let sub = ProbeKind::Measure(MeasureKind::Sub);
         let positions = [
             Some(Position::FrontLeft),
             Some(Position::FrontRight),
@@ -1816,7 +1830,7 @@ mod tests {
                         1 => 480,
                         _ => 4096,
                     };
-                    for kind in [timing, bass] {
+                    for kind in [timing, bass, sub] {
                         let mut probe = Probe::new(rate);
                         probe.set_positions(&positions);
                         probe.arm(kind, &gains);
@@ -1861,6 +1875,97 @@ mod tests {
             .iter()
             .fold(0.0_f32, |peak, value| peak.max(value.abs()));
         assert!(loudest <= 1.0 / 3.0 + 1e-5, "{loudest}");
+    }
+
+    #[test]
+    fn what_the_probe_plays_is_what_the_subwoofer_s_decoder_expects() {
+        use Position as P;
+        let rate = 48_000.0;
+        let mut probe = Probe::new(rate);
+        // The order of a 5.1 device; the centre and the surrounds stay silent.
+        let positions = [P::FrontLeft, P::FrontRight, P::FrontCentre, P::Lfe].map(Some);
+        probe.set_positions(&positions);
+        let kind = ProbeKind::of(ProbeSound::Measure(MeasureKind::Sub), &positions);
+        probe.arm(kind.expect("both are there"), &[0.5; MAX_CHANNELS]);
+        let heard = run(&mut probe, 480_000, 4, 441, 0.0);
+        let late = (0.004 * rate) as usize;
+        let recorded: Vec<f32> = (0..480_000)
+            .map(|frame| {
+                assert_eq!(heard[4 * frame + 2], 0.0);
+                let sub = frame.checked_sub(late).map_or(0.0, |at| heard[4 * at + 3]);
+                heard[4 * frame] + heard[4 * frame + 1] + 2.0 * sub
+            })
+            .collect();
+        let reading = subwoofer::decode(&recorded, rate).expect("it reads");
+        let found = subwoofer::align(&reading, &subwoofer::Now::default()).expect("they meet");
+        assert!((found.wired.delay_ms + 4.0).abs() < 0.05, "{found:?}");
+        assert!(
+            !found.turn_helps() && found.sub_needs_db.abs() < 0.2,
+            "{found:?}"
+        );
+    }
+
+    /// The measurements of 1.3.0 that a layout of 2.1 can play.
+    fn new_measurements() -> Vec<MeasureKind> {
+        vec![MeasureKind::Sub]
+    }
+
+    #[test]
+    fn no_gain_lifts_a_measurement_over_its_limit_and_a_stop_ends_it_without_a_click() {
+        use Position as P;
+        let (rate, peak) = (48_000.0, 10_f32.powf(SWEEP_PEAK_DBFS as f32 / 20.0));
+        let positions = [Some(P::FrontLeft), Some(P::FrontRight), Some(P::Lfe)];
+        for kind in new_measurements().into_iter().map(ProbeKind::Measure) {
+            // Whoever asks for more than the generator's own level is not given it, in either path.
+            for gain in [1.0, 4.0, f32::MAX, f32::INFINITY, f32::NAN] {
+                let mut probe = Probe::new(rate);
+                probe.set_positions(&positions);
+                probe.arm(kind, &[gain; MAX_CHANNELS]);
+                let heard = run(&mut probe, 480_000, 3, 480, 0.0);
+                assert!(probe.is_idle(), "it ends by itself");
+                let mut power = 0.0_f64;
+                for frame in heard.as_chunks::<3>().0 {
+                    assert!(frame.iter().all(|value| value.abs() <= peak));
+                    let together: f64 = frame.iter().map(|&value| f64::from(value)).sum();
+                    power = power.max(together.abs());
+                }
+                assert!(power <= f64::from(peak), "{kind:?} together: {power}");
+                assert_eq!(power > 0.1, gain.is_finite(), "{kind:?} {gain}");
+            }
+            // A stop, or the volume going to nothing, at any moment: 20 ms to silence, and no step
+            // steeper than the signal's own.
+            let sounds = |probe: &mut Probe, from: usize| {
+                probe.set_positions(&positions);
+                probe.arm(kind, &[1.0; MAX_CHANNELS]);
+                run(probe, from, 3, 480, 0.0)
+            };
+            let steepest = |heard: &[f32]| {
+                (heard.as_chunks::<3>().0.windows(2))
+                    .flat_map(|pair| (0..3).map(|at| (pair[1][at] - pair[0][at]).abs()))
+                    .fold(0.0_f32, f32::max)
+            };
+            for seconds in [0.13, 1.0, 2.71, 3.55, 4.5, 6.4, 7.53] {
+                let from = (seconds * rate) as usize;
+                for mute in [false, true] {
+                    let mut probe = Probe::new(rate);
+                    let mut heard = sounds(&mut probe, from);
+                    if mute {
+                        probe.limit(&[0.0; MAX_CHANNELS]);
+                    } else {
+                        probe.stop();
+                    }
+                    let after = run(&mut probe, 4_800, 3, 480, 0.0);
+                    assert!(after[3 * 962..].iter().all(|&value| value == 0.0));
+
+                    let own = steepest(&sounds(&mut Probe::new(rate), from + 4_800));
+                    heard.extend(after);
+                    assert!(
+                        steepest(&heard) <= own + peak / 960.0,
+                        "{kind:?} at {seconds}, muted: {mute}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

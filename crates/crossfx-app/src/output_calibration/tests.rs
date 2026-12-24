@@ -7,13 +7,13 @@ use super::*;
 use crossfx_core::calibration::TimingResult;
 use crossfx_ui::dialogs::output_calibration::{SWAP_SIDES, USE_CORRECTION};
 
-const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
+pub(super) const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
 
-fn stereo() -> Layout {
+pub(super) fn stereo() -> Layout {
     Layout::new(&[Some(Position::FrontLeft), Some(Position::FrontRight)])
 }
 
-fn surround() -> Layout {
+pub(super) fn surround() -> Layout {
     Layout::new(&[
         Some(Position::FrontLeft),
         Some(Position::FrontRight),
@@ -919,14 +919,18 @@ fn a_file_that_cannot_be_used_is_refused_whole_with_its_sentence_and_changes_not
 }
 
 /// No button that does nothing: the pages still to come have no way to them, and an action for one
-/// does nothing either.
+/// does nothing either; nor does one for a page whose way is elsewhere.
 #[test]
 fn the_pages_still_to_come_are_not_offered() {
     use crossfx_ui::dialogs::output_calibration::{
         CatalogueAction, HearingAction, MicFileAction, SubwooferAction,
     };
     let (mut wizard, now) = open(stereo());
-    assert_eq!(wizard.view().offers, Offers::default());
+    let made = Offers {
+        subwoofer: true,
+        ..Offers::default()
+    };
+    assert_eq!(wizard.view().offers, made);
     for action in [
         OcAction::Hearing(HearingAction::Open),
         OcAction::MicFile(MicFileAction::Open),
@@ -1129,7 +1133,7 @@ fn a_new_profile_is_not_saved_when_the_table_is_full() {
 
 /// A context with one separate microphone that can be measured (RAW unknown here; the engine
 /// would refuse `MicNotRaw' when it cannot open it RAW) and a default.
-fn mic_context() -> Context {
+pub(super) fn mic_context() -> Context {
     Context {
         name: "Speakers (Realtek)".to_owned(),
         form_factor: "Speakers".to_owned(),
@@ -1143,7 +1147,7 @@ fn mic_context() -> Context {
     }
 }
 
-fn open_with(layout: Layout, context: Context) -> (Wizard, Instant) {
+pub(super) fn open_with(layout: Layout, context: Context) -> (Wizard, Instant) {
     let now = Instant::now();
     (Wizard::open(DEVICE, "", layout, context, now), now)
 }
@@ -1160,7 +1164,7 @@ fn on_measure_page(context: Context) -> (Wizard, Instant) {
     (wizard, now)
 }
 
-fn measure_requests(commands: &[Command]) -> Vec<MeasureRequest> {
+pub(super) fn measure_requests(commands: &[Command]) -> Vec<MeasureRequest> {
     commands
         .iter()
         .filter_map(|command| match command {

@@ -2457,6 +2457,27 @@ fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
     }
 }
 
+/// The pages of the calibration window with a file of their own, at their fullest.
+fn own_pages(
+    base: &dyn Fn(
+        crossfx_ui::dialogs::output_calibration::OcPage,
+    ) -> crossfx_ui::dialogs::output_calibration::OutputCalibrationView,
+) -> Vec<(
+    String,
+    crossfx_ui::dialogs::output_calibration::OutputCalibrationView,
+)> {
+    use crossfx_ui::dialogs::output_calibration::{OcPage, subwoofer};
+    let mic = format!("{} (USB)", i18n::tr("Microphone"));
+    let mut pages = Vec::new();
+    for (index, page) in subwoofer::fullest(&mic).into_iter().enumerate() {
+        let mut view = base(OcPage::Subwoofer);
+        view.message = Some(i18n::tr(subwoofer::SUB_TOO_FAR));
+        view.subwoofer_page = Some(page);
+        pages.push((format!("subwoofer {index}"), view));
+    }
+    pages
+}
+
 #[test]
 fn every_language_fits_the_output_calibration_window_pages_including_delays_and_measurement() {
     use crossfx_ui::dialogs::output_calibration::{
@@ -2651,6 +2672,9 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
             ("measure bass".to_owned(), bass),
             ("measure bass result".to_owned(), result),
         ]
+        .into_iter()
+        .chain(own_pages(&base))
+        .collect()
     };
     in_every_language(|code| {
         let mut found = Vec::new();

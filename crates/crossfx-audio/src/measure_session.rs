@@ -324,11 +324,10 @@ pub(crate) fn planned_capture(kind: MeasureKind) -> Duration {
             2.0 * crossfx_dsp::measure::timing_burst_seconds(count)
         }
         MeasureKind::Bass => crossfx_dsp::measure::BASS_LENGTH_SECONDS,
-        // Signals still to come (`crossfx_dsp::measure::plays`): the lane drops the request long
+        MeasureKind::Sub => crossfx_dsp::subwoofer::LENGTH_SECONDS,
+        // A signal still to come (`crossfx_dsp::measure::plays`): the lane drops the request long
         // before, and none may last longer.
-        MeasureKind::Full { .. } | MeasureKind::Sub => {
-            crossfx_core::calibration::MEASURE_LONGEST.as_secs_f64()
-        }
+        MeasureKind::Full { .. } => crossfx_core::calibration::MEASURE_LONGEST.as_secs_f64(),
     };
     Duration::from_secs_f64(
         START_WAIT.as_secs_f64() + PROBE_LEAD_SECONDS + sound + POST_ROLL.as_secs_f64() + 0.05,
@@ -353,8 +352,9 @@ pub(crate) fn analyse(
         MeasureKind::Bass => {
             crossfx_dsp::measure::decode_bass(capture, rate).map(MeasureOutcome::Bass)
         }
+        MeasureKind::Sub => crossfx_dsp::subwoofer::decode(capture, rate).map(MeasureOutcome::Sub),
         // No decoder yet, and nothing was played.
-        MeasureKind::Full { .. } | MeasureKind::Sub => Err(MeasureFault::Interrupted),
+        MeasureKind::Full { .. } => Err(MeasureFault::Interrupted),
     }
 }
 
@@ -793,6 +793,13 @@ mod tests {
         );
         let bass = planned_capture(MeasureKind::Bass);
         assert!(bass.as_secs_f64() >= 0.3 + 0.06 + 4.9 + 1.5, "{bass:?}");
+        let sub = planned_capture(MeasureKind::Sub);
+        assert!(sub.as_secs_f64() >= 0.3 + 0.06 + 7.8 + 1.5 && sub < three);
+        // A recording without the signal gives no reading, whatever was asked for.
+        for kind in [timing_kind(), MeasureKind::Bass, MeasureKind::Sub] {
+            assert!(analyse(&[0.0; 48_000], 48_000.0, kind).is_err(), "{kind:?}");
+            assert!(analyse(&[], f64::NAN, kind).is_err(), "{kind:?}");
+        }
     }
 
     #[test]

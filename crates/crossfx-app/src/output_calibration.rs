@@ -1064,6 +1064,18 @@ impl Wizard {
         if self.measure_pending.is_some() {
             return Some(tr(MEASURING));
         }
+        if let Some(why) = self.measure_refusal_message() {
+            return Some(why);
+        }
+        match self.measure_stage {
+            MeasureStage::Setup => None,
+            MeasureStage::Timing => self.timing_fault.as_ref().map(measure_fault_text),
+            MeasureStage::Bass => self.bass_fault.as_ref().map(measure_fault_text),
+        }
+    }
+
+    /// Why no measurement starts: by what the window knows, or by the engine's answer to the last.
+    fn measure_refusal_message(&self) -> Option<String> {
         if let Some(reason) = self.measure_refusal_now() {
             if reason == MeasureRefusal::SoundModeUnsupported && self.context.original_sound {
                 return Some(tr(ORIGINAL_SOUND));
@@ -1073,14 +1085,16 @@ impl Wizard {
             }
             return Some(measure_refusal_text(&reason));
         }
-        if let Some(reason) = &self.measure_refusal {
-            return Some(measure_refusal_text(reason));
-        }
-        match self.measure_stage {
-            MeasureStage::Setup => None,
-            MeasureStage::Timing => self.timing_fault.as_ref().map(measure_fault_text),
-            MeasureStage::Bass => self.bass_fault.as_ref().map(measure_fault_text),
-        }
+        self.measure_refusal.as_ref().map(measure_refusal_text)
+    }
+
+    /// The device's own volume, not the step, is what limits the last measurement's level: it would
+    /// play no louder a step up.
+    fn measure_volume_limited(&self) -> bool {
+        self.measure_slider_limits
+            .is_some_and(|(generation, limits)| {
+                generation == self.last_measure_generation && limits
+            })
     }
 
     /// The manual delay page's view (K3): one row per layout position except `Mono`, with what
@@ -1159,15 +1173,10 @@ impl Wizard {
                         && self.bass_last_snr_db.is_some_and(|snr| snr < SNR_LOUDER_DB))
             }
         };
-        let volume_limited = self
-            .measure_slider_limits
-            .is_some_and(|(generation, limits)| {
-                generation == self.last_measure_generation && limits
-            });
         let can_louder = !playing
             && local_refusal.is_none()
             && self.step < self.last_step()
-            && !volume_limited
+            && !self.measure_volume_limited()
             && noisy;
         let can_measure =
             !playing && self.measure_stage == MeasureStage::Setup && local_refusal.is_none();
@@ -2376,6 +2385,8 @@ impl Wizard {
                 && suggested(&self.context.form_factor) == Some(Listener::Headphones));
         let message = if self.page == OcPage::Measure {
             self.measure_message()
+        } else if self.page == OcPage::Subwoofer {
+            self.sub_message()
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.

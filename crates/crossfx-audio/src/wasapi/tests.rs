@@ -1571,6 +1571,14 @@ fn a_measurement_request_off_the_lane_or_without_a_microphone_is_refused_before_
         }),
         "Bluetooth microphone refused from endpoint facts"
     );
+    // A stereo device has no subwoofer of its own to align.
+    let mut sub = request_b(6, &speakers().id, &microphone().id);
+    sub.kind = crossfx_core::calibration::MeasureKind::Sub;
+    h.send(UiToAudio::Measure(sub));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 6,
+        reason: MeasureRefusal::NoSubwooferChannel,
+    }));
     h.engine
         .system
         .raw_support

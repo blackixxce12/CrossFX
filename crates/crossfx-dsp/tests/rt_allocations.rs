@@ -857,6 +857,44 @@ fn the_side_filters_and_a_tone_allocate_nothing() {
     assert_eq!(n, 0);
 }
 
+#[test]
+fn the_measurements_signals_allocate_nothing() {
+    use Position::{FrontLeft, FrontRight, Lfe};
+    use crossfx_core::calibration::{MeasureKind, Position, ProbeSound, TIMING_GROUP};
+    use crossfx_dsp::probe::{Probe, ProbeKind};
+    let layout = [Some(FrontLeft), Some(FrontRight), Some(Lfe)];
+    let mut channels = [None; TIMING_GROUP];
+    channels[0] = Some(FrontLeft);
+    let kinds = [
+        MeasureKind::Timing { channels },
+        MeasureKind::Bass,
+        MeasureKind::Sub,
+    ];
+    let mut probe = Probe::new(f64::from(FS));
+    probe.set_layout(Some(2), Some((0, 1)));
+    probe.set_positions(&layout);
+    let mut music = vec![0.1_f32; 3 * 480];
+    let mut signal = vec![0.0_f32; 3 * 480];
+    let mut heard = [0.0_f32; 3];
+    let n = allocations_on_a_fresh_thread(|| {
+        for (kind, heard) in kinds.into_iter().zip(&mut heard) {
+            // An unknown sound is dropped before it is armed.
+            if let Some(kind) = ProbeKind::of(ProbeSound::Measure(kind), &layout) {
+                probe.arm(kind, &[1.0; 8]);
+            }
+            for block in 0..1_100 {
+                if block == 1_000 {
+                    probe.stop();
+                }
+                probe.process_split(&mut music, &mut signal, 3);
+                *heard = signal.iter().fold(*heard, |most, value| most.max(*value));
+            }
+        }
+    });
+    assert_eq!(n, 0);
+    assert!(heard.iter().all(|&most| most > 0.1), "{heard:?}");
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_side_filters_do_no_subnormal_arithmetic_on_a_silent_stream() {
