@@ -841,7 +841,13 @@ fn a_file_read_plays_at_once_compares_and_is_saved_with_its_name() {
     // Hold to compare: the same entry, the profile resting; let go: it plays again.
     assert_eq!(
         wizard.act(OcAction::Compare(true), now),
-        [Command::Compared(entry.clone())]
+        [Command::Compared(
+            entry.clone(),
+            Compare {
+                profile: true,
+                hearing: false
+            }
+        )]
     );
     assert!(wizard.view().profile_page.unwrap().comparing);
     assert_eq!(wizard.act(OcAction::Compare(true), now), []);
@@ -910,6 +916,63 @@ fn a_file_that_cannot_be_used_is_refused_whole_with_its_sentence_and_changes_not
     let pasted = wizard.import(None, Some(MADE_UP.as_bytes()));
     assert_eq!(previewed(&pasted).unwrap().profile, "");
     assert_eq!(wizard.view().message, None);
+}
+
+/// No button that does nothing: the pages still to come have no way to them, and an action for one
+/// does nothing either.
+#[test]
+fn the_pages_still_to_come_are_not_offered() {
+    use crossfx_ui::dialogs::output_calibration::{
+        CatalogueAction, HearingAction, MicFileAction, SubwooferAction,
+    };
+    let (mut wizard, now) = open(stereo());
+    assert_eq!(wizard.view().offers, Offers::default());
+    for action in [
+        OcAction::Hearing(HearingAction::Open),
+        OcAction::MicFile(MicFileAction::Open),
+        OcAction::Catalogue(CatalogueAction::Open),
+        OcAction::Subwoofer(SubwooferAction::Open),
+    ] {
+        assert!(wizard.act(action, now).is_empty(), "{action:?}");
+        assert_eq!(wizard.page(), OcPage::Start);
+    }
+}
+
+#[test]
+fn a_saved_hearing_check_and_response_are_named_switched_and_kept() {
+    use crossfx_ui::dialogs::output_calibration::{HearingAction, MicFileAction};
+    let mut entry = OutputCalibration::new("card", "");
+    entry.hearing_on = true;
+    entry.hearing_left_db = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 3.0];
+    entry.response_on = true;
+    entry.response_left = vec!["PK 2000 -2.5 1".to_owned()];
+    let now = Instant::now();
+    let known = Context {
+        table: vec![entry.clone()],
+        ..context()
+    };
+    let mut wizard = Wizard::open("card", "", stereo(), known, now);
+    let view = wizard.view();
+    assert_eq!(
+        view.saved.as_deref(),
+        Some("Hearing check, Full-range correction")
+    );
+    assert_eq!(view.hearing_switch, Some(true));
+    assert_eq!(view.response_switch, Some(true));
+    let off = wizard.act(OcAction::Hearing(HearingAction::On(false)), now);
+    entry.hearing_on = false;
+    assert_saves(&off, &entry);
+    let off = wizard.act(OcAction::MicFile(MicFileAction::ResponseOn(false)), now);
+    entry.response_on = false;
+    assert_saves(&off, &entry);
+    assert!(wizard.view().saved_off);
+}
+
+fn assert_saves(commands: &[Command], wanted: &OutputCalibration) {
+    let [Command::Save(saved)] = commands else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(saved, wanted);
 }
 
 #[test]

@@ -20,6 +20,16 @@
 //! application stops a sound that plays with it, and closes the window with a second one. Every
 //! control carries its name for a screen reader.
 
+pub mod catalogue;
+pub mod hearing;
+pub mod mic_file;
+pub mod subwoofer;
+
+pub use catalogue::{CatalogueAction, CatalogueView};
+pub use hearing::{HearingAction, HearingView};
+pub use mic_file::{MicFileAction, MicFileView};
+pub use subwoofer::{SubwooferAction, SubwooferView};
+
 use super::{
     DialogChrome, DialogResponse, TextButton, draw_truncated, draw_wrapped, normal_font, small_font,
 };
@@ -141,6 +151,14 @@ pub const OPEN_DELAYS: &str = "Speaker delay…";
 pub const MEASURE_MIC: &str = "Measure with a microphone…";
 pub const SWITCH_DELAY: &str = "Speaker delay";
 pub const SWITCH_ROOM: &str = "Room correction";
+/// The ways to the pages of 1.3.0, each shown once the application offers its page ([`Offers`]).
+pub const OPEN_HEARING: &str = "Hearing check…";
+pub const OPEN_MIC_FILE: &str = "Microphone file…";
+pub const OPEN_CATALOGUE: &str = "Find your headphones…";
+pub const OPEN_SUBWOOFER: &str = "Subwoofer…";
+/// The switches of what those pages save.
+pub const HEARING_CHECK: &str = "Hearing check";
+pub const FULL_RANGE: &str = "Full-range correction";
 pub const NO_DELAYS_HEADPHONES: &str = "Speaker timing does not apply to headphones.";
 pub const DELAY_HINT: &str = "The farthest speaker needs no delay. Delay the nearer ones.";
 pub const DELAY_MS_LABEL: &str = "Delay, ms";
@@ -271,6 +289,24 @@ pub enum OcPage {
     Delays,
     /// The microphone measurement (K5): setup, timing results and room bass.
     Measure,
+    /// The hearing check ([`hearing`]), opened from the start page.
+    Hearing,
+    /// The measured microphone's file ([`mic_file`]), opened from the measurement page.
+    MicFile,
+    /// The headphone profiles' catalogue ([`catalogue`]), opened from the profile page.
+    Catalogue,
+    /// The subwoofer's alignment ([`subwoofer`]), opened from the measurement page.
+    Subwoofer,
+}
+
+/// Which of the pages with a file of their own the window leads to. A way to a page that is not
+/// offered is not drawn at all: no button that does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Offers {
+    pub hearing: bool,
+    pub mic_file: bool,
+    pub catalogue: bool,
+    pub subwoofer: bool,
 }
 
 /// The stage of the microphone measurement page (K5).
@@ -401,6 +437,16 @@ pub struct OutputCalibrationView {
     pub delays_page: Option<DelayView>,
     /// The microphone measurement page; `None` on the other pages.
     pub measure_page: Option<MeasureView>,
+    /// The ways to the pages below that are shown.
+    pub offers: Offers,
+    /// The switches of a saved hearing check and of a saved full-range response.
+    pub hearing_switch: Option<bool>,
+    pub response_switch: Option<bool>,
+    /// Each of them on its own page, `None` on the others.
+    pub hearing_page: Option<HearingView>,
+    pub mic_file_page: Option<MicFileView>,
+    pub catalogue_page: Option<CatalogueView>,
+    pub subwoofer_page: Option<SubwooferView>,
 }
 
 /// One channel's row on the manual delay page.
@@ -581,6 +627,11 @@ pub enum OcAction {
     MeasureAgain,
     /// Measure (or repeat) the room bass place at this index (0..5).
     MeasurePlace(usize),
+    /// What belongs to the pages with a file of their own.
+    Hearing(HearingAction),
+    MicFile(MicFileAction),
+    Catalogue(CatalogueAction),
+    Subwoofer(SubwooferAction),
 }
 
 /// Where things are, in points.
@@ -669,6 +720,18 @@ impl<'a> OutputCalibrationDialog<'a> {
             OcPage::Profile => profile(&mut page, view),
             OcPage::Delays => delays(&mut page, view),
             OcPage::Measure => measure(&mut page, view),
+            OcPage::Hearing => {
+                hearing::draw(&mut page, &view.hearing_page.clone().unwrap_or_default());
+            }
+            OcPage::MicFile => {
+                mic_file::draw(&mut page, &view.mic_file_page.clone().unwrap_or_default());
+            }
+            OcPage::Catalogue => {
+                catalogue::draw(&mut page, &view.catalogue_page.clone().unwrap_or_default());
+            }
+            OcPage::Subwoofer => {
+                subwoofer::draw(&mut page, &view.subwoofer_page.clone().unwrap_or_default());
+            }
         }
         // What a page draws keeps above its message and buttons, eight channels and all.
         #[cfg(test)]
@@ -988,8 +1051,21 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     if let Some(on) = view.profile {
         page.tick(&tr(HEADPHONE_PROFILE), on, OcAction::Profile);
     }
-    let open_profile = tr(OPEN_PROFILE);
-    page.button_row(&[(open_profile.as_str(), OcAction::OpenProfile, true)]);
+    if let Some(on) = view.hearing_switch {
+        page.tick(&tr(HEARING_CHECK), on, |on| {
+            OcAction::Hearing(HearingAction::On(on))
+        });
+    }
+    let (open_profile, open_hearing) = (tr(OPEN_PROFILE), tr(OPEN_HEARING));
+    let mut opens = vec![(open_profile.as_str(), OcAction::OpenProfile, true)];
+    if view.offers.hearing {
+        opens.push((
+            open_hearing.as_str(),
+            OcAction::Hearing(HearingAction::Open),
+            true,
+        ));
+    }
+    page.button_row(&opens);
     if view.timing_only_headphones {
         page.words(&tr(NO_DELAYS_HEADPHONES), 1.0);
     } else if view.timing_room {
@@ -1007,7 +1083,10 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                 view.measure_open && view.timing_editable,
             ),
         ]);
-        if view.delay_switch.is_some() || view.room_switch.is_some() {
+        if view.delay_switch.is_some()
+            || view.room_switch.is_some()
+            || view.response_switch.is_some()
+        {
             // Full-width rows: translated switch captions in the longer languages do not fit a
             // half-width tick beside another one.
             if let Some(on) = view.delay_switch {
@@ -1027,6 +1106,16 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                     &tr(SWITCH_ROOM),
                     on,
                     OcAction::RoomOn,
+                    view.timing_editable,
+                );
+            }
+            if let Some(on) = view.response_switch {
+                let rect = page.row(22.0);
+                page.tick_at(
+                    rect,
+                    &tr(FULL_RANGE),
+                    on,
+                    |on| OcAction::MicFile(MicFileAction::ResponseOn(on)),
                     view.timing_editable,
                 );
             }
@@ -1344,10 +1433,16 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
         page.words(&tr(PROFILE_STEP_1), 3.0);
         page.words(&tr(PROFILE_STEP_2), 3.0);
         page.words(&tr(PROFILE_STEP_3), 1.0);
-        page.button_row(&[
+        let find = tr(OPEN_CATALOGUE);
+        let mut ways = vec![
             (open.as_str(), OcAction::OpenAutoEq, true),
             (choose.as_str(), OcAction::ChooseFile, true),
-        ]);
+        ];
+        if view.offers.catalogue {
+            let action = OcAction::Catalogue(CatalogueAction::Open);
+            ways.insert(0, (find.as_str(), action, true));
+        }
+        page.button_row(&ways);
         page.words(&tr(DROP_OR_PASTE), 2.0);
         page.words(&tr(NOT_EVERY_MODEL), 2.0);
         let back = tr(BACK);
@@ -1592,6 +1687,19 @@ fn measure(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                 }
             }
             page.words(&tr(MEASURE_INTRO), 2.0);
+            let (mic_file, subwoofer) = (tr(OPEN_MIC_FILE), tr(OPEN_SUBWOOFER));
+            let mut opens = Vec::new();
+            if view.offers.mic_file {
+                let action = OcAction::MicFile(MicFileAction::Open);
+                opens.push((mic_file.as_str(), action, !measure.playing));
+            }
+            if view.offers.subwoofer {
+                let action = OcAction::Subwoofer(SubwooferAction::Open);
+                opens.push((subwoofer.as_str(), action, !measure.playing));
+            }
+            if !opens.is_empty() {
+                page.button_row(&opens);
+            }
             let (back, measure_label) = (tr(BACK), tr(MEASURE));
             page.footer(
                 &[(back.as_str(), OcAction::Back, true)],
@@ -2052,10 +2160,22 @@ mod tests {
                 speakers_too: true,
                 note: Some(ORIGINAL_SOUND.to_owned()),
             }),
+            offers: Offers {
+                hearing: true,
+                mic_file: true,
+                catalogue: true,
+                subwoofer: true,
+            },
+            hearing_switch: Some(true),
+            response_switch: Some(true),
+            hearing_page: None,
+            mic_file_page: None,
+            catalogue_page: None,
+            subwoofer_page: None,
         }
     }
 
-    const PAGES: [OcPage; 9] = [
+    const PAGES: [OcPage; 13] = [
         OcPage::Start,
         OcPage::Listening,
         OcPage::Sides,
@@ -2065,6 +2185,10 @@ mod tests {
         OcPage::Profile,
         OcPage::Delays,
         OcPage::Measure,
+        OcPage::Hearing,
+        OcPage::MicFile,
+        OcPage::Catalogue,
+        OcPage::Subwoofer,
     ];
 
     #[test]

@@ -30,8 +30,9 @@ mod tests {
         encode_apo_blob, encode_capture_blob,
     };
     use crossfx_core::calibration::{
-        CalibrationSpec, FilterKind, Listening, Position, ProbePhase, ProbeSound, ProfileFilter,
-        ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+        CalibrationSpec, Ear, FilterKind, HearingSpec, Listening, Position, ProbePhase, ProbeSound,
+        ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut, RoomSpec, SpeakerSpec,
+        TimingSpec,
     };
     use crossfx_core::messages::{DspParams, InputDspParams, ModeReverb};
     use crossfx_dsp::Engine;
@@ -2087,6 +2088,15 @@ mod tests {
                 }])
                 .expect("a cut"),
             ),
+            hearing: HearingSpec::new([1.0, 0.0, 2.0, 1.0, 4.0, 6.0, 5.0], [3.0; 7]),
+            response: ResponseSpec::new(
+                &[ResponseFilter {
+                    fc: 900.0,
+                    gain_db: -3.0,
+                    q: 1.0,
+                }; 6],
+                &[],
+            ),
             ..CalibrationSpec::default()
         }
     }
@@ -2183,6 +2193,25 @@ mod tests {
         wait_probe(&f, id, ProbePhase::Playing);
         run_blocks(&f, &silence, 300);
         wait_probe(&f, id, ProbePhase::Ended);
+        // A tone of the hearing check, with the calibration's own gains taken out and put back
+        // around it: no block allocates.
+        let id = now_ft();
+        let whole = blob.stages.calibration;
+        blob.stages.calibration.hearing = None;
+        blob.stages.probe = Some(ApoProbeArm {
+            sound: ProbeSound::Tone {
+                ear: Ear::Left,
+                hz: 1,
+                down: 0,
+            },
+            ..front(id)
+        });
+        publish(&f, &mut blob);
+        let tone = run_blocks(&f, &silence, 100);
+        assert!(tone > 1e-3 && tone < 0.0113, "{tone}");
+        run_blocks(&f, &silence, 200);
+        wait_probe(&f, id, ProbePhase::Ended);
+        blob.stages.calibration = whole;
         // Renewed with the arm still in it, and locked again: it is over.
         publish(&f, &mut blob);
         assert!(silent(&f));

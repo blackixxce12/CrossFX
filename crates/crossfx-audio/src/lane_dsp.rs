@@ -96,9 +96,12 @@
 //!
 //! The output lane plays the calibration of the device it is on (AGENTS.md 3.13): the headphone
 //! profile as the music chain's first stage (`crossfx_dsp::correction`), and behind the volume the
-//! channel check's test sound (`crossfx_dsp::probe`) and the speakers stage
-//! (`crossfx_dsp::speakers`), in that order, so a swap, a polarity and a level apply to the test
-//! sound as they will to music. What it plays comes from the engine's control side through a
+//! hearing check's gains (`crossfx_dsp::side_eq`), the channel check's test sound
+//! (`crossfx_dsp::probe`), the speakers stage (`crossfx_dsp::speakers`), the full-range response
+//! (`crossfx_dsp::side_eq` again), the room cuts (`crossfx_dsp::room`) and a measurement's raw
+//! signal, in that order: a swap, a polarity and a level apply to the test sound as they will to
+//! music, a tone of the hearing check does not pass through the answer to it, and a measurement
+//! passes through nothing. The render APO has the same order (`dsp_shell.rs`). What it plays comes from the engine's control side through a
 //! triple buffer of its own ([`CalibrationFeed`]), written before a pair is handed its DSP, so a
 //! pair plays the right calibration from its first sample. The profile comes designed for the
 //! lane's rate ([`LaneCalibration`]): the audio thread only swaps banks. With nothing calibrated
@@ -119,14 +122,15 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    CalibrationSpec, Listening, MeasureKind, OutputCalibration, PROBE_FLOWING, PROBE_START_LIMIT,
-    Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound,
+    CalibrationSpec, Compare, Listening, MeasureKind, OutputCalibration, PROBE_FLOWING,
+    PROBE_START_LIMIT, Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound, tone_is_known,
 };
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
 use crossfx_dsp::calibrated::StageDesign as LaneCalibration;
 use crossfx_dsp::probe::{Probe, ProbeKind};
 use crossfx_dsp::room::RoomEq;
+use crossfx_dsp::side_eq::{SideEq, Sides};
 use crossfx_dsp::soft_stop::SoftStop;
 use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChainSpec, ChannelSide, InputEngine};
@@ -271,8 +275,12 @@ impl LaneDsp {
             dsp.probe.drop_unheard();
             if new {
                 dsp.speakers.reset();
+                dsp.hearing.reset();
+                dsp.response.reset();
             } else {
                 dsp.speakers.restart();
+                dsp.hearing.restart();
+                dsp.response.restart();
             }
             dsp.forget_probe();
         }
@@ -695,8 +703,12 @@ pub(crate) struct OutputDsp {
     rate: f32,
     /// The front pair of the layout, which "In the middle" and the phase page play on.
     front: Option<(usize, usize)>,
+    /// The hearing check's gains, behind the volume and in front of the test sound.
+    hearing: Box<SideEq>,
     /// The speakers: swap, polarity, level and delays.
     speakers: Box<Speakers>,
+    /// The full-range response, between the speakers and the room.
+    response: Box<SideEq>,
     /// The room bass cuts (K5), directly after the speakers stage.
     room: Box<RoomEq>,
     /// The lane's channels as positions, for the measurement signals keyed by position.
@@ -758,9 +770,14 @@ impl OutputDsp {
             last_block: None,
             rate: DEFAULT_SAMPLE_RATE as f32,
             front: Some((0, 1)),
+            hearing: Box::new(SideEq::new(f64::from(DEFAULT_SAMPLE_RATE), Sides::Listener)),
             speakers: Box::new(Speakers::new(
                 f64::from(DEFAULT_SAMPLE_RATE),
                 MIN_CHANNELS as usize,
+            )),
+            response: Box::new(SideEq::new(
+                f64::from(DEFAULT_SAMPLE_RATE),
+                Sides::FrontPair,
             )),
             room: Box::new(RoomEq::new(
                 f64::from(DEFAULT_SAMPLE_RATE),
@@ -777,7 +794,9 @@ impl OutputDsp {
         self.engine.set_format(sample_rate, channels);
         self.soft_stop.set_format(sample_rate, channels);
         self.probe.set_rate(f64::from(sample_rate));
+        self.hearing.set_rate(f64::from(sample_rate));
         self.speakers.set_format(f64::from(sample_rate), channels);
+        self.response.set_rate(f64::from(sample_rate));
         self.room.set_format(f64::from(sample_rate), channels);
         self.rate = sample_rate;
     }
@@ -796,7 +815,9 @@ impl OutputDsp {
         self.engine.set_channel_sides(Some(&sides[..len]));
         // The calibration's stages find a channel by its position, never by its index.
         let (named, len) = positions.calibration_positions();
+        self.hearing.set_positions(&named[..len]);
         self.speakers.set_positions(&named[..len]);
+        self.response.set_positions(&named[..len]);
         self.probe
             .set_layout(positions.lfe_index(), positions.front_pair());
         self.probe.set_positions(&named[..len]);
@@ -818,7 +839,8 @@ impl OutputDsp {
         let measure = kind.is_measure();
         self.measure_probe = measure;
         self.measure_report = measure;
-        let (gains, muted) = if measure {
+        let level = kind.is_level();
+        let (gains, muted) = if level {
             self.measure_probe_gains(cap_db)
         } else {
             self.probe_gains(cap_db)
@@ -838,13 +860,13 @@ impl OutputDsp {
                 cap_db,
                 sliders: self.tail.target,
                 gains,
-                measure,
+                level,
             };
         }
         (!muted, slider_limits)
     }
 
-    /// The measurement probe's equal gains ([`crossfx_dsp::probe::measure_channel_gains`]): no
+    /// The equal gains of a measurement and of the hearing check's tone ([`crossfx_dsp::probe::measure_channel_gains`]): no
     /// Balance and no per-channel ratio, only the common safe slider/cap level.
     fn measure_probe_gains(&self, cap_db: f32) -> ([f32; CHANNELS], bool) {
         let muted = self.muted || self.system_muted;
@@ -885,8 +907,8 @@ impl OutputDsp {
     fn limit_probe(&mut self) {
         let armed = &self.probe_armed;
         let cap_db = armed.cap_db;
-        if armed.measure {
-            // A measurement keeps one equal gain across all channels: a slider change lowers or
+        if armed.level {
+            // A measurement, and a tone, keeps one equal gain across all channels: a slider change lowers or
             // keeps the common level, never skewing one channel against another (Balance and
             // per-channel ratios stay out). Never above what the probe was armed with.
             let (now, _) = self.measure_probe_gains(cap_db);
@@ -937,6 +959,13 @@ impl OutputDsp {
         self.engine.apply(params);
         self.muted = params.mute;
         self.softens = params.power && params.compat != DspCompat::Windows;
+        // The hearing check's gains are the person's, as the profile is the headphones': the power
+        // rests them. The response describes the room, like the speakers and the cuts, and stays.
+        self.hearing.set_power(params.power);
+        self.hearing
+            .set_original(params.compat == DspCompat::Windows);
+        self.response
+            .set_original(params.compat == DspCompat::Windows);
         // «Like the original FxSound LLC» with sound plays no calibration (design §3.5).
         self.speakers
             .set_original(params.compat == DspCompat::Windows);
@@ -951,6 +980,10 @@ impl OutputDsp {
                 calibration.designed.as_ref(),
                 spec.compare,
             );
+            self.hearing
+                .set_designed(calibration.hearing.as_ref(), spec.compare_hearing);
+            self.response
+                .set_designed(calibration.response.as_ref(), false);
             self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
             self.speakers.set_delays(calibration.delays.as_ref());
             self.room.set_designed(calibration.room.as_ref());
@@ -1027,7 +1060,8 @@ impl OutputDsp {
                 self.set_report(report);
             } else if self.flowing >= flowed {
                 self.waiting = None;
-                let Some(kind) = self.probe_kind(arm.sound) else {
+                let kind = self.probe_kind(arm.sound);
+                let Some(kind) = kind.filter(|kind| kind.fits(f64::from(self.rate))) else {
                     let mut report = self.report;
                     report.phase = ProbePhase::Dropped;
                     self.set_report(report);
@@ -1046,7 +1080,7 @@ impl OutputDsp {
                     Listening::Headphones => crossfx_dsp::probe::Listening::Headphones,
                     Listening::Speakers => crossfx_dsp::probe::Listening::Speakers,
                 };
-                let cap = crossfx_dsp::probe::cap_db(listening, arm.step);
+                let cap = kind.cap_db(listening, arm.step);
                 let (armed, slider_limits) = self.arm_probe(kind, cap);
                 let mut report = self.report;
                 report.slider_limits = slider_limits;
@@ -1087,6 +1121,9 @@ impl OutputDsp {
                         inverted_first,
                     })
             }
+            ProbeSound::Tone { ear, hz, down } => front
+                .filter(|_| tone_is_known(hz, down))
+                .map(|_| ProbeKind::Tone { ear, hz, down }),
             ProbeSound::Measure(kind) => self.measure_probe_kind(kind),
         }
     }
@@ -1111,6 +1148,10 @@ impl OutputDsp {
                 .flatten()
                 .any(|position| crossfx_dsp::measure::is_bass_position(*position))
                 .then_some(ProbeKind::Measure(kind)),
+            // Of what these need the shared rule knows as much as the lane.
+            MeasureKind::Full { .. } | MeasureKind::Sub => {
+                ProbeKind::of(ProbeSound::Measure(kind), &self.positions[..channels])
+            }
         }
     }
 
@@ -1203,6 +1244,7 @@ impl OutputDsp {
             before.fill(0.0);
             self.tail.apply(faded, channels);
         }
+        self.hearing.process(scratch, channels);
         if self.measure_probe {
             // The measurement probe's raw signal is added after the room stage, while the music
             // (faded out around the burst and back afterwards) keeps passing through the
@@ -1212,6 +1254,7 @@ impl OutputDsp {
             self.probe
                 .process_split(scratch, &mut self.measure_signal[..len], channels);
             self.speakers.process(scratch, channels);
+            self.response.process(scratch, channels);
             self.room.process(scratch, channels);
             for (sample, raw) in scratch.iter_mut().zip(&self.measure_signal[..len]) {
                 *sample += *raw;
@@ -1222,6 +1265,7 @@ impl OutputDsp {
         } else {
             self.probe.process(scratch, channels);
             self.speakers.process(scratch, channels);
+            self.response.process(scratch, channels);
             self.room.process(scratch, channels);
         }
         Some(scratch)
@@ -1235,8 +1279,8 @@ struct ProbeArmed {
     cap_db: f32,
     sliders: [f32; CHANNELS],
     gains: [f32; CHANNELS],
-    /// A microphone measurement's probe: equal gains, no Balance.
-    measure: bool,
+    /// A microphone measurement's probe, or a tone's: equal gains, no Balance.
+    level: bool,
 }
 
 /// A thread-safe, wait-free copy of the output lane's newest [`ProbeReport`], for the engine's
@@ -1730,8 +1774,8 @@ pub(crate) struct CalibrationFeed {
     /// The device and port the output lane plays on; `None` while it plays on none.
     place: Option<(String, String)>,
     /// The calibration window's preview of one entry, in place of the table's, and whether
-    /// "Hold to compare" is held ([`Self::set_preview`]).
-    preview: Option<(OutputCalibration, bool)>,
+    /// "Hold to compare" is held, and on what ([`Self::set_preview`]).
+    preview: Option<(OutputCalibration, Compare)>,
     written: LaneCalibration,
     /// The rate the output lane runs at, from the pair's format: what the profile is designed for.
     rate: Option<f64>,
@@ -1807,8 +1851,9 @@ impl CalibrationFeed {
 
     /// The calibration window's preview: `entry` plays in place of the table's entry for its
     /// device and port, with a speaker's level rising in a 20 ms glide, and with the profile
-    /// resting while `compare` ("Hold to compare"). `None` ends it, and the table plays again.
-    pub(crate) fn set_preview(&mut self, preview: Option<(OutputCalibration, bool)>) {
+    /// or the hearing check's gains resting while `compare` says so ("Hold to compare"). `None` ends
+    /// it, and the table plays again.
+    pub(crate) fn set_preview(&mut self, preview: Option<(OutputCalibration, Compare)>) {
         self.preview = preview;
         self.publish();
     }
@@ -1823,7 +1868,7 @@ impl CalibrationFeed {
     }
 
     /// The preview, when it is for the place the lane plays on.
-    fn previewed(&self) -> Option<&(OutputCalibration, bool)> {
+    fn previewed(&self) -> Option<&(OutputCalibration, Compare)> {
         let (device, port) = self.place.as_ref()?;
         self.preview
             .as_ref()
@@ -1881,6 +1926,10 @@ impl CalibrationFeed {
             speakers: self.written.spec.speakers.is_some(),
             timing,
             room: self.written.room.is_some_and(|room| !room.is_neutral()),
+            // By what was designed: neither plays on a layout without sides, and a response whose
+            // filters pile up is refused.
+            hearing: self.written.hearing.is_some(),
+            response: self.written.response.is_some(),
             added_latency_ms,
             preview,
             compare: self.written.spec.compare,
@@ -1894,7 +1943,8 @@ impl CalibrationFeed {
             .map_or_else(CalibrationSpec::default, OutputCalibration::spec);
         if let Some((_, compare)) = self.previewed() {
             spec.preview = true;
-            spec.compare = *compare;
+            spec.compare = compare.profile;
+            spec.compare_hearing = compare.hearing;
         }
         if let Some(next) = self.written.next(spec, self.rate, self.layout) {
             self.written = next;
@@ -2615,12 +2665,14 @@ pub(crate) mod tests {
         preview.levels_db.clear();
         wired
             .calibration
-            .set_preview(Some((preview.clone(), false)));
+            .set_preview(Some((preview.clone(), Compare::default())));
         assert!(wired.calibration.spec().preview);
         assert_eq!(wired.calibration.spec().speakers, None);
         // A preview for another device changes nothing here.
         preview.device = "other".to_owned();
-        wired.calibration.set_preview(Some((preview, false)));
+        wired
+            .calibration
+            .set_preview(Some((preview, Compare::default())));
         assert!(wired.calibration.spec().speakers.is_some());
         wired.calibration.set_preview(None);
         assert!(!wired.calibration.spec().preview);
@@ -4836,6 +4888,181 @@ pub(crate) mod tests {
             handed.delays.expect("still designed")[Position::FrontLeft.index()],
             192
         );
+    }
+
+    /// An entry with the hearing check's gains, most of them for the left ear, and a full-range
+    /// response.
+    fn with_sides(device: &str) -> OutputCalibration {
+        let mut entry = OutputCalibration::new(device, "");
+        entry.hearing_on = true;
+        entry.hearing_left_db = vec![0.0, 0.0, 1.0, 2.0, 4.0, 6.0, 5.0];
+        entry.response_on = true;
+        entry.response_right = vec!["PK 1000 -4 1".to_owned()];
+        entry
+    }
+
+    #[test]
+    fn the_hearing_check_and_the_response_come_designed_and_play_on_their_sides() {
+        let mut wired = wired();
+        let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+        wired.calibration.set_layout(&layout);
+        wired.lanes.output.set_layout(&layout);
+        wired.calibration.set_table(vec![with_sides("card")]);
+        wired.calibration.set_place(Some(("card", "")));
+        let playing = wired.calibration.playing();
+        assert!(!playing.hearing && !playing.response, "no rate yet");
+        wired.calibration.set_rate(48_000.0);
+        let playing = wired.calibration.playing();
+        assert!(playing.hearing && playing.response);
+        assert!(!playing.profile && !playing.speakers && !playing.room);
+
+        wired.lanes.output.begin_pair();
+        run_block(&mut wired.lanes.output, 0);
+        fn stages(wired: &mut Wired) -> (&mut SideEq, &mut SideEq) {
+            let Some(dsp) = wired.lanes.output.as_output_mut() else {
+                unreachable!();
+            };
+            (&mut dsp.hearing, &mut dsp.response)
+        }
+        let (hearing, response) = stages(&mut wired);
+        assert!(hearing.runs() && response.runs());
+        // "Hold to compare" on the hearing check's page rests its gains and nothing else.
+        let compare = Compare {
+            hearing: true,
+            ..Compare::default()
+        };
+        wired
+            .calibration
+            .set_preview(Some((with_sides("card"), compare)));
+        run_block(&mut wired.lanes.output, 1);
+        let (hearing, response) = stages(&mut wired);
+        assert!(!hearing.runs() && response.runs());
+        wired.calibration.set_preview(None);
+        run_block(&mut wired.lanes.output, 2);
+        assert!(stages(&mut wired).0.runs());
+
+        // The power rests what is the person's; what is the room's stays.
+        wired.params.write(DspParams {
+            power: false,
+            ..DspParams::default()
+        });
+        run_block(&mut wired.lanes.output, 3);
+        let (hearing, response) = stages(&mut wired);
+        assert!(!hearing.runs() && response.runs());
+        // The original's sound plays neither.
+        wired.params.write(DspParams {
+            compat: DspCompat::Windows,
+            ..DspParams::default()
+        });
+        run_block(&mut wired.lanes.output, 4);
+        let (hearing, response) = stages(&mut wired);
+        assert!(!hearing.runs() && !response.runs());
+
+        // A mono device has no sides.
+        let mono = crate::devices::ChannelMap::parse("MONO").expect("a layout");
+        wired.calibration.set_layout(&mono);
+        let playing = wired.calibration.playing();
+        assert!(!playing.hearing && !playing.response);
+    }
+
+    #[test]
+    fn an_empty_calibration_changes_no_sample() {
+        let mut plain = wired();
+        let mut empty = wired();
+        let mut entry = OutputCalibration::new("card", "");
+        entry.hearing_on = true;
+        entry.hearing_left_db = vec![0.0; 7];
+        entry.response_on = true;
+        empty.calibration.set_table(vec![entry]);
+        empty.calibration.set_place(Some(("card", "")));
+        empty.calibration.set_rate(48_000.0);
+        for index in 0..50 {
+            let (ours, theirs) = (
+                run_block(&mut empty.lanes.output, index),
+                run_block(&mut plain.lanes.output, index),
+            );
+            assert_eq!(ours, theirs, "block {index}");
+        }
+    }
+
+    #[test]
+    fn a_tone_is_quiet_whatever_is_asked_and_does_not_pass_through_the_hearing_check() {
+        use crossfx_core::calibration::Ear;
+        let loudest = |entry: Option<OutputCalibration>, sound, listening, step| {
+            let mut wired = wired();
+            let layout = crate::devices::ChannelMap::parse("FL,FR").expect("a layout");
+            wired.calibration.set_layout(&layout);
+            wired.lanes.output.set_layout(&layout);
+            wired.calibration.set_table(entry.into_iter().collect());
+            wired.calibration.set_place(Some(("card", "")));
+            wired.calibration.set_rate(48_000.0);
+            wired.params.write(DspParams {
+                balance: 0.6,
+                ..DspParams::default()
+            });
+            let Some(dsp) = wired.lanes.output.as_output_mut() else {
+                unreachable!();
+            };
+            dsp.ask_probe(ProbeArm {
+                generation: 1,
+                sound,
+                listening,
+                step,
+                asked: Instant::now(),
+                measure: false,
+            });
+            let mut peak = [0.0_f32; 2];
+            for _ in 0..300 {
+                wired.lanes.output.refresh();
+                let block = wired
+                    .lanes
+                    .output
+                    .process_bytes(&silence_block(), 2)
+                    .expect("a block");
+                for frame in block.as_chunks::<2>().0 {
+                    for (peak, sample) in peak.iter_mut().zip(frame) {
+                        *peak = peak.max(sample.abs());
+                    }
+                }
+            }
+            (peak, probe_report(&wired).phase)
+        };
+        let tone = |ear, down| ProbeSound::Tone { ear, hz: 4, down };
+        let ceiling = 10_f32.powf(-42.0 / 20.0) * std::f32::consts::SQRT_2;
+        let ([left, right], phase) = loudest(None, tone(Ear::Both, 0), Listening::Speakers, 255);
+        assert_eq!(phase, ProbePhase::Ended);
+        assert!(left <= ceiling * 1.0001 && left > ceiling * 0.99, "{left}");
+        assert_eq!(left, right, "without Balance");
+        // The check's own gains are not heard in the check.
+        let mut entry = with_sides("card");
+        entry.response_on = false;
+        let (heard, _) = loudest(Some(entry), tone(Ear::Left, 10), Listening::Headphones, 0);
+        assert!(
+            (heard[0] / left - 10_f32.powf(-0.5)).abs() < 1e-4,
+            "{heard:?}"
+        );
+        assert_eq!(heard[1], 0.0);
+        // A swap of the sides is heard, as it is in music.
+        let (heard, _) = loudest(
+            Some(calibrated("card", "", true)),
+            tone(Ear::Left, 10),
+            Listening::Headphones,
+            0,
+        );
+        assert!(heard[0] < 1e-9 && heard[1] > 0.0, "{heard:?}");
+        // Silence is played like any other; what there is none of is dropped.
+        let (heard, phase) = loudest(None, tone(Ear::Both, 255), Listening::Headphones, 0);
+        assert_eq!((heard, phase), ([0.0; 2], ProbePhase::Ended));
+        for sound in [
+            tone(Ear::Both, 100),
+            ProbeSound::Measure(MeasureKind::Sub),
+            ProbeSound::Measure(MeasureKind::Full {
+                channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+            }),
+        ] {
+            let (heard, phase) = loudest(None, sound, Listening::Speakers, 0);
+            assert_eq!((heard, phase), ([0.0; 2], ProbePhase::Dropped), "{sound:?}");
+        }
     }
 
     #[test]

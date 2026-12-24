@@ -2889,7 +2889,14 @@ fn handle_control(
         return;
     }
     let Ok(mut shared) = shared.try_borrow_mut() else {
-        log::error!("dropping {message:?}: the audio supervisor is already running");
+        // Its name only: a request can carry what somebody hears (the hearing check's result in the
+        // calibrations' table), which is for no log.
+        let message = format!("{message:?}");
+        let name = message.split(|c: char| !c.is_alphanumeric()).next();
+        log::error!(
+            "dropping {}: the audio supervisor is already running",
+            name.unwrap_or_default()
+        );
         return;
     };
     control(&mut shared, message);

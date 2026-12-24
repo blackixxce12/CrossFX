@@ -18,8 +18,8 @@
 //!
 //! The processed source is the output lane's chain (`crossfx-audio`, `lane_dsp`), with the same
 //! stages in the same order, so that a device sounds the same in either mode: the soft stop, the
-//! engine (whose first stage is the headphone profile), the mute, the test sound
-//! ([`crate::probe_seat`]), the speakers and the room. What takes long to design comes designed from
+//! engine (whose first stage is the headphone profile), the mute, the hearing check's gains, the test
+//! sound ([`crate::probe_seat`]), the speakers, the full-range response and the room. What takes long to design comes designed from
 //! the control thread ([`RtControl`]).
 
 use crossfx_core::NUM_SPECTRUM_BARS;
@@ -28,11 +28,12 @@ use crossfx_core::calibration::Layout;
 use crossfx_core::messages::{DspCompat, DspEvent, TailEnd};
 use crossfx_dsp::calibrated::StageDesign;
 use crossfx_dsp::room::RoomEq;
+use crossfx_dsp::side_eq::{SideEq, Sides};
 use crossfx_dsp::soft_stop::SoftStop;
 use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChannelSide, Engine};
 
-use crate::probe_seat::{ProbeSeat, ProbeSnapshot};
+use crate::probe_seat::{Behind, ProbeSeat, ProbeSnapshot};
 
 /// What the control thread publishes to the audio thread: the blob as it holds now, and its
 /// calibration designed for the locked format.
@@ -213,10 +214,14 @@ pub(crate) struct DspShell {
     /// on, and CrossFX's own sound.
     soft_stop: Box<SoftStop>,
     softens: bool,
+    /// The hearing check's gains, in front of the test sound.
+    hearing: Box<SideEq>,
     probe: ProbeSeat,
     /// The speakers: swap, polarity, level and delays.
     speakers: Box<Speakers>,
-    /// The room bass cuts, directly after the speakers.
+    /// The full-range response, between the speakers and the room.
+    response: Box<SideEq>,
+    /// The room bass cuts, the last stage.
     room: Box<RoomEq>,
     /// The design the stages were last given ([`StageDesign::generation`]); `None` after a lock.
     designed: Option<u64>,
@@ -256,8 +261,10 @@ impl DspShell {
             delay_read_frame: 0,
             soft_stop: Box::new(SoftStop::new()),
             softens: false,
+            hearing: Box::new(SideEq::new(f64::from(sample_rate), Sides::Listener)),
             probe: ProbeSeat::try_new(f64::from(sample_rate))?,
             speakers: Box::new(Speakers::new(f64::from(sample_rate), 2)),
+            response: Box::new(SideEq::new(f64::from(sample_rate), Sides::FrontPair)),
             room: Box::new(RoomEq::new(f64::from(sample_rate), 2)),
             designed: None,
         })
@@ -307,6 +314,10 @@ impl DspShell {
         self.speakers
             .set_format(f64::from(sample_rate), dsp_channels);
         self.speakers.set_positions(layout.positions());
+        for sides in [&mut self.hearing, &mut self.response] {
+            sides.set_rate(f64::from(sample_rate));
+            sides.set_positions(layout.positions());
+        }
         self.room.set_format(f64::from(sample_rate), dsp_channels);
         self.rest_stages();
         self.designed = None;
@@ -376,7 +387,9 @@ impl DspShell {
     fn rest_stages(&mut self) {
         self.soft_stop.forget();
         self.probe.lose();
+        self.hearing.reset();
         self.speakers.reset();
+        self.response.reset();
         self.room.reset();
     }
 
@@ -502,6 +515,9 @@ impl DspShell {
         if !self.softens {
             self.soft_stop.forget();
         }
+        self.hearing.set_power(blob.params.power);
+        self.hearing.set_original(original);
+        self.response.set_original(original);
         self.speakers.set_original(original);
         self.room.set_original(original);
         let design = &control.design;
@@ -514,6 +530,9 @@ impl DspShell {
             design.designed.as_ref(),
             spec.compare,
         );
+        self.hearing
+            .set_designed(design.hearing.as_ref(), spec.compare_hearing);
+        self.response.set_designed(design.response.as_ref(), false);
         self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
         self.speakers.set_delays(design.delays.as_ref());
         self.room.set_designed(design.room.as_ref());
@@ -593,8 +612,16 @@ impl DspShell {
                 }
                 self.engine.process(slice, channels);
                 self.apply_mute(slice, channels, mute);
-                self.probe
-                    .process(slice, channels, &mut self.speakers, &mut self.room);
+                self.hearing.process(slice, channels);
+                self.probe.process(
+                    slice,
+                    channels,
+                    Behind {
+                        speakers: &mut self.speakers,
+                        response: &mut self.response,
+                        room: &mut self.room,
+                    },
+                );
             }
             offset += chunk;
         }
@@ -1245,8 +1272,9 @@ mod tests {
 
     use crossfx_core::apo::ApoProbeArm;
     use crossfx_core::calibration::{
-        CalibrationSpec, FilterKind, Listening, MeasureKind, Position, ProbePhase, ProbeSound,
-        ProfileFilter, ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+        CalibrationSpec, Ear, FilterKind, HearingSpec, Listening, MeasureKind, Position,
+        ProbePhase, ProbeSound, ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut,
+        RoomSpec, SpeakerSpec, TimingSpec,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -1277,6 +1305,22 @@ mod tests {
                 gain_db: -6.0,
                 q: 4.0,
             }]),
+            hearing: HearingSpec::new(
+                [0.0, 0.0, 1.0, 2.0, 4.0, 6.0, 5.0],
+                [0.0, 0.5, 0.0, 0.0, 1.0, 2.0, 1.0],
+            ),
+            response: ResponseSpec::new(
+                &[ResponseFilter {
+                    fc: 1_200.0,
+                    gain_db: 2.0,
+                    q: 0.8,
+                }],
+                &[ResponseFilter {
+                    fc: 440.0,
+                    gain_db: -5.0,
+                    q: 1.0,
+                }],
+            ),
             ..CalibrationSpec::default()
         }
     }
@@ -1345,6 +1389,11 @@ mod tests {
             let mut speakers = Speakers::new(f64::from(RATE), 2);
             speakers.set_positions(layout.positions());
             let mut room = RoomEq::new(f64::from(RATE), 2);
+            let [mut hearing, mut response] = [Sides::Listener, Sides::FrontPair].map(|sides| {
+                let mut stage = SideEq::new(f64::from(RATE), sides);
+                stage.set_positions(layout.positions());
+                stage
+            });
             let spec = control.blob.stages.calibration;
             let design = &control.design;
             engine.reset();
@@ -1353,13 +1402,19 @@ mod tests {
             speakers.set_spec(spec.speakers.as_ref(), false);
             speakers.set_delays(design.delays.as_ref());
             room.set_designed(design.room.as_ref());
+            hearing.set_power(power);
+            hearing.set_designed(design.hearing.as_ref(), false);
+            response.set_designed(design.response.as_ref(), false);
+            assert!(hearing.runs() == power && response.runs());
             let mut lane = |block: &mut [f32]| {
                 engine.apply(&control.blob.params);
                 if power {
                     soft_stop.process(block, 2);
                 }
                 engine.process(block, 2);
+                hearing.process(block, 2);
                 speakers.process(block, 2);
+                response.process(block, 2);
                 room.process(block, 2);
             };
             // The shell's blocks from the switch to the processed source on: 1 to fade out.
@@ -1382,7 +1437,8 @@ mod tests {
                     .iter()
                     .fold(heard, |peak, sample| peak.max(sample.abs()));
             }
-            assert!(heard > 0.05, "{heard}");
+            // Quieter by the headroom of every part there is, and no silence.
+            assert!(heard > 0.02, "{heard}");
         }
     }
 
@@ -1598,7 +1654,15 @@ mod tests {
                 ProbeSound::Channel(0),
                 ProbeSound::Front,
                 ProbeSound::Measure(MeasureKind::Bass),
+                ProbeSound::Tone {
+                    ear: Ear::Both,
+                    hz: 1,
+                    down: 0,
+                },
             ] {
+                // A tone has the headphones' row to itself: −42 dBFS RMS, a sine's peak 3 dB up.
+                let tone = matches!(sound, ProbeSound::Tone { .. });
+                let highest_db = if tone { -42.0 + 3.02 + 2.0 } else { highest_db };
                 let (mut shell, _) = stereo();
                 let hostile = with_arm(Some(ApoProbeArm {
                     step: u8::MAX,
@@ -1614,6 +1678,63 @@ mod tests {
                     "{listening:?} {sound:?}: {loudest}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_tone_plays_beside_the_hearing_check_and_silence_is_played_and_reported_alike() {
+        let run = |spec: CalibrationSpec, down| {
+            let mut control = control(DspParams::default(), false, spec);
+            let tone = ProbeSound::Tone {
+                ear: Ear::Left,
+                hz: 5,
+                down,
+            };
+            control.blob.stages.probe = Some(arm(10, tone, Listening::Headphones));
+            let (mut shell, _) = stereo();
+            settle(&mut shell, &control);
+            let (mut heard, mut phases) = (Vec::new(), Vec::new());
+            for _ in 0..260 {
+                let mut block = vec![0.0; FRAMES * 2];
+                shell.process_block(&mut block, FRAMES, true, &control, 10);
+                heard.extend_from_slice(&block);
+                phases.push(shell.meters().probe.phase);
+            }
+            assert_eq!(phases.last(), Some(&ProbePhase::Ended));
+            (heard, phases)
+        };
+        let (plain, phases) = run(CalibrationSpec::default(), 0);
+        let only_hearing = CalibrationSpec {
+            hearing: calibration().hearing,
+            ..CalibrationSpec::default()
+        };
+        assert_eq!(run(only_hearing, 0).0, plain);
+        assert!(plain.as_chunks::<2>().0.iter().any(|frame| frame[0] > 5e-3));
+        assert!(plain.as_chunks::<2>().0.iter().all(|frame| frame[1] == 0.0));
+        let (silent, as_long) = run(CalibrationSpec::default(), 255);
+        assert!(silent.iter().all(|&sample| sample == 0.0));
+        assert_eq!(as_long, phases, "nothing tells them apart");
+    }
+
+    #[test]
+    fn a_tone_the_rate_cannot_carry_and_a_signal_still_to_come_are_dropped() {
+        for (rate, sound) in [
+            (
+                16_000.0,
+                ProbeSound::Tone {
+                    ear: Ear::Left,
+                    hz: 6,
+                    down: 0,
+                },
+            ),
+            (RATE, ProbeSound::Measure(MeasureKind::Sub)),
+        ] {
+            let (mut shell, _) = stereo();
+            shell.lock_format(rate, 2, 0x3);
+            let control = with_arm(Some(arm(10, sound, Listening::Speakers)));
+            settle(&mut shell, &control);
+            assert_eq!(peak(&mut shell, &control, 10, 100), 0.0);
+            assert_eq!(shell.meters().probe.phase, ProbePhase::Dropped);
         }
     }
 

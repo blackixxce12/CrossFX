@@ -2802,6 +2802,11 @@ pub struct CalibrationStatus {
     pub room_cuts: usize,
     /// Whether the room bass stage lowers anything.
     pub room_active: bool,
+    /// Whether the hearing check's gains play. That they do, and nothing of what they are: the
+    /// result says something of the user's health, and a status is pasted into bug reports.
+    pub hearing_active: bool,
+    /// Whether the full-range response plays.
+    pub response_active: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
@@ -2878,7 +2883,7 @@ impl CalibrationStatus {
                 && !original
                 && !preview
                 && entry.is_some()
-                && (playing.speakers || playing.timing || playing.room);
+                && (playing.speakers || playing.timing || playing.room || playing.response);
             rests.then_some("power_off")
         } else if original {
             Some("original_sound")
@@ -2923,6 +2928,9 @@ impl CalibrationStatus {
             timing_active,
             room_cuts,
             room_active: room_cuts > 0,
+            // The power rests the person's part and not the speakers', as in the lane.
+            hearing_active: playing.hearing && parts_heard && power && entry.is_some(),
+            response_active: playing.response && parts_heard && entry.is_some(),
             added_latency_ms: if timing_active {
                 playing.added_latency_ms
             } else {
@@ -2977,6 +2985,12 @@ impl CalibrationStatus {
         }
         if self.room_active {
             parts.push(format!("room {} cuts", self.room_cuts));
+        }
+        if self.hearing_active {
+            parts.push("hearing check".to_owned());
+        }
+        if self.response_active {
+            parts.push("full range corrected".to_owned());
         }
         if parts.is_empty() {
             "none".to_owned()
@@ -6287,6 +6301,29 @@ mod tests {
             48_000,
         );
         assert!(!preview.saved);
+        // The hearing check and the response: that they play, and none of their numbers.
+        let both = Playing {
+            entry: Some(0),
+            hearing: true,
+            response: true,
+            ..Playing::default()
+        };
+        let status_of =
+            |playing, power| CalibrationStatus::of(playing, &table, power, false, 48_000);
+        let sides = status_of(both, true);
+        assert!(sides.hearing_active && sides.response_active);
+        assert_eq!(sides.line(), "hearing check, full range corrected");
+        let json = serde_json::to_value(&sides).expect("JSON");
+        assert_eq!(json["hearing_active"], true);
+        let rests = status_of(both, false);
+        assert!(!rests.hearing_active);
+        assert_eq!(rests.response_active, !POWER_ENDS_THE_LANE);
+        let unsaved = Playing {
+            entry: None,
+            preview: true,
+            ..both
+        };
+        assert!(!status_of(unsaved, true).hearing_active);
         assert!(!preview.timing_active && !preview.room_active && !preview.speakers_active);
         assert!(!preview.profile_active);
         assert!(preview.delays.is_empty() && preview.room_cuts == 0);

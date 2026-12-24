@@ -20,6 +20,7 @@ use crossfx_core::apo::ApoProbeArm;
 use crossfx_core::calibration::{Layout, Listening, Position, ProbePhase};
 use crossfx_dsp::probe::{self, Probe, ProbeKind};
 use crossfx_dsp::room::RoomEq;
+use crossfx_dsp::side_eq::SideEq;
 use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChannelSide, Engine};
 
@@ -57,6 +58,22 @@ impl ProbeSnapshot {
     }
 }
 
+/// The stages behind the test sound, in their order: what a test sound passes through, and a
+/// measurement's signal goes past.
+pub(crate) struct Behind<'a> {
+    pub(crate) speakers: &'a mut Speakers,
+    pub(crate) response: &'a mut SideEq,
+    pub(crate) room: &'a mut RoomEq,
+}
+
+impl Behind<'_> {
+    fn process(&mut self, block: &mut [f32], channels: usize) {
+        self.speakers.process(block, channels);
+        self.response.process(block, channels);
+        self.room.process(block, channels);
+    }
+}
+
 /// The stage, the request it plays and the report about it.
 pub(crate) struct ProbeSeat {
     probe: Box<Probe>,
@@ -66,8 +83,9 @@ pub(crate) struct ProbeSeat {
     claimed: &'static AtomicU64,
     /// The arm taken up and the frames that have still to flow before it starts.
     waiting: Option<(ApoProbeArm, usize)>,
-    /// The arm that plays, with the device's volume as the blob last gave it.
-    playing: Option<ApoProbeArm>,
+    /// The arm that plays, with the device's volume as the blob last gave it, and what it is on this
+    /// layout.
+    playing: Option<(ApoProbeArm, ProbeKind)>,
     /// The sound playing is a measurement's.
     raw: bool,
     /// The newest request is a measurement's: a mute in the moments after its sound still spoils
@@ -151,7 +169,7 @@ impl ProbeSeat {
     ) {
         match arm {
             Some(arm) if arm.id == self.snapshot.id => {
-                if let Some(playing) = self.playing.as_mut() {
+                if let Some((playing, _)) = self.playing.as_mut() {
                     playing.volume_db = arm.volume_db;
                 }
             }
@@ -197,9 +215,9 @@ impl ProbeSeat {
                 self.snapshot.phase = ProbePhase::Muted;
             }
         } else if self.probe.is_playing()
-            && let Some(arm) = self.playing
+            && let Some((arm, kind)) = self.playing
         {
-            let (gains, _) = gains(&arm, self.raw, engine);
+            let (gains, _) = gains(&arm, kind, engine);
             self.probe.limit(&gains);
         }
     }
@@ -214,39 +232,32 @@ impl ProbeSeat {
 
     fn start(&mut self, arm: ApoProbeArm, open: u64, engine: &Engine, muted: bool) {
         let kind = ProbeKind::of(arm.sound, self.layout.positions());
-        let Some(kind) = kind.filter(|_| arm.id == open) else {
+        let Some(kind) = kind.filter(|kind| arm.id == open && kind.fits(self.rate)) else {
             self.snapshot.phase = ProbePhase::Dropped;
             return;
         };
         self.raw = kind.is_measure();
         self.raw_report = self.raw;
-        let (gains, slider_limits) = gains(&arm, self.raw, engine);
+        let (gains, slider_limits) = gains(&arm, kind, engine);
         self.snapshot.slider_limits = slider_limits;
         self.snapshot.phase = if muted {
             ProbePhase::Muted
         } else {
             self.probe.arm(kind, &gains);
-            self.playing = Some(arm);
+            self.playing = Some((arm, kind));
             ProbePhase::Playing
         };
     }
 
-    /// The end of the chain: the test sound over the music, then the speakers and the room — which a
+    /// The end of the chain: the test sound over the music, then the stages `behind` it — which a
     /// measurement's signal bypasses.
-    pub(crate) fn process(
-        &mut self,
-        block: &mut [f32],
-        channels: usize,
-        speakers: &mut Speakers,
-        room: &mut RoomEq,
-    ) {
+    pub(crate) fn process(&mut self, block: &mut [f32], channels: usize, mut behind: Behind<'_>) {
         if self.raw
             && let Some(signal) = self.signal.get_mut(..block.len())
         {
             signal.fill(0.0);
             self.probe.process_split(block, signal, channels);
-            speakers.process(block, channels);
-            room.process(block, channels);
+            behind.process(block, channels);
             for (sample, raw) in block.iter_mut().zip(signal.iter()) {
                 *sample += *raw;
             }
@@ -255,23 +266,22 @@ impl ProbeSeat {
             }
         } else {
             self.probe.process(block, channels);
-            speakers.process(block, channels);
-            room.process(block, channels);
+            behind.process(block, channels);
         }
     }
 }
 
 /// The sound's gain on each channel, and whether only the device's volume makes it louder. The
 /// effect stands in front of that volume, so the lane's sliders are at the top here.
-fn gains(arm: &ApoProbeArm, raw: bool, engine: &Engine) -> ([f32; MAX_DSP_CHANNELS], bool) {
+fn gains(arm: &ApoProbeArm, kind: ProbeKind, engine: &Engine) -> ([f32; MAX_DSP_CHANNELS], bool) {
     let listening = match arm.listening {
         Listening::Headphones => probe::Listening::Headphones,
         Listening::Speakers => probe::Listening::Speakers,
     };
-    let (gain_db, slider_limits) = probe::effect_gain_db(listening, arm.step, arm.volume_db);
+    let (gain_db, slider_limits) = kind.effect_gain_db(listening, arm.step, arm.volume_db);
     let sliders = [1.0_f32; MAX_DSP_CHANNELS];
     let sliders = &sliders[..engine.channels().min(MAX_DSP_CHANNELS)];
-    let gains = if raw {
+    let gains = if kind.is_level() {
         probe::measure_channel_gains(sliders, gain_db, false)
     } else {
         let (left, right) = crossfx_dsp::engine::balance_gains(engine.params().balance);

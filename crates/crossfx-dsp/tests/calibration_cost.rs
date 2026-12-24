@@ -3,8 +3,11 @@
 //! loaded machine and, in a debug build, for the missing optimiser. Designing a profile, which the
 //! control side does, is measured too.
 
-use crossfx_core::calibration::{FilterKind, Position, ProfileFilter, ProfileSpec, SpeakerSpec};
+use crossfx_core::calibration::{
+    FilterKind, HearingSpec, Position, ProfileFilter, ProfileSpec, SpeakerSpec,
+};
 use crossfx_dsp::correction::{Correction, Designed};
+use crossfx_dsp::side_eq::{SideDesigned, SideEq, Sides};
 use crossfx_dsp::speakers::Speakers;
 
 fn profile(filters: usize) -> ProfileSpec {
@@ -75,6 +78,41 @@ fn the_profile_and_the_speakers_cost_a_small_share_of_a_block() {
     let (ns, share) = measure(48_000.0, 2, |block| speakers.process(block, 2));
     println!("speakers, 2 channels, 48 kHz: {ns:.0} ns a 10 ms block, {share:.3} % of it");
     assert!(share < budget(0.5), "{share:.3} %");
+}
+
+/// The hearing check's stage (the full-range response's is the same with a filter fewer): seven
+/// filters on every left and right channel, and its design with the fit of the gains.
+#[test]
+fn a_side_stage_costs_as_little_and_is_designed_as_fast() {
+    use Position as P;
+    let spec = HearingSpec::new([1.0, 0.5, 2.0, 1.5, 4.0, 6.0, 5.0], [6.0; 7]).expect("valid");
+    let surround = [
+        P::FrontLeft,
+        P::FrontRight,
+        P::FrontCentre,
+        P::Lfe,
+        P::RearLeft,
+        P::RearRight,
+        P::SideLeft,
+        P::SideRight,
+    ]
+    .map(Some);
+    for (channels, rate, release_budget) in [(2, 48_000.0, 1.0), (8, 192_000.0, 12.0)] {
+        let start = std::time::Instant::now();
+        let designed = SideDesigned::hearing(&spec, rate).expect("plays");
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut stage = SideEq::new(rate, Sides::Listener);
+        stage.set_positions(&surround[..channels]);
+        stage.set_designed(Some(&designed), false);
+        let (ns, share) = measure(rate, channels, |block| stage.process(block, channels));
+        println!(
+            "hearing check, {channels} channels, {rate} Hz: {ns:.0} ns a 10 ms block, {share:.3} % \
+             of it; designed in {ms:.3} ms"
+        );
+        let slower = if cfg!(debug_assertions) { 40.0 } else { 1.0 };
+        assert!(share < release_budget * slower, "{share:.3} %");
+        assert!(ms < 25.0 * slower, "{ms:.3} ms");
+    }
 }
 
 /// Designing a profile (`Designed::for_rate`): what the control side does when a profile, its
