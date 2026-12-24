@@ -6631,13 +6631,7 @@ fn browser_status_items(tr: Translate<'_>, state: &SettingsState) -> Vec<Browser
             BrowserTone::Status,
         ));
     }
-    // The reverb is asked for by the selected mode, or by the mode of some site's rule.
-    let settings = &state.settings;
-    let reverb = settings.mode_has_reverb(settings.speed_mode)
-        || settings
-            .resolved_site_rules()
-            .iter()
-            .any(|rule| rule.reverb_on);
+    let reverb = state.settings.speed_reverb_asked();
     for line in crate::speed::status_lines_for(tr, reverb, browser) {
         items.push(text(line, BrowserTone::Status));
     }

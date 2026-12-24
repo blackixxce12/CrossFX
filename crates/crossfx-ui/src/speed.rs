@@ -192,9 +192,16 @@ pub fn rate_slider(value: &mut f64, mode: SpeedMode, wide: bool) -> Option<egui:
     )
 }
 
+/// Whether the reverb is asked for anywhere, so that its trouble matters: the selected mode has it
+/// ([`UiState::mode_has_reverb`]), or a site's rule does. As Settings ▸ Browser and `--status`
+/// count it.
+fn reverb_asked(state: &UiState) -> bool {
+    state.mode_has_reverb(state.speed_mode) || state.browser.reverb_asked
+}
+
 /// Why CrossFX cannot add the reverb, as one line (design §3.3), while that matters: the
-/// selected mode has the reverb ([`UiState::mode_has_reverb`]), the page plays none of its own,
-/// and CrossFX's cannot sound.
+/// selected mode or a site's rule has the reverb, the page plays none of its own, and CrossFX's
+/// cannot sound.
 #[must_use]
 pub fn reverb_line(state: &UiState) -> Option<String> {
     reverb_line_in(&tr, state)
@@ -203,7 +210,7 @@ pub fn reverb_line(state: &UiState) -> Option<String> {
 /// [`reverb_line`] in the translation `tr`.
 #[must_use]
 pub fn reverb_line_in(tr: Translate<'_>, state: &UiState) -> Option<String> {
-    reverb_line_for(tr, state.mode_has_reverb(state.speed_mode), &state.browser)
+    reverb_line_for(tr, reverb_asked(state), &state.browser)
 }
 
 /// [`reverb_line_in`] where the browser's players are to get the `reverb`, or not, from what is
@@ -242,7 +249,7 @@ pub fn status_lines(state: &UiState) -> Vec<String> {
 /// [`status_lines`] in the translation `tr`.
 #[must_use]
 pub fn status_lines_in(tr: Translate<'_>, state: &UiState) -> Vec<String> {
-    status_lines_for(tr, state.mode_has_reverb(state.speed_mode), &state.browser)
+    status_lines_for(tr, reverb_asked(state), &state.browser)
 }
 
 /// [`status_lines_in`] where the browser's players are to get the `reverb`, or not, from what is
@@ -675,6 +682,19 @@ pub(crate) mod tests {
             state.speed_reverb_in_speed = mode == SpeedMode::Speed;
             assert!(reverb_line_in(&english, &state).is_some(), "{mode:?}");
         }
+        // N16-1: a site's rule asks for it in a mode without any.
+        state.speed_mode = SpeedMode::Original;
+        state.speed_reverb_in_normal = false;
+        let line = "Reverb unavailable: the original FxSound is running";
+        for asked in [false, true] {
+            state.browser.reverb_asked = asked;
+            assert_eq!(reverb_line_in(&english, &state).is_some(), asked);
+            let lines = status_lines_in(&english, &state);
+            assert_eq!(lines.iter().any(|said| said == line), asked);
+            let tip = segment_tip_in(&english, &state, SpeedMode::Original);
+            assert_eq!(tip.lines().any(|said| said == line), asked, "{tip}");
+        }
+        state.browser.reverb_asked = false;
         state.speed_mode = SpeedMode::SlowedReverb;
         state.browser.reverb_trouble = None;
         assert_eq!(reverb_line_in(&english, &state), None);

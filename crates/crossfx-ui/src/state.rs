@@ -453,7 +453,10 @@ pub struct BrowserSummary {
     pub script_fetched: bool,
     /// Days since a script last polled, if one ever did.
     pub last_seen_days: Option<u32>,
-    /// Why CrossFX's reverb cannot sound now, if it cannot.
+    /// The players are to get the reverb somewhere: in the selected mode, or by a site's rule
+    /// ([`crossfx_core::Settings::speed_reverb_asked`]).
+    pub reverb_asked: bool,
+    /// Why CrossFX's reverb cannot sound now, if it cannot. Known also when none is asked for.
     pub reverb_trouble: Option<SpeedReverbTrouble>,
     /// The preferred-port line (design §2.2), translated, while the server listens on a later
     /// candidate.

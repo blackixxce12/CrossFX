@@ -2205,6 +2205,46 @@ fn the_window_reads_the_scripts_counts_and_the_reverbs_trouble() {
     app.stop_the_browser_server();
 }
 
+/// N16-1: the selector's tooltip, Settings ▸ Browser and `--status` agree on whether the reverb is
+/// asked for, in the mode or by a site's rule, and so on saying why it cannot sound.
+#[test]
+fn a_site_rules_reverb_is_asked_for_in_the_window_as_in_the_status() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir) = started();
+    let mut pane = app.settings_state();
+    app.engine = None;
+    app.refresh_speed();
+    let trouble = "Reverb unavailable: CrossFX has no output device";
+    let said = |app: &App, pane: &crossfx_ui::dialogs::settings::SettingsState| {
+        let status = app.reverb_state().0 != crate::app::speed::ReverbState::Off;
+        let asked = app.state.browser.reverb_asked;
+        assert_eq!(asked, status, "--status");
+        assert_eq!(asked, pane.settings.speed_reverb_asked(), "Settings");
+        let lines = crossfx_ui::speed::status_lines(&app.state);
+        assert_eq!(asked, lines.iter().any(|line| line == trouble), "{lines:?}");
+        asked
+    };
+    assert!(!said(&app, &pane));
+    app.handle_settings(
+        &A::AddSiteRule {
+            site: "a.example".to_owned(),
+            mode: SpeedMode::SlowedReverb,
+            hundredths: None,
+        },
+        &mut pane,
+    );
+    app.refresh_speed();
+    assert_eq!(app.state.speed_mode, SpeedMode::Original);
+    assert!(said(&app, &pane));
+    app.settings.speed_site_rules = Default::default();
+    pane.settings.speed_site_rules = Default::default();
+    app.refresh_speed();
+    assert!(!said(&app, &pane));
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    pane.settings.speed_mode = SpeedMode::SlowedReverb;
+    assert!(said(&app, &pane));
+}
+
 // ------------------------------------------------------------------------ Settings ▸ Browser
 
 /// One frame's poll by a script in the manager `handler`, one player playing at our rate.

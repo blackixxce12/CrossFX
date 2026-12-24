@@ -559,17 +559,6 @@ impl App {
                 || settings.speed_site_rules.active().next().is_some())
     }
 
-    /// Whether the settings give the browser's players the reverb anywhere: in the selected mode,
-    /// or by a rule for some site. The power and the hidden modes are not asked.
-    fn reverb_asked(&self) -> bool {
-        self.settings.mode_has_reverb(self.settings.speed_mode)
-            || self
-                .settings
-                .resolved_site_rules()
-                .iter()
-                .any(|rule| rule.reverb_on)
-    }
-
     /// Whether the speed modes are hidden: by the user's opt-out, or at Everything.
     #[must_use]
     pub fn speed_modes_hidden(&self) -> bool {
@@ -680,7 +669,7 @@ impl App {
     /// The reverb's state and reason, as `--status` reports them (design §5.4).
     #[must_use]
     pub fn reverb_state(&self) -> (ReverbState, Option<ReverbReason>) {
-        if self.speed_modes_hidden() || !self.reverb_asked() {
+        if self.speed_modes_hidden() || !self.settings.speed_reverb_asked() {
             return (ReverbState::Off, None);
         }
         if !self.state.power {
@@ -722,7 +711,11 @@ impl App {
             None | Some(ReverbReason::ApoCannotApplyReverb) => true,
             Some(_) => false,
         };
-        if self.browser.engaged && self.speed_modes_run() && self.reverb_asked() && send_ok {
+        if self.browser.engaged
+            && self.speed_modes_run()
+            && self.settings.speed_reverb_asked()
+            && send_ok
+        {
             self.settings.mode_reverb()
         } else {
             ModeReverb::Off
@@ -1285,6 +1278,7 @@ impl App {
             script_silent: self.browser.watch.silent(),
             script_fetched: self.browser.fetched.is_some(),
             last_seen_days: status.last_seen_days,
+            reverb_asked: self.settings.speed_reverb_asked(),
             reverb_trouble,
             port_line: self.browser_port_notice(),
             stale_install_fetches: status.stale_install_fetches,

@@ -1618,6 +1618,15 @@ impl Settings {
         }
     }
 
+    /// Whether the browser's players are to get the reverb anywhere: in the selected mode, or by the
+    /// rule of some site. The power and the hidden modes are the caller's to ask. What the window
+    /// and `--status` say of the reverb goes by this one answer.
+    #[must_use]
+    pub fn speed_reverb_asked(&self) -> bool {
+        self.mode_has_reverb(self.speed_mode)
+            || self.resolved_site_rules().iter().any(|rule| rule.reverb_on)
+    }
+
     /// The rules for sites that act, with their speeds and the reverb worked out. Whether the
     /// power is on and the speed modes shown is the caller's to ask: no rule applies otherwise.
     #[must_use]
