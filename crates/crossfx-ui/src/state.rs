@@ -430,7 +430,8 @@ pub struct BrowserSummary {
     pub ports_busy: bool,
     /// Frames that polled within the last 90 s.
     pub frames: u32,
-    /// Players playing at the mode's rate, over all frames.
+    /// Players playing with a speed or a reverb of CrossFX's, the mode's or a site rule's, over all
+    /// frames. Others may be playing: a live stream, or a site whose rule is Normal.
     pub playing: u32,
     /// Of those, reverbed in the page.
     pub reverb_in_page: u32,

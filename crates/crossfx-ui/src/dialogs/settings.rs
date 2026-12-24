@@ -56,6 +56,7 @@
 //! `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` (§9.6), and on Windows its own
 //! `CrossFX` Run value.
 
+use super::browser_extras::{self, Editing, ExtraItem, SITES};
 use super::device_effects::DeviceEffectsPane;
 use super::effect_setup::{OPTIONS, PORT_TICK};
 use super::output_calibration::CALIBRATE;
@@ -2234,7 +2235,9 @@ impl<'a> SettingsDialog<'a> {
             SettingsTab::Applications => {
                 applications_pane(ui, pane, self.state, palette, assets, id, response);
             }
-            SettingsTab::Browser => browser_pane(ui, pane, self.state, palette, id, response),
+            SettingsTab::Browser => {
+                browser_pane(ui, pane, self.state, palette, assets, id, response);
+            }
             SettingsTab::Appearance => {
                 appearance_pane(ui, pane, self.state, palette, id, response);
             }
@@ -6099,7 +6102,7 @@ pub const SHOW_SPEED_MODES_NOTE: &str = "When off, the speed modes leave the win
                                          browser script.";
 /// The caption over the three-way picker.
 pub const SPEED_PICKER_CAPTION: &str = "Adjust the mode:";
-/// The strength's caption: it applies to Slowed + Reverb alone, whichever mode is picked.
+/// The strength's caption while it applies to Slowed + Reverb alone, whichever mode is picked.
 pub const REVERB_STRENGTH_OF: &str = "Reverb strength (%s)";
 /// «Запоминать режим скорости после перезапуска» (the owner's answer 9.5).
 pub const REMEMBER_SPEED_MODE: &str = "Remember the speed mode after a restart";
@@ -6158,9 +6161,8 @@ pub const TABS_RELOADED: &str = "the tabs with players are reloaded after instal
 pub const RELOAD_TABS: &str = "Reload open tabs after installing.";
 /// One manager only (item 8).
 pub const ONE_MANAGER: &str = "Install the script in one manager only.";
-/// A site at normal speed (item 8).
-pub const PER_SITE: &str = "To keep a site at normal speed, turn the script off for that site in \
-                            the manager's menu.";
+/// A site at normal speed (item 8); `%s` is [`SITES`].
+pub const PER_SITE: &str = "To keep a site at normal speed, add a rule for it under “%s”.";
 /// Removal (item 9).
 pub const REMOVE_SCRIPT: &str = "To remove the script, delete “CrossFX speed modes” in the \
                                  manager. Uninstalling CrossFX does not remove it: without \
@@ -6240,7 +6242,8 @@ pub enum BrowserItem {
     RateValue,
     /// Its slider.
     RateSlider,
-    /// «Сила реверберации (Замедленный + реверб)» and the strength.
+    /// «Сила реверберации (Замедленный + реверб)» and the strength; the mode is not named once
+    /// another one has the reverb too.
     StrengthValue,
     /// Its slider.
     StrengthSlider,
@@ -6256,6 +6259,8 @@ pub enum BrowserItem {
     ReverbReset,
     /// The install, check and copy-link buttons.
     Buttons,
+    /// An addition of 1.3.0.
+    Extra(ExtraItem),
     /// The gap between two groups.
     Gap,
 }
@@ -6497,6 +6502,16 @@ pub fn shows_checklist(browser: &BrowserSummary) -> bool {
 /// manager and the browser switch they need (live check, b4).
 #[must_use]
 pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserItem> {
+    browser_items_with(tr, state, &Editing::default())
+}
+
+/// [`browser_items`] with what the user has begun in the pane.
+#[must_use]
+pub fn browser_items_with(
+    tr: Translate<'_>,
+    state: &SettingsState,
+    editing: &Editing,
+) -> Vec<BrowserItem> {
     let text = |text: String, tone| BrowserItem::Text { text, tone };
     let browser = &state.browser;
     let mut items = vec![
@@ -6507,6 +6522,7 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
     if state.settings.speed_modes_off {
         return items;
     }
+    items.extend(browser_extras::power_items(tr, state));
 
     // 5–7. The buttons, and what the last of them came to.
     let mut buttons = vec![BrowserItem::Buttons];
@@ -6526,7 +6542,7 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
     let notes = [
         tr(RELOAD_TABS),
         tr(ONE_MANAGER),
-        tr(PER_SITE),
+        filled(tr(PER_SITE), &tr(SITES)),
         tr(REMOVE_SCRIPT),
         if state.platform.app_presets {
             tr(REVERB_SCOPE_LINUX)
@@ -6548,9 +6564,9 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
             tr,
         ));
         items.push(BrowserItem::Gap);
-        items.extend(browser_mode_items(tr));
+        items.extend(browser_mode_items(tr, state, editing));
     } else {
-        items.extend(browser_mode_items(tr));
+        items.extend(browser_mode_items(tr, state, editing));
         items.extend(browser_status_items(tr, state));
         items.extend(browser_checklist(
             browser,
@@ -6566,8 +6582,13 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
 }
 
 /// Items 2 and 3 of the pane, with the gap under them: the speed of each rate mode, the reverb's
-/// strength and the chosen type's acoustic sliders, and remembering.
-fn browser_mode_items(tr: Translate<'_>) -> Vec<BrowserItem> {
+/// strength and the chosen type's acoustic sliders, and remembering, with the additions of 1.3.0
+/// each beside what it adds to, and the ones for single sites and for the page under them.
+fn browser_mode_items(
+    tr: Translate<'_>,
+    state: &SettingsState,
+    editing: &Editing,
+) -> Vec<BrowserItem> {
     let text = |text: String, tone| BrowserItem::Text { text, tone };
     let mut items = vec![
         text(tr(SPEED_PICKER_CAPTION), BrowserTone::Heading),
@@ -6579,15 +6600,22 @@ fn browser_mode_items(tr: Translate<'_>) -> Vec<BrowserItem> {
         BrowserItem::StrengthSlider,
         BrowserItem::Defaults,
         BrowserItem::Gap,
+    ];
+    items.extend(browser_extras::speed_items(tr, state));
+    items.extend([
+        BrowserItem::Gap,
         BrowserItem::RememberSwitch,
         text(tr(REMEMBER_SPEED_MODE_NOTE), BrowserTone::Note),
         BrowserItem::Gap,
         text(tr("Reverb type"), BrowserTone::Heading),
         BrowserItem::ReverbAlgorithm,
-    ];
+    ]);
     items.extend(ReverbField::ALL.into_iter().map(BrowserItem::ReverbSlider));
     items.push(BrowserItem::ReverbReset);
     items.push(BrowserItem::Gap);
+    items.extend(browser_extras::reverb_items(tr, state));
+    items.push(BrowserItem::Gap);
+    items.extend(browser_extras::page_items(tr, state, editing));
     items
 }
 
@@ -6603,7 +6631,14 @@ fn browser_status_items(tr: Translate<'_>, state: &SettingsState) -> Vec<Browser
             BrowserTone::Status,
         ));
     }
-    for line in crate::speed::status_lines_for(tr, state.settings.speed_mode, browser) {
+    // The reverb is asked for by the selected mode, or by the mode of some site's rule.
+    let settings = &state.settings;
+    let reverb = settings.mode_has_reverb(settings.speed_mode)
+        || settings
+            .resolved_site_rules()
+            .iter()
+            .any(|rule| rule.reverb_on);
+    for line in crate::speed::status_lines_for(tr, reverb, browser) {
         items.push(text(line, BrowserTone::Status));
     }
     let list = managers(tr, browser);
@@ -6660,7 +6695,7 @@ fn browser_checklist(
 }
 
 /// The font and colour of a text of `tone`.
-fn browser_text_style(tone: BrowserTone, palette: Palette) -> (egui::FontId, Color32) {
+pub(super) fn browser_text_style(tone: BrowserTone, palette: Palette) -> (egui::FontId, Color32) {
     match tone {
         BrowserTone::Heading => (normal_font(), palette.color(FxColor::HighlightedText)),
         BrowserTone::Status => (small_font(), palette.color(FxColor::DefaultText)),
@@ -6697,7 +6732,7 @@ pub struct BrowserLayout {
 
 /// A text button's width for `label`: the label and its room, at least [`BROWSER_BUTTON_MIN`]
 /// and at most `room`.
-fn browser_button_width(ctx: &Context, label: &str, room: f32) -> f32 {
+pub(super) fn browser_button_width(ctx: &Context, label: &str, room: f32) -> f32 {
     let text = ctx.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
@@ -6766,10 +6801,11 @@ pub fn picker_segments(row: Rect) -> [(SpeedMode, Rect); 3] {
     })
 }
 
-/// The quick values of `mode` in their row: equal, at most [`QUICK_MAX`] wide, from the left.
+/// The quick values of `mode`, of the ordinary speed range or the `wide` one, in their row: equal,
+/// at most [`QUICK_MAX`] wide, from the left.
 #[must_use]
-pub fn quick_value_rects(mode: SpeedMode, row: Rect) -> Vec<(f64, Rect)> {
-    let values = mode.quick_values();
+pub fn quick_value_rects(mode: SpeedMode, wide: bool, row: Rect) -> Vec<(f64, Rect)> {
+    let values = mode.quick_values_in(wide);
     if values.is_empty() {
         return Vec::new();
     }
@@ -6834,6 +6870,7 @@ pub fn browser_layout(
                     .last()
                     .map_or(BROWSER_BUTTON_HEIGHT, |(_, last)| last.bottom())
             }
+            BrowserItem::Extra(extra) => browser_extras::height(ctx, tr, extra, width),
             BrowserItem::Gap => 0.0,
         };
         placed.push((
@@ -6855,12 +6892,20 @@ fn browser_pane(
     pane: Rect,
     state: &SettingsState,
     palette: Palette,
+    assets: &mut AssetCache,
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
     let body = browser_body_rect(pane);
     let width = browser_column_width(body);
-    let items = browser_items(&tr, state);
+    let mut editing = if state.settings.speed_modes_off {
+        Editing::default()
+    } else {
+        Editing::load(ui.ctx())
+    };
+    let begun = editing.clone();
+    browser_extras::listen(ui, &state.settings.page_tools, &mut editing, id, response);
+    let items = browser_items_with(&tr, state, &editing);
     // Taller than the pane in most states and languages: the column scrolls under the title,
     // its bar thin and in the room the column leaves at the right, as the General pane's.
     ui.scope_builder(
@@ -6879,11 +6924,31 @@ fn browser_pane(
                         Sense::hover(),
                     );
                     for (item, rect) in &layout.items {
-                        browser_item(ui, item, *rect, state, palette, id, response);
+                        if let BrowserItem::Extra(extra) = item {
+                            browser_extras::show(
+                                ui,
+                                extra,
+                                *rect,
+                                state,
+                                &mut editing,
+                                palette,
+                                assets,
+                                id,
+                                response,
+                            );
+                        } else {
+                            browser_item(ui, item, *rect, state, palette, id, response);
+                        }
                     }
                 });
         },
     );
+    browser_extras::escape(ui, &mut editing);
+    if editing != begun {
+        // What the column lists has changed with it.
+        ui.ctx().request_repaint();
+    }
+    editing.store(ui.ctx());
 }
 
 /// Draw one item of the pane in `rect` and report what was done with it.
@@ -6983,7 +7048,7 @@ fn browser_item(
                 .rate(picked)
                 .map(crate::speed::hundredths);
             let painter = ui.painter().clone();
-            for (value, cell) in quick_value_rects(picked, rect) {
+            for (value, cell) in quick_value_rects(picked, settings.speed_wide_range, rect) {
                 let hundredths = crate::speed::hundredths(value);
                 let on = current == Some(hundredths);
                 let hit = ui.interact(cell, id.with(("speed-quick", hundredths)), Sense::click());
@@ -7025,9 +7090,16 @@ fn browser_item(
             );
         }
         BrowserItem::StrengthValue => {
-            // The strength is Slowed + Reverb's alone, whichever mode is picked.
-            let mode = SpeedMode::SlowedReverb;
-            let caption = filled(tr(REVERB_STRENGTH_OF), &tr(mode.label()));
+            // The strength is Slowed + Reverb's, whichever mode is picked, and every other mode's
+            // that has the reverb too.
+            let others = browser_extras::REVERB_ALSO_MODES
+                .iter()
+                .any(|&mode| settings.mode_has_reverb(mode));
+            let caption = if others {
+                tr("Reverb strength")
+            } else {
+                filled(tr(REVERB_STRENGTH_OF), &tr(SpeedMode::SlowedReverb.label()))
+            };
             browser_value_line(
                 ui,
                 rect,
@@ -7037,15 +7109,15 @@ fn browser_item(
             );
         }
         BrowserItem::RateSlider => {
-            let (Some(rate), Some(range)) =
-                (settings.speed_rates().rate(picked), picked.rate_range())
-            else {
+            let Some(rate) = settings.speed_rates().rate(picked) else {
                 return;
             };
             let mut value = rate;
-            let slider = egui::Slider::new(&mut value, range)
-                .step_by(crossfx_core::speed::RATE_STEP)
-                .show_value(false);
+            let Some(slider) =
+                crate::speed::rate_slider(&mut value, picked, settings.speed_wide_range)
+            else {
+                return;
+            };
             let changed = ui
                 .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                     ui.spacing_mut().slider_width = rect.width();
@@ -7091,7 +7163,7 @@ fn browser_item(
                         hundredths: crate::speed::hundredths(rate),
                     });
                 }
-                if picked.has_reverb() {
+                if settings.mode_has_reverb(picked) {
                     response.push(SettingsAction::SetReverbStrength(
                         crossfx_core::ReverbStrength::DEFAULT.percent(),
                     ));
@@ -7242,7 +7314,8 @@ fn browser_item(
                 }
             }
         }
-        BrowserItem::Gap => {}
+        // Drawn by the pane, with what the user has begun there.
+        BrowserItem::Extra(_) | BrowserItem::Gap => {}
     }
 }
 
@@ -7508,7 +7581,13 @@ fn assistant_item(
 
 /// A caption at the left of `rect` and its value at the right, the caption set smaller before
 /// it is cut where the two do not fit.
-fn browser_value_line(ui: &Ui, rect: Rect, caption: &str, value: &str, palette: Palette) {
+pub(super) fn browser_value_line(
+    ui: &Ui,
+    rect: Rect,
+    caption: &str,
+    value: &str,
+    palette: Palette,
+) {
     let painter = ui.painter();
     let strong = palette.color(FxColor::HighlightedText);
     let value_font = crate::theme::semibold(13.0);
@@ -7844,7 +7923,7 @@ fn toggle(
     toggle_response(ui, rect, label, checked, enabled, palette, id).clicked()
 }
 
-fn toggle_response(
+pub(super) fn toggle_response(
     ui: &mut Ui,
     rect: Rect,
     label: &str,
@@ -14455,21 +14534,46 @@ mod tests {
             BrowserItem::StrengthValue,
             BrowserItem::StrengthSlider,
             BrowserItem::Defaults,
+            BrowserItem::Extra(ExtraItem::WideSwitch),
+            BrowserItem::Extra(ExtraItem::PitchSwitch),
             BrowserItem::RememberSwitch,
             BrowserItem::ReverbAlgorithm,
         ];
         expected.extend(ReverbField::ALL.into_iter().map(BrowserItem::ReverbSlider));
-        expected.extend([BrowserItem::ReverbReset, BrowserItem::Buttons]);
+        expected.push(BrowserItem::ReverbReset);
+        expected.extend([ExtraItem::ReverbSwitches, ExtraItem::AddSite].map(BrowserItem::Extra));
+        expected.extend(
+            crossfx_core::PageAction::ALL
+                .map(ExtraItem::KeyRow)
+                .map(BrowserItem::Extra),
+        );
+        expected.extend(
+            [
+                ExtraItem::KeyButtons,
+                ExtraItem::HoldSpeed,
+                ExtraItem::BadgeSwitch,
+            ]
+            .map(BrowserItem::Extra),
+        );
+        expected.push(BrowserItem::Buttons);
         assert_eq!(kinds, expected);
         let lines = texts(&items);
         assert_eq!(lines[0], SHOW_SPEED_MODES_NOTE);
         assert_eq!(lines[1], SPEED_PICKER_CAPTION);
-        assert_eq!(lines[2], REMEMBER_SPEED_MODE_NOTE);
-        assert_eq!(lines[3], "Reverb type");
+        // The additions' own notes are `browser_extras`'.
+        assert_eq!(lines[4], REMEMBER_SPEED_MODE_NOTE);
+        assert_eq!(lines[5], "Reverb type");
         // Silent for days: the status line, then the short checklist of §5.3.
-        assert_eq!(lines[4], "The browser script has been silent for days: 4");
-        assert_eq!(lines[5], SCRIPT_CHECKLIST);
-        assert!(lines[6..11].iter().all(|line| line.starts_with("• ")));
+        let silent = lines
+            .iter()
+            .position(|line| *line == "The browser script has been silent for days: 4")
+            .expect("the status line");
+        assert_eq!(lines[silent + 1], SCRIPT_CHECKLIST);
+        assert!(
+            lines[silent + 2..silent + 7]
+                .iter()
+                .all(|line| line.starts_with("• "))
+        );
         // The notes after the buttons, the managers line first and the reverb's scope last.
         let notes = &lines[lines.len() - 7..];
         assert_eq!(
@@ -14482,7 +14586,7 @@ mod tests {
                 CHROMIUM_SWITCH,
                 RELOAD_TABS,
                 ONE_MANAGER,
-                PER_SITE,
+                "To keep a site at normal speed, add a rule for it under “Sites”.",
                 REMOVE_SCRIPT
             ]
         );
@@ -14509,7 +14613,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(plain.contains(&"Connected, script revision 1".to_owned()));
-        assert!(plain.contains(&"Players in this mode: 2".to_owned()));
+        assert!(plain.contains(&"Players CrossFX is changing: 2".to_owned()));
         for absent in [
             SCRIPT_CHECKLIST,
             SCRIPT_KEY_LOST,
@@ -14768,6 +14872,7 @@ mod tests {
         // A quick value of the picked mode (Slowed at 0.85): 0.80.
         let quick = quick_value_rects(
             SpeedMode::Slowed,
+            false,
             browser_rect(&state, &BrowserItem::QuickValues),
         );
         assert_eq!(

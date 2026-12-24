@@ -5,7 +5,7 @@
 //! one per mode, the selected one filled. A click on a segment that is not selected selects that
 //! mode, so one click still switches. A click on the selected rate segment, or a secondary click
 //! on any rate segment, opens the popup under the title bar: the mode's quick values, the
-//! «Скорость» slider, for Slowed + Reverb the «Сила реверберации» slider, and «По умолчанию».
+//! «Скорость» slider, for a mode with the reverb the «Сила реверберации» slider, and «По умолчанию».
 //! Normal has no popup. The popup closes on a click outside it and on Esc.
 //!
 //! While no browser script has ever connected, the three rate segments are greyed
@@ -24,7 +24,7 @@
 use crate::dialogs::draw_fitted;
 use crate::layout;
 use crate::speed::{
-    Translate, mode_label, percent_text_in, rate_text_in, segment_tip, strength_range,
+    Translate, mode_label, percent_text_in, rate_slider, rate_text_in, segment_tip, strength_range,
 };
 use crate::state::{UiAction, UiResponse, UiState};
 use crate::theme::{self, FxColor, Palette};
@@ -293,7 +293,7 @@ fn show_popup(
 }
 
 /// What the popup holds (design §5.2): the mode's name, its quick values, the speed slider, the
-/// strength slider for Slowed + Reverb, and «По умолчанию».
+/// strength slider for a mode with the reverb ([`UiState::mode_has_reverb`]), and «По умолчанию».
 #[allow(clippy::too_many_arguments)]
 fn popup_contents(
     ui: &mut Ui,
@@ -306,7 +306,8 @@ fn popup_contents(
 ) {
     let text = palette.color(FxColor::DefaultText);
     let strong = palette.color(FxColor::HighlightedText);
-    let (Some(rate), Some(range)) = (state.speed_rates.rate(mode), mode.rate_range()) else {
+    let wide = state.speed_wide_range;
+    let Some(rate) = state.speed_rates.rate(mode) else {
         return;
     };
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -319,7 +320,7 @@ fn popup_contents(
     // The quick values, the current one highlighted.
     ui.horizontal(|ui| {
         let current = crate::speed::hundredths(rate);
-        for &value in mode.quick_values() {
+        for &value in mode.quick_values_in(wide) {
             let on = crate::speed::hundredths(value) == current;
             let button = egui::Button::new(
                 egui::RichText::new(rate_text_in(tr, value))
@@ -344,9 +345,9 @@ fn popup_contents(
         strong,
     );
     let mut value = rate;
-    let slider = egui::Slider::new(&mut value, range)
-        .step_by(crossfx_core::speed::RATE_STEP)
-        .show_value(false);
+    let Some(slider) = rate_slider(&mut value, mode, wide) else {
+        return;
+    };
     ui.spacing_mut().slider_width = width;
     // Only a move to another step: the slider's own rounding of 0.85 to 0.8500000000000001 is
     // none.
@@ -355,8 +356,9 @@ fn popup_contents(
         response.push(UiAction::SetSpeedRate(mode, value));
     }
 
-    // «Сила реверберации», for Slowed + Reverb.
-    if mode.has_reverb() {
+    // «Сила реверберации», for a mode with the reverb.
+    let reverb = state.mode_has_reverb(mode);
+    if reverb {
         let percent = state.reverb_strength.percent();
         labelled_value(
             ui,
@@ -375,7 +377,7 @@ fn popup_contents(
         }
     }
 
-    // «По умолчанию»: the mode's rate, and in Slowed + Reverb the strength.
+    // «По умолчанию»: the mode's rate, and with the reverb the strength.
     let defaults = egui::Button::new(
         egui::RichText::new(tr("Default"))
             .font(theme::semibold(12.0))
@@ -385,7 +387,7 @@ fn popup_contents(
         if let Some(rate) = mode.default_rate() {
             response.push(UiAction::SetSpeedRate(mode, rate));
         }
-        if mode.has_reverb() {
+        if reverb {
             response.push(UiAction::SetReverbStrength(
                 crossfx_core::ReverbStrength::DEFAULT.percent(),
             ));
@@ -941,10 +943,9 @@ mod tests {
     }
 
     /// The popup of `mode`, drawn in `code`'s table, after a frame to lay it out: its rectangle.
-    fn drawn_popup(mode: SpeedMode, code: &str) -> Rect {
+    fn drawn_popup(state: &UiState, mode: SpeedMode, code: &str) -> Rect {
         let table = crate::speed::tests::table(code);
         let ctx = context();
-        let state = pro();
         let open = SpeedPopup {
             mode,
             just_opened: false,
@@ -960,7 +961,7 @@ mod tests {
                 let mut response = UiResponse::default();
                 let _ = show_popup(
                     ui,
-                    &state,
+                    state,
                     open,
                     pos,
                     Palette::new(crossfx_core::ThemeMode::Dark),
@@ -977,9 +978,21 @@ mod tests {
     #[test]
     fn the_popup_renders_in_every_language_inside_the_window() {
         let window = Rect::from_min_size(Pos2::ZERO, crate::views::window_size(ViewMode::Pro));
+        let plain = pro();
+        // The wide speed range, and the reverb's strength in Speed's popup too.
+        let extended = UiState {
+            speed_wide_range: true,
+            speed_reverb_in_speed: true,
+            ..pro()
+        };
+        let modes = [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb];
         for language in &LANGUAGES {
-            for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
-                let rect = drawn_popup(mode, language.code);
+            for (state, mode) in modes
+                .map(|mode| (&plain, mode))
+                .into_iter()
+                .chain(modes.map(|mode| (&extended, mode)))
+            {
+                let rect = drawn_popup(state, mode, language.code);
                 assert!(
                     window.contains_rect(rect),
                     "{} {mode:?}: {rect:?} outside {window:?}",
@@ -1022,5 +1035,63 @@ mod tests {
             vec![UiAction::SetSpeedRate(SpeedMode::Slowed, 0.75)]
         );
         assert!(popup.is_some(), "a click in the popup keeps it open");
+    }
+
+    /// The numbers and captions painted in the popup of `mode`.
+    fn popup_texts(state: &UiState, mode: SpeedMode) -> Vec<String> {
+        let ctx = context();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    crate::views::window_size(ViewMode::Pro),
+                )),
+                ..Default::default()
+            };
+            let mut popup = Some(SpeedPopup {
+                mode,
+                just_opened: false,
+            });
+            let output = ctx.run_ui(input, |ui| {
+                show(
+                    ui,
+                    state,
+                    &mut popup,
+                    Palette::new(crossfx_core::ThemeMode::Dark),
+                    Pos2::ZERO,
+                    &mut UiResponse::default(),
+                );
+            });
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+        }
+        texts
+    }
+
+    #[test]
+    fn the_wide_range_and_the_reverb_in_speed_change_the_popup_and_nothing_else_does() {
+        let mut state = pro();
+        let has = |state: &UiState, mode, text: &str| {
+            popup_texts(state, mode).iter().any(|shown| shown == text)
+        };
+        assert!(has(&state, SpeedMode::Speed, "1.35×"));
+        assert!(!has(&state, SpeedMode::Speed, "4.00×"));
+        assert!(!has(&state, SpeedMode::Speed, "Reverb strength"));
+        assert!(has(&state, SpeedMode::SlowedReverb, "Reverb strength"));
+        state.speed_wide_range = true;
+        assert!(has(&state, SpeedMode::Speed, "4.00×"));
+        assert!(!has(&state, SpeedMode::Speed, "1.35×"));
+        assert!(has(&state, SpeedMode::Slowed, "0.25×"));
+        state.speed_reverb_in_speed = true;
+        assert!(has(&state, SpeedMode::Speed, "Reverb strength"));
+        assert!(!has(&state, SpeedMode::Slowed, "Reverb strength"));
     }
 }

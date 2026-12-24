@@ -32,6 +32,7 @@
 //! the pointer (so a title-bar drag has to be handed to the compositor with
 //! [`egui::ViewportCommand::StartDrag`], which is what [`ChromeResponse::drag_started`] is for).
 
+pub mod browser_extras;
 pub mod calibration;
 pub mod changelog;
 pub mod device_effects;
