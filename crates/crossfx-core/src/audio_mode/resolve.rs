@@ -1176,6 +1176,21 @@ impl InputReason {
         }
     }
 
+    /// Whether the reason is the selected microphone's, so that another one may do. The cable's
+    /// path never gives one of these.
+    #[must_use]
+    pub const fn is_of_the_microphone(self) -> bool {
+        matches!(
+            self,
+            Self::EnhancementsOff
+                | Self::VendorEffects
+                | Self::EffectPack
+                | Self::DeviceFormat
+                | Self::Ineligible
+                | Self::NoMicrophone
+        )
+    }
+
     /// The reason for an endpoint's short ineligibility code, falling back to `ineligible`.
     #[must_use]
     pub const fn from_endpoint_code(code: &str) -> Self {
@@ -1355,6 +1370,15 @@ impl InputResolution {
     #[must_use]
     pub const fn status(&self, entry: InputEntry) -> InputEntryStatus {
         self.entries[entry.index()]
+    }
+
+    /// Whether the microphone goes through the APO, or would but for what stands in its way: the
+    /// question is then which microphone can have it, not whether there is a cable.
+    #[must_use]
+    pub fn wants_the_apo(&self) -> bool {
+        self.effective == Some(InputEntry::Apo)
+            || self.intended == Some(InputEntry::Apo)
+            || matches!(self.path, InputPath::None(reason) if reason.is_of_the_microphone())
     }
 
     /// Whether the capture APO is registered or pending (for the Remove APO action).

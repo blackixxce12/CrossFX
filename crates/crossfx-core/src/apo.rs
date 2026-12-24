@@ -1083,6 +1083,9 @@ pub struct ApoMicrophoneSnapshot {
     pub meters: CaptureMetersState,
     /// How the effect's echo reference meets the microphone, as the latest meters say.
     pub alignment: Option<CaptureAlignment>,
+    /// Every connected microphone and what stands in the effect's way on it, the selected one
+    /// among them.
+    pub microphones: Vec<crate::microphone_fit::MicrophoneFit>,
 }
 
 /// The live meters of the capture APO, as the engine has them.

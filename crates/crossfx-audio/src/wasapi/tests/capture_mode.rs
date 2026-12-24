@@ -55,6 +55,7 @@ fn mic_probe(mic: &str) -> capture_apo::CaptureProbe {
         selected_name: Some("Microphone (Realtek(R) Audio)".to_owned()),
         raw_supported: Some(false),
         raw_processed: false,
+        microphones: Vec::new(),
         listed: vec![mic.to_owned()],
         registered: vec![mic.to_owned()],
         missing_context: Vec::new(),
@@ -3024,6 +3025,34 @@ fn the_status_says_at_once_whether_the_effect_is_given_raw_too() {
     h.engine.reprobe_capture_facts(h.now);
     h.engine.publish_capture_status(h.now, false);
     assert!(latest_microphone(&h).is_some_and(|snapshot| !snapshot.raw_processed));
+}
+
+#[test]
+fn the_status_tells_what_stands_in_the_way_on_every_microphone() {
+    use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.engine.capture_status_at = Some(h.now);
+    let _ = h.messages();
+    let all = vec![
+        MicrophoneFit {
+            endpoint: microphone().id,
+            name: microphone().friendly_name,
+            obstacle: None,
+        },
+        MicrophoneFit {
+            endpoint: "other".to_owned(),
+            name: "Other".to_owned(),
+            obstacle: Some(MicrophoneObstacle::VendorEffects),
+        },
+    ];
+    h.fake().capture_probe.microphones.clone_from(&all);
+    h.engine.reprobe_capture_facts(h.now);
+    h.engine.publish_capture_status(h.now, false);
+    assert_eq!(
+        latest_microphone(&h).map(|told| told.microphones),
+        Some(all)
+    );
 }
 
 // ---- the devices' effects beside the APOs ------------------------------------------------------

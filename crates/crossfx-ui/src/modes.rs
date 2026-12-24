@@ -12,6 +12,7 @@ use crossfx_core::audio_mode::{
     ModeFacts, Reason, Resolution, Unavailable,
 };
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle, alternatives};
 
 use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
 use crate::dialogs::effect_setup::{OPTIONS, PORT_TICK};
@@ -1051,6 +1052,11 @@ pub struct ModesPane {
     pub input: Option<crossfx_core::audio_mode::InputResolution>,
     /// The name of the microphone the input resolution is about, where it is known.
     pub microphone: Option<String>,
+    /// Its id in the device list.
+    pub microphone_id: Option<String>,
+    /// The connected microphones and what stands in the effect's way on each
+    /// ([`crossfx_core::apo::ApoMicrophoneSnapshot::microphones`]), in the device list's order.
+    pub microphones: Vec<MicrophoneFit>,
     /// That microphone is not set up, and CrossFX's effect is on it in the port it was in before
     /// (the helper's word, [`crossfx_core::apo_offers::PreviousPort`]).
     pub former_port: bool,
@@ -1429,6 +1435,77 @@ pub fn input_reason_label(reason: InputReason) -> String {
     tr(reason.label())
 }
 
+/// The selected microphone runs through the APO: `%s` is its name.
+pub const MICROPHONE_APO_WORKS: &str = "APO works on “%s”.";
+/// Nothing stands in the APO's way on the microphone `%s`.
+pub const MICROPHONE_APO_POSSIBLE: &str = "APO can be used on “%s”.";
+/// The user has to agree to something first.
+pub const MICROPHONE_APO_CONSENT: &str = "APO needs your consent on “%s”.";
+/// The APO has no place on the microphone `%s`.
+pub const MICROPHONE_APO_IMPOSSIBLE: &str = "APO cannot be used on “%s”.";
+/// Before the names of the microphones to choose instead.
+pub const CHOOSE_ANOTHER_MICROPHONE: &str = "Choose another microphone:";
+/// No other connected microphone would do.
+pub const NO_OTHER_MICROPHONE: &str = "No other microphone suits APO: use a virtual cable.";
+/// The mark of such a microphone in the lists.
+pub const NO_APO_MARK: &str = "no APO";
+const OBSTACLE_ENHANCEMENTS: &str =
+    "Audio enhancements are off in Windows: they have to be turned on.";
+const OBSTACLE_VENDOR: &str =
+    "It has the maker's own effects: choose whether APO runs with them or instead of them.";
+const OBSTACLE_PACK: &str = "An effect pack of Windows is in use on it.";
+const OBSTACLE_FORMAT: &str = "Its format in Windows is outside 8–384 kHz, 1–8 channels.";
+const OBSTACLE_VIRTUAL: &str = "It is a virtual device, and APO is for real ones.";
+const OBSTACLE_BLUETOOTH: &str =
+    "Windows joins this Bluetooth headset's microphone and sound into one device.";
+const OBSTACLE_DRIVER: &str = "Its driver is not working.";
+const OBSTACLE_NO_SETTINGS: &str = "Windows keeps no effect settings for it.";
+const OBSTACLE_UNREADABLE: &str = "Its effect settings in Windows cannot be read.";
+/// `%s` is Windows' own name of the bus.
+const OBSTACLE_BUS: &str =
+    "It is connected through “%s”, where APO has not been confirmed to work.";
+const OBSTACLE_BUS_UNKNOWN: &str = "Windows does not say how it is connected.";
+
+/// What stands in the APO's way, as a sentence of its own, translated.
+#[must_use]
+pub fn obstacle_text(obstacle: &MicrophoneObstacle) -> String {
+    match obstacle {
+        MicrophoneObstacle::EnhancementsOff => tr(OBSTACLE_ENHANCEMENTS),
+        MicrophoneObstacle::VendorEffects => tr(OBSTACLE_VENDOR),
+        MicrophoneObstacle::EffectPack => tr(OBSTACLE_PACK),
+        MicrophoneObstacle::DeviceFormat => tr(OBSTACLE_FORMAT),
+        MicrophoneObstacle::Virtual => tr(OBSTACLE_VIRTUAL),
+        MicrophoneObstacle::CombinedBluetooth => tr(OBSTACLE_BLUETOOTH),
+        MicrophoneObstacle::DriverNotWorking => tr(OBSTACLE_DRIVER),
+        MicrophoneObstacle::NoEffectSettings => tr(OBSTACLE_NO_SETTINGS),
+        MicrophoneObstacle::Unreadable => tr(OBSTACLE_UNREADABLE),
+        MicrophoneObstacle::Bus(bus) if bus.is_empty() => tr(OBSTACLE_BUS_UNKNOWN),
+        MicrophoneObstacle::Bus(bus) => tr_args(OBSTACLE_BUS, &[bus]),
+    }
+}
+
+/// The one clear word on the selected microphone and the APO ([`ModesPane::microphone_verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneVerdict {
+    /// Whether it works, with the microphone's name, translated.
+    pub text: String,
+    /// What has to be agreed to, or why it cannot be; `None` where nothing stands in the way.
+    pub why: Option<String>,
+    /// It cannot be used there: another microphone is the way.
+    pub unfit: bool,
+}
+
+impl MicrophoneVerdict {
+    /// Both sentences in one line.
+    #[must_use]
+    pub fn line(&self) -> String {
+        match &self.why {
+            Some(why) => format!("{} {why}", self.text),
+            None => self.text.clone(),
+        }
+    }
+}
+
 /// An input reason's label with the microphone it is about, where the reason alone would leave the
 /// user to guess which device it means. The name last: a line too narrow cuts it, not the reason.
 #[must_use]
@@ -1678,6 +1755,85 @@ impl ModesPane {
             }),
             InputPath::None(reason) => Some(input_reason_of(reason, self.microphone.as_deref())),
         }
+    }
+
+    /// What there is to say of the selected microphone and the APO, whichever way it goes now.
+    /// `None` where the question does not arise or something else answers it: the APO cannot run on
+    /// this computer, microphone processing is off, the APO waits for its restart or was not
+    /// loaded, the PC's sound goes with the microphone, no microphone is known.
+    #[must_use]
+    pub fn microphone_verdict(&self) -> Option<MicrophoneVerdict> {
+        let input = self.input.as_ref()?;
+        if !crossfx_core::audio_mode::input_capture_system_supported(&input.facts)
+            || !input.facts.input_enabled
+            || matches!(
+                self.input_reason(InputEntry::Apo),
+                Some(
+                    InputReason::RestartPending
+                        | InputReason::NotLoaded
+                        | InputReason::PcSoundInMic
+                        | InputReason::NoMicrophone
+                )
+            )
+        {
+            return None;
+        }
+        let id = self.microphone_id.as_deref()?;
+        let fit = self.microphones.iter().find(|fit| fit.endpoint == id)?;
+        let verdict = |text: &str, why: Option<String>, unfit: bool| {
+            Some(MicrophoneVerdict {
+                text: text.to_owned(),
+                why,
+                unfit,
+            })
+        };
+        let name = [fit.name.as_str()];
+        match &fit.obstacle {
+            _ if input.path == InputPath::Apo => {
+                verdict(&tr_args(MICROPHONE_APO_WORKS, &name), None, false)
+            }
+            None => verdict(&tr_args(MICROPHONE_APO_POSSIBLE, &name), None, false),
+            Some(obstacle) if obstacle.needs_consent() => verdict(
+                &tr_args(MICROPHONE_APO_CONSENT, &name),
+                Some(obstacle_text(obstacle)),
+                false,
+            ),
+            Some(obstacle) => verdict(
+                &tr_args(MICROPHONE_APO_IMPOSSIBLE, &name),
+                Some(obstacle_text(obstacle)),
+                true,
+            ),
+        }
+    }
+
+    /// The microphones to choose instead of a selected one the APO cannot be used on.
+    #[must_use]
+    pub fn other_microphones(&self) -> Vec<&MicrophoneFit> {
+        alternatives(&self.microphones, self.microphone_id.as_deref())
+    }
+
+    /// Why the microphone `id` is marked in the lists: the APO is what processes the microphone, or
+    /// would, and cannot be used on this one. The whole sentence; `None`: no mark.
+    #[must_use]
+    pub fn microphone_mark(
+        &self,
+        id: &str,
+        chosen: &crossfx_core::AudioInputMode,
+    ) -> Option<String> {
+        let input = self.input.as_ref()?;
+        if !crossfx_core::audio_mode::input_capture_system_supported(&input.facts)
+            || !input.facts.input_enabled
+            || !(chosen.chosen() == crossfx_core::AudioInputMode::Apo || input.wants_the_apo())
+        {
+            return None;
+        }
+        let fit = self.microphones.iter().find(|fit| fit.endpoint == id)?;
+        let obstacle = fit.obstacle.as_ref().filter(|_| fit.unfit())?;
+        Some(format!(
+            "{} {}",
+            tr_args(MICROPHONE_APO_IMPOSSIBLE, &[&fit.name]),
+            obstacle_text(obstacle)
+        ))
     }
 
     /// The input entry's primary action: set up/restore/start the capture APO when it is the
@@ -3382,6 +3538,131 @@ mod tests {
         ModesPane {
             input: Some(resolve_input(mode, &facts)),
             ..ModesPane::default()
+        }
+    }
+
+    fn microphones() -> Vec<MicrophoneFit> {
+        [
+            ("here", None),
+            ("asks", Some(MicrophoneObstacle::EnhancementsOff)),
+            ("never", Some(MicrophoneObstacle::Bus("ACP".to_owned()))),
+        ]
+        .map(|(id, obstacle)| MicrophoneFit {
+            endpoint: id.to_owned(),
+            name: format!("The {id} one"),
+            obstacle,
+        })
+        .to_vec()
+    }
+
+    #[test]
+    fn the_selected_microphone_has_one_of_three_words_with_its_name() {
+        let apo = crossfx_core::AudioInputMode::Apo;
+        let on = |id: &str, facts: InputFacts| ModesPane {
+            microphone_id: Some(id.to_owned()),
+            microphones: microphones(),
+            ..input_pane(&apo, facts)
+        };
+        let fits = |registered| input_facts_for(SelectedMicrophone::Eligible { registered });
+        let refused = |reason| input_facts_for(SelectedMicrophone::Ineligible { reason });
+        for (id, facts, line, unfit) in [
+            ("here", fits(true), "APO works on “The here one”.", false),
+            (
+                "here",
+                fits(false),
+                "APO can be used on “The here one”.",
+                false,
+            ),
+            (
+                "asks",
+                refused("enhancements_off"),
+                "APO needs your consent on “The asks one”. Audio enhancements \
+                 are off in Windows: they have to be turned on.",
+                false,
+            ),
+            (
+                "never",
+                refused("ineligible"),
+                "APO cannot be used on “The never one”. It is connected through “ACP”, where APO \
+                 has not been confirmed to work.",
+                true,
+            ),
+        ] {
+            let verdict = on(id, facts).microphone_verdict().expect(line);
+            assert_eq!((verdict.line().as_str(), verdict.unfit), (line, unfit));
+        }
+        // Another answer stands on the status line, or there is no question.
+        let quiet = [
+            InputFacts {
+                windows_11: false,
+                ..fits(false)
+            },
+            InputFacts {
+                input_enabled: false,
+                ..fits(false)
+            },
+            InputFacts {
+                restart_pending: true,
+                ..fits(true)
+            },
+            InputFacts {
+                load_failed: true,
+                ..fits(true)
+            },
+            InputFacts {
+                pc_sound_in_mic: true,
+                ..fits(true)
+            },
+        ];
+        for facts in quiet {
+            assert_eq!(on("here", facts).microphone_verdict(), None, "{facts:?}");
+        }
+        assert_eq!(on("unknown", fits(false)).microphone_verdict(), None);
+
+        let names = |pane: &ModesPane| {
+            let others = pane.other_microphones();
+            others.iter().map(|it| it.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&on("never", refused("ineligible"))),
+            ["The here one", "The asks one"]
+        );
+        assert_eq!(names(&on("here", fits(true))), ["The asks one"]);
+    }
+
+    #[test]
+    fn only_a_microphone_the_apo_is_due_on_and_impossible_on_is_marked() {
+        use crossfx_core::AudioInputMode as Mode;
+        let refused = input_facts_for(SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        });
+        let output_apo = InputFacts {
+            output_apo: true,
+            ..refused
+        };
+        let with_cable = InputFacts {
+            cable_installed: true,
+            cable_free: true,
+            ..output_apo
+        };
+        for (mode, facts, marked) in [
+            (Mode::Apo, refused, true),
+            (Mode::Apo, with_cable, true),
+            (Mode::Auto, output_apo, true),
+            // The cable is what would run, or runs: any microphone is good.
+            (Mode::Auto, refused, false),
+            (Mode::Auto, with_cable, false),
+            (Mode::Cable, output_apo, false),
+        ] {
+            let pane = ModesPane {
+                microphones: microphones(),
+                ..input_pane(&mode, facts)
+            };
+            let mark = |id: &str| pane.microphone_mark(id, &mode);
+            assert_eq!(mark("never").is_some(), marked, "{mode:?} {facts:?}");
+            assert_eq!(mark("here"), None);
+            assert_eq!(mark("asks"), None, "it can be had");
+            assert_eq!(mark("unknown"), None);
         }
     }
 

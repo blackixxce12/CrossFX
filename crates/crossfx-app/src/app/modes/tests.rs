@@ -1691,6 +1691,7 @@ fn capture_snapshot(
             dropped_frames: 3,
             jumps: 4,
         }),
+        microphones: Vec::new(),
     }
 }
 
@@ -3803,3 +3804,92 @@ fn a_picked_cable_never_becomes_the_effects_microphone() {
 
 #[cfg(windows)]
 mod effect_setup;
+
+#[test]
+fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_settings() {
+    use crossfx_core::DeviceDirection;
+    use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let ids = ["built-in", "usb"];
+    let facts = InputFacts {
+        output_apo: true,
+        selected: SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        },
+        ..base_input_facts()
+    };
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.settings.input_enabled = true;
+    a.state.microphone_hidden = false;
+    a.cable_missing = true;
+    a.read_cable_missing = || true;
+    a.state.devices = ids
+        .map(|id| crossfx_core::AudioDevice {
+            id: 0,
+            name: id.to_owned(),
+            description: format!("Microphone ({id})"),
+            is_default: false,
+            direction: DeviceDirection::Input,
+            form_factor: String::new(),
+            is_virtual: false,
+        })
+        .to_vec();
+    tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+    tell_input(&mut a, &AudioInputMode::Auto, facts);
+    let mut snapshot = capture_snapshot("none", "ineligible", None);
+    snapshot.endpoint = Some(ids[0].to_owned());
+    // The engine's names and order are its own, and it knows of a cable the list leaves out.
+    snapshot.microphones = [
+        (ids[1], None),
+        ("cable", Some(MicrophoneObstacle::Virtual)),
+        (
+            ids[0],
+            Some(MicrophoneObstacle::Bus("SOUNDWIRE".to_owned())),
+        ),
+    ]
+    .map(|(id, obstacle)| MicrophoneFit {
+        endpoint: id.to_owned(),
+        name: id.to_owned(),
+        obstacle,
+    })
+    .to_vec();
+    a.receive(AudioToUi::ApoMicrophone(Some(snapshot.clone())));
+
+    let marked = |a: &App, id: &str| {
+        let marks = &a.state.microphones_without_apo;
+        marks.iter().any(|marked| marked == id)
+    };
+    assert!(marked(&a, ids[0]) && !marked(&a, ids[1]));
+    let pane = a.modes_pane();
+    let verdict = pane.microphone_verdict().expect("a word on it");
+    assert!(verdict.unfit);
+    assert_eq!(
+        verdict.text,
+        "APO cannot be used on “Microphone (built-in)”."
+    );
+    let others: Vec<_> = pane.other_microphones();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].name, "Microphone (usb)");
+    // Without a cable the microphones used to be out of use here, the fitting one too: with the
+    // choice left to CrossFX there was no way out.
+    assert!(a.capture_microphone_pickable());
+    assert!(!a.state.microphone_needs_cable);
+
+    let mut settings = a.settings_state();
+    a.handle_settings(
+        &crossfx_ui::dialogs::settings::SettingsAction::PickMicrophone(ids[1].to_owned()),
+        &mut settings,
+    );
+    assert_eq!(a.settings.device_name(DeviceDirection::Input), ids[1]);
+    assert_eq!(a.state.selection(DeviceDirection::Input), Some(1));
+    // Unplugged between the drawing and the click: nothing changes.
+    a.pick_microphone("gone");
+    assert_eq!(a.settings.device_name(DeviceDirection::Input), ids[1]);
+
+    // Through a cable any microphone will do, and none is marked.
+    a.set_audio_input_mode(AudioInputMode::Cable);
+    tell_input(&mut a, &AudioInputMode::Cable, facts);
+    assert!(a.state.microphones_without_apo.is_empty());
+}

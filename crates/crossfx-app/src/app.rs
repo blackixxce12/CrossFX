@@ -1865,6 +1865,7 @@ impl App {
     /// Refresh the no-cable flag and the lane selections after the sound mode or cable state
     /// changed: APO mode with the capture APO lets the microphone be picked without a cable.
     pub(super) fn refresh_microphone_cable(&mut self) {
+        self.mark_microphones();
         let needs = self.cable_missing && !self.capture_microphone_pickable();
         if self.state.microphone_needs_cable != needs {
             self.state.microphone_needs_cable = needs;
@@ -6958,6 +6959,7 @@ impl App {
             A::GetVbCable => {
                 self.open_vb_cable_page();
             }
+            A::PickMicrophone(id) => self.pick_microphone(id),
             A::MicrophoneNeedsCable => {
                 state.tab = crossfx_ui::dialogs::settings::SettingsTab::Experimental;
                 state.experimental_audio_tab = crossfx_ui::dialogs::settings::AudioTab::Input;

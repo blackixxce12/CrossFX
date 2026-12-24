@@ -359,6 +359,12 @@ pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String>
         .map(|_| tr(BLUETOOTH_MICROPHONE_TIP))
 }
 
+/// What follows the name of a microphone the APO cannot be used on
+/// ([`UiState::microphones_without_apo`]): short, for the Settings say why.
+fn no_apo_suffix() -> String {
+    format!(" · {}", tr(crate::modes::NO_APO_MARK))
+}
+
 /// One row of a device menu **(CrossFX addition)**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRow {
@@ -451,10 +457,17 @@ impl DeviceMenu {
     }
 
     fn push_devices(&mut self, state: &UiState, direction: DeviceDirection) {
+        let mark = no_apo_suffix();
         for (index, device) in state.devices.iter().enumerate() {
             if device.direction == direction {
                 self.rows.push(DeviceRow::Device(index));
-                self.labels.push(device.description.clone());
+                let marked = direction == DeviceDirection::Input
+                    && state.microphones_without_apo.contains(&device.name);
+                self.labels.push(if marked {
+                    format!("{}{mark}", device.description)
+                } else {
+                    device.description.clone()
+                });
                 self.greyed
                     .push(direction == DeviceDirection::Input && state.microphone_needs_cable);
             }
@@ -524,12 +537,14 @@ impl DeviceMenu {
             .collect();
         let placeholder = tr("Off");
         let needs_cable = tr(MICROPHONE_NEEDS_CABLE);
+        let mark = no_apo_suffix();
         let (box_response, picked) = FxComboBox::new(&self.labels, self.selected)
             .placeholder(&placeholder)
             .current(self.unlisted.as_deref())
             .separator_before(self.separator)
             .headers(&headers)
             .greyed(&self.greyed, &needs_cable)
+            .keep_suffix(&mark)
             .accent(accent)
             .show(ui, rect, palette, assets, id_salt);
         if let Some(row) = picked {
@@ -1082,6 +1097,23 @@ mod tests {
             .find(|(text, _, _)| text == "Headphones")
             .expect("a listed device in the box");
         assert_eq!(*colour, speakers_colour);
+    }
+
+    #[test]
+    fn a_microphone_without_the_apo_is_marked_after_its_name() {
+        let state = UiState {
+            microphones_without_apo: vec![lanes().devices[3].name.clone()],
+            ..lanes()
+        };
+        for menu in [
+            DeviceMenu::lane(&state, DeviceDirection::Input),
+            DeviceMenu::both(&state),
+        ] {
+            let marked: Vec<_> = menu.labels.iter().filter(|l| l.contains("APO")).collect();
+            assert_eq!(marked, ["Webcam · no APO"], "{:?}", menu.labels);
+        }
+        let output = DeviceMenu::lane(&state, DeviceDirection::Output);
+        assert_eq!(output.labels, ["Off", "Speakers", "Headphones"]);
     }
 
     #[test]

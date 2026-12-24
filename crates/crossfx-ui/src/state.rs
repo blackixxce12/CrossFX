@@ -800,6 +800,9 @@ pub struct UiState {
     /// microphones are greyed, and a click on one brings the notice that says so. Set by the
     /// application; never on Linux.
     pub microphone_needs_cable: bool,
+    /// The ids of the microphones the list marks "no APO": the APO processes the microphone, or
+    /// would, and cannot be used on these ([`crate::modes::ModesPane::microphone_mark`]).
+    pub microphones_without_apo: Vec<String>,
 
     // ---- per-application presets -------------------------------------------------------------
     /// Every application the engine has moved onto a route of its own, both lanes, in the order
@@ -902,6 +905,7 @@ impl Default for UiState {
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
             microphone_needs_cable: false,
+            microphones_without_apo: Vec::new(),
             routed_apps: Vec::new(),
             rule_app: None,
             speed_mode: SpeedMode::Original,

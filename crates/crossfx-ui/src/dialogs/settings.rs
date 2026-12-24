@@ -65,7 +65,7 @@ use super::{
     draw_wrapped, link, link_in, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane};
+use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane, NO_APO_MARK};
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
@@ -1251,20 +1251,11 @@ impl SettingsState {
     /// output mode).
     #[must_use]
     pub fn capture_apo_mode(&self) -> bool {
-        use crossfx_core::audio_mode::{InputEntry, InputPath, InputReason};
         self.settings.audio_input_mode.chosen() == crossfx_core::AudioInputMode::Apo
-            || self.audio_input.as_ref().is_some_and(|resolution| {
-                matches!(resolution.path, InputPath::Apo)
-                    || resolution.intended == Some(InputEntry::Apo)
-                    || matches!(
-                        resolution.path,
-                        InputPath::None(
-                            InputReason::NotSetUp
-                                | InputReason::RestartPending
-                                | InputReason::NotLoaded
-                        )
-                    )
-            })
+            || self
+                .audio_input
+                .as_ref()
+                .is_some_and(crossfx_core::audio_mode::InputResolution::wants_the_apo)
     }
 
     /// Whether the host facts in the input resolution allow the capture APO at all (Windows 11
@@ -1329,6 +1320,9 @@ impl SettingsState {
                 },
             )
         } else if snapshot.path == "none" && self.capture_pane_active() {
+            if let Some(verdict) = self.microphone_obstacle() {
+                return Some(verdict.text);
+            }
             let text = match snapshot.state.as_str() {
                 "not_set_up" => tr("Not set up yet"),
                 "not_registered" => tr(MIC_CAPTURE_NOT_REGISTERED),
@@ -1364,6 +1358,27 @@ impl SettingsState {
         } else {
             None
         }
+    }
+
+    /// The word on the selected microphone while something stands in the APO's way on it.
+    fn microphone_obstacle(&self) -> Option<crate::modes::MicrophoneVerdict> {
+        self.modes
+            .microphone_verdict()
+            .filter(|verdict| verdict.why.is_some())
+    }
+
+    /// Whether the Microphone pane names the other microphones, in the row of the set-up button:
+    /// the APO is due, and cannot be used on the selected one.
+    fn offers_other_microphones(&self) -> bool {
+        self.capture_pane_active()
+            && self
+                .capture_microphone
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.path == "none")
+            && self
+                .modes
+                .microphone_verdict()
+                .is_some_and(|verdict| verdict.unfit)
     }
 
     /// Path E's action when the capture APO is due on the microphone but not set up, registration
@@ -1482,7 +1497,16 @@ impl SettingsState {
                 Meters::Listening => Some(tr(MIC_METERS_LISTENING_MAIN_WINDOW)),
                 meters => capture_meters_note(meters),
             });
-        let lines: Vec<String> = meters.into_iter().chain(self.capture_raw_hint()).collect();
+        // The line may be too long for its place: here it is whole.
+        let obstacle = self
+            .microphone_obstacle()
+            .filter(|_| meters.is_none())
+            .map(|verdict| verdict.line());
+        let lines: Vec<String> = meters
+            .into_iter()
+            .chain(obstacle)
+            .chain(self.capture_raw_hint())
+            .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
@@ -1780,6 +1804,8 @@ pub enum SettingsAction {
     Font(FontAction),
     /// Settings ▸ Audio's "Get VB-CABLE…": open VB-Audio's page ([`crate::state::VB_CABLE_PAGE`]).
     GetVbCable,
+    /// Choose the microphone of this device id, as the main window's list does.
+    PickMicrophone(String),
 
     // ---- help pane ----------------------------------------------------------------------------
     /// Open a URL in the user's browser.
@@ -2979,6 +3005,7 @@ fn output_preference(
                     direction: DeviceDirection::Output,
                     count,
                     presets: &state.presets,
+                    marks: &[],
                 };
                 device_row(
                     ui, row, index, device, selected, list, palette, assets, response,
@@ -3079,6 +3106,8 @@ struct RowList<'a> {
     direction: DeviceDirection,
     count: usize,
     presets: &'a [String],
+    /// The devices with [`NO_APO_MARK`] after their name: their ids, and why.
+    marks: &'a [(String, String)],
 }
 
 impl RowList<'_> {
@@ -3198,12 +3227,28 @@ fn device_row(
     } else {
         palette.color(FxColor::HintText)
     };
+    let mark = list.marks.iter().find(|(marked, _)| *marked == device.id);
+    let mut text = name;
+    if let Some((_, why)) = mark {
+        // At the end of the name's room, so that a long name is cut and not the mark.
+        let drawn = draw_truncated(
+            ui.painter(),
+            &tr(NO_APO_MARK),
+            small_font(),
+            palette.color(FxColor::HintText),
+            Rect::from_min_max(pos2(name.center().x, name.top()), name.max),
+            Align2::RIGHT_CENTER,
+        );
+        text.max.x = drawn.left() - device_row::MARGIN;
+        ui.interact(name, id.with("no-apo"), Sense::hover())
+            .on_hover_text(why);
+    }
     draw_truncated(
         ui.painter(),
         &device.label(index),
         normal_font(),
         colour,
-        name,
+        text,
         Align2::LEFT_CENTER,
     );
 
@@ -4809,6 +4854,16 @@ fn microphone_pane(
                 {
                     let _ = button.on_hover_text(tip);
                 }
+            } else if state.offers_other_microphones() {
+                super::mode_pane::other_microphones_line(
+                    ui,
+                    echo_reference_row_rect(pane),
+                    &state.modes,
+                    state.cable_missing,
+                    palette,
+                    id.with("other-microphones"),
+                    response,
+                );
             } else if state.capture_echo_value().is_some() {
                 let row = echo_reference_row_rect(pane);
                 let label = tr(ECHO_REFERENCE);
@@ -4902,11 +4957,14 @@ fn microphone_pane(
         response.push(SettingsAction::OpenCalibration);
     }
 
-    // The capture APO path may add a wrapped RAW hint under the calibration button (the Voice
-    // Clarity note is in the selector's Details); the preference heading and list then follow
-    // it down, keeping the
-    // remaining room (the list scrolls).
-    let raw_hint = state.capture_raw_hint();
+    // The capture APO path may add a wrapped note under the calibration button: the RAW hint while
+    // it runs (the Voice Clarity note is in the selector's Details), what stands in its way while
+    // it does not. The preference heading and list then follow it down, keeping the remaining
+    // room (the list scrolls).
+    let raw_hint = state.capture_raw_hint().or_else(|| {
+        let shown = state.platform.echo_cancel && state.capture_pane_active();
+        state.microphone_obstacle().filter(|_| shown)?.why
+    });
     let hint_rect = raw_hint.as_ref().map(|_| {
         let top = button.bottom() + microphone_gap(state.platform);
         Rect::from_min_size(
@@ -5063,10 +5121,21 @@ fn input_preference(
     let needs_cable = state.cable_missing
         && state.platform == Platform::WINDOWS
         && !state.capture_can_pick_microphone();
+    let marks: Vec<(String, String)> = state
+        .microphones
+        .iter()
+        .filter_map(|device| {
+            let why = state
+                .modes
+                .microphone_mark(&device.id, &state.settings.audio_input_mode)?;
+            Some((device.id.clone(), why))
+        })
+        .collect();
     let list = RowList {
         direction: DeviceDirection::Input,
         count: state.microphones.len(),
         presets: &state.input_presets,
+        marks: &marks,
     };
     ui.scope_builder(UiBuilder::new().max_rect(rows).id_salt(id), |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
