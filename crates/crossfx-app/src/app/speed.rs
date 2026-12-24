@@ -216,6 +216,7 @@ pub(crate) struct BrowserSaid {
     reverb_reason: Option<&'static str>,
     script_seen: u32,
     script_silent: bool,
+    uncontrolled: u32,
 }
 
 /// The controller's side of the speed modes.
@@ -1673,6 +1674,7 @@ impl App {
             reverb_reason: reason.map(ReverbReason::key),
             script_seen: status.script_seen,
             script_silent: self.script_silent(),
+            uncontrolled: status.uncontrolled,
         }
     }
 
@@ -1746,6 +1748,7 @@ impl App {
                 reverb_reason: current.reverb_reason,
                 script_seen: current.script_seen,
                 script_silent: current.script_silent,
+                uncontrolled: current.uncontrolled,
             });
             self.browser.browser_said = current;
         } else if self.browser.browser_due.is_none() {

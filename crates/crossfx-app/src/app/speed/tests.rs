@@ -1206,6 +1206,41 @@ fn the_browser_event_says_the_server_listening_and_going() {
     app.stop_the_browser_server();
 }
 
+/// A frame whose player the script gave back to the page (F10): `playing` alone reads like a pause.
+#[test]
+fn the_browser_event_says_the_players_the_script_leaves_alone() {
+    let (mut app, _engine, _dir, key) = serving();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
+    let addr = app.browser_address().expect("the server listens");
+    let instance = app.browser_instance().expect("the server listens");
+    let mut now = Instant::now();
+    let mut said = |app: &mut App, playing: u16, uncontrolled: u16| -> Option<String> {
+        let query = format!(
+            "/v1/state?c=frame&v=1&i={instance}&m=1&p={playing}&r=0&q=0&x={uncontrolled}&t=1"
+        );
+        get(addr, &query, &key);
+        now += Duration::from_secs(5);
+        app.poll_browser(now);
+        app.drain_events()
+            .into_iter()
+            .rfind(|event| matches!(event, AppEvent::Browser { .. }))
+            .map(|event| event.to_json(0))
+    };
+    let field = |json: &str, name: &str| serde_json::from_str::<Value>(json).unwrap()[name].clone();
+    let taken = said(&mut app, 1, 0).expect("a new player");
+    assert_eq!(field(&taken, "playing"), 1);
+    assert_eq!(field(&taken, "uncontrolled"), 0);
+    let given_back = said(&mut app, 0, 1).expect("it is the page's now");
+    assert_eq!(field(&given_back, "playing"), 0);
+    assert_eq!(field(&given_back, "uncontrolled"), 1);
+    in_order(&given_back, &["playing", "script_silent", "uncontrolled"]);
+    let paused = said(&mut app, 0, 0).expect("and paused: that alone is news too");
+    assert_eq!(field(&paused, "playing"), 0);
+    assert_eq!(field(&paused, "uncontrolled"), 0);
+    assert_eq!(said(&mut app, 0, 0), None, "nothing changed");
+    app.stop_the_browser_server();
+}
+
 // ------------------------------------------------------------------------------ command line
 
 #[test]
