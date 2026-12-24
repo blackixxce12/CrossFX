@@ -1041,6 +1041,7 @@ fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
                         .any(|mode| mode.eq_ignore_ascii_case(crossfx_core::apo::MODE_DEFAULT)))
         }
     };
+    let raw_listed = modes_may_name_raw(&capture_modes);
     let format_channels = match props_query(PKEY_DEVICE_FORMAT) {
         Err(_) => FxValue::Malformed,
         Ok(None) => FxValue::Absent,
@@ -1064,9 +1065,27 @@ fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
         effect_pack_active,
         clsid_lists,
         capture_modes_well_formed,
+        raw_listed,
         format_channels,
         context_key,
     })
+}
+
+/// Whether a microphone's mode list gives the effects of its composite list the RAW streams as
+/// well: it names RAW, whoever put it there (the user's choice in the effect's options, or the
+/// maker's own modes kept "beside"). With no list, or an empty one, which modes Windows takes is
+/// not known, and RAW may be one of them.
+fn modes_may_name_raw(modes: &FxValue<Vec<String>>) -> bool {
+    match modes {
+        FxValue::Absent => true,
+        FxValue::Malformed => false,
+        FxValue::Present(list) => {
+            list.is_empty()
+                || list
+                    .iter()
+                    .any(|mode| mode.eq_ignore_ascii_case(crossfx_core::apo::MODE_RAW))
+        }
+    }
 }
 
 /// What a microphone's effect lists say: `(malformed, foreign, ours)`.
@@ -1251,6 +1270,7 @@ pub(crate) fn probe_capture_facts(
     let mut selected = None;
     let mut selected_name = None;
     let mut raw_supported = None;
+    let mut raw_processed = false;
     if let Some(id) = selected_id {
         let endpoint = endpoints
             .iter()
@@ -1264,6 +1284,7 @@ pub(crate) fn probe_capture_facts(
                 },
                 Some(data) => {
                     let eval = evaluate_capture_endpoint(endpoint, &data);
+                    raw_processed = effect_meets_raw(&eval, &data);
                     match eval.reason {
                         Some(reason) => SelectedMicrophone::Ineligible { reason },
                         None => SelectedMicrophone::Eligible {
@@ -1287,6 +1308,7 @@ pub(crate) fn probe_capture_facts(
         selected_id: selected_id.map(str::to_owned),
         selected_name,
         raw_supported,
+        raw_processed,
         listed,
         registered,
         missing_context,
@@ -1300,6 +1322,17 @@ pub(crate) fn probe_capture_facts(
     }
 }
 
+/// Whether CrossFX's effect is on the microphone and may be given its RAW streams, which it then
+/// processes like the ordinary ones.
+fn effect_meets_raw(eval: &CaptureEndpointEval, data: &CaptureRegData) -> bool {
+    eval.listed
+        && data.raw_listed
+        && crossfx_core::apo::mic_apo_processes(
+            crossfx_core::apo::MODE_RAW_U128,
+            crossfx_core::apo::MIC_APO,
+        )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CaptureRegData {
     combined_bluetooth: bool,
@@ -1309,6 +1342,8 @@ struct CaptureRegData {
     effect_pack_active: FxValue<bool>,
     clsid_lists: Vec<(u32, FxValue<Vec<String>>)>,
     capture_modes_well_formed: bool,
+    /// [`modes_may_name_raw`] of the mode list.
+    raw_listed: bool,
     format_channels: FxValue<u32>,
     context_key: bool,
 }
@@ -2480,9 +2515,44 @@ mod tests {
             effect_pack_active: FxValue::Absent,
             clsid_lists: vec![(14, FxValue::Present(vec![CLSID_CAPTURE_APO.to_owned()]))],
             capture_modes_well_formed: true,
+            raw_listed: false,
             format_channels: FxValue::Present(1),
             context_key: true,
         }
+    }
+
+    #[test]
+    fn the_effect_meets_raw_where_the_mode_list_names_it_or_says_nothing() {
+        use crossfx_core::apo::{MODE_COMMUNICATIONS, MODE_DEFAULT, MODE_RAW};
+        let list = |modes: &[&str]| {
+            FxValue::Present(modes.iter().map(|mode| (*mode).to_owned()).collect())
+        };
+        assert!(!modes_may_name_raw(&list(&[MODE_DEFAULT])));
+        assert!(!modes_may_name_raw(&list(&[
+            MODE_DEFAULT,
+            MODE_COMMUNICATIONS
+        ])));
+        assert!(modes_may_name_raw(&list(&[MODE_DEFAULT, MODE_RAW])));
+        assert!(modes_may_name_raw(&list(&[
+            &MODE_RAW.to_ascii_lowercase(),
+            MODE_DEFAULT
+        ])));
+        assert!(modes_may_name_raw(&list(&[])));
+        assert!(modes_may_name_raw(&FxValue::Absent));
+        // Such a list makes the microphone ineligible: no effect runs on it.
+        assert!(!modes_may_name_raw(&FxValue::Malformed));
+
+        // Without the effect on the microphone nothing of CrossFX's processes its RAW streams.
+        let mut data = capture_reg_data();
+        data.raw_listed = true;
+        let on = CaptureEndpointEval {
+            listed: true,
+            ..CaptureEndpointEval::default()
+        };
+        assert!(effect_meets_raw(&on, &data));
+        assert!(!effect_meets_raw(&CaptureEndpointEval::default(), &data));
+        data.raw_listed = false;
+        assert!(!effect_meets_raw(&on, &data));
     }
 
     #[test]

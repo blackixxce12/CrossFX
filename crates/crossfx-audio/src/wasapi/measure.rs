@@ -15,6 +15,9 @@
 //!   stopped and joined (closing the capture), and the files are dropped with no outcome. A mute
 //!   during the probe is refused by the lane (`Muted`, mid-signal or in the tail), ending the
 //!   attempt with `OutputMuted` or `Interrupted`.
+//! * Where CrossFX's effect is on that microphone and is given its RAW streams too, it is disengaged
+//!   before the stream opens and until the measurement ends
+//!   (`Engine::release_microphone_for_measure`).
 //! * No device volume is read or written.
 
 use std::sync::atomic::Ordering;
@@ -181,7 +184,20 @@ impl<S: System> Engine<S> {
             });
             return;
         }
-        let worker = start_worker(&request.mic);
+        // Before the stream opens: the effect Windows makes for it reads the blob right then.
+        if !self.release_microphone_for_measure(&request.mic, now) {
+            log::warn!(
+                "calibration: measurement {} refused: the microphone's effect could not be \
+                 switched off",
+                request.generation
+            );
+            self.notify(AudioToUi::MeasureRefused {
+                generation: request.generation,
+                reason: MeasureRefusal::MicNotRaw,
+            });
+            return;
+        }
+        let worker = self.system.start_measure_worker(&request.mic);
         self.measure = Some(Measurement::start(request.clone(), worker, now));
         self.measurement_hold = true;
         if self.apo_effective()

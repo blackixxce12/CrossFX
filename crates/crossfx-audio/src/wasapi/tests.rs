@@ -233,6 +233,9 @@ struct Fake {
     capture_write_error: Option<String>,
     /// How often a capture blob write was attempted (successful or failed).
     capture_write_attempts: usize,
+    /// The output calibration's capture workers asked for: the microphone, and whether the last
+    /// capture blob written before was an engaged one.
+    measure_workers: Vec<(String, Option<bool>)>,
     /// How often the session list was read.
     sessions_asked: usize,
     /// The fake wall clock as a UTC FILETIME.
@@ -490,6 +493,26 @@ impl Drop for LiveVolume {
 impl System for Fake {
     fn endpoint_raw_support(&mut self, id: &str) -> Option<bool> {
         self.raw_support.get(id).copied().flatten()
+    }
+
+    fn start_measure_worker(&mut self, id: &str) -> crate::measure_session::Worker {
+        let engaged = self.capture_writes.last().map(|(_, blob)| blob.engaged);
+        self.measure_workers.push((id.to_owned(), engaged));
+        let (open, opened) = std::sync::mpsc::channel();
+        let worker = crate::measure_session::Worker::spawn(move |stop, ring, ready| {
+            // A second of silence, heard at once.
+            ring.configure(48_000.0);
+            for _ in 0..48_000 {
+                ring.push(0.0);
+            }
+            let _ = ready.send(Ok(()));
+            let _ = open.send(());
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _ = opened.recv();
+        worker
     }
 
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, AudioError> {
@@ -1191,6 +1214,7 @@ fn harness_kept(
         capture_remove_succeeds: true,
         capture_write_error: None,
         capture_write_attempts: 0,
+        measure_workers: Vec::new(),
         sessions_asked: 0,
         filetime: 134_000_000_000_000_000,
         paths: HashMap::new(),

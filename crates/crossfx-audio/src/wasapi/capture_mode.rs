@@ -42,6 +42,11 @@ pub(crate) struct CaptureHold {
     outcome: Option<CaptureApoHoldOutcome>,
 }
 
+/// The longest the wizard's RAW stream waits for an effect that already runs to stop processing: it
+/// hears of a new blob at once, or in its next poll 250 ms later at the latest. A heartbeat that
+/// still says otherwise after that was left behind by an audio engine that is gone.
+const LET_GO_WITHIN: Duration = Duration::from_secs(1);
+
 fn path_label(path: MicApoPath) -> &'static str {
     match path {
         MicApoPath::Cable => "cable",
@@ -364,6 +369,7 @@ impl<S: System> Engine<S> {
         !self.capture_suspended
             && !self.capture_probe.restart_pending
             && self.capture_hold.is_none()
+            && !self.raw_measurement_needs_the_effect_off()
             && matches!(
                 self.capture_path.as_ref().map(|decision| decision.path),
                 Some(MicApoPath::Apo)
@@ -373,6 +379,64 @@ impl<S: System> Engine<S> {
             && self.asleep_since.is_none()
             && self.console
             && self.original.is_none()
+    }
+
+    /// Whether a RAW measurement of the effect's microphone runs or is asked for while the effect
+    /// processes RAW streams too: the wizard's own, or the output calibration's. It would measure
+    /// the voice chain instead of the microphone, so the effect stays off for as long.
+    ///
+    /// No confirmation is waited for, unlike the wizard's hold on a microphone without RAW: Windows
+    /// decides whether it runs the effect for RAW at all, and with another program's RAW stream
+    /// open there is no new lock to see. An object made for the measurement reads the disengaged
+    /// blob as it is locked.
+    fn raw_measurement_needs_the_effect_off(&self) -> bool {
+        let probe = &self.capture_probe;
+        // A measurement that could not open, or whose stream ended, hears nothing.
+        let wizard = self.capture_measurement
+            && !self.capture_measurement_failed
+            && probe.raw_supported == Some(true);
+        let output = self
+            .measure
+            .as_ref()
+            .is_some_and(|measure| Some(&measure.request().mic) == probe.selected_id.as_ref());
+        probe.raw_processed && (wizard || output)
+    }
+
+    /// Have the effect off `mic` before the output calibration opens its RAW stream there, where
+    /// the effect would process that too; [`Self::should_engage_capture`] keeps it off while the
+    /// measurement runs and brings it back however it ends. `false` when Windows did not take the
+    /// word: the effect may go on with the last one until its lease is up.
+    pub(super) fn release_microphone_for_measure(&mut self, mic: &str, now: Instant) -> bool {
+        if !self.capture_probe.raw_processed
+            || self.capture_probe.selected_id.as_deref() != Some(mic)
+        {
+            return true;
+        }
+        self.disengage_capture(now, "the output calibration measures with the microphone");
+        !self.capture_disengage_pending(mic)
+    }
+
+    /// Whether the last disengaged blob has not reached `id` yet.
+    fn capture_disengage_pending(&self, id: &str) -> bool {
+        self.capture_disengage_retry
+            .iter()
+            .any(|pending| pending == id)
+    }
+
+    /// Whether an effect that ran on `target` before the last blob may still process.
+    fn capture_effect_still_runs(&mut self, target: &str, now: Instant) -> bool {
+        let told_lately = self
+            .capture_session
+            .last_push
+            .is_some_and(|at| now.saturating_duration_since(at) < LET_GO_WITHIN);
+        if !told_lately {
+            return false;
+        }
+        let now_ft = self.system.now_filetime();
+        self.system
+            .read_capture_heartbeats(target)
+            .fresh(now_ft)
+            .any(|heartbeat| heartbeat.chain_runs())
     }
 
     /// Whether the control loop should wake on the 33 ms APO beat for the capture blob: the
@@ -467,8 +531,10 @@ impl<S: System> Engine<S> {
     /// Whether the temporary capture-only calibration stream should run now: capture APO path
     /// effective, the calibration wizard asked for its measurement stream
     /// (`CaptureMeasurement`, deliberately not `KeepInputAwake`: that one is for the live meters,
-    /// `super::capture_meters`, and hears the processed microphone), a registered target exists, and — when the
-    /// microphone is not RAW-capable — the hold has disengaged the blob (the wizard's own shared
+    /// `super::capture_meters`, and hears the processed microphone), a registered target exists,
+    /// and the effect is out of the way: a RAW stream passes it by unless the microphone's mode
+    /// list names RAW, where the disengaged blob must have been written first; a microphone that
+    /// is not RAW-capable needs the hold to have disengaged the blob (the wizard's own shared
     /// capture stream then creates the new lock the hold waits for).
     fn capture_measurement_wanted(&self) -> Option<String> {
         if !self.capture_measurement
@@ -488,13 +554,15 @@ impl<S: System> Engine<S> {
             return None;
         }
         let target = self.capture_target()?;
-        if self.capture_probe.raw_supported == Some(true)
-            || (self.capture_hold.is_some() && !self.capture_session.engaged)
-        {
-            Some(target)
+        let engaged = self.capture_session.engaged;
+        let ready = if self.capture_probe.raw_supported != Some(true) {
+            self.capture_hold.is_some() && !engaged
+        } else if self.capture_probe.raw_processed {
+            !engaged && !self.capture_disengage_pending(&target)
         } else {
-            None
-        }
+            true
+        };
+        ready.then_some(target)
     }
 
     /// Start the capture-only measurement stream for `target` (no render/cable stream, no
@@ -595,6 +663,9 @@ impl<S: System> Engine<S> {
                 .is_some_and(|stream| stream.plan().capture_only);
             if !active
                 && !self.capture_measurement_failed
+                && !(self.capture_probe.raw_processed
+                    && self.capture_probe.raw_supported == Some(true)
+                    && self.capture_effect_still_runs(&target, now))
                 && let Err(error) = self.start_capture_measurement(&target, now)
             {
                 self.capture_measurement_failed = true;
@@ -720,6 +791,8 @@ impl<S: System> Engine<S> {
                 Ok(()) => {
                     self.capture_disengage_retry
                         .retain(|pending| pending != &id);
+                    // The effect hears of it only now ([`LET_GO_WITHIN`]).
+                    self.capture_session.last_push = Some(now);
                 }
                 Err(error) => {
                     log::debug!(

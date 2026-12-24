@@ -803,6 +803,10 @@ pub(crate) trait System {
     fn endpoint_raw_support(&mut self, _id: &str) -> Option<bool> {
         None
     }
+    /// Open the output calibration's RAW stream on the microphone `id`, on a thread of its own.
+    fn start_measure_worker(&mut self, id: &str) -> crate::measure_session::Worker {
+        measure::start_worker(id)
+    }
     /// Every role's default endpoint of `direction`.
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults;
     /// The FxSound driver's devnodes and the install's facts, read at a device change after
