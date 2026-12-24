@@ -296,7 +296,7 @@ fn delays_switched_off_are_not_switched_on_again() {
     assert!((delay(&entry, "LFE") - 4.0).abs() < 0.1, "{entry:?}");
     assert!(entry.timing_on && delay(&entry, "FC") == 0.0, "{entry:?}");
     let result = page(&wizard.view()).result.clone().expect("a result");
-    assert!(result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+    assert!(result.replaces_off_delays, "{result:?}");
 
     // Only the polarity is wrong: the delays stay as they are, and off.
     let (mut wizard, now) = on_page(surround(), off);
@@ -305,7 +305,7 @@ fn delays_switched_off_are_not_switched_on_again() {
     assert!(turned(&entry, Position::Lfe));
     assert!(!entry.timing_on && delay(&entry, "FC") == 5.0, "{entry:?}");
     let result = page(&wizard.view()).result.clone().expect("a result");
-    assert!(!result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+    assert!(!result.replaces_off_delays, "{result:?}");
 
     // Those that play are kept, and nothing is said of them.
     let on = with_entry(|entry| {
@@ -317,7 +317,7 @@ fn delays_switched_off_are_not_switched_on_again() {
     let entry = previewed(&commands).expect("a delay");
     assert_eq!(delay(&entry, "FC"), 5.0);
     let result = page(&wizard.view()).result.clone().expect("a result");
-    assert!(!result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+    assert!(!result.replaces_off_delays, "{result:?}");
 }
 
 #[test]

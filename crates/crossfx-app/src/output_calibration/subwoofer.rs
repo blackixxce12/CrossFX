@@ -18,7 +18,7 @@ use crossfx_dsp::measure::SNR_LOUDER_DB;
 use crossfx_dsp::subwoofer::{Alignment, Fit, Now, WORTH_DOING_DB, align, combine};
 use crossfx_ui::dialogs::output_calibration::subwoofer::{
     SUB_CROSSOVER, SUB_EARLIER, SUB_LATER, SUB_LOW_FRONTS, SUB_NO_SHARED, SUB_NOTHING,
-    SUB_OFF_DELAYS, SUB_OPPOSITE_FRONTS, SUB_OTHERS, SUB_RUN, SUB_TOGETHER, SUB_TOO_FAR, SUB_UP,
+    SUB_OPPOSITE_FRONTS, SUB_OTHERS, SUB_RUN, SUB_TOGETHER, SUB_TOO_FAR, SUB_UP,
 };
 use crossfx_ui::dialogs::output_calibration::{
     OcPage, SubwooferAction, SubwooferResult, SubwooferView, measure_fault_text,
@@ -507,9 +507,8 @@ impl Wizard {
                 result.effect.push(tr_args(SUB_OTHERS, &[&ms]));
             }
             let entry = self.sub_entry();
-            if !entry.timing_on && !entry.delays_ms.is_empty() && plan.entry.timing_on {
-                result.effect.push(tr(SUB_OFF_DELAYS));
-            }
+            result.replaces_off_delays =
+                !entry.timing_on && !entry.delays_ms.is_empty() && plan.entry.timing_on;
         }
         result.lower = too_loud(alignment, &standing).map(|down| (down, found.lower));
         let up = alignment.sub_needs_db - standing.now.sub_db;

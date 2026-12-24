@@ -70,6 +70,8 @@ pub struct SubwooferResult {
     pub turn: Option<bool>,
     /// What "Save" would bring, and what it costs.
     pub effect: Vec<String>,
+    /// "Save" puts new delays in the place of saved ones that are switched off.
+    pub replaces_off_delays: bool,
     /// "Turn the subwoofer down by n dB": shown where the subwoofer is the louder, n and ticked.
     pub lower: Option<(f32, bool)>,
     /// What only the user can do.
@@ -115,6 +117,9 @@ pub(super) fn draw(page: &mut Page<'_, '_>, view: &SubwooferView) {
         }
         for line in &result.effect {
             page.words(line, 2.0);
+        }
+        if result.replaces_off_delays {
+            page.words(&tr(SUB_OFF_DELAYS), 1.0);
         }
         if let Some((db, on)) = result.lower {
             page.tick(&tr_args(SUB_DOWN, &[&half_db(db)]), on, |on| {
@@ -185,8 +190,8 @@ pub fn fullest(mic: &str) -> [SubwooferView; 3] {
         effect: vec![
             tr_args(SUB_TOGETHER, &["6.5"]),
             tr_args(SUB_OTHERS, &["12.35"]),
-            tr(SUB_OFF_DELAYS),
         ],
+        replaces_off_delays: true,
         lower: Some((7.5, false)),
         advice: vec![tr(SUB_LOW_FRONTS)],
         can_save: true,
@@ -225,7 +230,6 @@ mod tests {
             (SUB_CROSSOVER, "120"),
             (SUB_LOW_FRONTS, ""),
             (SUB_OTHERS, "12.35"),
-            (SUB_OFF_DELAYS, ""),
             // The messages over the buttons.
             (SUB_RUN, "2"),
             (SUB_TOO_FAR, ""),
@@ -238,6 +242,7 @@ mod tests {
         ];
         let mut problems = lines_that_do_not_fit(&two, 2, across);
         problems.extend(lines_that_do_not_fit(&[(SUB_ABOUT, "")], 3, across));
+        problems.extend(lines_that_do_not_fit(&[(SUB_OFF_DELAYS, "")], 1, across));
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
