@@ -624,7 +624,8 @@ pub fn strip_slots(state: &UiState) -> [Slot; STRIP_SLOTS] {
             Slot::off(&tr("De-esser")),
         ];
     }
-    let idle = !state.input_active;
+    // An effect inside Windows may be at work before its readings come.
+    let idle = !state.input_active || state.capture_meters == CaptureMetersState::Waiting;
     // A stage with its three states, or a dash while nothing is measured.
     let stage = |name: &str, on: bool, running: bool, reduction_db: f32, reason| {
         if on && idle {
@@ -763,12 +764,11 @@ pub fn strip_slots(state: &UiState) -> [Slot; STRIP_SLOTS] {
 }
 
 /// What the strip says in place of six dashes when the effect inside Windows gives no readings and
-/// it is known why.
+/// it is known why. The lane may well be active: the effect works on, and only its readings are
+/// missing.
 #[must_use]
 pub fn strip_note(state: &UiState) -> Option<String> {
-    (state.input_enabled()
-        && !state.input_active
-        && state.capture_meters != CaptureMetersState::Listening)
+    (state.input_enabled() && state.capture_meters != CaptureMetersState::Listening)
         .then(|| capture_meters_note(state.capture_meters))
         .flatten()
 }
@@ -3138,7 +3138,8 @@ mod tests {
             Meters::NoAnswer,
         ] {
             let note = strip_note(&state(meters, false)).expect("said");
-            assert_eq!(strip_note(&state(meters, true)), None, "{note}");
+            // An effect of 1.2 works on without readings: the reason, not zeros.
+            assert_eq!(strip_note(&state(meters, true)).as_ref(), Some(&note));
             let ctx = test_context();
             ctx.run_ui(raw_input(Vec::new()), |ui| {
                 let galley = ui.painter().layout_no_wrap(
@@ -3154,6 +3155,11 @@ mod tests {
         for meters in [Meters::Off, Meters::Waiting, Meters::Live] {
             assert_eq!(strip_note(&state(meters, false)), None);
         }
+        // At work, and its first readings not here yet: dashes, not zeros or a fault.
+        let texts = |state: &UiState| strip_slots(state).map(|slot| slot.text);
+        let waiting = texts(&state(Meters::Waiting, true));
+        assert_eq!(waiting, texts(&state(Meters::Waiting, false)));
+        assert_ne!(waiting, texts(&state(Meters::Live, true)));
         // CrossFX keeps the microphone open: the readings stay, and the first one's tip says it.
         let listening = state(Meters::Listening, true);
         assert_eq!(strip_note(&listening), None);

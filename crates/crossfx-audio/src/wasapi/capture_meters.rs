@@ -30,7 +30,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossfx_core::AudioStatus;
-use crossfx_core::apo::{APO_CAPTURE_BLOB_MINOR_METERS, ApoCaptureMeters, CaptureMetersState};
+use crossfx_core::apo::{
+    APO_CAPTURE_BLOB_MINOR_METERS, ApoCaptureHeartbeat, ApoCaptureMeters, CaptureMetersState,
+};
 use crossfx_core::messages::Meters;
 
 use super::{Engine, System, com};
@@ -308,7 +310,13 @@ impl<S: System> Engine<S> {
             view.refused = None;
             view.old_effect = None;
             view.no_answer = false;
-            view.state = if view.listener.is_some() {
+            // Said of CrossFX's own stream only while there is one: Windows may have refused it, or
+            // taken it away, while another program's brought the meters.
+            let listening = view.listener.as_ref().map(|listener| listener.listening());
+            if matches!(listening, Some(Listening::Refused(_))) {
+                view.close_listener("it was refused or taken away");
+            }
+            view.state = if listening == Some(Listening::Open) {
                 CaptureMetersState::Listening
             } else {
                 CaptureMetersState::Live
@@ -373,25 +381,31 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The input lane's status while the effect's live meters stand in for a stream of its own;
-    /// `None` when they do not. `capture_raw` stays `None`: CrossFX has captured nothing.
+    /// The heartbeat of the effect while it processes the microphone; `None` while the lane has a
+    /// stream of its own, or nobody records. It is read whether or not the microphone's page is
+    /// in sight, unlike the meters: what the lane is said to do must not depend on who looks.
+    pub(super) fn capture_effect_at_work(&self) -> Option<&ApoCaptureHeartbeat> {
+        self.capture_last_heartbeat.as_ref().filter(|_| {
+            self.capture_session.engaged
+                && self.capture_hb_view.processing
+                && self.lanes.input.stream.is_none()
+        })
+    }
+
+    /// The input lane's status while the effect stands in for a stream of its own; `None` when it
+    /// does not. `capture_raw` stays `None`: CrossFX has captured nothing. As with the output's
+    /// effect, the seconds count from the effect's last lock.
     pub(super) fn capture_lane_status(&self) -> Option<AudioStatus> {
-        let meters = self.capture_meters.live()?;
-        let heartbeat = self.capture_last_heartbeat.as_ref();
-        let rate = heartbeat
-            .map(|heartbeat| heartbeat.sample_rate)
-            .filter(|&rate| rate > 0)
-            .unwrap_or(meters.meters.sample_rate);
-        let channels = heartbeat
-            .and_then(|heartbeat| u16::try_from(heartbeat.channels).ok())
-            .filter(|&channels| channels > 0)
-            .unwrap_or(1);
-        let frames = heartbeat.map_or(0, |heartbeat| heartbeat.processed_frames);
+        let heartbeat = self.capture_effect_at_work()?;
+        let rate = match heartbeat.sample_rate {
+            0 => crate::DEFAULT_SAMPLE_RATE,
+            rate => rate,
+        };
         Some(AudioStatus {
             processing: true,
             sample_rate: rate,
-            channels,
-            processed_secs: frames / u64::from(rate.max(1)),
+            channels: u16::try_from(heartbeat.channels).unwrap_or(1).max(1),
+            processed_secs: heartbeat.processed_frames / u64::from(rate),
             ..AudioStatus::default()
         })
     }

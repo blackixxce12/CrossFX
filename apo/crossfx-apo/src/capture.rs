@@ -149,6 +149,10 @@ struct IApoAcousticEchoCancellation2_Vtbl {
 // Reference packet ring (AcceptInput producer -> APOProcess consumer)
 // ================================================================================================
 
+/// More reference packets than this waiting for one `APOProcess`, a quarter of a second of them
+/// at 10 ms each, are no jitter: the microphone's stream has only just started, or stood still.
+const MOST_WAITING: u32 = 25;
+
 struct RefSlot {
     meta: UnsafeCell<SlotMeta>,
     data: UnsafeCell<Vec<u8>>,
@@ -211,7 +215,14 @@ impl RefRing {
         })
     }
 
-    /// Drop queued packets without touching slots (called non-RT at lock while no RT runs).
+    /// How many packets wait for the consumer.
+    fn pending(&self) -> u32 {
+        let produced = self.produced.load(Ordering::Acquire);
+        produced.wrapping_sub(self.consumed.load(Ordering::Relaxed))
+    }
+
+    /// Drop queued packets without touching slots: the consumer's to call, or a lock's while no
+    /// RT runs. Real-time safe.
     fn clear_pending(&self) {
         let produced = self.produced.load(Ordering::Acquire);
         self.consumed.store(produced, Ordering::Release);
@@ -1722,6 +1733,11 @@ unsafe fn process_body(
     }
     // Drain the reference packet ring into the FarFifo.
     if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
+        // A backlog belongs to no microphone frame any more. The full ring kept its oldest
+        // packets, and their stamps, true but long past, would look like ones not to rely on.
+        if ring.pending() > MOST_WAITING {
+            ring.clear_pending();
+        }
         ring.drain(|pkt_frames, _silent, stamp, bytes| {
             let recorded = stamp.map(|s| qpc_ticks_to_seconds(s, qpc_freq));
             if let Some(shell) = unsafe { (*shared.shell.get()).as_mut() } {

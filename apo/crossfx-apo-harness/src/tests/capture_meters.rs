@@ -3,7 +3,9 @@
 
 use super::capture_core::finish;
 use super::*;
-use crossfx_core::apo::{APO_CAPTURE_RAW_METERS_PID, ApoCaptureMeters, decode_capture_meters};
+use crossfx_core::apo::{
+    APO_CAPTURE_RAW_METERS_PID, ApoCaptureMeters, decode_capture_blob, decode_capture_meters,
+};
 
 fn blob(meters: bool, mute: bool) -> Vec<u8> {
     encode_capture_blob(&ApoCaptureBlob {
@@ -124,5 +126,79 @@ fn a_silent_lock_does_not_repeat_the_last_ones_meters() {
     let second = read(&f, false).expect("meters");
     assert_ne!(first.lock_serial, second.lock_serial);
     unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
+    finish(f);
+}
+
+/// One stamped packet of 10 ms, its first frame recorded `age` seconds before `now`.
+fn stamped(buffer: *const f32, now: f64, age: f64) -> APO_CONNECTION_PROPERTY_V2 {
+    let mut frequency = 0_i64;
+    unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&raw mut frequency) }
+        .expect("QPC frequency");
+    APO_CONNECTION_PROPERTY_V2 {
+        property: APO_CONNECTION_PROPERTY {
+            pBuffer: buffer as usize,
+            u32ValidFrameCount: 480,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: SIGNATURE_ACP2,
+        },
+        u64QPCTime: ((now - age) * frequency as f64) as u64,
+    }
+}
+
+/// N3-2: reference packets that waited for a microphone that was slow to start, or stood still,
+/// are too old to use. They must not cost the stream its time stamps for the rest of the lock.
+#[test]
+fn a_backlog_of_reference_packets_does_not_cost_the_stamps() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const EP: &str = "{0.0.1.00000000}.{f6000000-0004-4111-8111-111111111111}";
+    let _hooks = HooksGuard::watcher_and_context_keys(&[EP]).with_fake_clock(1_000.0);
+    let mut wanted = decode_capture_blob(&blob(true, false)).expect("blob");
+    wanted.echo_cancel = true;
+    let f = make_capture_fixture(EP, MODE_DEFAULT, Some(encode_capture_blob(&wanted)));
+    let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
+    let auxrt: IApoAuxiliaryInputRT = qi_from_outer(f.outer);
+    let reference = APO_CONNECTION_DESCRIPTOR {
+        Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
+        pBuffer: 0,
+        u32MaxFrameCount: 480,
+        pFormat: ManuallyDrop::new(Some(FakeMediaType::float32(1, 48_000))),
+        u32Signature: 0,
+    };
+    unsafe { aux.AddAuxiliaryInput(1, &[], &reference) }.expect("reference");
+    lock(&f, &f.fmt);
+
+    let sound = [0.1_f32; 480];
+    let mut output = [0.0_f32; 480];
+    let mut now = 1_000.0;
+    // Twice: before the microphone's first packet, and in a pause of it.
+    for _ in 0..2 {
+        for _ in 0..60 {
+            now += 0.01;
+            crossfx_apo_set_fake_qpc_seconds(now);
+            let packet = stamped(sound.as_ptr(), now, 0.012);
+            unsafe { auxrt.AcceptInput(1, (&raw const packet).cast()) };
+        }
+        for _ in 0..30 {
+            now += 0.01;
+            crossfx_apo_set_fake_qpc_seconds(now);
+            let packet = stamped(sound.as_ptr(), now, 0.012);
+            let capture = stamped(sound.as_ptr(), now, 0.018);
+            let mut made = stamped(output.as_mut_ptr(), now, 0.0);
+            let before = crossfx_apo_thread_allocs();
+            unsafe {
+                auxrt.AcceptInput(1, (&raw const packet).cast());
+                let inputs = [(&raw const capture).cast::<APO_CONNECTION_PROPERTY>()];
+                let mut outputs = [(&raw mut made).cast::<APO_CONNECTION_PROPERTY>()];
+                f.rt.APOProcess(1, inputs.as_ptr(), 1, outputs.as_mut_ptr());
+            }
+            assert_eq!(crossfx_apo_thread_allocs(), before, "APOProcess allocated");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let told = read(&f, false).expect("meters").alignment;
+        assert!(told.stamps_used, "{told:?}");
+    }
+    unsafe { f.cfg.UnlockForProcess() }.expect("unlock");
+    unsafe { aux.RemoveAuxiliaryInput(1) }.expect("remove reference");
+    drop((aux, auxrt, ManuallyDrop::into_inner(reference.pFormat)));
     finish(f);
 }

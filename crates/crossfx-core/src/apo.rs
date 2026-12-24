@@ -1309,12 +1309,14 @@ impl ApoCaptureBlob {
     }
 
     /// A copy made effective at `now_filetime`: stale, future or `power == false` becomes
-    /// disengaged and loses its budget.
+    /// disengaged and loses its budget. Without a lease nobody looks at the meters either: a
+    /// CrossFX that was killed could not take its wish back.
     #[must_use]
     pub fn published_at(&self, now_filetime: u64, rate: u32) -> Self {
         let lease = self.lease_active(now_filetime);
         let mut out = *self;
         out.engaged = self.engaged && self.params.power && lease;
+        out.meters = self.meters && lease;
         out.budget_frames = if lease && self.params.power {
             self.remaining_frames(now_filetime, rate)
         } else {
@@ -2657,6 +2659,26 @@ mod tests {
         assert!(!stale.engaged);
         assert_eq!(stale.budget_frames, 0);
         assert_eq!(stale.charge_budget(1), None);
+    }
+
+    #[test]
+    fn the_wish_for_the_microphones_meters_ends_with_the_lease() {
+        let renewed_at = 134_000_000_000_000_000_u64;
+        let blob = ApoCaptureBlob {
+            renewed_at,
+            lease_ms: APO_LEASE_MS,
+            meters: true,
+            ..ApoCaptureBlob::default()
+        };
+        let lease = u64::from(APO_LEASE_MS) * 10_000;
+        assert!(blob.published_at(renewed_at + lease, 48_000).meters);
+        assert!(!blob.published_at(renewed_at + lease + 1, 48_000).meters);
+        assert!(!blob.published_at(renewed_at - 1, 48_000).meters);
+        let unasked = ApoCaptureBlob {
+            meters: false,
+            ..blob
+        };
+        assert!(!unasked.published_at(renewed_at, 48_000).meters);
     }
 
     #[test]

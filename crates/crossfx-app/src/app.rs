@@ -7491,9 +7491,9 @@ impl App {
                 raw: facts.and_then(|facts| facts.raw),
                 level_db: facts.and_then(|facts| facts.level_db),
             },
-            // In the capture APO path the lane also counts as processing while the effect's live
-            // meters are shown: only a stream of CrossFX's own says how it opened the microphone,
-            // and only that one is measured.
+            // In the capture APO path the lane also counts as processing while the effect does:
+            // only a stream of CrossFX's own says how it opened the microphone, and only that one
+            // is measured.
             processing: self.state.input_active
                 && (capture_apo.is_none()
                     || self

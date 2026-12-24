@@ -1459,11 +1459,16 @@ impl SettingsState {
     /// The hover of the path line: what there is to say of the live meters, and the RAW hint.
     #[must_use]
     pub fn capture_path_hover(&self) -> Option<String> {
+        use crossfx_core::apo::CaptureMetersState as Meters;
         let meters = self
             .capture_microphone
             .as_ref()
             .filter(|snapshot| snapshot.path == "apo")
-            .and_then(|snapshot| capture_meters_note(snapshot.meters));
+            .and_then(|snapshot| match snapshot.meters {
+                // "This page" would be the Settings: closing them closes no microphone.
+                Meters::Listening => Some(tr(MIC_METERS_LISTENING_MAIN_WINDOW)),
+                meters => capture_meters_note(meters),
+            });
         let lines: Vec<String> = meters.into_iter().chain(self.capture_raw_hint()).collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
@@ -4191,6 +4196,9 @@ pub const MIC_CAPTURE_RAW_HINT_NO_BROWSER: &str =
 /// The live meters of the capture APO while nobody records: CrossFX keeps the microphone open for
 /// them, which Windows shows.
 pub const MIC_METERS_LISTENING: &str = "Windows shows the microphone icon while this page is open";
+/// The same, said in the Settings: what keeps the microphone open is the main window behind them.
+pub const MIC_METERS_LISTENING_MAIN_WINDOW: &str =
+    "Windows shows the microphone icon while the main window shows the microphone";
 /// No live meters: Windows still runs the effect of an earlier version.
 pub const MIC_METERS_OLD_EFFECT: &str = "The live meter starts after Windows restarts";
 /// No live meters: Windows' microphone privacy setting is off for programs.
@@ -10656,7 +10664,11 @@ mod tests {
         let listening = hover("apo", CaptureMetersState::Listening, Some(true));
         let listening = listening.expect("two lines");
         assert_eq!(listening.lines().count(), 2, "{listening}");
-        assert!(listening.starts_with(MIC_METERS_LISTENING));
+        assert!(listening.starts_with(MIC_METERS_LISTENING_MAIN_WINDOW));
+        assert!(
+            !listening.contains("this page"),
+            "it is not the Settings that keep the microphone open: {listening}"
+        );
         let old = hover("apo", CaptureMetersState::OldEffect, None);
         assert_eq!(old.as_deref(), Some(MIC_METERS_OLD_EFFECT));
         assert_eq!(hover("cable", CaptureMetersState::Listening, None), None);

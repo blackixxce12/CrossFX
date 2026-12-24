@@ -41,7 +41,9 @@ const GOLDEN: [[u64; 2]; 4] = [
     [0xb530_c1b3_4a14_a5ad, 0x01de_c037_da6b_5056],
 ];
 
-/// The maths the hashes were taken with ([`platform_maths`]).
+/// The maths the hashes were taken with ([`platform_maths`]). Elsewhere the test says "NOT
+/// COMPARED" and passes; where they are known to match, `CROSSFX_REQUIRE_GOLDEN=1` makes that a
+/// failure.
 const GOLDEN_MATHS: u64 = 0xe7d5_ae8d_914f_b113;
 
 fn all_off() -> InputDspParams {
@@ -239,6 +241,11 @@ fn the_sound_at_48_khz_is_that_of_1_2_2_to_the_bit() {
     }
     let maths = platform_maths();
     if maths != GOLDEN_MATHS {
+        assert!(
+            std::env::var_os("CROSSFX_REQUIRE_GOLDEN").is_none(),
+            "CROSSFX_REQUIRE_GOLDEN is set, and the hashes of 1.2.2 cannot be compared here: \
+             maths {maths:#018x}, taken with {GOLDEN_MATHS:#018x}"
+        );
         println!(
             "NOT COMPARED with 1.2.2: this processor or C runtime rounds differently \
              (maths {maths:#018x}, taken with {GOLDEN_MATHS:#018x}); hashes here: {now:#018x?}"
@@ -248,4 +255,5 @@ fn the_sound_at_48_khz_is_that_of_1_2_2_to_the_bit() {
     for ((hashes, golden), (name, _, _)) in now.iter().zip(&GOLDEN).zip(CASES) {
         assert_eq!(hashes, golden, "{name}: 1 and 2 channels, against 1.2.2");
     }
+    println!("COMPARED with 1.2.2: {} cases, the same bits", CASES.len());
 }
