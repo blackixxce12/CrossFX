@@ -310,7 +310,13 @@ impl<S: System> Engine<S> {
             view.refused = None;
             view.old_effect = None;
             view.no_answer = false;
-            view.state = if view.listener.is_some() {
+            // Said of CrossFX's own stream only while there is one: Windows may have refused it, or
+            // taken it away, while another program's brought the meters.
+            let listening = view.listener.as_ref().map(|listener| listener.listening());
+            if matches!(listening, Some(Listening::Refused(_))) {
+                view.close_listener("it was refused or taken away");
+            }
+            view.state = if listening == Some(Listening::Open) {
                 CaptureMetersState::Listening
             } else {
                 CaptureMetersState::Live

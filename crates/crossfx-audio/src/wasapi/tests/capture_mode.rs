@@ -2367,6 +2367,25 @@ fn a_refused_microphone_is_said_and_tried_again_every_five_seconds() {
     assert_eq!(meters_state(&h), CaptureMetersState::Listening);
 }
 
+/// N4-4: CrossFX's own stream is gone, and the meters are of another program's.
+#[test]
+fn a_microphone_taken_away_while_another_program_records_is_not_said_to_be_open() {
+    let mut h = page_open();
+    beats(&mut h, 40, 1, only_crossfx);
+    assert_eq!(meters_state(&h), CaptureMetersState::Listening);
+    // Not open yet, and heard already: that is the other program.
+    *h.fake().capture_listening.lock().unwrap() = Listening::Opening;
+    beats(&mut h, 3, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+    assert_eq!(open_now(&h), 1);
+    *h.fake().capture_listening.lock().unwrap() = Listening::Refused(ListenRefusal::InUse);
+    beats(&mut h, 3, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+    assert_eq!(open_now(&h), 0);
+    beats(&mut h, 100, 1, somebody);
+    assert_eq!(h.fake().capture_listened.len(), 1, "nor opened again");
+}
+
 #[test]
 fn the_effect_of_an_earlier_version_is_recognised_and_the_microphone_let_go() {
     let mut h = page_open();
