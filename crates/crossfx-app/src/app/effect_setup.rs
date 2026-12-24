@@ -681,6 +681,10 @@ impl App {
     /// The microphone's run ended. Failed, cancelled or never started (`None`), everything is as
     /// before it; otherwise the one that was due before is given up, unless it is only unplugged.
     ///
+    /// "Nothing to do" is no success to give anything up for: the helper says it of a microphone
+    /// that was unplugged under the prompt, too. The one from before stays spared then, which
+    /// costs nothing where the other was indeed set up already.
+    ///
     /// A helper that did not end in time may still finish: its microphone stays the recorded
     /// one, or the removal task would undo what it does, and the others stay spared.
     pub(super) fn end_microphone_run(&mut self, result: Option<&ApoHelperResult>) {
@@ -694,6 +698,9 @@ impl App {
                 self.mode_record.set_mic_apo_keep(run.keep_before);
                 self.mode_record.restore_mic_apo_due(&run.due_before);
             }
+            return;
+        }
+        if result == Some(&ApoHelperResult::Nothing) {
             return;
         }
         let Some(run) = &self.microphone_run else {

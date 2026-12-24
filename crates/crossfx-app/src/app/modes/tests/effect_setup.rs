@@ -686,6 +686,42 @@ fn setting_another_microphone_up_gives_the_old_one_up_unless_it_is_only_unplugge
 }
 
 #[test]
+fn nothing_to_do_gives_no_microphone_up() {
+    let _guards = alone();
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    for from_the_dialog in [true, false] {
+        next_result(ApoHelperResult::Nothing);
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        set_plan(vec![microphone(OTHER_GUID, false)], Vec::new());
+        let mut a = with_microphone("engaged", true, MIC_GUID, &[THIRD_GUID]);
+        select(&mut a, OTHER, "not_set_up", false);
+        if from_the_dialog {
+            open(&mut a, Side::Microphone);
+            a.apply_effect_setup();
+        } else {
+            a.start_input_apo_set_up();
+        }
+        let started = wakes();
+        // Unplugged while the prompt is up: Windows goes back to the one that is set up.
+        set_plan(Vec::new(), Vec::new());
+        a.state.devices.retain(|device| device.name != OTHER);
+        select(&mut a, MIC, "engaged", true);
+        wait_for_helper(&mut a);
+        for _ in 0..2 {
+            assert_eq!(
+                a.mode_record.mic_apo_keep(),
+                [MIC_GUID, THIRD_GUID],
+                "{from_the_dialog}: still spared"
+            );
+            assert_eq!(wakes(), started, "{from_the_dialog}");
+            // The engine's word on it does not change that.
+            select(&mut a, MIC, "engaged", true);
+        }
+        assert!(a.microphone_run.is_none(), "the run is over");
+    }
+}
+
+#[test]
 fn the_makers_effects_coming_back_do_not_give_the_registration_up() {
     let _guards = alone();
     let mut a = with_microphone("engaged", true, MIC_GUID, &[]);
