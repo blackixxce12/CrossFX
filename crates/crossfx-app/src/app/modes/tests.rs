@@ -3950,3 +3950,25 @@ fn another_microphone_for_the_apo_brings_the_apo_with_it() {
         assert_eq!(a.state.notification, None, "no word of a cable");
     }
 }
+
+/// `auto` with the output in the APO mode and no cable: "Off" in the microphones' list, and back.
+#[test]
+fn a_microphone_switched_off_in_the_apo_mode_is_switched_on_from_the_list() {
+    use crossfx_core::DeviceDirection;
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let (mut a, facts) = beside_a_microphone_without_the_apo(&AudioInputMode::Auto, true);
+    a.detach_lane(DeviceDirection::Input);
+    let off = InputFacts {
+        input_enabled: false,
+        ..facts
+    };
+    tell_input(&mut a, &AudioInputMode::Auto, off);
+    assert!(!a.settings.input_enabled);
+    assert!(!a.state.microphone_needs_cable, "the list is not grey");
+    a.select_device(1, DeviceDirection::Input);
+    assert!(a.settings.input_enabled);
+    assert_eq!(a.state.selection(DeviceDirection::Input), Some(1));
+    assert_eq!(a.state.notification, None);
+}
