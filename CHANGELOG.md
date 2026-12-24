@@ -5,6 +5,138 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-26
+
+CrossFX 1.3.0 lifts many limits of the **APO mode** on Windows 11: calibration and **Preset by
+application** now work there, and the microphone effect takes far more microphones, has a live
+meter and can be set up beside or instead of the maker's own effects. Everywhere it adds a
+**hearing check**, correction with a measurement microphone's file, subwoofer alignment, a list of
+headphone profiles and new options for the speed modes. Presets and their sound are unchanged.
+Calibration you saved now plays in APO mode as well. After an update on Windows, restart the
+computer so that Windows loads the new effect, and update the browser script in Settings > Browser.
+
+**The virtual USB microphone is not in this release.** An experiment with usbip-win2 0.9.8.1 on
+one Windows 11 PC, with Secure Boot and memory integrity off, connected the microphone (with
+administrator rights), recorded 60 seconds in shared (RAW) and exclusive mode without gaps, and
+survived a crash and repeated connections. Sleep, volume, call programs, browsers and OBS were not
+checked, and Windows put its Voice Clarity effect on the new microphone, which silenced the test
+tone. It needs a USB product id of CrossFX's own
+([requested from pid.codes](https://github.com/pidcodes/pidcodes.github.com/pull/1494)) and the
+mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
+
+### Added
+- **Calibration in APO mode (Windows 11).** The headphone profile, levels, polarity, speaker
+  delays, room bass cuts and the soft stop are applied by CrossFX's effect, and the channel check
+  and the microphone measurement run there too. Until Windows has loaded the new effect, the
+  calibration window says so. "Like the original FxSound LLC" with sound still switches it off.
+- **Preset by application in APO mode.** It follows the applications that play to the device the
+  effect runs on.
+- **Live microphone meter and spectrum in APO mode.** While nothing records, CrossFX itself holds
+  the microphone open as long as its page is visible, and says that Windows shows the microphone
+  icon; the sound is not kept.
+- **Options of the microphone effect (Windows).** **Set up…** or **Options…** can run CrossFX's
+  effect together with the maker's effects or instead of them, turn on audio enhancements, process
+  programs that ask for the raw microphone and keep programs from taking exclusive control. Each
+  needs your consent and an administrator prompt; **Remove APO…** brings back what was there. The
+  output effect has the options for enhancements and exclusive control.
+- **Which microphone the APO works on (Windows).** Audio input and the Microphone page say whether
+  the selected microphone suits it, needs your consent or cannot be used and why, and offer the
+  connected microphones that do. A microphone moved to another USB port that Windows treats as new
+  can be set up again with the same choices (**Set up again on this port**).
+- **Hearing check (Calibrate… > Hearing check…).** For headphones: quiet tones from 500 Hz to
+  8 kHz, one ear at a time, in up to 8 minutes, then a gentle correction of at most 6 dB that never
+  makes a frequency louder than before. Off until you save it; not a medical test. Your answers stay
+  in the settings file; in APO mode the resulting gains are also written to the audio device's
+  properties in Windows.
+- **A measurement microphone's file, and full-range correction.** **Microphone file…** reads the
+  calibration file that came with the microphone; with it **Full range** measures your front
+  speakers at five places and corrects 350 Hz–10 kHz with wide filters (at most +3 dB and −6 dB).
+  Checked on simulated rooms only, not yet with real speakers and a measurement microphone.
+- **Subwoofer alignment (Subwoofer…).** On an output with its own subwoofer channel, finds the
+  delay, polarity and level that join the subwoofer to the front speakers. Not over Bluetooth.
+  Checked on simulated rooms only, not yet with a real subwoofer.
+- **Find your headphones….** Searches the open list of headphone profiles of the
+  [OPRA](https://github.com/opra-project/OPRA) project (CC BY-SA 4.0). The list, about 2 MB, is
+  downloaded from opra.roonlabs.net only when you press the button, and the request does not say
+  which headphones you have. Files and autoeq.app work as before.
+- **CrossFX's names on the virtual cable (Windows).** While CrossFX uses VB-Audio's virtual cable,
+  the playback device it takes the computer's sound from is called **CrossFX Output** and the
+  microphone it feeds **CrossFX Input**. Settings > Audio > **Cable names…** puts the old names
+  back; so do leaving the cable for another mode and uninstalling. A name you gave yourself stays.
+- **An APO item in the installers.** Setup.exe and the `.msi` let you choose whether to install the
+  output effect, grey with the reason where it cannot run. Silent installs: `/MERGETASKS="apo"` or
+  `"!apo"`, and `APOCHOICE=on` or `off`. The microphone effect is still set up in Settings.
+- **Speed modes: pitch and range.** **Keep the original pitch**, and a **Wider speed range** of
+  0.25×–4×.
+- **Speed modes: rules for sites** (Settings > Browser > Sites), up to 64: a site keeps a speed
+  mode of its own, whatever mode CrossFX is in. No rule applies with the power off.
+- **Speed modes: controls on the page,** all off by default: keys (slower, faster, normal speed,
+  speed up while held, A–B repeat) and a **CFX** badge with a small panel for the tab.
+- **Reverb in Normal and Speed.** **Also add the reverb in:** adds it outside Slowed + Reverb.
+- **Command line and D-Bus:** `--speed-rate` and `--keep-pitch`; `SetSpeedRate` and `SetKeepPitch`.
+- **Assistant (MCP):** a twelfth tool, `set_speed_mode`; `get_status` adds `sound_mode` and
+  `speed_mode`.
+- **Status and watch:** new fields for the microphone effect's meters, the new calibration parts
+  and the speed modes; `--watch` says which players the script leaves alone and how often it had to
+  set a speed again.
+- **Animate without sound too** (Settings > Appearance), off by default: snow, the garland and the
+  rainbow wordmark move in silence and with the power off, but not while the window is minimised,
+  hidden or behind the lock screen. **Less motion** still turns them off.
+
+### Changed
+- **The microphone effect takes 1–8 channels at 8–384 kHz** (1.2 took 1–2 channels at
+  16–192 kHz) and also processes programs that open the microphone in RAW mode, once you agree
+  to that in its options.
+- **Audio input calls the APO "APO",** as Audio output does.
+- **Controls that have nothing to do say why.** In APO mode **Level** is grey, **Get VB-CABLE…** is
+  offered only where the output could use a cable, and grey buttons in Settings name the reason.
+- **The browser script is revision 8.** Update it in Settings > Browser to get the new options.
+- Built with egui 0.38.1 and the newest compatible versions of the other Rust libraries.
+
+### Fixed
+- **Microphone effect on microphones not at 48 kHz (Windows 11).** Such a microphone was left
+  unprocessed or without noise suppression. An unusable echo reference now costs only the echo
+  cancelling, not the voice chain; Windows' time stamps are used; the reference device's name is
+  right on Windows 11 21H2–23H2; and switching noise suppression no longer shifts the sound.
+- **The microphone keeps its effect** when it is unplugged, or when Windows switches the default
+  microphone. A virtual cable is no longer taken for the microphone the effect works on, and
+  `--next-input` and its shortcut skip cables. Under **Choose automatically**, an unsuitable
+  microphone no longer leaves every microphone grey.
+- **A fifth audio stream is processed again,** and with VoiceMeeter as the default microphone the
+  effect goes to the real microphone beside it.
+- **APO mode and other programs.** Exclusive playback no longer removes the effect; sound and
+  microphone are no longer silent after a sleep and a change of mode; CrossFX no longer fights the
+  original FxSound or a device you chose in Windows over the default output; and a switch-off that
+  Windows refuses is tried again, so sound is not processed twice.
+- **Picking an output without the APO** now says so, keeps the preset of the device that really
+  plays, switches the output on if it was off, and is not remembered as your device. **Prioritize
+  new output devices** no longer saves a new device in APO mode.
+- **Installers (Windows).** An upgrade with only the microphone set up no longer sets up the output
+  effect; an audio restart is no longer blocked by an absent device or leaves the PC without sound;
+  other programs' effects and your choice to remove the driver are kept; removal finishes after a
+  restart, also on battery; and the signed-in user can start the microphone repair task.
+- **Your PC's sound in the microphone** no longer inserts silence or clicks, hears a game started
+  from the same launcher as the recording program, and notices a new recording program at once.
+  Preset by application no longer holds its choice for 3 seconds after one failed listing.
+- **Calibration.** Delay measurement no longer fails as "too noisy" from the room's own echo; a new
+  measurement replaces the old levels; room correction leaves a speaker's own roll-off alone; test
+  sounds played in quick succession with the driver or a cable no longer fail or stay at
+  "Playing…"; and leaving the channel check plays what is saved at once.
+- **Speed modes in the browser.** A player no longer drops to normal speed when one answer from
+  CrossFX comes late or the video buffers, the script checks the speed a track really plays at,
+  and Settings no longer says that no player is playing when CrossFX leaves one alone.
+- **Small things in the window.** **Install driver**, **Remove driver** and **Get VB-CABLE…** can be
+  reached with the mouse, Tab and touch; Escape in a field leaves the calibration open; a reverb
+  type changed during a pause now plays; a switched-off equalizer is no longer heard during a preset
+  glide; and Device effects… covers the devices the APO runs on.
+- **On Windows the window's corners are clean:** the outline, shadow and notch that Windows drew
+  round it are gone. Snow no longer speeds up while the pointer moves.
+- **Settings and diagnostics.** A settings file held by another program no longer loses keyboard
+  shortcuts; a file that does not parse is reported by line number, without copying the line into
+  the log or diagnostics; `--status`, `--watch` and the tray show the microphone as processing
+  while the effect works; `--self-test` reports a broken output effect beside a sound microphone
+  one; and the assistant's changes are checked against the equalizer you hear.
+
 ## [1.2.2] - 2026-12-22
 
 CrossFX 1.2.2 fixes the APO actions in Settings > Experimental on Windows: a chosen APO that
