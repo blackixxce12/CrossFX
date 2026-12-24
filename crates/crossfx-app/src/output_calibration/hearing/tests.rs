@@ -853,3 +853,115 @@ fn an_answer_to_the_channel_check_does_nothing_here() {
     assert!(wizard.act(OcAction::Louder, now).is_empty());
     assert!(page(&wizard) == before);
 }
+
+/// Somebody who hears worse with the right ear, in headphones wired the wrong way round: what the
+/// check plays for the left ear sounds in the right one.
+const CROSSED: [Listens; 2] = [[55, 55, 55, 35, 25, 20, 15], EVEN[0]];
+
+/// The sides of a saved check: what plays, what was found, what its tones passed through.
+fn sides_of(entry: &OutputCalibration) -> [[Vec<f32>; 3]; 2] {
+    [
+        [
+            entry.hearing_left_db.clone(),
+            entry.hearing_left_at.clone(),
+            entry.hearing_left_path_db.clone(),
+        ],
+        [
+            entry.hearing_right_db.clone(),
+            entry.hearing_right_at.clone(),
+            entry.hearing_right_path_db.clone(),
+        ],
+    ]
+}
+
+fn exchanged([left, right]: [[Vec<f32>; 3]; 2]) -> [[Vec<f32>; 3]; 2] {
+    [right, left]
+}
+
+/// VG-1: the gains go to the ears they were found for, also when the front pair is swapped after
+/// the check: in the preview, in what is saved, after another refit by the app, and back again.
+#[test]
+fn a_swap_after_the_check_takes_the_gains_along_with_the_ears() {
+    let (mut wizard, mut now) = open_with(context());
+    check(&mut wizard, CROSSED, &mut now);
+    let made = saved(&act(&mut wizard, HearingAction::Save, now));
+    assert_ne!(made.hearing_left_db, made.hearing_right_db);
+    let swapped = exchanged(sides_of(&made));
+
+    let preview = |commands: &[Command]| {
+        (commands.iter().rev())
+            .find_map(|command| match command {
+                Command::Preview(entry) => Some(entry.clone()),
+                _ => None,
+            })
+            .flatten()
+            .expect("the draft plays")
+    };
+    wizard.act(OcAction::Begin, now);
+    let commands = wizard.act(OcAction::Listen(Listener::Headphones), now);
+    assert_eq!(sides_of(&preview(&commands)), sides_of(&made));
+    // On, off and on again: each preview is worked out from what is saved, not from the last one.
+    for swap in [true, false, true] {
+        let entry = preview(&wizard.act(OcAction::Swap, now));
+        assert_eq!(entry.swap_front, swap);
+        let expected = if swap {
+            swapped.clone()
+        } else {
+            sides_of(&made)
+        };
+        assert_eq!(sides_of(&entry), expected, "swapped: {swap}");
+    }
+    let entry = wizard.output_entry();
+    let kept = saved(&wizard.store(entry));
+    assert!(kept.swap_front && kept.speakers_on && kept.hearing_on);
+    assert_eq!(sides_of(&kept), swapped);
+    // The app fits what it is handed to its table once more.
+    let mut again = kept.clone();
+    refit_hearing(&made, &mut again);
+    assert!(again == kept);
+    // Read back from the settings and saved once more with nothing changed: the same.
+    let read: OutputCalibration =
+        toml::from_str(&toml::to_string(&kept).expect("toml")).expect("read back");
+    assert_eq!(sides_of(&read), swapped);
+    let (mut wizard, now) = open_with(with_table(read));
+    let entry = wizard.output_entry();
+    assert_eq!(sides_of(&saved(&wizard.store(entry))), swapped);
+
+    // The start page's switch takes the swap off, and puts it on.
+    let off = saved(&wizard.act(OcAction::ChannelCheck(false), now));
+    assert_eq!(sides_of(&off), sides_of(&made));
+    let on = saved(&wizard.act(OcAction::ChannelCheck(true), now));
+    assert_eq!(sides_of(&on), swapped);
+}
+
+/// VG-1, through a full-range response: the gains are worked out again there, from thresholds and a
+/// path that went along; and a check made through a swap knows its ears with the swap off.
+#[test]
+fn a_swap_through_a_response_takes_the_whole_check_along() {
+    let mut entry = with_response(OutputCalibration::new(DEVICE, ""), true);
+    entry.speakers_on = false;
+    entry.swap_front = true;
+    let (mut wizard, mut now) = open_with(with_table(entry));
+    check(&mut wizard, CROSSED, &mut now);
+    let made = saved(&act(&mut wizard, HearingAction::Save, now));
+    assert_ne!(made.hearing_left_path_db, made.hearing_right_path_db);
+    let on = saved(&wizard.act(OcAction::ChannelCheck(true), now));
+    assert_eq!(sides_of(&on), exchanged(sides_of(&made)));
+    let mut again = on.clone();
+    refit_hearing(&made, &mut again);
+    assert!(again == on, "the app's own refit");
+    assert!(saved(&wizard.act(OcAction::ChannelCheck(false), now)) == made);
+}
+
+/// VG-1: an entry without a check, of 1.2 or of now, has nothing to exchange.
+#[test]
+fn a_swap_without_a_check_adds_nothing_to_the_entry() {
+    let mut entry = OutputCalibration::new(DEVICE, "");
+    entry.speakers_on = true;
+    entry.swap_front = true;
+    let (mut wizard, now) = open_with(with_table(entry.clone()));
+    let off = saved(&wizard.act(OcAction::ChannelCheck(false), now));
+    entry.speakers_on = false;
+    entry.name.clone_from(&off.name);
+    assert!(off == entry);
+}

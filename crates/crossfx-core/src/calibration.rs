@@ -1152,6 +1152,33 @@ impl OutputCalibration {
         Ok((!spec.is_neutral()).then_some(spec))
     }
 
+    /// The hearing check with its left and right sides exchanged, whole: what plays, what was found
+    /// and what the tones passed through. For when the front pair is swapped, or no longer is: the
+    /// check's channels are those in front of the swap, so each then sounds in the other ear.
+    ///
+    /// A side that could not be read is exchanged as it was read, in [`Self::extra`]: it may not
+    /// meet the other side's readable numbers under one key.
+    pub fn exchange_hearing_sides(&mut self) {
+        std::mem::swap(&mut self.hearing_left_db, &mut self.hearing_right_db);
+        std::mem::swap(&mut self.hearing_left_at, &mut self.hearing_right_at);
+        std::mem::swap(
+            &mut self.hearing_left_path_db,
+            &mut self.hearing_right_path_db,
+        );
+        for (left, right) in [
+            ("hearing_left_db", "hearing_right_db"),
+            ("hearing_left_at", "hearing_right_at"),
+            ("hearing_left_path_db", "hearing_right_path_db"),
+        ] {
+            let (was_left, was_right) = (self.extra.remove(left), self.extra.remove(right));
+            for (key, value) in [(left, was_right), (right, was_left)] {
+                if let Some(value) = value {
+                    self.extra.insert(key.to_owned(), value);
+                }
+            }
+        }
+    }
+
     /// The thresholds the hearing check found, left and right, dB against the loudest tone, or
     /// [`HEARING_NOT_HEARD`]. `None` unless both sides are whole and in range: gains are worked out
     /// again from a sound set only. Whether the part plays does not depend on them.
@@ -2423,6 +2450,42 @@ response_right = ["PK 900 1.1 0.5"]
         // A later version's form of it is written back as it was read.
         let later = entry("device = \"d\"\nhearing_left_path_db = \"later\"\n");
         assert!(toml::to_string(&later).expect("toml").contains("\"later\""));
+    }
+
+    /// VG-1: also one with a side that could not be read, which must not end up beside the other
+    /// side's numbers under the same key.
+    #[test]
+    fn exchanging_the_ears_moves_the_whole_check_and_twice_is_nothing() {
+        let mut read = sides();
+        read.hearing_left_path_db = vec![0.0, 0.12, -2.5, -0.8, -36.0, 18.0, 0.0];
+        read.hearing_right_path_db = vec![0.5; HEARING_BANDS];
+        let mut other = read.clone();
+        other.exchange_hearing_sides();
+        assert_eq!(other.hearing_left_db, read.hearing_right_db);
+        assert_eq!(other.hearing_right_db, read.hearing_left_db);
+        assert_eq!(other.hearing_left_at, read.hearing_right_at);
+        assert_eq!(other.hearing_right_at, read.hearing_left_at);
+        assert_eq!(other.hearing_left_path_db, read.hearing_right_path_db);
+        assert_eq!(other.hearing_right_path_db, read.hearing_left_path_db);
+        assert_eq!(other.spec().response, read.spec().response);
+        other.exchange_hearing_sides();
+        assert_eq!(other, read);
+
+        let odd = entry(
+            "device = \"d\"\nhearing_left_db = \"later\"\n\
+             hearing_right_db = [0, 0, 0, 1, 2, 3, 4]\n",
+        );
+        let mut other = odd.clone();
+        other.exchange_hearing_sides();
+        let written = toml::to_string(&other).expect("no key twice");
+        assert!(
+            written.contains("hearing_right_db = \"later\""),
+            "{written}"
+        );
+        let mut back = entry(&written);
+        assert_eq!(back, other);
+        back.exchange_hearing_sides();
+        assert_eq!(back, odd);
     }
 
     #[test]

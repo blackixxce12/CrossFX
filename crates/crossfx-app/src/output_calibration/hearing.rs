@@ -572,11 +572,19 @@ impl Wizard {
 
     /// Fit the check of `entry` to its other corrections, and switch it on again if only they kept
     /// it off; whether they keep it off now.
+    ///
+    /// The numbers `entry` comes with are for the sides of what is saved: whoever changes the front
+    /// pair starts from the saved entry, or from the draft, which has the saved check. So they are
+    /// exchanged here, against what is saved, and nowhere else: [`refit_hearing`] runs twice for
+    /// one save and would exchange them back.
     fn fit_hearing(&self, entry: &mut OutputCalibration) -> bool {
         let Some(was) = &self.saved else {
             return false;
         };
         let on = entry.hearing_on;
+        if swaps_sides(was) != swaps_sides(entry) {
+            entry.exchange_hearing_sides();
+        }
         refit_hearing(was, entry);
         if on && !entry.hearing_on {
             return true;
@@ -697,12 +705,17 @@ fn path_of(entry: &OutputCalibration) -> [[f32; HEARING_BANDS]; 2] {
     path
 }
 
+/// Whether what `entry` plays has the front pair swapped: its channels then sound on the other
+/// side than they would without.
+fn swaps_sides(entry: &OutputCalibration) -> bool {
+    let speakers = entry.speaker_spec().ok().flatten();
+    speakers.is_some_and(|speakers| speakers.swap_front)
+}
+
 /// The full-range response `entry` plays, and whether each side goes through the other speaker's:
 /// the front pair is swapped before it.
 fn response_of(entry: &OutputCalibration) -> Option<(ResponseSpec, bool)> {
-    let speakers = entry.speaker_spec().ok().flatten();
-    let swapped = speakers.is_some_and(|speakers| speakers.swap_front);
-    Some((entry.response_spec().ok().flatten()?, swapped))
+    Some((entry.response_spec().ok().flatten()?, swaps_sides(entry)))
 }
 
 /// Keep with a check just made what the response of `entry` did to its tones; nothing for none.
