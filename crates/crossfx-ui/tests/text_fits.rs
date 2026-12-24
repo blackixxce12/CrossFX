@@ -33,10 +33,12 @@ use crossfx_core::enhancers::{
 use crossfx_core::i18n::{self, LANGUAGES};
 use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
+use crossfx_core::site_rules::normalise_site;
 use crossfx_core::{
-    AppKey, AudioDevice, AudioMode, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode,
-    ThemeMode, ViewMode, WindowsParity,
+    AppKey, AudioDevice, AudioMode, DeviceDirection, InterfaceFont, PageAction, PageKey, Platform,
+    Settings, SiteRule, SpeedMode, ThemeMode, ViewMode, WindowsParity,
 };
+use crossfx_ui::dialogs::browser_extras::{self, Editing, KeyRefusal, Recording, SiteDraft};
 use crossfx_ui::dialogs::device_effects::{self, DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::mode_pane;
 use crossfx_ui::dialogs::settings::{
@@ -45,8 +47,8 @@ use crossfx_ui::dialogs::settings::{
 };
 use crossfx_ui::modes::{self, Halt, Line, ModesPane};
 use crossfx_ui::state::{
-    BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble, levelled_notice, quiet_notice,
-    silent_notice,
+    ADDITIONS_SCRIPT_REV, BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble,
+    levelled_notice, quiet_notice, silent_notice,
 };
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, speed, typeface, views};
 use egui::epaint::ClippedShape;
@@ -609,6 +611,8 @@ fn settings_window_scrolled(state: &SettingsState) -> Vec<Painted> {
         vec![Event::PointerMoved(over), wheel],
     ];
     frames.extend(std::iter::repeat_with(Vec::new).take(30));
+    // Away again: whatever came to stand under the pointer would say its tip over the window.
+    frames.push(vec![Event::PointerGone]);
     paint(WINDOW_SIZE, &frames, |ui| {
         let _ = SettingsDialog::new(state).show(ui, outer, palette, &mut assets, &mut icons);
     })
@@ -641,6 +645,157 @@ fn every_language_fits_the_browser_pane_in_each_of_its_states() {
                                 && p.rect.left() >= p.clip.left() - SLACK
                                 && p.rect.right() <= p.clip.right() + SLACK)
                     }));
+                }
+            }
+        }
+        found
+    });
+}
+
+/// Settings ▸ Browser's additions of 1.3.0 with everything they can have to say, and what the user
+/// has begun in them: an older script polling, the power off, a rule of every kind, the form with
+/// each of its answers, a key box that records and one that refused.
+fn browser_additions() -> Vec<(&'static str, SettingsState, Editing)> {
+    let mut state = settings_state(Platform::WINDOWS, SettingsTab::Browser, WindowsParity::Off);
+    state.browser = BrowserSummary {
+        listening: true,
+        frames: 1,
+        script: ADDITIONS_SCRIPT_REV,
+        oldest_script: Some(ADDITIONS_SCRIPT_REV - 1),
+        script_seen: ADDITIONS_SCRIPT_REV - 1,
+        ..BrowserSummary::default()
+    };
+    let settings = &mut state.settings;
+    settings.power = false;
+    settings.set_speed_wide_range(true);
+    settings.speed_reverb_in_normal = true;
+    settings.speed_reverb_in_speed = true;
+    settings.page_tools.set_badge(true);
+    for (site, mode, rate) in [
+        ("youtube.com", SpeedMode::Original, None),
+        ("music.youtube.com", SpeedMode::SlowedReverb, Some(0.7)),
+        ("discord.com", SpeedMode::Speed, None),
+        ("vimeo.com", SpeedMode::Slowed, None),
+    ] {
+        let site = normalise_site(site).expect("a site");
+        let rule = SiteRule::new(&site, mode, rate);
+        settings.speed_site_rules.add(rule).expect("added");
+    }
+    let strange = settings.speed_site_rules.get_mut(3).expect("the last");
+    strange.mode = "a later version's".to_owned();
+    let draft = |text: &str, mode, hundredths| {
+        Some(SiteDraft {
+            text: text.to_owned(),
+            mode,
+            hundredths,
+            tried: true,
+            focused: true,
+        })
+    };
+    let recording = |action, refused| Some(Recording { action, refused });
+    let shift_v = PageKey::parse("Shift+KeyV").expect("a key");
+    let mut keys = state.clone();
+    keys.settings.power = true;
+    keys.settings.page_tools.use_suggested_keys();
+    vec![
+        (
+            "no keys",
+            state,
+            Editing {
+                draft: draft("not a site", SpeedMode::SlowedReverb, Some(90)),
+                recording: recording(PageAction::Hold, None),
+            },
+        ),
+        (
+            "keys",
+            keys.clone(),
+            Editing {
+                draft: draft("youtube.com", SpeedMode::Speed, None),
+                recording: recording(
+                    PageAction::Loop,
+                    Some(KeyRefusal::Used(shift_v, PageAction::Hold)),
+                ),
+            },
+        ),
+        (
+            "keys, refused",
+            keys,
+            Editing {
+                draft: draft("zoom.us", SpeedMode::Original, None),
+                recording: recording(PageAction::Faster, Some(KeyRefusal::Unusable)),
+            },
+        ),
+    ]
+}
+
+/// Every language, all the way down the column: what stands in its middle is in sight neither at
+/// its top nor at its end, where the test above looks.
+#[test]
+fn every_language_fits_the_browser_additions_all_the_way_down() {
+    let outer = Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+    let pane = settings::pane_rect(crossfx_ui::dialogs::content_rect(outer));
+    let body = settings::browser_body_rect(pane);
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, state, editing) in browser_additions() {
+            let mut seen = Vec::new();
+            for page in 0_u8..12 {
+                let wheel = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -f32::from(page) * (body.height() - 120.0)),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::default(),
+                };
+                // On the room beside the scroll bar, where no control is pointed at.
+                let over = Pos2::new(body.left() + 1.0, body.center().y);
+                let mut frames = vec![
+                    vec![Event::PointerMoved(over)],
+                    vec![Event::PointerMoved(over), wheel],
+                ];
+                frames.extend(std::iter::repeat_with(Vec::new).take(30));
+                frames.push(vec![Event::PointerGone]);
+                let palette = Palette::new(ThemeMode::Dark);
+                let mut icons = NavIcons::new();
+                let mut assets = AssetCache::new();
+                let painted = paint(WINDOW_SIZE, &frames, |ui| {
+                    // The recording box keeps listening only while it has the keyboard.
+                    ui.ctx().memory_mut(|memory| {
+                        let action = editing.recording.expect("one records").action;
+                        let dialog = egui::Id::unique("fx_settings_dialog");
+                        memory.request_focus(dialog.with(("page-key", action)));
+                    });
+                    editing.clone().store(ui.ctx());
+                    let _ = SettingsDialog::new(&state).show(
+                        ui,
+                        outer,
+                        palette,
+                        &mut assets,
+                        &mut icons,
+                    );
+                });
+                let window = format!("{code} settings-browser additions {what} page {page}");
+                found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
+                    designed_cut(&window, p)
+                        || scrolled_under(&window, p)
+                        || (!p.elided
+                            && p.rect.top() < p.clip.top()
+                            && p.rect.left() >= p.clip.left() - SLACK
+                            && p.rect.right() <= p.clip.right() + SLACK)
+                }));
+                seen.extend(painted.into_iter().map(|p| p.text));
+            }
+            // Down to the last of them, so that nothing was passed over.
+            for text in [
+                browser_extras::WIDE_RANGE,
+                browser_extras::ADD,
+                browser_extras::PRESS_A_KEY,
+                browser_extras::HOLD_SPEED,
+                browser_extras::PAGE_BADGE,
+                settings::REMOVE_SCRIPT,
+            ] {
+                if !seen.contains(&i18n::tr(text)) {
+                    found.push(format!("{code} {what}: {text:?} never came into sight"));
                 }
             }
         }
