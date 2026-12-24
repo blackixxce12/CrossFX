@@ -422,7 +422,7 @@ const APO_DETAILS_MICROPHONE: &str = "The microphone is chosen separately in Set
 /// What of CrossFX there is nothing for in this mode, and what does it instead.
 const APO_DETAILS_WITHOUT: &str = "Not used in this mode: “Level” (Windows' slider sets the whole \
                                    volume) and the order of the output devices (Windows' default \
-                                   device decides). Everything else works as in the other modes.";
+                                   device decides).";
 const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effect. Windows asks for \
                                      administrator permission and may restart the audio service.";
 const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
