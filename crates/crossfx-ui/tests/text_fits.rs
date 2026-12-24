@@ -2459,10 +2459,15 @@ fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
 
 #[test]
 fn every_language_fits_the_output_calibration_window_pages_including_delays_and_measurement() {
+    use crossfx_ui::dialogs::output_calibration::catalogue::{
+        BY, DOWNLOADING_LIST, FIRST_ONLY, LIST_OF, MEASURED_BY, ModelView, NO_MATCH,
+        NOT_DOWNLOADED_SAVED_WORKS, ProfileRow,
+    };
     use crossfx_ui::dialogs::output_calibration::{
-        CAPPED_TRIM, ChannelRow, DelayRow, DelayView, Listener, MeasureStage, MeasureView, MicRow,
-        ONLY_PEAKS, OcPage, Offers, OutputCalibrationDialog, OutputCalibrationView, PlaceRow,
-        SWITCH_DELAY, SWITCH_ROOM, TimingRow,
+        CAPPED_TRIM, CatalogueView, ChannelRow, DelayRow, DelayView, GRAPHIC_EQ, Listener,
+        MeasureStage, MeasureView, MicRow, ONLY_PEAKS, ORIGINAL_SOUND, OcPage, Offers,
+        OutputCalibrationDialog, OutputCalibrationView, PlaceRow, ProfileView, SWITCH_DELAY,
+        SWITCH_ROOM, TimingRow,
     };
     let palette = Palette::new(ThemeMode::Dark);
     let audit =
@@ -2643,6 +2648,63 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
             measure.curve_after = vec![(20.0, -6.0), (60.0, -4.5), (300.0, -9.0)];
             measure.bass_can_next = true;
         }
+        // Everything the profile's page can say at once, with a message of its longest kind.
+        let mut steps = base(OcPage::Profile);
+        steps.profile_page = Some(ProfileView::default());
+        steps.message = Some(i18n::tr(GRAPHIC_EQ));
+        let mut profile = base(OcPage::Profile);
+        profile.profile_page = Some(ProfileView {
+            name: "Acme One".to_owned(),
+            by: Some(i18n::tr_args(BY, &["Somebody"])),
+            from_opra: true,
+            curve: vec![(20.0, -6.0), (1000.0, 2.0), (20_000.0, -4.0)],
+            louder_db: 5.4,
+            comparing: false,
+            saved: true,
+            changed: true,
+            speakers_too: true,
+            note: Some(i18n::tr(ORIGINAL_SOUND)),
+        });
+        let listed = |view: CatalogueView| {
+            let mut window = base(OcPage::Catalogue);
+            window.message = view
+                .busy
+                .is_none()
+                .then(|| i18n::tr(NOT_DOWNLOADED_SAVED_WORKS));
+            window.catalogue_page = Some(view);
+            window
+        };
+        let waiting = CatalogueView {
+            busy: Some(i18n::tr(DOWNLOADING_LIST)),
+            ..CatalogueView::default()
+        };
+        let found = CatalogueView {
+            list: true,
+            dated: Some(i18n::tr_args(LIST_OF, &["2026-12-24"])),
+            query: "acme".to_owned(),
+            found: (0..50).map(|index| format!("Acme {index}")).collect(),
+            note: Some(i18n::tr_args(FIRST_ONLY, &["50"])),
+            ..CatalogueView::default()
+        };
+        let nothing = CatalogueView {
+            list: true,
+            note: Some(i18n::tr(NO_MATCH)),
+            ..CatalogueView::default()
+        };
+        let model = CatalogueView {
+            list: true,
+            model: Some(ModelView {
+                name: "Acme One".to_owned(),
+                profiles: vec![
+                    ProfileRow {
+                        by: i18n::tr_args(BY, &["Somebody"]),
+                        details: i18n::tr_args(MEASURED_BY, &["Someone Else"]),
+                    };
+                    8
+                ],
+            }),
+            ..CatalogueView::default()
+        };
         vec![
             ("start".to_owned(), start),
             ("delays".to_owned(), delays),
@@ -2650,6 +2712,16 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
             ("measure timing".to_owned(), timing),
             ("measure bass".to_owned(), bass),
             ("measure bass result".to_owned(), result),
+            ("profile steps".to_owned(), steps),
+            ("profile".to_owned(), profile),
+            (
+                "list to download".to_owned(),
+                listed(CatalogueView::default()),
+            ),
+            ("list on its way".to_owned(), listed(waiting)),
+            ("list found".to_owned(), listed(found)),
+            ("list no match".to_owned(), listed(nothing)),
+            ("list model".to_owned(), listed(model)),
         ]
     };
     in_every_language(|code| {

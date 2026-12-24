@@ -523,3 +523,460 @@ fn footer(page: &mut Page<'_, '_>, right: &[(String, CatalogueAction, bool)]) {
         x -= layout::GAP;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::sample;
+    use super::super::{OcPage, OutputCalibrationDialog, OutputCalibrationView, ProfileView};
+    use super::*;
+    use crate::assets::AssetCache;
+    use crossfx_core::ThemeMode;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+
+    /// What one frame painted: each text, where it stands and what of that is seen.
+    type Texts = Vec<(String, Rect, Rect)>;
+
+    /// The window over `view`, frame after frame.
+    struct Window {
+        ctx: egui::Context,
+        assets: AssetCache,
+        size: Vec2,
+    }
+
+    impl Window {
+        fn new(size: Vec2) -> Self {
+            Self {
+                ctx: crate::dialogs::tests::test_context(),
+                assets: AssetCache::new(),
+                size,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            view: &OutputCalibrationView,
+            events: Vec<Event>,
+        ) -> (Vec<OcAction>, Texts) {
+            let outer = Rect::from_min_size(Pos2::ZERO, self.size);
+            let input = egui::RawInput {
+                screen_rect: Some(outer),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                actions = OutputCalibrationDialog::new(view)
+                    .show(
+                        ui,
+                        outer,
+                        Palette::new(ThemeMode::Dark),
+                        &mut self.assets,
+                        "test",
+                    )
+                    .actions;
+            });
+            let texts = std::mem::take(&mut output.shapes)
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        let seen = rect.intersect(clipped.clip_rect);
+                        Some((text.galley.text().to_owned(), rect, seen))
+                    }
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            (actions, texts)
+        }
+
+        /// Press what reads `label`: everything the click brought.
+        fn click(&mut self, view: &OutputCalibrationView, label: &str) -> Vec<OcAction> {
+            self.frame(view, Vec::new());
+            let (_, texts) = self.frame(view, Vec::new());
+            let pos = texts
+                .iter()
+                .find(|(text, ..)| text == label)
+                .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+                .1
+                .center();
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut actions = Vec::new();
+            for events in [
+                vec![Event::PointerMoved(pos)],
+                vec![press(true)],
+                vec![press(false)],
+                Vec::new(),
+            ] {
+                actions.extend(self.frame(view, events).0);
+            }
+            actions
+        }
+    }
+
+    fn page(view: CatalogueView) -> OutputCalibrationView {
+        OutputCalibrationView {
+            catalogue_page: Some(view),
+            message: None,
+            ..sample(OcPage::Catalogue)
+        }
+    }
+
+    fn found() -> CatalogueView {
+        CatalogueView {
+            list: true,
+            dated: Some("List of 2026-12-24".to_owned()),
+            query: "acme".to_owned(),
+            found: vec!["Acme One".to_owned(), "Acme Two".to_owned()],
+            ..CatalogueView::default()
+        }
+    }
+
+    fn chosen() -> CatalogueView {
+        CatalogueView {
+            model: Some(ModelView {
+                name: "Acme One".to_owned(),
+                profiles: vec![
+                    ProfileRow {
+                        by: "By Somebody".to_owned(),
+                        details: "Made-up target".to_owned(),
+                    },
+                    ProfileRow {
+                        by: "By Another".to_owned(),
+                        details: String::new(),
+                    },
+                ],
+            }),
+            ..found()
+        }
+    }
+
+    fn act(action: CatalogueAction) -> OcAction {
+        OcAction::Catalogue(action)
+    }
+
+    #[test]
+    fn every_button_row_and_link_asks_for_its_own_thing() {
+        use CatalogueAction as A;
+        let empty = page(CatalogueView::default());
+        let (found, chosen) = (page(found()), page(chosen()));
+        for (view, label, action) in [
+            (&empty, DOWNLOAD_LIST, A::Download),
+            (&empty, OPRA_PAGE, A::OpenProject),
+            (&empty, BACK, A::Back),
+            (&found, "Acme One", A::Choose(0)),
+            (&found, "Acme Two", A::Choose(1)),
+            (&found, UPDATE_LIST, A::Download),
+            (&found, DELETE_LIST, A::Delete),
+            (&found, OPRA_PAGE, A::OpenProject),
+            (&found, BACK, A::Back),
+            (&chosen, "By Somebody", A::Pick(0)),
+            (&chosen, "By Another", A::Pick(1)),
+            (&chosen, OPRA_PAGE, A::OpenProject),
+            (&chosen, BACK, A::Back),
+        ] {
+            let mut window = Window::new(view.window_size());
+            assert_eq!(window.click(view, label), [act(action)], "{label}");
+        }
+    }
+
+    #[test]
+    fn nothing_can_be_asked_for_twice_while_the_list_is_on_its_way() {
+        let busy = Some(DOWNLOADING_LIST.to_owned());
+        let empty = page(CatalogueView {
+            busy: busy.clone(),
+            ..CatalogueView::default()
+        });
+        let found = page(CatalogueView { busy, ..found() });
+        for (view, label) in [
+            (&empty, DOWNLOAD_LIST),
+            (&found, UPDATE_LIST),
+            (&found, DELETE_LIST),
+        ] {
+            let mut window = Window::new(view.window_size());
+            assert!(window.click(view, label).is_empty(), "{label}");
+            let (_, texts) = window.frame(view, Vec::new());
+            assert!(texts.iter().any(|(text, ..)| text == DOWNLOADING_LIST));
+        }
+        // What is there can still be searched and chosen from.
+        let mut window = Window::new(found.window_size());
+        let chosen = window.click(&found, "Acme Two");
+        assert_eq!(chosen, [act(CatalogueAction::Choose(1))]);
+    }
+
+    #[test]
+    fn the_search_field_is_ready_to_type_in_and_escape_lets_go_of_it_first() {
+        let mut view = page(CatalogueView {
+            query: String::new(),
+            found: Vec::new(),
+            ..found()
+        });
+        let mut window = Window::new(view.window_size());
+        window.frame(&view, Vec::new());
+        window.frame(&view, Vec::new());
+        let (actions, _) = window.frame(&view, vec![Event::Text("hd".to_owned())]);
+        assert_eq!(actions, [act(CatalogueAction::Search(Query::new("hd")))]);
+        if let Some(page) = view.catalogue_page.as_mut() {
+            page.query = "hd".to_owned();
+        }
+        let (actions, texts) = window.frame(&view, vec![Event::Paste("650\n".to_owned())]);
+        assert!(texts.iter().any(|(text, ..)| text.starts_with("hd650")));
+        let [OcAction::Catalogue(CatalogueAction::Search(query))] = actions[..] else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(query.as_str().trim_end(), "hd650");
+        let escape = || Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(window.frame(&view, vec![escape()]).0.is_empty());
+        window.frame(&view, Vec::new());
+        assert!(!window.ctx.text_edit_focused());
+        assert_eq!(window.frame(&view, vec![escape()]).0, [OcAction::Escape]);
+        // Another stage and back: ready again.
+        window.frame(&page(chosen()), Vec::new());
+        window.frame(&page(chosen()), Vec::new());
+        window.frame(&view, Vec::new());
+        window.frame(&view, Vec::new());
+        assert!(window.ctx.text_edit_focused());
+    }
+
+    /// Whatever the list holds, and in a window narrower than any: what is seen stays inside the
+    /// window, and nothing is drawn over the buttons.
+    #[test]
+    fn long_and_odd_names_stay_in_their_rows_in_a_wide_and_in_a_narrow_window() {
+        let odd = [
+            "W".repeat(100),
+            "\u{645}\u{631}\u{62D}\u{628}\u{627} ".repeat(16),
+            "a\u{301}\u{302}\u{303}\u{304}\u{305}".repeat(16),
+            "漢字".repeat(50),
+            "🎧".repeat(100),
+            String::new(),
+        ];
+        let long = "lange Wörter ohne Ende ".repeat(8);
+        let many: Vec<String> = odd.iter().cycle().take(50).cloned().collect();
+        let views = [
+            CatalogueView {
+                busy: Some(long.clone()),
+                ..CatalogueView::default()
+            },
+            CatalogueView {
+                list: true,
+                dated: Some(long.clone()),
+                query: "W".repeat(60),
+                found: many.clone(),
+                note: Some(long.clone()),
+                ..CatalogueView::default()
+            },
+            CatalogueView {
+                list: true,
+                note: Some(long.clone()),
+                ..CatalogueView::default()
+            },
+            CatalogueView {
+                list: true,
+                model: Some(ModelView {
+                    name: "W".repeat(200),
+                    profiles: (many.iter())
+                        .map(|name| ProfileRow {
+                            by: name.clone(),
+                            details: name.clone(),
+                        })
+                        .collect(),
+                }),
+                ..CatalogueView::default()
+            },
+        ];
+        for size in [
+            super::layout::WINDOW_SIZE,
+            vec2(300.0, 567.0),
+            vec2(120.0, 567.0),
+        ] {
+            for view in &views {
+                let view = page(view.clone());
+                let mut window = Window::new(size);
+                window.frame(&view, Vec::new());
+                let (_, texts) = window.frame(&view, Vec::new());
+                let back = texts
+                    .iter()
+                    .find(|(text, ..)| text == BACK)
+                    .expect("the way back")
+                    .1;
+                let screen = Rect::from_min_size(Pos2::ZERO, size).expand(0.5);
+                for (text, _, seen) in texts.iter().filter(|(.., seen)| seen.is_positive()) {
+                    assert!(
+                        screen.contains_rect(*seen),
+                        "{size:?}: {text:?} at {seen:?}"
+                    );
+                    assert!(
+                        text == BACK || !seen.shrink(1.0).intersects(back),
+                        "{size:?}: {text:?} is over Back"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_footer_longer_than_its_row_is_made_narrower_and_overlaps_nothing() {
+        let ctx = crate::dialogs::tests::test_context();
+        crate::dialogs::tests::frame(&ctx, |ui| {
+            let content = Rect::from_min_size(Pos2::ZERO, layout::CONTENT_SIZE);
+            let mut response = crate::dialogs::DialogResponse::default();
+            let mut page = Page {
+                ui,
+                content,
+                palette: Palette::new(ThemeMode::Dark),
+                id: Id::unique("footer"),
+                response: &mut response,
+                y: 0.0,
+                next_button: 0,
+            };
+            let long = "Die Liste der Kopfhörer aktualisieren".to_owned();
+            footer(
+                &mut page,
+                &[
+                    (long.clone(), CatalogueAction::Delete, true),
+                    (long, CatalogueAction::Download, true),
+                ],
+            );
+        });
+        let names = [
+            (0_u32, BACK),
+            (1, "Die Liste der Kopfhörer aktualisieren"),
+            (2, "Die Liste der Kopfhörer aktualisieren"),
+        ];
+        let rects: Vec<Rect> = names
+            .iter()
+            .filter_map(|(salt, name)| {
+                let salt = Id::unique("footer").with(("button", *salt, *name));
+                let id = Id::unique("fx_text_button").with(salt);
+                ctx.read_response(id).map(|response| response.rect)
+            })
+            .collect();
+        assert_eq!(rects.len(), 3);
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(rect.left() >= layout::MARGIN - 0.5);
+            assert!(rect.right() <= layout::CONTENT_SIZE.x - layout::MARGIN + 0.5);
+            for other in &rects[index + 1..] {
+                assert!(!rect.shrink(0.5).intersects(*other), "{rects:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_from_the_list_names_its_author_over_the_project_and_links_to_it() {
+        let view = sample(OcPage::Profile);
+        let mut window = Window::new(view.window_size());
+        window.frame(&view, Vec::new());
+        let (_, texts) = window.frame(&view, Vec::new());
+        let height = |label: &str| {
+            texts
+                .iter()
+                .find(|(text, ..)| text == label)
+                .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+                .1
+                .height()
+        };
+        assert!(height("By Somebody") > height(OPRA));
+        let project = act(CatalogueAction::OpenProject);
+        assert_eq!(window.click(&view, OPRA), [project]);
+        let open = act(CatalogueAction::Open);
+        assert_eq!(window.click(&view, OPEN_CATALOGUE), [open]);
+        // One from a file names neither, and the page without a profile leads here too.
+        let mut file = view.clone();
+        if let Some(profile) = file.profile_page.as_mut() {
+            (profile.by, profile.from_opra) = (None, false);
+        }
+        let (_, texts) = Window::new(view.window_size()).frame(&file, Vec::new());
+        assert!(texts.iter().all(|(text, ..)| text != OPRA));
+        file.profile_page = Some(ProfileView::default());
+        assert_eq!(
+            Window::new(view.window_size()).click(&file, OPEN_CATALOGUE),
+            [open]
+        );
+    }
+
+    #[test]
+    fn the_logo_is_a_shape_on_nothing_and_keeps_its_proportions_at_every_scale() {
+        let whole = tiny_skia::Pixmap::decode_png(LOGO).expect("a PNG");
+        assert_eq!((whole.width(), whole.height()), (1590, 628));
+        let alphas = || whole.pixels().iter().map(|pixel| f64::from(pixel.alpha()));
+        assert!(alphas().any(|alpha| alpha == 0.0), "it has a background");
+        assert!(alphas().any(|alpha| alpha == 255.0));
+        let covered = alphas().sum::<f64>() / f64::from(1590 * 628) / 255.0;
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let height = (LOGO_HEIGHT * scale).round() as usize;
+            let small = shape(LOGO, height).expect("drawn");
+            let [width, high] = small.size();
+            assert_eq!(high, height);
+            let proportions = width as f32 / height as f32;
+            assert!((proportions - 1590.0 / 628.0).abs() < 0.5 / height as f32 + 1e-3);
+            let ink: f64 = small
+                .pixels()
+                .iter()
+                .map(|pixel| f64::from(pixel.a()))
+                .sum();
+            let ink = ink / (width * height) as f64 / 255.0;
+            assert!((ink - covered).abs() < 0.01, "{ink} for {covered}");
+        }
+        assert!(shape(b"not a picture", 22).is_none());
+    }
+
+    /// Every sentence of the page in the lines it is given, in every language.
+    #[test]
+    fn every_language_fits_the_words_of_the_page() {
+        let ctx = crate::dialogs::tests::test_context();
+        let across = layout::CONTENT_SIZE.x - 2.0 * layout::MARGIN;
+        let beside_logo = across - LOGO_HEIGHT * 1590.0 / 628.0 - LOGO_MARGIN - 1.0;
+        let mut problems = Vec::new();
+        crate::dialogs::tests::frame(&ctx, |ui| {
+            for (key, width, lines) in [
+                (ABOUT_OPRA, beside_logo, 2),
+                (ONLY_WHEN_PRESSED, across, 3),
+                (DOWNLOADING_LIST, across, 1),
+                (READING_LIST, across, 1),
+                (LIST_OF, across, 1),
+                (NO_MATCH, across - 16.0, 2),
+                (FIRST_ONLY, across - 16.0, 2),
+                (NOT_DOWNLOADED, across, 2),
+                (NOT_DOWNLOADED_SAVED_WORKS, across, 2),
+                (INSTALL_CURL, across, 2),
+                (LIST_DAMAGED, across, 2),
+                (SAVED_UNREADABLE, across, 2),
+                (LIST_NOT_SAVED, across, 2),
+                (LIST_NOT_DELETED, across, 2),
+            ] {
+                for (code, text) in crate::dialogs::tests::every_translation(key) {
+                    let text = text.replace("%s", "2026-12-24");
+                    let font = small_font();
+                    let drawn = ui.painter().layout(text, font, Color32::PLACEHOLDER, width);
+                    if drawn.rows.len() > lines {
+                        problems.push(format!("{code}: {key:?} takes {} lines", drawn.rows.len()));
+                    }
+                }
+            }
+        });
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn a_query_is_cut_between_two_characters_and_reads_back() {
+        for text in ["", "HD 650", "наушники"] {
+            assert_eq!(Query::new(text).as_str(), text);
+        }
+        let long = "é漢".repeat(100);
+        let query = Query::new(&long);
+        assert!(long.starts_with(query.as_str()));
+        assert!(query.as_str().len() > Query::ROOM - 4);
+        assert_eq!(format!("{:?}", Query::new("a")), "Query(\"a\")");
+    }
+}

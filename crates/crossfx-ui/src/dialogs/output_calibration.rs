@@ -2120,7 +2120,7 @@ mod tests {
         assert_eq!(channel_label(Some("FL"), 0), "Front left");
     }
 
-    fn sample(page: OcPage) -> OutputCalibrationView {
+    pub(super) fn sample(page: OcPage) -> OutputCalibrationView {
         let names = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
         OutputCalibrationView {
             device: "Speakers (Realtek(R) Audio)".to_owned(),

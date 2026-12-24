@@ -40,6 +40,12 @@ the sonora crates) and the crates of PipeWire's bindings, each under a licence o
 licence and copyright notices of every one of them, as their sources ship them, are in
 THIRD-PARTY-NOTICES.txt.
 
+The list of headphone profiles in the calibration window is OPRA's
+(https://github.com/opra-project/OPRA), an open community project; its data is under CC BY-SA 4.0.
+CrossFX carries none of that data: it is downloaded only when the user asks for it. The OPRA logo
+(assets/opra/opra_logo.png) is the OPRA project's, shown beside the list as that project asks of
+programs that show it. CrossFX is not affiliated with or endorsed by OPRA.
+
 Not included. The Gilroy typeface of the original FxSound is Radomir Tinkov's commercial
 typeface: CrossFX neither ships nor downloads it, and uses it only if the user adds the files
 they bought. VB-CABLE is VB-Audio's donationware: CrossFX neither ships, downloads nor installs
