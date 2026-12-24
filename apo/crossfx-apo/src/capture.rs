@@ -221,6 +221,13 @@ impl RefRing {
         produced.wrapping_sub(self.consumed.load(Ordering::Relaxed))
     }
 
+    /// Whether what waits is a backlog: more than [`MOST_WAITING`], or a full ring. A ring of
+    /// large packets has fewer places than that, and is full before the count says so.
+    fn is_backlogged(&self) -> bool {
+        let pending = self.pending();
+        pending > MOST_WAITING || pending as usize >= self.capacity
+    }
+
     /// Drop queued packets without touching slots: the consumer's to call, or a lock's while no
     /// RT runs. Real-time safe.
     fn clear_pending(&self) {
@@ -1735,7 +1742,7 @@ unsafe fn process_body(
     if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
         // A backlog belongs to no microphone frame any more. The full ring kept its oldest
         // packets, and their stamps, true but long past, would look like ones not to rely on.
-        if ring.pending() > MOST_WAITING {
+        if ring.is_backlogged() {
             ring.clear_pending();
         }
         ring.drain(|pkt_frames, _silent, stamp, bytes| {
