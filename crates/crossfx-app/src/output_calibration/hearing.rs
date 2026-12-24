@@ -15,9 +15,12 @@
 //! the same path. A change of either ([`Conditions`], [`Wizard::tone_volume`]) starts the check
 //! again; what was answered is dropped.
 //!
-//! **What somebody hears is their own.** The answers live in [`State`] while the window is open and
-//! the result in the settings file when it is saved: nothing of them is logged, reported in
-//! `--status` or printed by `Debug`.
+//! **What somebody hears is their own.** The answers live in [`State`] while the window is open, and
+//! the thresholds found from them are kept in the settings file only, once they are saved. The
+//! gains made from them are saved there too; in APO mode they are also written, unsaved ones from
+//! the result page on, to the audio device's properties in Windows, where the effect reads them
+//! with the rest of what it plays (`crossfx_core::apo_stages`). Nothing of any of it is logged,
+//! reported in `--status` or printed by `Debug`.
 
 use std::time::{Duration, Instant};
 
