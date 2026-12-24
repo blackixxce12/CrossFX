@@ -292,6 +292,14 @@ impl SiteRule {
         Some((self.host()?, mode))
     }
 
+    /// What tells the entry `value` of the file's list from the others when a session's changes
+    /// are merged into a file it could not read ([`crate::held::merge`]): the site, of a rule
+    /// that acts. One that does not has no key: it is kept, and never takes the place of the rule
+    /// for its site that does act.
+    pub(crate) fn merge_key(value: &toml::Value) -> Option<String> {
+        Self::from_toml(value.clone()).acts().map(|(host, _)| host)
+    }
+
     /// Set the mode; Normal has no speed of its own, so the rule's goes with it. The mode's own
     /// speed is taken after a change, since a speed of Slowed is none of Speed's.
     pub fn set_mode(&mut self, mode: SpeedMode) {

@@ -1250,9 +1250,9 @@ impl Settings {
     }
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
-    /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, and a
-    /// calibrated device and port.
-    const KEYED: [crate::held::Keyed; 5] = [
+    /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, a
+    /// calibrated device and port, and the site of a rule.
+    const KEYED: [crate::held::Keyed; 6] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1290,6 +1290,10 @@ impl Settings {
                     text("port")
                 ))
             },
+        },
+        crate::held::Keyed {
+            array: "speed_site_rules",
+            key: crate::SiteRule::merge_key,
         },
     ];
 
@@ -3738,6 +3742,141 @@ future_key = 7
         assert!(entry.room_on);
         assert_eq!(entry.room_cuts, ["PK 63 -4.5 5.2"]);
         assert_eq!(entry.extra.get("future_key"), Some(&toml::Value::from(7)));
+    }
+
+    /// A file with `theirs` in it that a load found held, after a session on it made each of
+    /// `changes` and saved after each.
+    fn after_a_held_session(theirs: &str, changes: &[&dyn Fn(&mut Settings)]) -> Settings {
+        let tmp = tempfile::tempdir().expect("a directory");
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, theirs).expect("write");
+        let mut session = Settings::unread();
+        crate::held::left_unread(&path, &toml::to_string_pretty(&session).expect("serialise"));
+        for change in changes {
+            change(&mut session);
+            session.save_to(&path).expect("save");
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        crate::held::read_after_all(&path);
+        toml::from_str(&text).expect("settings")
+    }
+
+    fn site_rule(site: &str, mode: crate::SpeedMode) -> crate::SiteRule {
+        let site = crate::site_rules::normalise_site(site).expect("a site");
+        crate::SiteRule::new(&site, mode, None)
+    }
+
+    #[test]
+    fn a_held_session_keeps_the_site_rules_it_never_saw() {
+        use crate::SpeedMode::{Original, Slowed, Speed};
+        let theirs = "\
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"slowed\"
+
+[[speed_site_rules]]
+site = \"coursera.org\"
+mode = \"speed\"
+";
+        let add = |settings: &mut Settings| {
+            let rule = site_rule("https://www.youtube.com/", Original);
+            settings.speed_site_rules.add(rule).expect("the first");
+        };
+        let remove = |settings: &mut Settings| assert!(settings.speed_site_rules.remove(0));
+        let rules = |settings: &Settings| -> Vec<(String, crate::SpeedMode)> {
+            let rules = settings.speed_site_rules.as_slice().iter();
+            rules
+                .map(|rule| (rule.site.clone(), rule.speed_mode().expect("a mode")))
+                .collect()
+        };
+        let one = |site: &str, mode| (site.to_owned(), mode);
+
+        // One rule per site, the session's mode in the user's place.
+        let added = after_a_held_session(theirs, &[&add]);
+        assert_eq!(
+            rules(&added),
+            [one("youtube.com", Original), one("coursera.org", Speed)]
+        );
+        // Taken out again, it is the only one that goes.
+        let removed = after_a_held_session(theirs, &[&add, &remove]);
+        assert_eq!(rules(&removed), [one("coursera.org", Speed)]);
+        // The last rule of the file does go.
+        let last = "[[speed_site_rules]]\nsite = \"youtube.com\"\nmode = \"slowed\"\n";
+        assert_eq!(
+            rules(&after_a_held_session(last, &[])),
+            [one("youtube.com", Slowed)]
+        );
+        assert!(
+            after_a_held_session(last, &[&add, &remove])
+                .speed_site_rules
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_site_rule_of_a_later_version_never_displaces_the_one_that_acts() {
+        let merged = after_a_held_session(
+            "\
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"warp\"
+
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"speed\"
+",
+            &[&|settings| {
+                let rule = site_rule("coursera.org", crate::SpeedMode::Slowed);
+                settings.speed_site_rules.add(rule).expect("the first");
+            }],
+        );
+        let modes: Vec<_> = merged
+            .speed_site_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.site.as_str(), rule.mode.as_str()))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("coursera.org", "slowed"),
+                ("youtube.com", "warp"),
+                ("youtube.com", "speed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_session_keeps_the_page_keys_and_shortcuts_it_never_saw() {
+        use crate::{HotkeyCommand, PageAction};
+        let page_key = crate::PageKey::parse("KeyZ").expect("a page key");
+        let chord = crate::hotkeys::Chord::parse("F13").expect("a chord");
+        let on = |settings: &mut Settings| {
+            settings.page_tools.set_badge(true);
+            settings
+                .hotkeys
+                .set_chord(HotkeyCommand::ALL[0], Some(chord));
+        };
+        let off = |settings: &mut Settings| {
+            settings.page_tools.set_badge(false);
+            settings.hotkeys.set_chord(HotkeyCommand::ALL[0], None);
+        };
+        let mut users = Settings::default();
+        users.page_tools.set_badge(true);
+        users.hotkeys.set_chord(HotkeyCommand::ALL[0], Some(chord));
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+
+        // Nothing but what the session knew: both tables go with it.
+        let gone = after_a_held_session(&written(&users), &[&on, &off]);
+        assert!(gone.page_tools.is_empty() && gone.hotkeys.is_empty());
+
+        users.page_tools.set_key(PageAction::Slower, Some(page_key));
+        users.hotkeys.set_chord(HotkeyCommand::ALL[1], Some(chord));
+        let left = after_a_held_session(&written(&users), &[&on, &off]);
+        assert!(!left.page_tools.badge());
+        assert_eq!(left.page_tools.key(PageAction::Slower), Some(page_key));
+        assert_eq!(left.hotkeys.chord(HotkeyCommand::ALL[0]), None);
+        assert_eq!(left.hotkeys.chord(HotkeyCommand::ALL[1]), Some(chord));
     }
 
     #[test]
