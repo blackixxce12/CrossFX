@@ -33,6 +33,7 @@ pub const SUB_LOW_FRONTS: &str = "The front speakers play very low bass too. If 
                                   it to the subwoofer, this result may be wrong.";
 pub const SUB_OTHERS: &str =
     "The other speakers are delayed by %s ms. Video may look slightly early.";
+pub const SUB_OFF_DELAYS: &str = "The switched-off delays are replaced.";
 pub const SUB_TOO_FAR: &str = "The difference is over 20 ms. Look for a delay setting in the \
                                subwoofer or receiver.";
 pub const SUB_NOTHING: &str = "Nothing to align: they already work together.";
@@ -184,6 +185,7 @@ pub fn fullest(mic: &str) -> [SubwooferView; 3] {
         effect: vec![
             tr_args(SUB_TOGETHER, &["6.5"]),
             tr_args(SUB_OTHERS, &["12.35"]),
+            tr(SUB_OFF_DELAYS),
         ],
         lower: Some((7.5, false)),
         advice: vec![tr(SUB_LOW_FRONTS)],
@@ -223,6 +225,7 @@ mod tests {
             (SUB_CROSSOVER, "120"),
             (SUB_LOW_FRONTS, ""),
             (SUB_OTHERS, "12.35"),
+            (SUB_OFF_DELAYS, ""),
             // The messages over the buttons.
             (SUB_RUN, "2"),
             (SUB_TOO_FAR, ""),

@@ -6,6 +6,7 @@
 //! polarity and its level. The measurement goes past all of them, so what is found replaces what
 //! the subwoofer had and never adds to it, and the other speakers keep their differences.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crossfx_core::calibration::{
@@ -17,7 +18,7 @@ use crossfx_dsp::measure::SNR_LOUDER_DB;
 use crossfx_dsp::subwoofer::{Alignment, Fit, Now, WORTH_DOING_DB, align, combine};
 use crossfx_ui::dialogs::output_calibration::subwoofer::{
     SUB_CROSSOVER, SUB_EARLIER, SUB_LATER, SUB_LOW_FRONTS, SUB_NO_SHARED, SUB_NOTHING,
-    SUB_OPPOSITE_FRONTS, SUB_OTHERS, SUB_RUN, SUB_TOGETHER, SUB_TOO_FAR, SUB_UP,
+    SUB_OFF_DELAYS, SUB_OPPOSITE_FRONTS, SUB_OTHERS, SUB_RUN, SUB_TOGETHER, SUB_TOO_FAR, SUB_UP,
 };
 use crossfx_ui::dialogs::output_calibration::{
     OcPage, SubwooferAction, SubwooferResult, SubwooferView, measure_fault_text,
@@ -81,11 +82,11 @@ fn turned(entry: &OutputCalibration, position: Position) -> bool {
     entry.invert.iter().any(|key| key == position.name())
 }
 
-fn stored(values: &std::collections::BTreeMap<String, f32>, position: Position) -> f32 {
+fn stored(values: &BTreeMap<String, f32>, position: Position) -> f32 {
     values.get(position.name()).copied().unwrap_or(0.0)
 }
 
-fn fronts(values: &std::collections::BTreeMap<String, f32>) -> f32 {
+fn fronts(values: &BTreeMap<String, f32>) -> f32 {
     0.5 * (stored(values, Position::FrontLeft) + stored(values, Position::FrontRight))
 }
 
@@ -144,12 +145,23 @@ impl Found {
 /// has to be before all of them, they wait, and keep their differences. How much later than now the
 /// fronts play then; `None`, and nothing changed, where a delay would have to be longer than there
 /// are.
+///
+/// Delays that are switched off do not sound, and are not switched on again for the subwoofer's
+/// sake: a new one takes their place, and where there is none they stay as they are, off.
 fn set_delay(entry: &mut OutputCalibration, positions: &[Position], delay_ms: f32) -> Option<f32> {
-    let wanted = fronts(&entry.delays_ms) + delay_ms;
+    if !entry.timing_on && delay_ms.abs() < 0.1 {
+        return Some(0.0);
+    }
+    let old = if entry.timing_on {
+        entry.delays_ms.clone()
+    } else {
+        BTreeMap::new()
+    };
+    let wanted = fronts(&old) + delay_ms;
     let all: Vec<(Position, f32)> = positions
         .iter()
         .map(|&position| {
-            let kept = stored(&entry.delays_ms, position);
+            let kept = stored(&old, position);
             (
                 position,
                 if position == Position::Lfe {
@@ -167,12 +179,8 @@ fn set_delay(entry: &mut OutputCalibration, positions: &[Position], delay_ms: f3
     if all.iter().any(over) {
         return None;
     }
-    let before = if entry.timing_on {
-        let first = least(&mut positions.iter().map(|&at| stored(&entry.delays_ms, at)));
-        fronts(&entry.delays_ms) - first
-    } else {
-        0.0
-    };
+    let before = fronts(&old) - least(&mut positions.iter().map(|&at| stored(&old, at)));
+    entry.delays_ms = old;
     for (position, ms) in all {
         let ms = ((ms - first) * 100.0).round() / 100.0;
         if ms > 0.0 {
@@ -485,6 +493,10 @@ impl Wizard {
             if plan.others_ms >= 0.1 {
                 let ms = format!("{:.1}", plan.others_ms);
                 result.effect.push(tr_args(SUB_OTHERS, &[&ms]));
+            }
+            let entry = self.sub_entry();
+            if !entry.timing_on && !entry.delays_ms.is_empty() && plan.entry.timing_on {
+                result.effect.push(tr(SUB_OFF_DELAYS));
             }
         }
         result.lower = too_loud(alignment, &standing).map(|down| (down, found.lower));

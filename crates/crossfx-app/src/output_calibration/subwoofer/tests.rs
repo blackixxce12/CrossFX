@@ -236,6 +236,43 @@ fn a_speakers_part_switched_off_stays_off_and_only_the_delay_is_offered() {
 }
 
 #[test]
+fn delays_switched_off_are_not_switched_on_again() {
+    let off = with_entry(|entry| {
+        entry.timing_on = false;
+        entry.delays_ms.insert("FC".to_owned(), 5.0);
+    });
+    // The subwoofer needs a delay: it alone gets one, and the page says what becomes of the others.
+    let (mut wizard, now) = on_page(surround(), off.clone());
+    let commands = measure(&mut wizard, &reading(-4.0, 0.0, false), now);
+    let entry = previewed(&commands).expect("a delay");
+    assert!((delay(&entry, "LFE") - 4.0).abs() < 0.1, "{entry:?}");
+    assert!(entry.timing_on && delay(&entry, "FC") == 0.0, "{entry:?}");
+    let result = page(&wizard.view()).result.clone().expect("a result");
+    assert!(result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+
+    // Only the polarity is wrong: the delays stay as they are, and off.
+    let (mut wizard, now) = on_page(surround(), off);
+    let commands = measure(&mut wizard, &reading(0.0, 0.0, true), now);
+    let entry = previewed(&commands).expect("a polarity to turn");
+    assert!(turned(&entry, Position::Lfe));
+    assert!(!entry.timing_on && delay(&entry, "FC") == 5.0, "{entry:?}");
+    let result = page(&wizard.view()).result.clone().expect("a result");
+    assert!(!result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+
+    // Those that play are kept, and nothing is said of them.
+    let on = with_entry(|entry| {
+        entry.timing_on = true;
+        entry.delays_ms.insert("FC".to_owned(), 5.0);
+    });
+    let (mut wizard, now) = on_page(surround(), on);
+    let commands = measure(&mut wizard, &reading(-4.0, 0.0, false), now);
+    let entry = previewed(&commands).expect("a delay");
+    assert_eq!(delay(&entry, "FC"), 5.0);
+    let result = page(&wizard.view()).result.clone().expect("a result");
+    assert!(!result.effect.contains(&tr(SUB_OFF_DELAYS)), "{result:?}");
+}
+
+#[test]
 fn a_loud_subwoofer_is_turned_down_only_by_its_tick_and_a_quiet_one_never_up() {
     let (mut wizard, now) = on_page(surround(), mic_context());
     let commands = measure(&mut wizard, &reading(0.0, 10.0, false), now);
