@@ -228,6 +228,8 @@ function createCrossfx(env) {
   const STALL_WINDOW_MS = 30000;         // the stall guard (§2.1.3.1): 3 waits in 30 s ...
   const STALL_WAITS = 3;
   const SEEK_GRACE_MS = 1000;            // ... not counting a wait within 1 s after a seek
+  const STALL_REST_MS = 30000;           // smooth playing this long, and the speed is tried again:
+  const STALL_REST_MAX_MS = 480000;      // twice as long after every further time, up to this
   const GROWTH_WINDOW_MS = 30000;        // the growth rules (§2.1.3.1): 30 s of growth,
   const GROWTH_RISE_S = 15;              // at least 15 s over the window,
   const GROWTH_EDGE_S = 30;              // with playback within 30 s of the end throughout;
@@ -1302,7 +1304,10 @@ function createCrossfx(env) {
       siteLive: false,           // a per-site rule, read at loadstart and on duration changes
       grownLive: false,          // a growth rule fired
       growth: [newGrowth(), newGrowth()],   // duration, and the seekable end
-      stalled: false,            // the stall guard gave up on it
+      stalled: false,            // the stall guard gave it back, for a time
+      stalledAt: 0,              // at this speed
+      stallRest: 0,              // and for this long; 0: never yet
+      smoothSince: 0,            // it plays without a wait, a pause or a seek since
       waits: [],
       seekAt: -Infinity,
       // Not ours to control: a MediaStream, live, given up or stalled (x, §2.1.7).
@@ -1484,6 +1489,7 @@ function createCrossfx(env) {
     rec.fights = [];
     rec.writes = [];
     rec.stalled = false;
+    rec.stallRest = 0;
     rec.waits = [];
     rec.grownLive = false;
     rec.growth = [newGrowth(), newGrowth()];
@@ -1495,17 +1501,38 @@ function createCrossfx(env) {
     rec.playingAt = -1;
   }
   // The stall guard: three waits in 30 s while the rate is ours, a wait within 1 s after a
-  // seek not counting, gives the element up for this source.
+  // seek not counting, give the element back for a time. Only above normal speed, which empties the
+  // buffer sooner than the page counts on: at 1x and below, a page left alone would wait the same.
   function onWaiting(rec) {
     const at = now();
-    if (!rec.ours || at - rec.seekAt <= SEEK_GRACE_MS) return;
+    rec.smoothSince = at;
+    if (!rec.ours || rec.expected <= 1 || at - rec.seekAt <= SEEK_GRACE_MS) return;
     rec.waits = recent(rec.waits, at, STALL_WINDOW_MS);
     rec.waits[rec.waits.length] = at;
     if (rec.waits.length >= STALL_WAITS) {
       rec.stalled = true;
+      rec.stalledAt = rec.expected;
+      rec.stallRest = rec.stallRest === 0 ? STALL_REST_MS : MathMin(2 * rec.stallRest, STALL_REST_MAX_MS);
+      rec.waits = [];
       restoreOne(rec);
       kick('stall');
     }
+  }
+  // Whether the guard holds the element now: at the speed that stalled, or a higher one. A lower one
+  // may do, and the reverb without a speed asks nothing more of the buffer.
+  function stallHolds(rec) {
+    if (!rec.stalled) return false;
+    const rate = effectiveRate();
+    return rate !== null ? rate >= rec.stalledAt : !reverbMode();
+  }
+  // What stalled a while ago (a slow moment of the network, a change of quality) need not stall for
+  // the rest of the video: once it has played smoothly for its rest, the speed is tried again.
+  function easeStall(rec) {
+    if (!rec.stalled) return;
+    const at = now();
+    const ready = safeRead(rec.el, 'readyState');
+    if (!isPlaying(rec.el) || (typeof ready === 'number' && ready < 3)) rec.smoothSince = at;
+    else if (at - rec.smoothSince >= rec.stallRest) rec.stalled = false;
   }
   function recent(list, at, windowMs) {
     const kept = [];
@@ -1530,9 +1557,7 @@ function createCrossfx(env) {
     const mediaStream = isStream(el);
     const duration = safeRead(el, 'duration');
     const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
-    // The stall guard is about our rate: the reverb without one asks nothing more of the buffer.
-    const stalled = rec.stalled && (effectiveRate() !== null || !reverbMode());
-    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || stalled;
+    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || stallHolds(rec);
     if (rec.uncontrolled) return 'no';
     if (typeof duration !== 'number' || duration !== duration) return 'wait';
     return NumberIsFinite(duration) && duration >= MIN_DURATION_S ? 'yes' : 'no';
@@ -1629,6 +1654,7 @@ function createCrossfx(env) {
     }
   }
   function applyOne(rec) {
+    easeStall(rec);
     const rate = effectiveRate();
     // Decided in Normal too: it keeps `uncontrolled` (x, §2.1.7) true to the current source,
     // say after a loadstart that replaced a MediaStream while no rate was in force.
@@ -1734,7 +1760,10 @@ function createCrossfx(env) {
           rec.playingSince = now();
           rec.startedAt = rec.playingSince;
         }
-        if (type === 'playing') rec.playingAt = now();
+        if (type === 'playing') {
+          rec.playingAt = now();
+          rec.smoothSince = rec.playingAt;
+        }
         applyOne(rec);
         if (type === 'play' && known) kick('play');
         break;
@@ -1768,9 +1797,18 @@ function createCrossfx(env) {
       case 'ratechange':
         onRateChange(rec);
         break;
-      case 'seeking':
+      case 'seeking': {
         rec.seekAt = now();
+        rec.smoothSince = rec.seekAt;
+        // Elsewhere in the video, with another part of the buffer: the speed is tried again there. A
+        // jump of the A-B repeat is no such move.
+        if (!rec.stalled || (rec.loop !== null && rec.loop.jumping)) break;
+        const before = rec.uncontrolled;
+        rec.stalled = false;
+        applyOne(rec);
+        if (rec.uncontrolled !== before) kick('live');
         break;
+      }
       case 'waiting':
         onWaiting(rec);
         break;
@@ -3409,7 +3447,7 @@ function createCrossfx(env) {
     const verdict = eligibility(rec);
     if (verdict === 'yes') return true;
     // Given up after a fight with the page: the user's own step takes it again (localChanged).
-    return rec.givenUp && !rec.stalled && canLoop(rec);
+    return rec.givenUp && !stallHolds(rec) && canLoop(rec);
   }
   function anySpeedable() {
     let found = false;
