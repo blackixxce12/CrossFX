@@ -456,7 +456,10 @@ fn answer_within<T: Send + 'static>(
 ) -> Option<T> {
     let hold = ModuleHold::take()?;
     // Not `thread::spawn`, which panics where Windows has no thread to give.
-    let thread = std::thread::Builder::new().spawn(ask).ok()?;
+    let thread = std::thread::Builder::new()
+        .name("crossfx-msi-ask".to_owned())
+        .spawn(ask)
+        .ok()?;
     let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
     // The thread's end, not its answer, is waited for: until then it runs this DLL's code.
     // SAFETY: the handle is the live thread's, which `thread` owns.
