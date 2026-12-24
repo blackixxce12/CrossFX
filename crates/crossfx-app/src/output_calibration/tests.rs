@@ -929,7 +929,6 @@ fn the_pages_still_to_come_are_not_offered() {
         catalogue: true,
         subwoofer: true,
         mic_file: true,
-        ..Offers::default()
     };
     assert_eq!(wizard.view().offers, offers);
     for action in [
