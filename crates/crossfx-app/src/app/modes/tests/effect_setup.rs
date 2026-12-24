@@ -673,6 +673,107 @@ fn the_outputs_device_is_recorded_before_the_helper_is_asked() {
     assert_eq!(due(&a), MIC_GUID, "the microphone is not part of it");
 }
 
+/// Speakers the lane plays to, whose plan has nothing in the way.
+fn plug_speakers_in(a: &mut App, listed: bool) -> DevicePlan {
+    let mut speakers = microphone(SPEAKERS_GUID, listed);
+    speakers.offers.vendor_effects = None;
+    speakers.offers.raw = None;
+    a.state
+        .devices
+        .push(device(SPEAKERS, "Speakers", DeviceDirection::Output));
+    a.apo_status = Some(crossfx_core::apo::ApoStatusSnapshot {
+        target: Some(SPEAKERS.to_owned()),
+        ..crossfx_core::apo::ApoStatusSnapshot::default()
+    });
+    speakers
+}
+
+const BLOCK_EXCLUSIVE: Consent = Consent {
+    enhancements: false,
+    effects: None,
+    raw: None,
+    exclusive_blocked: Some(true),
+    previous_port: false,
+};
+
+#[test]
+fn the_outputs_options_decide_nothing_about_the_microphone() {
+    let _guards = alone();
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let record = |a: &App| {
+        (
+            due(a),
+            a.mode_record.mic_apo_keep().to_vec(),
+            a.users_microphone.clone(),
+        )
+    };
+    // The speakers are set up and something is ticked, or an ordinary set-up with nothing ticked.
+    for (listed, ticked) in [(true, BLOCK_EXCLUSIVE), (false, Consent::default())] {
+        for result in [
+            ApoHelperResult::Changed,
+            ApoHelperResult::Nothing,
+            ApoHelperResult::Cancelled,
+            ApoHelperResult::Refused,
+            ApoHelperResult::Failed(20),
+            ApoHelperResult::Timeout,
+        ] {
+            next_result(result.clone());
+            DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+            // One microphone is set up, and Windows has moved to another that could be.
+            let mut a = with_microphone("engaged", true, MIC_GUID, &[THIRD_GUID]);
+            select(&mut a, OTHER, "not_set_up", false);
+            let speakers = plug_speakers_in(&mut a, listed);
+            set_plan(Vec::new(), vec![speakers]);
+            let before = record(&a);
+            assert_eq!(before.0, MIC_GUID);
+            open(&mut a, Side::Output);
+            a.tick_effect_setup(ticked);
+            a.apply_effect_setup();
+            assert!(a.apo_busy());
+            assert_eq!((record(&a), wakes()), (before.clone(), 0), "{result:?}");
+            wait_for_helper(&mut a);
+            assert_eq!(runs().len(), 1);
+            // The engine says once more what it sees, as it does after every run.
+            select(&mut a, OTHER, "not_set_up", false);
+            assert_eq!((record(&a), wakes()), (before, 0), "{result:?}");
+        }
+    }
+    // The buttons of the output's own tab still take the microphone in use along.
+    for start in [App::start_apo_set_up as fn(&mut App), App::start_apo_repair] {
+        next_result(ApoHelperResult::Changed);
+        let mut a = with_microphone("engaged", true, MIC_GUID, &[]);
+        select(&mut a, OTHER, "not_set_up", false);
+        start(&mut a);
+        assert_eq!(due(&a), OTHER_GUID);
+        wait_for_helper(&mut a);
+    }
+}
+
+#[test]
+fn an_outputs_run_that_fails_takes_nothing_back_from_the_microphones_before_it() {
+    let _guards = alone();
+    next_result(ApoHelperResult::Changed);
+    set_plan(vec![microphone(OTHER_GUID, false)], Vec::new());
+    let mut a = with_microphone("engaged", true, MIC_GUID, &[THIRD_GUID]);
+    select(&mut a, OTHER, "not_set_up", false);
+    open(&mut a, Side::Microphone);
+    a.apply_effect_setup();
+    wait_for_helper(&mut a);
+    assert!(a.microphone_run.is_some(), "the engine has not seen it yet");
+    let keep = a.mode_record.mic_apo_keep().to_vec();
+    let speakers = plug_speakers_in(&mut a, true);
+    set_plan(Vec::new(), vec![speakers]);
+    open(&mut a, Side::Output);
+    a.tick_effect_setup(BLOCK_EXCLUSIVE);
+    next_result(ApoHelperResult::Cancelled);
+    a.apply_effect_setup();
+    assert!(a.apo_busy());
+    wait_for_helper(&mut a);
+    assert_eq!(due(&a), OTHER_GUID, "it was set up");
+    assert_eq!(a.mode_record.mic_apo_keep(), keep);
+    assert_eq!(a.users_microphone.as_deref(), Some(OTHER));
+}
+
 #[test]
 fn the_panes_actions_reach_the_dialog_and_its_removal_asks_its_question_elsewhere() {
     let _guards = alone();

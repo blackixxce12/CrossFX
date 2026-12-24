@@ -326,8 +326,11 @@ impl App {
         }
         // A set-up or a repair registers the capture APO on the microphone in use now, and a
         // removal in the Audio input tab is that microphone's: the user's word on it, whoever
-        // chose it. Not on one that cannot have the effect: nothing is decided about it here.
+        // chose it. Not on one that cannot have the effect: nothing is decided about it here. Nor
+        // from the output's options, which promise to change what is ticked there and nothing else:
+        // the record would give the microphone that is set up away before the prompt is answered.
         if self.microphone_run.is_none()
+            && !self.effect_setup.runs_for_output()
             && (run.input || run.command != ApoCommand::Remove)
             && self.audio_input.as_ref().is_some_and(|resolution| {
                 matches!(
@@ -380,7 +383,9 @@ impl App {
                 self.apo_input_setup = false;
                 self.apo_input_completion = false;
                 self.apo_run = None;
-                self.end_microphone_run(None);
+                if run.input {
+                    self.end_microphone_run(None);
+                }
                 self.hold_microphone_as_needed();
                 if recorded || !self.say_not_possible() {
                     self.raise_notice(Words::new(modes::apo_missing_notice));
@@ -516,7 +521,9 @@ impl App {
                 self.apo_input_setup = false;
                 self.apo_input_completion = false;
                 let run = self.apo_run.take();
-                self.end_microphone_run(None);
+                if run.as_ref().is_some_and(|run| run.input) {
+                    self.end_microphone_run(None);
+                }
                 self.hold_microphone_as_needed();
                 self.effect_run_ended(&ApoHelperResult::Failed(1));
                 self.raise_notice(Words::new(|| modes::apo_failed_notice(1)));
@@ -542,7 +549,11 @@ impl App {
         self.apo_input_completion = completing && finished.run.input;
         self.apo_input_setup = false;
         self.apo_run = None;
-        self.end_microphone_run(Some(&finished.result));
+        // The engine may still have to see the end of an earlier microphone's run: how the output's
+        // ended is no word on that one.
+        if finished.run.input {
+            self.end_microphone_run(Some(&finished.result));
+        }
         self.hold_microphone_as_needed();
         self.refresh_apo_record();
         log::info!(

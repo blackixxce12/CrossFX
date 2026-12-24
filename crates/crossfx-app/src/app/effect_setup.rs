@@ -178,6 +178,14 @@ impl EffectSetups {
         self.open.as_ref().map(|open| &open.view)
     }
 
+    /// Whether the helper runs for what was asked in the options of the output.
+    #[must_use]
+    pub(super) fn runs_for_output(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|asked| asked.side == Side::Output)
+    }
+
     /// Whether a plan is being read, for the window to wake for its end.
     #[must_use]
     pub const fn reading(&self) -> bool {
