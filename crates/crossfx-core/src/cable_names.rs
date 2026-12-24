@@ -846,6 +846,10 @@ fn prune(journal: &mut Journal) {
 /// One endpoint of the cable, for a person to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
+    /// The endpoint ID, and its two properties as they are.
+    pub id: String,
+    pub name: String,
+    pub adapter: String,
     pub direction: DeviceDirection,
     /// As Windows shows it.
     pub now: String,
@@ -894,6 +898,9 @@ impl CableNames {
                     .filter(|entry| entry.after == side.adapter)
                     .map_or(side.adapter.as_str(), |entry| entry.before.as_str());
                 Named {
+                    id: side.id.clone(),
+                    name: side.name.clone(),
+                    adapter: side.adapter.clone(),
                     direction: side.direction,
                     now: label(&side.name, &side.adapter),
                     before: label(name, adapter),

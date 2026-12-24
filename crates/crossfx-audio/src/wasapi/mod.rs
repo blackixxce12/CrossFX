@@ -247,6 +247,7 @@ mod apo_stages;
 mod app_names;
 mod apps;
 mod browsers;
+mod cable_names;
 mod capture_apo;
 mod capture_meters;
 mod capture_mode;
@@ -809,6 +810,15 @@ pub(crate) trait System {
     }
     /// Every role's default endpoint of `direction`.
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults;
+    /// Give the virtual cable `lanes` stand on the names `wish` asks for, or put back what they
+    /// were ([`cable_names`]): how they stand after it.
+    fn name_cable(
+        &mut self,
+        _lanes: &crossfx_core::cable_names::Lanes,
+        _wish: crossfx_core::cable_names::Wish,
+    ) -> crossfx_core::cable_names::CableNames {
+        crossfx_core::cable_names::CableNames::default()
+    }
     /// The FxSound driver's devnodes and the install's facts, read at a device change after
     /// `endpoints` (the driver design §4.2, §4.3; [`driver`]): read only.
     fn driver_scan(&mut self, endpoints: &[Endpoint]) -> driver::Scan;
@@ -1284,6 +1294,14 @@ impl System for Windows {
 
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults {
         self.enumerator.defaults(direction)
+    }
+
+    fn name_cable(
+        &mut self,
+        lanes: &crossfx_core::cable_names::Lanes,
+        wish: crossfx_core::cable_names::Wish,
+    ) -> crossfx_core::cable_names::CableNames {
+        crossfx_policy::cable::apply(lanes, wish)
     }
 
     /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
@@ -2311,6 +2329,8 @@ pub(crate) struct Engine<S: System> {
     /// The programs the user took the processing back from ([`UiToAudio::ProcessAgain`]): not
     /// asked about again until they have closed.
     declined: Vec<String>,
+    /// The virtual cable's names ([`cable_names`]).
+    naming: cable_names::Naming,
     /// The probable processors the GUI has been told of in this run, by name, each as often as it
     /// was.
     hinted: Vec<String>,
@@ -2593,6 +2613,7 @@ impl<S: System> Engine<S> {
             not_processing_since: None,
             aside_asked: None,
             declined: Vec::new(),
+            naming: cable_names::Naming::default(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
             next_console_look: Instant::now(),
@@ -3375,6 +3396,7 @@ impl<S: System> Engine<S> {
                 self.far.pick = pick.filter(|pick| !pick.is_empty());
             }
             UiToAudio::SetPcSoundInMic(want) => self.set_pc_sound_in_mic(want, now),
+            UiToAudio::SetCableNames(wish) => self.naming.wish(wish),
             UiToAudio::SeedRememberedDefaults { output, input } => {
                 for (direction, name) in [
                     (DeviceDirection::Output, output),
@@ -5936,6 +5958,7 @@ impl<S: System> Engine<S> {
         // APO has stopped and handed its default back, and a lane entering APO is off first.
         self.sync_apo(now);
         self.sync_capture(now);
+        self.follow_cable_names();
     }
 
     /// Watch the sessions of the playback endpoints of FxSound's driver: the original FxSound

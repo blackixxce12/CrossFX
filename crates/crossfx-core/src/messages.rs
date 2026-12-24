@@ -1027,6 +1027,11 @@ pub enum UiToAudio {
     /// [`AudioToUi::PcSoundInMic`] at once and whenever the state changes. Linux takes it and
     /// ignores it.
     SetPcSoundInMic(bool),
+    /// The two switches of the virtual cable's names ([`crate::cable_names`]; Windows only). Sent
+    /// at the start and when either changes, and again to have a refusal tried anew; no name is
+    /// touched before it. Answered with [`AudioToUi::CableNames`] when they stand otherwise than
+    /// last said. Linux takes it and ignores it.
+    SetCableNames(crate::cable_names::Wish),
     /// What the session default was before CrossFX last took it, one name per direction.
     ///
     /// Sent once at start-up, from the settings file. The audio thread keeps this memory on its
@@ -1431,6 +1436,11 @@ pub enum AudioToUi {
     /// `"capture_unknown"`, `"process_unknown"`, `"render_unknown"` or `"unavailable"`. Sent at
     /// once and whenever this changes.
     PcSoundInMic { running: bool, detail: String },
+    /// How the virtual cable's names stand ([`UiToAudio::SetCableNames`]; Windows only): the
+    /// devices as they are called now and were before, and why a name could not be changed. Sent
+    /// when it changes; empty where no lane stands on a cable of VB-Audio's and none has a name of
+    /// CrossFX's.
+    CableNames(crate::cable_names::CableNames),
     /// The Windows 11 APO mode's microphone (capture APO) status (plan §3.2; Windows only). `None`
     /// when the build has no capture APO (`MIC_APO == None`) or the APO mode is left. Sent on
     /// changes; renewals and frames-only moves are coalesced by the engine.

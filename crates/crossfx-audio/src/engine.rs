@@ -2955,6 +2955,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SetEchoReference(_) => {}
         // Mixing the PC's sound into the microphone is the Windows engine's (1.2).
         UiToAudio::SetPcSoundInMic(_) => {}
+        // The virtual cable is Windows'; here CrossFX's devices are its own nodes, named by it.
+        UiToAudio::SetCableNames(_) => {}
         UiToAudio::SetInputChain(name) => set_input_chain(shared, &name),
         UiToAudio::SeedRememberedDefaults { output, input } => {
             // Only ever fills a gap. If this run has already displaced something, that is the
