@@ -658,6 +658,9 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
     // clock read before it, and switch the effect off until the next look.
     let now = now_filetime();
     probe_seat::forget_future_claim(now);
+    // A clock set back behind the lock would leave every test sound asked for from now on "asked for
+    // before it", until the clock has caught up.
+    nonrt.locked_at = nonrt.locked_at.min(now);
     match parsed {
         Some(raw) => {
             let effective = raw.published_at(now, rate);
@@ -1998,6 +2001,45 @@ pub(crate) fn copy_wide(dst: &mut [u16; 256], text: &str) {
 
 const _: () = assert!(APO_FLAG_DEFAULT.0 == 0x0E);
 const _: () = assert!(APO_LEASE_MS >= 1_000);
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use crossfx_core::apo::ApoProbeArm;
+    use crossfx_core::calibration::{Listening, ProbeSound};
+
+    #[test]
+    fn a_clock_set_back_behind_the_lock_does_not_refuse_every_test_sound() {
+        const HOUR: u64 = 3600 * 10_000_000;
+        let shared = Shared::new();
+        let mut nonrt = shared.non_rt.lock().unwrap();
+        let arm = |id| ApoProbeArm {
+            id,
+            generation: 1,
+            sound: ProbeSound::Front,
+            listening: Listening::Speakers,
+            step: 0,
+            volume_db: 0.0,
+        };
+
+        // Locked an hour "from now": the clock was set back since.
+        let before = now_filetime();
+        nonrt.locked_at = before + HOUR;
+        assert!(!arm(before).may_start(before, nonrt.locked_at));
+        refresh_from_device(&shared, &mut nonrt);
+        let now = now_filetime();
+        assert!(arm(now).may_start(now, nonrt.locked_at));
+        assert!(
+            !arm(before - 1).may_start(now, nonrt.locked_at),
+            "a sound asked for before the clock was set back stays unplayed"
+        );
+
+        // A lock in the past is left alone.
+        nonrt.locked_at = before - HOUR;
+        refresh_from_device(&shared, &mut nonrt);
+        assert_eq!(nonrt.locked_at, before - HOUR);
+    }
+}
 
 #[cfg(test)]
 mod selection_tests {
