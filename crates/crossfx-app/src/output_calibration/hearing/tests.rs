@@ -965,3 +965,33 @@ fn a_swap_without_a_check_adds_nothing_to_the_entry() {
     entry.name.clone_from(&off.name);
     assert!(off == entry);
 }
+
+/// VG-2: the start page plays what is saved, so that its switches are heard, also after a channel
+/// check that was left on its way; the check's draft is heard again once it goes on.
+#[test]
+fn the_start_page_after_an_abandoned_channel_check_plays_what_is_saved() {
+    let last_preview = |commands: &[Command]| {
+        (commands.iter().rev()).find_map(|command| match command {
+            Command::Preview(entry) => Some(entry.clone()),
+            _ => None,
+        })
+    };
+    let (mut wizard, now) = open_with(with_table(with_check()));
+    wizard.act(OcAction::Begin, now);
+    wizard.act(OcAction::Listen(Listener::Headphones), now);
+    let swapped = last_preview(&wizard.act(OcAction::Swap, now)).flatten();
+    assert!(swapped.is_some_and(|entry| entry.swap_front));
+    let mut commands = wizard.act(OcAction::Back, now);
+    assert_ne!(wizard.page(), OcPage::Start);
+    assert!(last_preview(&commands).is_none_or(|entry| entry.is_some()));
+    commands.extend(wizard.act(OcAction::Back, now));
+    assert_eq!(wizard.page(), OcPage::Start);
+    commands.extend(act(&mut wizard, HearingAction::On(false), now));
+    assert!(last_preview(&commands) == Some(None), "the preview is over");
+    assert!(!saved(&commands).hearing_on);
+
+    wizard.act(OcAction::Begin, now);
+    let commands = wizard.act(OcAction::Listen(Listener::Headphones), now);
+    let draft = last_preview(&commands).flatten().expect("the draft again");
+    assert!(draft.swap_front && !draft.hearing_on);
+}

@@ -2058,6 +2058,11 @@ impl Wizard {
         };
         self.leave_phase(page);
         self.go(page, commands);
+        if page == OcPage::Start {
+            // Its switches change what is saved, so that is what plays there: a preview left on
+            // would go before it. The draft stays, and is heard again from the first question on.
+            commands.push(Command::Preview(None));
+        }
     }
 
     /// Onto the phase page: its rounds start afresh from the polarity there is. Off it without
