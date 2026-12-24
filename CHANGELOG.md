@@ -129,8 +129,9 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
   reached with the mouse, Tab and touch; Escape in a field leaves the calibration open; a reverb
   type changed during a pause now plays; a switched-off equalizer is no longer heard during a preset
   glide; and Device effects… covers the devices the APO runs on.
-- **On Windows the window's corners are clean:** the outline, shadow and notch that Windows drew
-  round it are gone. Snow no longer speeds up while the pointer moves.
+- **On Windows the window's corners are clean:** CrossFX now draws the window's frame and shadow
+  itself, in place of those of Windows, which left a notch in the corners. Snow no longer speeds up
+  while the pointer moves.
 - **Settings and diagnostics.** A settings file held by another program no longer loses keyboard
   shortcuts; a file that does not parse is reported by line number, without copying the line into
   the log or diagnostics; `--status`, `--watch` and the tray show the microphone as processing
