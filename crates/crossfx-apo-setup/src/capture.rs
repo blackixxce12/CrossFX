@@ -965,6 +965,14 @@ fn cleanup_capture_com_if_unreferenced<O: Os>(
     Ok(changed)
 }
 
+/// Whether a set-up microphone that is ineligible for `reason` is the user's to decide about: the
+/// maker's effects and switched-off enhancements can both be agreed to in the effect's options, and
+/// the app keeps such a microphone in `mic_apo_due` for that. It is given up by a due record that
+/// no longer names it and by a removal, never by a run that was not asked about it.
+fn for_the_user_to_decide(reason: &str) -> bool {
+    matches!(reason, "vendor_effects" | "enhancements_off")
+}
+
 /// One capture sync report (for logging and tests).
 #[derive(Debug, Clone, Default)]
 pub struct CaptureReport {
@@ -990,6 +998,8 @@ pub struct CaptureReport {
 /// `request` is what the command line asks for about the due microphone beyond the registration
 /// itself; an empty one keeps the choices of earlier runs. A request that cannot be met fails the
 /// run and leaves a registered microphone as it is.
+/// Without one, a registered microphone that has only become ineligible for something the user can
+/// decide about ([`for_the_user_to_decide`]) stays as it is too.
 #[allow(clippy::too_many_lines)]
 pub fn path_e<O: Os>(
     os: &mut O,
@@ -1082,14 +1092,22 @@ pub fn path_e<O: Os>(
                         ));
                         }
                         Ok((CaptureVerdict::Ineligible { reason }, _))
-                            if !ep.present && capture_endpoint_listed(&ep) =>
+                            if capture_endpoint_listed(&ep)
+                                && (!ep.present || for_the_user_to_decide(reason)) =>
                         {
                             // Unplugged says nothing about the microphone: it stays set up for
-                            // when it is plugged in again.
+                            // when it is plugged in again. And this run was not asked about it (a
+                            // repair of the output comes here too): taking its set-up away would
+                            // cost the user every choice agreed to for it.
                             registered_guid = Some(due_guid.to_owned());
                             was_listed = true;
+                            let why = if ep.present {
+                                "cannot be set up again as it is"
+                            } else {
+                                "is not connected"
+                            };
                             out.lines.push(format!(
-                                "capture: due microphone {due_guid} is not connected ({reason}); it stays as it was"
+                                "capture: due microphone {due_guid} {why} ({reason}); it stays as it was"
                             ));
                         }
                         Ok((CaptureVerdict::Ineligible { reason }, _)) => {
@@ -2562,6 +2580,61 @@ mod capture_tests {
             fake.capture_com.inproc_default.as_deref(),
             Some(r"C:\Program Files\CrossFX\crossfx_apo.dll")
         );
+    }
+
+    #[test]
+    fn path_e_leaves_the_due_microphone_alone_when_only_the_user_can_decide() {
+        const VENDOR: &str = "{44444444-4444-4444-8444-444444444444}";
+        let h = host();
+        let dll = r"C:\Program Files\CrossFX\crossfx_apo.dll";
+        let spoil: [(&str, fn(&mut CaptureEndpointSnapshot)); 2] = [
+            ("vendor_effects", |ep| {
+                ep.clsid_lists
+                    .insert(5, FxValue::Present(vec![VENDOR.to_owned()]));
+            }),
+            ("enhancements_off", |ep| {
+                ep.disable_sysfx = FxValue::Present(1);
+            }),
+        ];
+        for (reason, spoil) in spoil {
+            let registered = || {
+                let mut fake = FakeOs {
+                    capture_endpoints: vec![mic(A), mic(B)],
+                    mic_apo_due: Some(A.to_owned()),
+                    ..Default::default()
+                };
+                assert!(path_e(&mut fake, &h, dll, Some("run1"), MicApo::Default).changed);
+                spoil(&mut fake.capture_endpoints[0]);
+                fake
+            };
+            let mut fake = registered();
+            let writes = fake.journal_writes;
+            let endpoints = fake.capture_endpoints.clone();
+            // Without the removal task the registration would be left behind for good; one that
+            // was there before stays all the same.
+            for no_task in [false, true] {
+                fake.fail_install_repair_task = no_task;
+                let report = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
+                assert_eq!(report.failed, no_task, "{reason}: {:?}", report.lines);
+                assert!(!report.changed, "{reason}: {:?}", report.lines);
+                assert!(
+                    report.registered && !report.needs_restart,
+                    "{reason}: a pending restart of its is still one"
+                );
+                assert!(report.lines.iter().any(|line| line.contains(reason)));
+                assert_eq!(fake.capture_endpoints, endpoints, "{reason}");
+                assert_eq!(fake.journal_writes, writes, "{reason}");
+                assert!(com_present(&fake.capture_com));
+                assert!(fake.engine_repair_task_present);
+            }
+            // Any other reason still takes it out.
+            let mut fake = registered();
+            fake.capture_endpoints[0].combined_bluetooth = true;
+            let report = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
+            assert!(report.changed && !report.registered, "{:?}", report.lines);
+            assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+            assert!(!com_present(&fake.capture_com));
+        }
     }
 
     #[test]
