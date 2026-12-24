@@ -2157,10 +2157,6 @@ const LOCAL_SCRATCH: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// Both installers remove exactly CrossFX's own local files on a real uninstall, keep the user's,
-/// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and
-/// every place of the code that writes into the local folder is one of the files above, so that a
-/// new file cannot slip past the policy.
 /// The APO's task: shown by every setup program on every computer, and what it may do there is the
 /// helper's word alone (`crossfx-apo-setup offer`; its lines, reasons and `--apo` words are pinned in
 /// that crate, `offer.rs` and `cli.rs`), which the script asks in the one way it asks a helper before anything is installed.
@@ -2375,6 +2371,10 @@ fn the_packages_apo_item_is_the_helpers_to_offer() {
     );
 }
 
+/// Both installers remove exactly CrossFX's own local files on a real uninstall, keep the user's,
+/// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and
+/// every place of the code that writes into the local folder is one of the files above, so that a
+/// new file cannot slip past the policy.
 #[test]
 fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
     let source = |path: &str| {
