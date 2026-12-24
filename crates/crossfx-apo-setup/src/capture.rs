@@ -2584,10 +2584,11 @@ mod capture_tests {
 
     #[test]
     fn path_e_leaves_the_due_microphone_alone_when_only_the_user_can_decide() {
+        type Spoil = fn(&mut CaptureEndpointSnapshot);
         const VENDOR: &str = "{44444444-4444-4444-8444-444444444444}";
         let h = host();
         let dll = r"C:\Program Files\CrossFX\crossfx_apo.dll";
-        let spoil: [(&str, fn(&mut CaptureEndpointSnapshot)); 2] = [
+        let spoil: [(&str, Spoil); 2] = [
             ("vendor_effects", |ep| {
                 ep.clsid_lists
                     .insert(5, FxValue::Present(vec![VENDOR.to_owned()]));
