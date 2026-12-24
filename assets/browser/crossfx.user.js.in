@@ -1448,7 +1448,9 @@ function createCrossfx(env) {
     }
     const duration = safeRead(el, 'duration');
     const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
-    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || rec.stalled;
+    // The stall guard is about our rate: the reverb without one asks nothing more of the buffer.
+    const stalled = rec.stalled && (effectiveRate() !== null || !reverbMode());
+    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || stalled;
     if (rec.uncontrolled) return 'no';
     if (typeof duration !== 'number' || duration !== duration) return 'wait';
     return NumberIsFinite(duration) && duration >= MIN_DURATION_S ? 'yes' : 'no';

@@ -131,6 +131,39 @@ test('additions: Speed with the reverb; the room stays when only the speed chang
   assert.equal(recordOf(t, el).route.state, 'direct');
 });
 
+test('additions: a source the stall guard gave up still gets the reverb of Normal, and no rate', function () {
+  var t = reverbBoot({ state: { mode: 'speed', rate: 1.25, reverb_on: false } });
+  var el = playRouted(t, { rate: 1, duration: 600 });
+  assert.equal(el.playbackRate, 1.25);
+  for (var i = 0; i < 3; i++) {
+    el.fire('waiting');
+    t.clock.advance(2000);
+  }
+  assert.equal(recordOf(t, el).stalled, true);
+  assert.equal(el.playbackRate, 1);
+  // Normal alone: nothing to do to it, and it is counted as before.
+  serve(t, { mode: 'original', rate: null, reverb_on: false });
+  t.clock.advance(1200);
+  assert.equal(recordOf(t, el).mine, false);
+  assert.equal(lastState(t).x, '1');
+  el._writes = [];
+  serve(t, { mode: 'original', rate: null, reverb_on: true });
+  t.clock.advance(1200);
+  assert.equal(recordOf(t, el).mine, true);
+  assert.equal(recordOf(t, el).route.state, 'reverb');
+  assert.equal(lastState(t).p, '1');
+  assert.equal(lastState(t).r, '1');
+  assert.equal(lastState(t).x, '0');
+  // The same source in Speed again: the guard still holds for the rate.
+  serve(t, { mode: 'speed', rate: 1.25, reverb_on: true });
+  t.clock.advance(1200);
+  assert.equal(recordOf(t, el).mine, false);
+  assert.equal(recordOf(t, el).route.state, 'direct');
+  assert.equal(lastState(t).x, '1');
+  assert.equal(el.playbackRate, 1);
+  assert.equal(el._writes.length, 0, 'the element was never written to');
+});
+
 test('additions: the fail-safe takes the reverb of Normal away and an answer brings it back', function () {
   var t = reverbBoot({ state: { mode: 'original', rate: null, reverb_on: true } });
   var el = playRouted(t);
