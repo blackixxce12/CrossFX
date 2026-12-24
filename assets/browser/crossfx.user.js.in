@@ -228,6 +228,7 @@ function createCrossfx(env) {
   const STALL_WINDOW_MS = 30000;         // the stall guard (§2.1.3.1): 3 waits in 30 s ...
   const STALL_WAITS = 3;
   const SEEK_GRACE_MS = 1000;            // ... not counting a wait within 1 s after a seek
+  const STALL_SKIP_S = 2;                // a seek by less is the player's own, over a gap
   const STALL_REST_MS = 30000;           // smooth playing this long, and the speed is tried again:
   const STALL_REST_MAX_MS = 480000;      // twice as long after every further time, up to this
   // The speed as it is heard (1.3.0): `currentTime` against the clock.
@@ -1441,7 +1442,7 @@ function createCrossfx(env) {
   // Called from the sweep. A second a sweep at most, so that the rare timers of a hidden tab and a PC
   // that slept say nothing.
   function checkStanding(rec, at) {
-    const pos = positionOf(rec.el);
+    const pos = realPositionOf(rec.el);
     if (pos !== rec.standsPos || !isPlaying(rec.el)) {   // NaN too: what cannot be read tells nothing
       rec.standsPos = pos;
       rec.stood = 0;
@@ -1716,6 +1717,25 @@ function createCrossfx(env) {
   // 5 % and is the same twice in a row makes the script write its speed again, by way of one beside
   // it, since an engine may pass over the value it has. Nothing is written to an element that plays
   // as it should.
+  // The browser's own `currentTime`, taken as the script starts: a page may put one of its own on
+  // the element, as coarse as it likes, and that one says nothing of what is heard.
+  const positionNative = (function () {
+    try {
+      const desc = ObjectGetOwnPropertyDescriptor(page.HTMLMediaElement.prototype, 'currentTime');
+      return desc && typeof desc.get === 'function' ? desc.get : null;
+    } catch (e) {
+      return null;
+    }
+  })();
+  function realPositionOf(el) {
+    if (positionNative !== null) {
+      try {
+        const at = ReflectApply(positionNative, el, []);
+        return typeof at === 'number' && NumberIsFinite(at) ? at : NaN;
+      } catch (e) { /* not an element of that prototype: read it plainly */ }
+    }
+    return positionOf(el);
+  }
   function unsteady(rec) {
     rec.paceAt = -1;
     rec.paceWrong = 0;
@@ -1723,7 +1743,7 @@ function createCrossfx(env) {
   // Called from the sweep, after applyOne.
   function checkPace(rec, at) {
     const el = rec.el;
-    const pos = positionOf(el);
+    const pos = realPositionOf(el);
     const ready = safeRead(el, 'readyState');
     if (!rec.ours || !isPlaying(el) || pos !== pos || safeRead(el, 'seeking') === true
       || (typeof ready === 'number' && ready < 3)) {
@@ -1967,8 +1987,10 @@ function createCrossfx(env) {
         rec.seekAt = now();
         rec.smoothSince = rec.seekAt;
         // Elsewhere in the video, with another part of the buffer: the speed is tried again there. A
-        // jump of the A-B repeat is no such move.
-        if (!rec.stalled || (rec.loop !== null && rec.loop.jumping)) break;
+        // jump of the A-B repeat is no such move, nor is the short one with which a player gets over
+        // a gap in its buffer: that is a stall itself.
+        if (!rec.stalled || (rec.loop !== null && rec.loop.jumping)
+          || MathAbs(realPositionOf(el) - rec.standsPos) < STALL_SKIP_S) break;
         const before = rec.uncontrolled;
         rec.stalled = false;
         applyOne(rec);

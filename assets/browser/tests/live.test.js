@@ -328,6 +328,7 @@ test('stall guard: a seek gives the speed a new chance at once; a jump of the A-
   stop(f, 3);
   f.t.clock.advance(5000);
   assert.equal(f.el.playbackRate, 1);
+  f.el.currentTime += 5;
   f.el.fire('seeking');
   assert.equal(f.el.playbackRate, 1.5, 'without a new source');
   f.el.fire('waiting');
@@ -355,6 +356,35 @@ test('stall guard: a seek gives the speed a new chance at once; a jump of the A-
   t.clock.advance(20000);
   assert(el.seeks.length > jumps, 'it went back to A');
   assert.equal(el.playbackRate, 1, 'by itself: no new chance');
+});
+
+test('stall guard: a player that hops over the gaps in its buffer gets no new chance by that', function () {
+  [0.1, 0.5].forEach(function (gap) {
+    var t = boot({ server: new FakeServer({ mode: 'speed', rate: 1.25 }) });
+    var el = withPlayhead(t, playingMedia(t, { duration: 7200 }));
+    t.clock.advance(1000);
+    var changes = 0;
+    var last = el.playbackRate;
+    assert.equal(last, 1.25);
+    for (var s = 0; s < 600; s++) {
+      if (s % 9 === 8) {
+        el.fire('waiting');
+        el.currentTime += gap;
+        t.clock.advance(100);
+        el.fire('playing');
+        t.clock.advance(900);
+      } else {
+        t.clock.advance(1000);
+      }
+      if (el.playbackRate !== last) changes++;
+      last = el.playbackRate;
+    }
+    assert.equal(el.playbackRate, 1, gap + ' s');
+    assert.equal(changes, 1, gap + ' s: given back once');
+    el.currentTime += 30;
+    t.clock.advance(100);
+    assert.equal(el.playbackRate, 1.25, 'a seek of the user is another part of the video');
+  });
 });
 
 test('stall guard: a lower speed is taken at once, the same or a higher one waits', function () {
