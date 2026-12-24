@@ -1,9 +1,39 @@
 # Roadmap
 
-What has shipped in CrossFX 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a plan, not a
-promise: there are no dates, and something that turns out not to work well is changed or left out.
+What has shipped in CrossFX 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
+plan, not a promise: there are no dates, and something that turns out not to work well is changed or left out.
 What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.3.0
+
+### Fewer limits of the APO mode (Windows 11)
+
+Shipped in CrossFX 1.3.0: the output calibration (headphone profile, levels, speaker delays, room
+cuts, channel check, microphone measurement and soft stop) and **Preset by application** work in APO
+mode. The microphone effect takes 1–8 channels at 8–384 kHz, has a live meter and spectrum, and can
+be set up beside or instead of the maker's effects, with audio enhancements turned on, for RAW
+programs and with exclusive control forbidden, each only with your consent. CrossFX says which
+microphone suits it and offers one that does, and the installers have an APO item of their own.
+
+### Calibration
+
+Shipped in CrossFX 1.3.0: a hearing check for headphones, a measurement microphone's calibration
+file with full-range correction of the front speakers, subwoofer alignment, and a search of OPRA's
+list of headphone profiles. Full-range correction and subwoofer alignment were checked on simulated
+rooms only; reports from real speakers, subwoofers and measurement microphones are welcome.
+
+### Speed modes
+
+Shipped in CrossFX 1.3.0: keep the original pitch, speeds of 0.25–4×, rules for sites set only in
+CrossFX, keys on the page with speed-up while held, an A–B repeat, a CFX badge with a panel, and
+reverb at normal and faster speeds. Everything new is off by default.
+
+### Smaller things
+
+Shipped in CrossFX 1.3.0: CrossFX's names on VB-Audio's virtual cable (Windows), `--speed-rate`,
+`--keep-pitch` and an assistant tool for the speed modes, decorations that can move without sound,
+and clean window corners on Windows.
 
 ## CrossFX 1.2.2
 
@@ -62,7 +92,7 @@ installed; the effect steps in where there is none and can be chosen in Settings
 Audio output (Audio mode in 1.2.0). The effect is unsigned, so Smart App Control blocks it and
 CrossFX goes on with the driver or a cable. Exclusive-mode streams, calls on devices with a separate communications mode,
 RAW render streams, unknown modes and unsupported formats play unprocessed; application presets
-and speaker calibration are not available in APO render mode.
+and speaker calibration were not available in APO render mode until 1.3.0.
 
 - **A microphone without a cable in APO mode.** On Windows 11 x64, without a virtual cable,
   CrossFX's capture effect ("CrossFX microphone") runs in Windows' audio engine on one selected
@@ -101,7 +131,8 @@ W4, and an automatic switch while sound plays glides for 1 second. The preset bo
 selector says **One at a time** (W7) and **The application's preset applies to all the sound**
 (W8). `--app-preset`, `--list-apps`, `--status` (`output.app_rule`, `apps[].routed.output`) and
 `--watch` work on Windows; `--app-input-preset` is refused there, programs that share one
-executable are one application, and APO mode has no application presets. The chooser's timings —
+executable are one application, and APO mode had no application presets until 1.3.0. The chooser's
+timings —
 window in front for 3 s, established after 5 s, 0.5/10/30 s releases — remain initial values; the
 live checks on a real PC (design §11) are still pending.
 
@@ -156,7 +187,7 @@ devices, settings and data are not exposed, while the power switch is global and
 microphone processing on or off. Device and program names shown to the assistant are sent to its
 service, which the pane warns about directly.
 
-## After 1.2.0 (1.2.x and later)
+## After 1.3.0
 
 ### A newer driver
 
@@ -164,20 +195,6 @@ A newer signed build of FxSound LLC's driver once it ships with the fixes report
 [#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
 [#12](https://github.com/fxsound2/fxsound-driver/issues/12): bump the pin, reset the release gate
 and run the driver checks in CI again.
-
-### APO calibration and speed-mode extras
-
-- Calibration stages (speaker delays, room cuts, microphone measurement) inside APO render mode:
-  not applied there in 1.2.0.
-- Speed-mode extras requested from TestHydrogen, with no version promised: keep original pitch,
-  per-site rules set only in CrossFX and respecting power-off, hotkeys and hold-to-speed (off by
-  default, no Alt+←/Alt+→), a panel and CFX badge on the page, A–B repeat, speeds 0.25–4× and
-  reverb at normal and fast speeds (which changes the earlier Slowed-only reverb answer).
-
-### More calibration
-
-Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
-correction, the AutoEq database download, and subwoofer alignment.
 
 ### Settings and dialogs in windows of their own
 
@@ -197,22 +214,39 @@ wizards and changelog. Today they are all drawn inside the main window, which gr
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
 cable. CrossFX would present a USB microphone over the open-source
-[usbip-win2](https://github.com/vadimgrn/usbip-win2), whose driver Microsoft has signed. An
-experiment with version 0.9.8.1 on one Windows 11 PC worked: recordings of 60 seconds had no gaps,
-and the microphone came back after repeated connections and after a crash. It is not part of any
-release. The code is in the
+[usbip-win2](https://github.com/vadimgrn/usbip-win2), whose driver Microsoft has signed. It is not
+part of 1.3.0 or any earlier release. The code of the experiment is in the
 [experiment/usb-microphone](https://github.com/blackixxce12/CrossFX/tree/experiment/usb-microphone/crates/crossfx-usbmic)
 branch.
+
+It was tried with version 0.9.8.1 on one Windows 11 PC, with Secure Boot and memory integrity off:
+
+| Check | Result |
+|---|---|
+| U-1: connecting | worked, with administrator rights; without them not tried |
+| U-2: audio transfers in time | worked |
+| U-3: volume | not checked |
+| U-4: 60 seconds of sound, shared (RAW) and exclusive | no gaps |
+| U-5: time stamps and clock | steady, and no recording stayed empty |
+| U-6: Discord, a browser, OBS | not checked |
+| U-7: sleep | not checked |
+| U-8: after the program was killed | cleaned up, and the microphone came back as the same device |
+| U-9: ten reconnections and fifty recordings | no errors, no leak seen, no blue screen |
+
+The delay was not measured; that needs the mode itself. Two things were learned as well. Windows
+put its own voice effect (Voice Clarity) on the new microphone, and with it the test tone was
+recorded as silence in shared mode. And Windows makes the new microphone the default one while it
+is connected.
 
 What has to happen first:
 
 - a USB product id of our own, requested from pid.codes in
   [#1494](https://github.com/pidcodes/pidcodes.github.com/pull/1494);
-- the mode itself: the processed voice instead of the experiment's test tone, and a switch in
-  Settings;
-- a way around Windows' own voice effect (Voice Clarity), which Windows put on the new microphone
-  and which silenced the test tone;
-- checks in Discord, browsers and OBS, with sleep, and with Secure Boot and memory integrity on.
+- the mode itself: the processed voice instead of the experiment's test tone, connecting and
+  cleaning up by itself, and a switch in Settings;
+- a way around Voice Clarity, and a decision about the default microphone;
+- the checks not made yet (volume, call programs, browsers, OBS and sleep), also with Secure Boot
+  and memory integrity on.
 
 Together with the mode, the installers would offer its driver:
 
@@ -244,5 +278,7 @@ there already, and a virtual microphone could be next.
 
 ## Later, perhaps
 
-- Right-to-left text for Arabic and Persian, once the toolkit CrossFX is drawn with supports it.
+- Right-to-left text for Arabic and Persian. The letters inside a word are already right; what
+  remains is putting the words of a line in order, which does not need a newer version of the
+  toolkit CrossFX is drawn with.
 - Signed installers, so that Windows does not warn about them.
