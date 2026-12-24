@@ -333,8 +333,23 @@ fn even_speakers_get_no_filters_and_what_was_saved_is_replaced() {
     let last = (0..5)
         .map(|at| measure(&mut wizard, at, flat(), now))
         .last();
-    assert_eq!(previewed(&last.expect("five")), Some(saved));
+    assert_eq!(previewed(&last.expect("five")), Some(saved.clone()));
     assert!(full(&wizard).result.expect("all five").can_save);
+
+    // With nothing else in it the entry goes too: none is kept that says "switched off" of nothing.
+    let mut alone = corrected;
+    alone.levels_db.clear();
+    alone.speakers_on = false;
+    let (mut wizard, now) = measuring(table(&alone));
+    for at in 0..5 {
+        measure(&mut wizard, at, flat(), now);
+    }
+    let commands = act(&mut wizard, MicFileAction::Save, now);
+    let gone = Command::Remove(DEVICE.to_owned(), String::new());
+    assert!(commands.contains(&gone), "{commands:?}");
+    assert!(!(commands.iter()).any(|command| matches!(command, Command::Save(_))));
+    let view = wizard.view();
+    assert!(view.saved.is_none() && !view.saved_off);
 }
 
 #[test]

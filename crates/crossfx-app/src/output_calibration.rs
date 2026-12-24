@@ -2189,9 +2189,14 @@ impl Wizard {
         commands
     }
 
-    /// Keep `entry` for the device: saved at once (the start page's switches, the end's Save).
+    /// Keep `entry` for the device: saved at once (the start page's switches, the end's Save). One
+    /// with nothing left in it goes: what is saved would be said to be switched off.
     fn store(&mut self, mut entry: OutputCalibration) -> Vec<Command> {
         self.hearing_follows(&mut entry);
+        if entry.is_empty() {
+            self.saved = None;
+            return vec![Command::Remove(self.device.clone(), self.port.clone())];
+        }
         self.saved = Some(entry.clone());
         vec![Command::Save(entry)]
     }
