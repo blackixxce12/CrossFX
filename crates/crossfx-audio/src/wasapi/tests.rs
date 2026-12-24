@@ -1514,11 +1514,41 @@ fn a_tone_of_the_hearing_check_tells_the_volumes_it_is_heard_through() {
     // The next tone tells it whatever was told before: the window counts on hearing it.
     h.send(UiToAudio::PlayProbe(request(3, tone)));
     assert_eq!(told(&mut h), moved);
+    // A device that does not answer once has not changed its volume (N14-3): nothing is told, and
+    // the next tone tells what it said last. What it then says is heard again.
+    let fail = |h: &mut Harness, id: &str| {
+        let mut mixer = h.fake().mixer.lock().expect("the mixer");
+        assert!(mixer.devices.remove(id).is_some());
+    };
+    for id in [speakers().id, fxsound().id] {
+        fail(&mut h, &id);
+        h.tick(Duration::from_millis(300));
+        assert!(told(&mut h).is_empty(), "{id} did not answer");
+    }
+    h.send(UiToAudio::PlayProbe(request(4, tone)));
+    assert_eq!(told(&mut h), moved);
+    set(&mut h, &speakers().id, -9.0);
+    set(&mut h, &fxsound().id, -4.0);
+    h.tick(Duration::from_millis(300));
+    assert!(told(&mut h).is_empty(), "back, and the same");
+    fail(&mut h, &speakers().id);
+    h.tick(Duration::from_millis(300));
+    set(&mut h, &speakers().id, -20.0);
+    h.tick(Duration::from_millis(300));
+    let changed = told(&mut h);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].levels_db, [-4.0, -4.0, -20.0, -20.0]);
     // With the silence gone nobody listens, and nothing is read any more.
     h.tick(test_sound::SILENCE_LONGEST + Duration::from_millis(100));
     set(&mut h, &speakers().id, -3.0);
     h.tick(Duration::from_millis(300));
     assert!(told(&mut h).is_empty());
+    // A lane that leaves its device remembers nothing of it.
+    h.engine.stop_lane(OUT, Stop::Keep);
+    assert_eq!(
+        h.engine.tone_volumes,
+        crossfx_core::calibration::LastVolumes::default()
+    );
 }
 
 /// The calibration window's test sound (AGENTS.md 3.13, design §4.3, §4.4): handed to the output

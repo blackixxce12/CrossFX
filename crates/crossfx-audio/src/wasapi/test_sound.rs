@@ -33,13 +33,14 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest, ProbeSound,
-    ProbeVolume,
+    LastVolumes, PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest,
+    ProbeSound, ProbeVolume,
 };
 use crossfx_core::messages::{AudioToUi, DspEvent};
 
 use super::com::{self, Woken};
 use super::format::StreamFormat;
+use super::levelling::EndpointLevel;
 use super::{Engine, System};
 
 /// The longest the stream of silence stays after the last request: its wait to start, the longest a
@@ -166,18 +167,20 @@ impl<S: System> Engine<S> {
 
     /// Read the volumes a tone is heard through — of the device `runs_on`, the lane's own virtual
     /// one, and of the real one, which are the same in APO mode — and tell the GUI when they are
-    /// not what it was told.
+    /// not what it was told. A device that does not answer stands at what it said last: one failed
+    /// reading must not cost the user every answer given so far.
     fn tell_tone_volume(&mut self, runs_on: &str, now: Instant) {
         let real = self.lanes.get(DeviceDirection::Output).target.clone();
-        let mut volume = ProbeVolume::default();
-        for id in std::iter::once(runs_on).chain(real.as_deref().filter(|real| *real != runs_on)) {
-            if let Some(level) =
-                (self.system.endpoint_level(id)).filter(super::levelling::EndpointLevel::is_known)
-            {
-                volume.muted |= level.muted;
-                volume.levels_db.extend(level.channels);
-            }
-        }
+        let system = &mut self.system;
+        let devices = std::iter::once(runs_on).chain(real.as_deref().filter(|id| *id != runs_on));
+        let volume = self.tone_volumes.through(devices.map(|id| {
+            let level = (system.endpoint_level(id)).filter(EndpointLevel::is_known);
+            let read = level.map(|level| ProbeVolume {
+                levels_db: level.channels,
+                muted: level.muted,
+            });
+            (id.to_owned(), read)
+        }));
         let told = self.tone_volume.take();
         if told.as_ref().is_none_or(|(told, _)| *told != volume) {
             self.notify(AudioToUi::ToneVolume(volume.clone()));
@@ -264,6 +267,7 @@ impl<S: System> Engine<S> {
         self.interrupt_measure(Instant::now());
         self.stop_apo_probe();
         self.probe_silence = None;
+        self.tone_volumes = LastVolumes::default();
     }
 
     pub(super) fn wake_output_stream(&self) {

@@ -2178,6 +2178,8 @@ pub(crate) struct Engine<S: System> {
     /// The volumes the hearing check's last tone is heard through, as the GUI was told, and when
     /// they were read (`test_sound`); `None` for any other sound.
     tone_volume: Option<(crossfx_core::calibration::ProbeVolume, Instant)>,
+    /// What was last read of the devices a tone is heard through, for a reading that fails.
+    tone_volumes: crossfx_core::calibration::LastVolumes,
     /// What the effect plays besides the presets, in APO mode.
     apo_stages: apo_stages::StagesLink,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
@@ -2535,6 +2537,7 @@ impl<S: System> Engine<S> {
             calibration,
             probe_silence: None,
             tone_volume: None,
+            tone_volumes: crossfx_core::calibration::LastVolumes::default(),
             apo_stages: apo_stages::StagesLink::default(),
             measurement_hold: false,
             measure: None,

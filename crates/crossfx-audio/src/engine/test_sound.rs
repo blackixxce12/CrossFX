@@ -322,29 +322,37 @@ pub(super) fn stop(shared: &mut Shared, now: Instant) {
 
 /// Tell the GUI the volumes a tone of the hearing check is heard through
 /// ([`AudioToUi::ToneVolume`]), when they are not what it was told: the output lane's own, which is
-/// CrossFX's sink's, and the real device's on its active port, where its card says it. Only read.
+/// CrossFX's sink's, and the real device's on its active port, where its card says it. Only read. A
+/// card sends its list of routes one by one, and the device's may not be in it yet: the device then
+/// stands at what it said last, since this must not cost the user every answer given so far.
 fn tell_tone_volume(shared: &mut Shared) {
     let lane = shared.lanes.get(DeviceDirection::Output);
     let own = lane.volume.snapshot();
-    let mut volume = ProbeVolume {
+    let own = ProbeVolume {
         levels_db: (own.effective(lane.volume.channels()).into_iter())
             .map(ProbeVolume::db)
             .collect(),
         muted: own.mute,
     };
     let target = (lane.nodes.as_ref()).map(|nodes| (nodes.target.clone(), nodes.target_serial));
-    if let Some((target, serial)) = target
-        && let Some(device) = shared.devices.iter().find(|device| {
+    let real = target.map(|(target, serial)| {
+        let device = shared.devices.iter().find(|device| {
             device.direction == DeviceDirection::Output && is_same_node(&target, serial, device)
-        })
-        && let Some((card, profile)) = device
-            .card_id
-            .and_then(|id| shared.card_routes.get(&id))
-            .zip(device.profile_device)
-    {
-        let levels = card.levels_cdb(profile).iter();
-        (volume.levels_db).extend(levels.map(|level| *level as f32 / 100.0));
-    }
+        });
+        let levels = device.and_then(|device| {
+            let card = shared.card_routes.get(&device.card_id?)?;
+            Some(card.levels_cdb(device.profile_device?))
+        });
+        let read = levels
+            .filter(|levels| !levels.is_empty())
+            .map(|levels| ProbeVolume {
+                levels_db: (levels.iter().map(|level| *level as f32 / 100.0)).collect(),
+                muted: false,
+            });
+        (format!("{target} {serial:?}"), read)
+    });
+    let volume = (shared.tone_volumes)
+        .through(std::iter::once((SINK_NODE_NAME.to_owned(), Some(own))).chain(real));
     if shared.tone_volume.as_ref() != Some(&volume) {
         shared.notify(AudioToUi::ToneVolume(volume.clone()));
         shared.tone_volume = Some(volume);

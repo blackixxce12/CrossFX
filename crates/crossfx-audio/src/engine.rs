@@ -2327,6 +2327,8 @@ struct Shared {
     /// The volumes the hearing check's last tone is heard through, as the GUI was told
     /// (`test_sound::tell_tone_volume`); `None` for any other sound.
     tone_volume: Option<crossfx_core::calibration::ProbeVolume>,
+    /// What was last read of the devices a tone is heard through, for when one says nothing.
+    tone_volumes: crossfx_core::calibration::LastVolumes,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
     /// that mix the computer's sound into the microphone or re-route either lane on their own
     /// must consult, staying quiet while it is `true`. Set only by the measurement request and
@@ -2406,6 +2408,7 @@ impl Shared {
             lane_events: PerDirection::default(),
             probe_silence: None,
             tone_volume: None,
+            tone_volumes: crossfx_core::calibration::LastVolumes::default(),
             probe_live: None,
             measurement_hold: false,
             measure: None,
@@ -3797,6 +3800,7 @@ fn close_session(shared: &mut Shared) {
     shared.probe_silence = None;
     shared.probe_live = None;
     shared.tone_volume = None;
+    shared.tone_volumes = crossfx_core::calibration::LastVolumes::default();
     // The echo canceller first. It is on a connection of its own (`aec`), so nothing here depends
     // on it, but it was loaded for this server and these devices, and it is loaded again for the
     // next ones once the lanes are back. Its source goes from the registry with the rest.
