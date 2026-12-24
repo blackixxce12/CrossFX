@@ -7865,7 +7865,7 @@ impl App {
     /// Whether anybody outside the window reads the microphone's meters now: a `--watch --meters`
     /// stream, said with every tick ([`crate::events::fan_out`]).
     ///
-    /// Not the hold of [`App::hold_microphone_as_needed`]: a status bar is no reason to switch the
+    /// Not the hold of `App::hold_microphone_as_needed`: a status bar is no reason to switch the
     /// microphone on. In the APO mode the effect is asked to measure what some program records
     /// anyway; it does not measure unasked, and only the window used to ask.
     pub fn watch_input_meters(&mut self, watched: bool) {
