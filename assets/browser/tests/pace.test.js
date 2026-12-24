@@ -140,6 +140,32 @@ test('pace: ten minutes of a healthy element bring no write, whatever rounds or 
   });
 });
 
+test('pace: a page with a coarse `currentTime` of its own is not believed', function () {
+  [0.8, 0.9, 1.1, 1.25].forEach(function (rate) {
+    [0.5, 1, 100000].forEach(function (rounding) {
+      var t = makeEnv({ server: new FakeServer({ mode: 'speed', rate: rate }) });
+      Object.defineProperty(t.env.page.HTMLMediaElement.prototype, 'currentTime', { configurable: true,
+        get: function () { return this.realTime ? this.realTime() : 0; }, set: function () {} });
+      t.cf = createCrossfx(t.env).start();
+      var el = withPlayhead(t, t.page.media({ duration: 7200, rate: 1 }));
+      el.realTime = function () {
+        el.rounding = 0;
+        var at = el.currentTime;
+        el.rounding = rounding;
+        return at;
+      };
+      el.rounding = rounding;
+      el.play();
+      t.clock.advance(1000);
+      el._writes = [];
+      t.clock.advance(600000);
+      var what = rate + ', ' + rounding;
+      assert.equal(el._writes.length, 0, what);
+      assert.deepEqual([lastState(t).p, lastState(t).x, lastState(t).f], ['1', '0', undefined], what);
+    });
+  });
+});
+
 test('pace: rare timers of a hidden tab, a PC that slept and a clock that was set judge nothing', function () {
   var t = makeEnv();
   var step = 1;
