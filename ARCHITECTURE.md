@@ -3535,7 +3535,7 @@ is not what the lockfiles produce, which CI runs, and
 after a change to `Cargo.lock` or `apo/Cargo.lock`. Without either variable the test makes no
 comparison, so a package build's check, offline and with its own target's crates only, passes it.
 One of the crates brings faces rather than
-code: egui's `epaint_default_fonts` 0.38.0. The window starts from egui's own set of faces and puts
+code: egui's `epaint_default_fonts` 0.38.1. The window starts from egui's own set of faces and puts
 its own before them, so three of that crate's faces are compiled into the binary as well: Ubuntu
 Light (Ubuntu Font Licence 1.0, copyright Canonical Ltd.), Hack (MIT, and the Bitstream Vera
 licence of the face it grew from) and egui's icons, a subset of emoji-icon-font (MIT). Their

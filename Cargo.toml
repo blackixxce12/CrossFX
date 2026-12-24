@@ -48,12 +48,12 @@ crossfx-hardening = { path = "crates/crossfx-hardening" }
 crossfx-policy = { path = "crates/crossfx-policy" }
 crossfx-apo-setup = { path = "crates/crossfx-apo-setup" }
 
-egui = "=0.38.0"
+egui = "=0.38.1"
 # `clipboard` is the system clipboard, a feature of its own since eframe 0.37: without it what is
 # copied stays inside the program (`crates/crossfx-app/tests/window_features.rs`).
 # `wayland` and `x11` are winit's Linux backends and do nothing on Windows, where winit always
 # drives a Win32 window; `glow` is OpenGL on both.
-eframe = { version = "=0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 
 pipewire = "0.10.1"
 libspa = "0.10.1"
@@ -61,8 +61,11 @@ libspa = "0.10.1"
 # module uses them, for the one call the safe crate does not wrap (`pw_context_load_module`).
 pipewire-sys = "0.10.1"
 
-resvg = "0.50.0"
-usvg = "0.50.0"
+# Without their default features: CrossFX draws only its own icons, which hold no text, no embedded
+# picture and no compression (a test in `crossfx-ui/src/assets.rs`). The `text` feature would bring
+# a second copy of the font crates egui is built on.
+resvg = { version = "0.51.0", default-features = false }
+usvg = { version = "0.51.0", default-features = false }
 tiny-skia = "0.12.0"
 # The name table and the character map of a font the user hands CrossFX: whether a file is a
 # Gilroy, which of its faces, and whether it has the letters of the language in force
@@ -126,7 +129,7 @@ trash = { version = "5.4.0", default-features = false, features = ["coinit_apart
 windows = "0.101.0"
 windows-core = "0.101.0"
 # Windows only. The notification-area icon and its menu, in place of the StatusNotifierItem tray.
-tray-icon = { version = "0.28.0", default-features = false }
+tray-icon = { version = "0.29.0", default-features = false }
 # Windows only, a build-dependency of crossfx-app: compiles crossfx.exe's icon, version
 # information and manifest with the SDK's rc.exe (crates/crossfx-app/build.rs). Without its
 # default `toml` feature, which reads the strings from [package.metadata]: build.rs sets them.
