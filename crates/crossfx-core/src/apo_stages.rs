@@ -15,6 +15,14 @@
 //! | 388 | 52 | the delays: 13 × `f32` ms |
 //! | 440 | 76 | the room cuts: count `u8`, 3 reserved, 6 × (fc, gain, Q `f32`) |
 //! | 516 | 32 | the test sound: window's generation `u32`, id `u64`, sound, two arguments, listening, step, three positions `u8`, volume `f32` dB, 8 reserved |
+//! | 548 | 56 | the hearing check: 7 gains `f32` dB for the left side, 7 for the right |
+//! | 604 | 152 | the full-range response, for the left speaker and then the right: count `u8`, 3 reserved, 6 × (fc, gain, Q `f32`) |
+//!
+//! The sounds: 1 a channel (its index), 2 the front pair, 3 the phase page's (the channel inverted,
+//! 1 when it is first), 4 the timing bursts (three positions, each one up, 0 for none), 5 the bass
+//! sweep, 6 a tone of the hearing check (the index of its frequency, the dB it is turned down by;
+//! the first position byte is the ear: 1 left, 2 right, 3 both), 7 the full-range sweeps (two
+//! positions), 8 the subwoofer's alignment.
 //!
 //! A writer uses it only when there is something in it ([`ApoStages::is_empty`]), and an effect
 //! that knows only v1.1 or v1.0 ignores it, so an old effect plays the presets as before.
@@ -25,17 +33,19 @@
 //! here and not trusted from the writer. The loudness of the test sound is not on the wire: only who
 //! listens, how often "Louder" was pressed and where the device's volume stands, from which the
 //! effect works out a gain that no value of theirs lifts over the lane's own limits
-//! (`crossfx_dsp::probe::effect_gain_db`).
+//! (`crossfx_dsp::probe::effect_gain_db`). A tone of the hearing check has one ceiling, the
+//! headphones' row, whatever stands in those bytes.
 
 use crate::apo::{APO_BLOB_BODY_LEN_V1_1, APO_BLOB_HEADER_LEN};
 use crate::calibration::{
-    CalibrationSpec, DELAY_MS, FilterKind, Listening, MOST_FILTERS, MOST_ROOM_CUTS, MeasureKind,
-    Position, ProbePhase, ProbeReport, ProbeSound, ProfileFilter, ProfileSpec, RoomCut, RoomSpec,
-    SpeakerSpec, TIMING_GROUP, TimingSpec,
+    CalibrationSpec, DELAY_MS, Ear, FilterKind, HEARING_BANDS, HearingSpec, Listening,
+    MOST_FILTERS, MOST_RESPONSE_FILTERS, MOST_ROOM_CUTS, MeasureKind, Position, ProbePhase,
+    ProbeReport, ProbeSound, ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut,
+    RoomSpec, SpeakerSpec, TIMING_GROUP, TimingSpec, tone_is_known,
 };
 
 /// Bytes of the v1.2 extension.
-pub const APO_BLOB_STAGES_EXT_LEN: usize = 548;
+pub const APO_BLOB_STAGES_EXT_LEN: usize = 756;
 /// Body bytes of blob v1.2: the v1.1 body followed by [`APO_BLOB_STAGES_EXT_LEN`].
 pub const APO_BLOB_BODY_LEN_V1_2: usize = APO_BLOB_BODY_LEN_V1_1 + APO_BLOB_STAGES_EXT_LEN;
 
@@ -48,6 +58,13 @@ const FLAG_COMPARE: u32 = 1 << 5;
 const FLAG_PREVIEW: u32 = 1 << 6;
 const FLAG_SWAP_FRONT: u32 = 1 << 7;
 const FLAG_PROBE: u32 = 1 << 8;
+const FLAG_HEARING: u32 = 1 << 9;
+const FLAG_RESPONSE: u32 = 1 << 10;
+const FLAG_COMPARE_HEARING: u32 = 1 << 11;
+
+/// Where the hearing check's gains start, and each side of the full-range response.
+const HEARING_AT: usize = 548;
+const RESPONSE_AT: [usize; 2] = [604, 680];
 
 /// FILETIME ticks (100 ns) in one second.
 const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -77,7 +94,7 @@ impl ApoProbeArm {
     /// Whether it is a microphone measurement's signal, which bypasses the speakers and the room.
     #[must_use]
     pub const fn is_measure(&self) -> bool {
-        matches!(self.sound, ProbeSound::Measure(_))
+        self.sound.is_measure()
     }
 
     /// Whether it may still start at `now` in an effect that has been up since `since` (both UTC
@@ -127,6 +144,9 @@ impl ApoStages {
             (FLAG_PREVIEW, calibration.preview),
             (FLAG_SWAP_FRONT, speakers.swap_front),
             (FLAG_PROBE, self.probe.is_some()),
+            (FLAG_HEARING, calibration.hearing.is_some()),
+            (FLAG_RESPONSE, calibration.response.is_some()),
+            (FLAG_COMPARE_HEARING, calibration.compare_hearing),
         ] {
             if on {
                 flags |= flag;
@@ -180,7 +200,9 @@ impl ApoStages {
         if let Some(arm) = &self.probe {
             probe[0..4].copy_from_slice(&arm.generation.to_le_bytes());
             probe[4..12].copy_from_slice(&arm.id.to_le_bytes());
-            let mut channels = [None; TIMING_GROUP];
+            // 0 is "none", so a position is written one up.
+            let named = |position: Position| position.index() as u8 + 1;
+            let mut places = [0_u8; TIMING_GROUP];
             let (sound, first, second) = match arm.sound {
                 ProbeSound::Channel(channel) => (1, channel, 0),
                 ProbeSound::Front => (2, 0, 0),
@@ -188,24 +210,58 @@ impl ApoStages {
                     invert,
                     inverted_first,
                 } => (3, invert, u8::from(inverted_first)),
-                ProbeSound::Measure(MeasureKind::Timing { channels: named }) => {
-                    channels = named;
+                ProbeSound::Measure(MeasureKind::Timing { channels }) => {
+                    places = channels.map(|channel| channel.map_or(0, named));
                     (4, 0, 0)
                 }
                 ProbeSound::Measure(MeasureKind::Bass) => (5, 0, 0),
+                ProbeSound::Tone { ear, hz, down } => {
+                    places[0] = match ear {
+                        Ear::Left => 1,
+                        Ear::Right => 2,
+                        Ear::Both => 3,
+                    };
+                    (6, hz, down)
+                }
+                ProbeSound::Measure(MeasureKind::Full { channels }) => {
+                    for (place, channel) in places.iter_mut().zip(channels) {
+                        *place = channel.map_or(0, named);
+                    }
+                    (7, 0, 0)
+                }
+                ProbeSound::Measure(MeasureKind::Sub) => (8, 0, 0),
             };
             probe[12] = sound;
             probe[13] = first;
             probe[14] = second;
             probe[15] = u8::from(arm.listening == Listening::Speakers);
             probe[16] = arm.step;
-            for (slot, position) in probe[17..20].iter_mut().zip(channels) {
-                // 0 is "none", so a position is written one up.
-                *slot = position.map_or(0, |position| position.index() as u8 + 1);
-            }
+            probe[17..20].copy_from_slice(&places);
             probe[20..24].copy_from_slice(&arm.volume_db.to_le_bytes());
         }
         out.extend_from_slice(&probe);
+
+        let hearing = calibration
+            .hearing
+            .map_or([[0.0; HEARING_BANDS]; 2], |hearing| {
+                [hearing.left_db, hearing.right_db]
+            });
+        for gain in hearing.as_flattened() {
+            put(out, *gain);
+        }
+
+        let response = calibration.response.unwrap_or(ResponseSpec::NONE);
+        for (filters, len) in [
+            (&response.left, response.len_l),
+            (&response.right, response.len_r),
+        ] {
+            out.extend_from_slice(&[len, 0, 0, 0]);
+            for filter in filters {
+                put(out, filter.fc);
+                put(out, filter.gain_db);
+                put(out, filter.q);
+            }
+        }
         debug_assert_eq!(out.len() - start, APO_BLOB_STAGES_EXT_LEN);
     }
 
@@ -304,6 +360,37 @@ impl ApoStages {
             None
         };
 
+        let hearing = if on(FLAG_HEARING) {
+            let mut gains = [[0.0_f32; HEARING_BANDS]; 2];
+            for (index, gain) in gains.as_flattened_mut().iter_mut().enumerate() {
+                *gain = number(HEARING_AT + index * 4)?;
+            }
+            HearingSpec::new(gains[0], gains[1])
+        } else {
+            None
+        };
+
+        let response = if on(FLAG_RESPONSE) {
+            let mut sides = [[ResponseFilter::NONE; MOST_RESPONSE_FILTERS]; 2];
+            let mut lens = [0_usize; 2];
+            for ((filters, len), start) in sides.iter_mut().zip(&mut lens).zip(RESPONSE_AT) {
+                *len = usize::from(*ext.get(start)?);
+                for (index, filter) in filters.iter_mut().enumerate().take(*len) {
+                    let at = start + 4 + index * 12;
+                    *filter = ResponseFilter {
+                        fc: number(at)?,
+                        gain_db: number(at + 4)?,
+                        q: number(at + 8)?,
+                    };
+                }
+            }
+            (sides[0].get(..lens[0]))
+                .zip(sides[1].get(..lens[1]))
+                .and_then(|(left, right)| ResponseSpec::new(left, right))
+        } else {
+            None
+        };
+
         Some(Self {
             soft_stop: on(FLAG_SOFT_STOP),
             calibration: CalibrationSpec {
@@ -311,7 +398,10 @@ impl ApoStages {
                 speakers,
                 timing,
                 room,
+                hearing,
+                response,
                 compare: on(FLAG_COMPARE),
+                compare_hearing: on(FLAG_COMPARE_HEARING),
                 preview: on(FLAG_PREVIEW),
             },
             probe,
@@ -322,6 +412,12 @@ impl ApoStages {
 /// The test sound's 32 bytes; `None` for anything this version cannot play exactly as asked.
 fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
     let id = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
+    let position = |at: usize| -> Option<Option<Position>> {
+        match usize::from(*bytes.get(at)?).checked_sub(1) {
+            None => Some(None),
+            Some(index) => Position::ALL.get(index).map(|&position| Some(position)),
+        }
+    };
     let sound = match *bytes.get(12)? {
         1 => ProbeSound::Channel(*bytes.get(13)?),
         2 => ProbeSound::Front,
@@ -335,11 +431,8 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
         },
         4 => {
             let mut channels = [None; TIMING_GROUP];
-            for (slot, &raw) in channels.iter_mut().zip(bytes.get(17..20)?) {
-                *slot = match usize::from(raw).checked_sub(1) {
-                    None => None,
-                    Some(index) => Some(*Position::ALL.get(index)?),
-                };
+            for (index, slot) in channels.iter_mut().enumerate() {
+                *slot = position(17 + index)?;
             }
             if channels.iter().all(Option::is_none) {
                 return None;
@@ -347,6 +440,30 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
             ProbeSound::Measure(MeasureKind::Timing { channels })
         }
         5 => ProbeSound::Measure(MeasureKind::Bass),
+        6 => {
+            let (hz, down) = (*bytes.get(13)?, *bytes.get(14)?);
+            if !tone_is_known(hz, down) {
+                return None;
+            }
+            ProbeSound::Tone {
+                ear: match *bytes.get(17)? {
+                    1 => Ear::Left,
+                    2 => Ear::Right,
+                    3 => Ear::Both,
+                    _ => return None,
+                },
+                hz,
+                down,
+            }
+        }
+        7 => {
+            let channels = [position(17)?, position(18)?];
+            if channels.iter().all(Option::is_none) {
+                return None;
+            }
+            ProbeSound::Measure(MeasureKind::Full { channels })
+        }
+        8 => ProbeSound::Measure(MeasureKind::Sub),
         _ => return None,
     };
     if id == 0 {
@@ -356,8 +473,8 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
         id,
         generation: u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?),
         sound,
-        // Anything but a plain "speakers" is the headphones' quiet row.
-        listening: if *bytes.get(15)? == 1 {
+        // Anything but a plain "speakers" is the headphones' quiet row, and a tone is always in it.
+        listening: if *bytes.get(15)? == 1 && !matches!(sound, ProbeSound::Tone { .. }) {
             Listening::Speakers
         } else {
             Listening::Headphones
@@ -508,6 +625,13 @@ mod tests {
                 q: 1.0 + index as f32,
             })
             .collect();
+        let response: Vec<ResponseFilter> = (0..MOST_RESPONSE_FILTERS)
+            .map(|index| ResponseFilter {
+                fc: 350.0 + 1500.0 * index as f32,
+                gain_db: 3.0 - 1.5 * index as f32,
+                q: 0.5 + 0.25 * index as f32,
+            })
+            .collect();
         let mut speakers = SpeakerSpec {
             swap_front: true,
             ..SpeakerSpec::NEUTRAL
@@ -526,7 +650,13 @@ mod tests {
                 speakers: Some(speakers),
                 timing: Some(timing),
                 room: RoomSpec::new(&cuts),
+                hearing: HearingSpec::new(
+                    [0.0, 0.5, 1.0, 2.0, 3.5, 5.0, 6.0],
+                    [6.0, 5.5, 4.0, 3.0, 2.0, 1.0, 0.25],
+                ),
+                response: ResponseSpec::new(&response, &response[1..]),
                 compare: true,
+                compare_hearing: true,
                 preview: true,
             },
             probe: Some(ApoProbeArm {
@@ -568,7 +698,7 @@ mod tests {
         );
         let bytes = encode_apo_blob(&sent);
         assert_eq!(bytes.len(), APO_BLOB_LARGEST_LEN);
-        assert_eq!(bytes.len(), 952);
+        assert_eq!(bytes.len(), 1160);
         assert!(bytes.len() <= APO_BLOB_MAX_LEN);
         let back = decode_apo_blob(&bytes).expect("decodes");
         assert_eq!(back.minor, 2);
@@ -591,6 +721,28 @@ mod tests {
                 inverted_first: false,
             },
             ProbeSound::Measure(MeasureKind::Bass),
+            ProbeSound::Measure(MeasureKind::Full {
+                channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+            }),
+            ProbeSound::Measure(MeasureKind::Full {
+                channels: [None, Some(Position::TopCentre)],
+            }),
+            ProbeSound::Measure(MeasureKind::Sub),
+            ProbeSound::Tone {
+                ear: Ear::Left,
+                hz: 0,
+                down: 0,
+            },
+            ProbeSound::Tone {
+                ear: Ear::Right,
+                hz: 6,
+                down: crate::calibration::TONE_MOST_DOWN,
+            },
+            ProbeSound::Tone {
+                ear: Ear::Both,
+                hz: 3,
+                down: crate::calibration::TONE_SILENT,
+            },
         ] {
             let stages = ApoStages {
                 probe: Some(ApoProbeArm {
@@ -701,8 +853,55 @@ mod tests {
             assert_eq!(read.calibration.room, None, "at {at}");
             assert_eq!(read.calibration.timing, whole.calibration.timing);
         }
+        // The hearing check: a cut, a gain too high, on either side. Only it is off.
+        for (at, value) in [
+            (548, -0.5),
+            (572, 6.5),
+            (576, f32::NAN),
+            (600, f32::INFINITY),
+        ] {
+            let read = damaged(at, value.to_le_bytes());
+            assert_eq!(read.calibration.hearing, None, "at {at}");
+            assert_eq!(read.calibration.response, whole.calibration.response);
+            assert_eq!(read.calibration.profile, whole.calibration.profile);
+            assert_eq!(read.probe, whole.probe);
+        }
+        // The full-range response: too many filters on a side, a frequency in the bass, a gain too
+        // high, a Q too narrow, in the first place of a side and in the last.
+        for (at, bytes) in [
+            (604, [7, 0, 0, 0]),
+            (680, [255, 0, 0, 0]),
+            (608, 349.0_f32.to_le_bytes()),
+            (612, 3.5_f32.to_le_bytes()),
+            (616, 2.5_f32.to_le_bytes()),
+            (676, nan),
+            (740, (-6.5_f32).to_le_bytes()),
+        ] {
+            let read = damaged(at, bytes);
+            assert_eq!(read.calibration.response, None, "at {at}");
+            assert_eq!(read.calibration.hearing, whole.calibration.hearing);
+            assert_eq!(read.calibration.room, whole.calibration.room);
+        }
         // The test sound: no such sound, an order that is neither, no such position, no channel.
-        assert_eq!(damaged(528, [6, 0, 0, 1]).probe, None);
+        assert_eq!(damaged(528, [9, 0, 0, 1]).probe, None);
+        // A tone: no such frequency, turned down further than there is, no such ear. The sound's
+        // bytes here say "speakers" and step 3, and its first position byte is 2.
+        assert_eq!(damaged(528, [6, 7, 0, 1]).probe, None);
+        assert_eq!(damaged(528, [6, 0, 71, 1]).probe, None);
+        assert_eq!(damaged(528, [6, 0, 254, 1]).probe, None);
+        let tone = damaged(528, [6, 1, 30, 1]).probe.expect("a tone");
+        assert_eq!(
+            (tone.sound, tone.listening),
+            (
+                ProbeSound::Tone {
+                    ear: Ear::Right,
+                    hz: 1,
+                    down: 30
+                },
+                Listening::Headphones
+            ),
+            "always the headphones' row"
+        );
         assert_eq!(damaged(528, [3, 0, 2, 1]).probe, None);
         assert_eq!(damaged(532, [3, 1, 0, 14]).probe, None);
         assert_eq!(damaged(532, [3, 0, 0, 0]).probe, None);
@@ -740,6 +939,22 @@ mod tests {
                 }
                 if let Some(room) = read.stages.calibration.room {
                     assert!(room.cuts().iter().all(RoomCut::is_valid));
+                }
+                if let Some(hearing) = read.stages.calibration.hearing {
+                    assert_eq!(
+                        HearingSpec::new(hearing.left_db, hearing.right_db),
+                        Some(hearing)
+                    );
+                }
+                if let Some(response) = read.stages.calibration.response {
+                    let mut both = response.left().iter().chain(response.right());
+                    assert!(both.all(ResponseFilter::is_valid));
+                }
+                if let Some(arm) = read.stages.probe
+                    && let ProbeSound::Tone { hz, down, .. } = arm.sound
+                {
+                    assert!(tone_is_known(hz, down));
+                    assert_eq!(arm.listening, Listening::Headphones);
                 }
             }
         }

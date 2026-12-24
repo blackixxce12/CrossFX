@@ -1,13 +1,17 @@
 //! Output calibration (AGENTS.md 3.13): what CrossFX keeps for each real output device, and what
 //! of it the music lane plays.
 //!
-//! Two parts, each switched on its own, for one device and port:
+//! The parts, each switched on its own, for one device and port:
 //!
 //! * **The headphone profile**: up to [`MOST_FILTERS`] peak and shelf filters and a preamp, read
 //!   from a file the user chose (AutoEq's "EqualizerAPO ParametricEq"). Played first inside the
 //!   music chain, in front of the presets (`crossfx_dsp::correction`).
 //! * **The speakers**: the front pair swapped, a channel's polarity inverted, a channel turned down.
 //!   Played last, behind the volume (`crossfx_dsp::speakers`).
+//! * **The hearing check** (1.3.0): what each ear of the person needs, seven gains a side, played
+//!   behind the volume and in front of the test sounds (`crossfx_dsp::side_eq`).
+//! * **The full-range response** (1.3.0): a few wide filters for each front speaker, found with a
+//!   calibrated microphone, played behind the speakers part (`crossfx_dsp::side_eq`).
 //!
 //! The settings keep one [`OutputCalibration`] per device and port in `output_calibrations`. A file
 //! from 1.1.2 or older has none and reads as before; this version writes the key only when there is
@@ -59,6 +63,31 @@ pub const ROOM_FC_HZ: std::ops::RangeInclusive<f32> = 30.0..=300.0;
 pub const ROOM_GAIN_DB: std::ops::RangeInclusive<f32> = -12.0..=0.0;
 /// A room cut's Q.
 pub const ROOM_Q: std::ops::RangeInclusive<f32> = 0.5..=8.0;
+
+/// The frequencies of the hearing check, Hz: its tones, and the centres of its gains.
+pub const HEARING_HZ: [f32; HEARING_BANDS] =
+    [500.0, 1000.0, 2000.0, 3000.0, 4000.0, 6000.0, 8000.0];
+/// How many frequencies the hearing check has.
+pub const HEARING_BANDS: usize = 7;
+/// The gains the hearing check may give, dB. Raises only: what is raised is taken off again by the
+/// stage's preamp, so no frequency gets louder than it came.
+pub const HEARING_GAIN_DB: std::ops::RangeInclusive<f32> = 0.0..=6.0;
+/// The Q of the hearing check's peaks.
+pub const HEARING_Q: f32 = 1.4;
+/// Where a threshold of the hearing check may stand, dB against the loudest tone it plays.
+pub const HEARING_THRESHOLD_DB: std::ops::RangeInclusive<f32> = -70.0..=0.0;
+/// What the settings keep for a frequency that was not heard even at the loudest tone: above every
+/// threshold there is, and a plain number, which every TOML reader takes.
+pub const HEARING_NOT_HEARD: f32 = 1.0;
+
+/// The most filters of the full-range response, per side.
+pub const MOST_RESPONSE_FILTERS: usize = 6;
+/// The centre frequencies its filters may have, Hz: above the room bass cuts.
+pub const RESPONSE_FC_HZ: std::ops::RangeInclusive<f32> = 350.0..=10_000.0;
+/// The gains its filters may have, dB.
+pub const RESPONSE_GAIN_DB: std::ops::RangeInclusive<f32> = -6.0..=3.0;
+/// The Q its filters may have: wide ones only.
+pub const RESPONSE_Q: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 
 /// The kind of a profile's filter: the three the importer reads (design §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +440,141 @@ impl TimingSpec {
     }
 }
 
+/// What the hearing check found each ear needs, as the lane receives it: the gain of a peak at
+/// every frequency of [`HEARING_HZ`], with [`HEARING_Q`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HearingSpec {
+    /// The left side's gains, dB, within [`HEARING_GAIN_DB`].
+    pub left_db: [f32; HEARING_BANDS],
+    /// The right side's.
+    pub right_db: [f32; HEARING_BANDS],
+}
+
+impl HearingSpec {
+    /// These gains, or `None` when one is out of [`HEARING_GAIN_DB`].
+    #[must_use]
+    pub fn new(left_db: [f32; HEARING_BANDS], right_db: [f32; HEARING_BANDS]) -> Option<Self> {
+        (left_db.iter().chain(&right_db))
+            .all(|gain| HEARING_GAIN_DB.contains(gain))
+            .then_some(Self { left_db, right_db })
+    }
+
+    /// Whether it changes nothing: every gain at 0 dB.
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        (self.left_db.iter().chain(&self.right_db)).all(|&gain| gain == 0.0)
+    }
+}
+
+/// One wide peak filter of the full-range response.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResponseFilter {
+    /// Centre frequency, Hz, within [`RESPONSE_FC_HZ`].
+    pub fc: f32,
+    /// Gain, dB, within [`RESPONSE_GAIN_DB`].
+    pub gain_db: f32,
+    /// Q, within [`RESPONSE_Q`].
+    pub q: f32,
+}
+
+impl ResponseFilter {
+    /// A filter that changes nothing: what fills the unused places of a [`ResponseSpec`].
+    pub const NONE: Self = Self {
+        fc: 1000.0,
+        gain_db: 0.0,
+        q: 1.0,
+    };
+
+    /// Whether every value is finite and in its range.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        RESPONSE_FC_HZ.contains(&self.fc)
+            && RESPONSE_GAIN_DB.contains(&self.gain_db)
+            && RESPONSE_Q.contains(&self.q)
+    }
+
+    /// Read the settings' form, `"PK 2000 -2.5 1"`, as [`RoomCut::parse`] reads a cut's. `None` for
+    /// anything else, a value out of range included.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("PK") {
+            return None;
+        }
+        let mut number = || words.next()?.parse::<f32>().ok();
+        let filter = Self {
+            fc: number()?,
+            gain_db: number()?,
+            q: number()?,
+        };
+        (words.next().is_none() && filter.is_valid()).then_some(filter)
+    }
+
+    /// The settings' form ([`Self::parse`] reads it back to the same values).
+    #[must_use]
+    pub fn text(&self) -> String {
+        format!("PK {} {} {}", self.fc, self.gain_db, self.q)
+    }
+}
+
+/// A usable full-range response, as the lane receives it: the filters of the front left and the
+/// front right speaker, no heap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResponseSpec {
+    /// The left speaker's filters; only the first [`Self::len_l`] count.
+    pub left: [ResponseFilter; MOST_RESPONSE_FILTERS],
+    /// The right speaker's; only the first [`Self::len_r`] count.
+    pub right: [ResponseFilter; MOST_RESPONSE_FILTERS],
+    pub len_l: u8,
+    pub len_r: u8,
+}
+
+impl ResponseSpec {
+    /// No filters at all.
+    pub const NONE: Self = Self {
+        left: [ResponseFilter::NONE; MOST_RESPONSE_FILTERS],
+        right: [ResponseFilter::NONE; MOST_RESPONSE_FILTERS],
+        len_l: 0,
+        len_r: 0,
+    };
+
+    /// The left speaker's filters in use.
+    #[must_use]
+    pub fn left(&self) -> &[ResponseFilter] {
+        &self.left[..usize::from(self.len_l).min(MOST_RESPONSE_FILTERS)]
+    }
+
+    /// The right speaker's filters in use.
+    #[must_use]
+    pub fn right(&self) -> &[ResponseFilter] {
+        &self.right[..usize::from(self.len_r).min(MOST_RESPONSE_FILTERS)]
+    }
+
+    /// A response of these filters, or `None` when a side has more than
+    /// [`MOST_RESPONSE_FILTERS`] or one is out of range.
+    #[must_use]
+    pub fn new(left: &[ResponseFilter], right: &[ResponseFilter]) -> Option<Self> {
+        let mut spec = Self::NONE;
+        for (from, to, len) in [
+            (left, &mut spec.left, &mut spec.len_l),
+            (right, &mut spec.right, &mut spec.len_r),
+        ] {
+            if !from.iter().all(ResponseFilter::is_valid) {
+                return None;
+            }
+            to.get_mut(..from.len())?.copy_from_slice(from);
+            *len = u8::try_from(from.len()).ok()?;
+        }
+        Some(spec)
+    }
+
+    /// Whether it changes nothing: no filter, or every one at 0 dB.
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        (self.left().iter().chain(self.right())).all(|filter| filter.gain_db == 0.0)
+    }
+}
+
 /// What the output lane plays for the device it is on (design §3.7): written by the engine's
 /// control side, read once a block by the lane. The default plays nothing and, with nothing to
 /// fade out of, touches no sample.
@@ -424,11 +588,27 @@ pub struct CalibrationSpec {
     pub timing: Option<TimingSpec>,
     /// The room bass cuts (K5), when switched on, usable and lowering something.
     pub room: Option<RoomSpec>,
+    /// The hearing check's gains, when switched on, usable and raising something.
+    pub hearing: Option<HearingSpec>,
+    /// The full-range response, when switched on, usable and changing something.
+    pub response: Option<ResponseSpec>,
     /// "Hold to compare": the profile rests, level-matched, without its filters.
     pub compare: bool,
+    /// "Hold to compare" on the hearing check's page: its gains rest, level-matched.
+    pub compare_hearing: bool,
     /// The calibration window previews this: a speaker's level may rise in a 20 ms glide rather
     /// than at most 3 dB a second.
     pub preview: bool,
+}
+
+/// What "Hold to compare" rests while it is held, level-matched
+/// ([`crate::messages::UiToAudio::PreviewOutputCalibration`]). The default rests nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Compare {
+    /// The headphone profile ([`CalibrationSpec::compare`]).
+    pub profile: bool,
+    /// The hearing check's gains ([`CalibrationSpec::compare_hearing`]).
+    pub hearing: bool,
 }
 
 /// What of the calibration the output lane plays, as the engine reports it in its status
@@ -446,6 +626,11 @@ pub struct Playing {
     pub timing: bool,
     /// The room stage is lowering at least one cut.
     pub room: bool,
+    /// The hearing check's gains play. That they do is all that is ever reported: the gains and the
+    /// thresholds say something of the person's health, and stay in the settings.
+    pub hearing: bool,
+    /// The full-range response plays.
+    pub response: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// The calibration window previews an entry.
@@ -471,6 +656,11 @@ pub struct Playing {
 /// swap_front = false
 /// invert = ["FR"]
 /// levels_db = { FL = -1.5 }
+/// hearing_on = true
+/// hearing_left_db = [0.0, 0.0, 0.0, 1.5, 3.0, 4.5, 4.0]    # HEARING_HZ, low to high
+/// hearing_left_at = [-52.0, -55.0, -58.0, -45.0, -40.0, -30.0, 1.0]    # 1.0: not heard
+/// response_on = true
+/// response_left = ["PK 2000 -2.5 1"]
 /// ```
 ///
 /// Read without ever failing (see the module documentation); a key of the wrong type, and every
@@ -521,6 +711,35 @@ pub struct OutputCalibration {
     /// The room cuts, in the form [`RoomCut::parse`] reads.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub room_cuts: Vec<String>,
+    /// Whether the hearing check's gains play.
+    #[serde(skip_serializing_if = "is_false")]
+    pub hearing_on: bool,
+    /// The left side's gains at [`HEARING_HZ`], dB; empty for none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_left_db: Vec<f32>,
+    /// The right side's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_right_db: Vec<f32>,
+    /// The thresholds the left side's gains were worked out from, dB against the loudest tone
+    /// ([`HEARING_THRESHOLD_DB`], or [`HEARING_NOT_HEARD`]), so that they can be worked out again
+    /// when the headphone profile changes. Never played, reported or logged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_left_at: Vec<f32>,
+    /// The right side's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_right_at: Vec<f32>,
+    /// The check was made with both ears at once (loudspeakers).
+    #[serde(skip_serializing_if = "is_false")]
+    pub hearing_both: bool,
+    /// Whether the full-range response plays.
+    #[serde(skip_serializing_if = "is_false")]
+    pub response_on: bool,
+    /// The front left speaker's filters, in the form [`ResponseFilter::parse`] reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response_left: Vec<String>,
+    /// The front right speaker's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response_right: Vec<String>,
     /// Every key this version does not know or could not read, kept and written back (later
     /// versions' distances, design §5.5, among them).
     #[serde(flatten)]
@@ -545,6 +764,17 @@ const SPEAKER_KEYS: [&str; 4] = ["speakers_on", "swap_front", "invert", "levels_
 const TIMING_KEYS: [&str; 2] = ["timing_on", "delays_ms"];
 /// The keys of the room part, likewise.
 const ROOM_KEYS: [&str; 2] = ["room_on", "room_cuts"];
+/// The keys of the hearing check's part, likewise.
+const HEARING_KEYS: [&str; 6] = [
+    "hearing_on",
+    "hearing_left_db",
+    "hearing_right_db",
+    "hearing_left_at",
+    "hearing_right_at",
+    "hearing_both",
+];
+/// The keys of the full-range response, likewise.
+const RESPONSE_KEYS: [&str; 3] = ["response_on", "response_left", "response_right"];
 
 impl<'de> Deserialize<'de> for OutputCalibration {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -643,6 +873,36 @@ impl OutputCalibration {
         if let Some(value) = take(&mut table, "room_cuts", texts) {
             entry.room_cuts = value;
         }
+        let numbers = |value: &toml::Value| {
+            (value.as_array()?.iter().map(number)).collect::<Option<Vec<_>>>()
+        };
+        for (key, slot) in [
+            ("hearing_left_db", &mut entry.hearing_left_db),
+            ("hearing_right_db", &mut entry.hearing_right_db),
+            ("hearing_left_at", &mut entry.hearing_left_at),
+            ("hearing_right_at", &mut entry.hearing_right_at),
+        ] {
+            if let Some(value) = take(&mut table, key, numbers) {
+                *slot = value;
+            }
+        }
+        for (key, slot) in [
+            ("response_left", &mut entry.response_left),
+            ("response_right", &mut entry.response_right),
+        ] {
+            if let Some(value) = take(&mut table, key, texts) {
+                *slot = value;
+            }
+        }
+        for (key, slot) in [
+            ("hearing_on", &mut entry.hearing_on),
+            ("hearing_both", &mut entry.hearing_both),
+            ("response_on", &mut entry.response_on),
+        ] {
+            if let Some(value) = take(&mut table, key, toml::Value::as_bool) {
+                *slot = value;
+            }
+        }
         entry.extra = table;
         entry
     }
@@ -664,6 +924,12 @@ impl OutputCalibration {
             && self.levels_db.is_empty()
             && self.delays_ms.is_empty()
             && self.room_cuts.is_empty()
+            && self.hearing_left_db.is_empty()
+            && self.hearing_right_db.is_empty()
+            && self.hearing_left_at.is_empty()
+            && self.hearing_right_at.is_empty()
+            && self.response_left.is_empty()
+            && self.response_right.is_empty()
             && self.extra.is_empty()
     }
 
@@ -785,6 +1051,77 @@ impl OutputCalibration {
         Ok((!spec.is_neutral()).then_some(spec))
     }
 
+    /// The hearing check's part as it may play, `Ok(None)` when it is switched off or raises
+    /// nothing, and `Err` with the reason when it is damaged. The reason names no value: it goes to
+    /// the log, and the values stay in the settings.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn hearing_spec(&self) -> Result<Option<HearingSpec>, String> {
+        if let Some(key) = (HEARING_KEYS.iter()).find(|key| self.extra.contains_key(**key)) {
+            return Err(format!("`{key}` could not be read"));
+        }
+        if !self.hearing_on {
+            return Ok(None);
+        }
+        let side = |gains: &[f32]| -> Result<[f32; HEARING_BANDS], String> {
+            if gains.is_empty() {
+                return Ok([0.0; HEARING_BANDS]);
+            }
+            gains
+                .try_into()
+                .map_err(|_| format!("a side does not have {HEARING_BANDS} gains"))
+        };
+        let spec = HearingSpec::new(side(&self.hearing_left_db)?, side(&self.hearing_right_db)?)
+            .ok_or_else(|| "a gain is out of range".to_owned())?;
+        Ok((!spec.is_neutral()).then_some(spec))
+    }
+
+    /// The thresholds the hearing check found, left and right, dB against the loudest tone, or
+    /// [`HEARING_NOT_HEARD`]. `None` unless both sides are whole and in range: gains are worked out
+    /// again from a sound set only. Whether the part plays does not depend on them.
+    #[must_use]
+    pub fn hearing_thresholds(&self) -> Option<[[f32; HEARING_BANDS]; 2]> {
+        let side = |thresholds: &[f32]| -> Option<[f32; HEARING_BANDS]> {
+            let side: [f32; HEARING_BANDS] = thresholds.try_into().ok()?;
+            side.iter()
+                .all(|at| HEARING_THRESHOLD_DB.contains(at) || *at == HEARING_NOT_HEARD)
+                .then_some(side)
+        };
+        Some([side(&self.hearing_left_at)?, side(&self.hearing_right_at)?])
+    }
+
+    /// The full-range response as it may play, `Ok(None)` when it is switched off or changes
+    /// nothing, and `Err` with the reason when it is damaged.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn response_spec(&self) -> Result<Option<ResponseSpec>, String> {
+        if let Some(key) = (RESPONSE_KEYS.iter()).find(|key| self.extra.contains_key(**key)) {
+            return Err(format!("`{key}` could not be read"));
+        }
+        if !self.response_on {
+            return Ok(None);
+        }
+        let side = |texts: &[String]| -> Result<Vec<ResponseFilter>, String> {
+            if texts.len() > MOST_RESPONSE_FILTERS {
+                return Err(format!(
+                    "more than {MOST_RESPONSE_FILTERS} filters on a side"
+                ));
+            }
+            texts
+                .iter()
+                .map(|text| {
+                    ResponseFilter::parse(text)
+                        .ok_or_else(|| format!("filter `{text}` is not valid"))
+                })
+                .collect()
+        };
+        let spec = ResponseSpec::new(&side(&self.response_left)?, &side(&self.response_right)?)
+            .ok_or_else(|| "a filter is out of range".to_owned())?;
+        Ok((!spec.is_neutral()).then_some(spec))
+    }
+
     /// What the lane plays for this entry: each part when it is on and usable, nothing of a
     /// damaged part.
     #[must_use]
@@ -794,13 +1131,15 @@ impl OutputCalibration {
             speakers: self.speaker_spec().ok().flatten(),
             timing: self.timing_spec().ok().flatten(),
             room: self.room_spec().ok().flatten(),
-            compare: false,
-            preview: false,
+            hearing: self.hearing_spec().ok().flatten(),
+            response: self.response_spec().ok().flatten(),
+            ..CalibrationSpec::default()
         }
     }
 
     /// One line for `--status`, or `None` when nothing plays: the profile's name, whether the
-    /// channels were checked, the delayed channels and the room cuts (design §5.6).
+    /// channels were checked, the delayed channels and the room cuts (design §5.6), and that the
+    /// hearing check's gains and the full-range response play, the former without a number.
     ///
     /// The delay count is over the stored positions, above the smallest stored delay; this type
     /// has no layout, so a delay stored equally on several positions counts here even though the
@@ -838,6 +1177,12 @@ impl OutputCalibration {
         }
         if let Some(room) = spec.room {
             parts.push(format!("room {} cuts", room.cuts().len()));
+        }
+        if spec.hearing.is_some() {
+            parts.push("hearing on".to_owned());
+        }
+        if spec.response.is_some() {
+            parts.push("full range corrected".to_owned());
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
@@ -924,6 +1269,18 @@ pub fn sanitise(table: &mut Vec<OutputCalibration>) {
         if let Err(reason) = entry.room_spec() {
             log::warn!(
                 "settings: the room part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.hearing_spec() {
+            log::warn!(
+                "settings: the hearing part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.response_spec() {
+            log::warn!(
+                "settings: the full-range part of `{}` is off: {reason}",
                 entry.device
             );
         }
@@ -1064,6 +1421,40 @@ pub enum Listening {
     Speakers,
 }
 
+/// Which ear a tone of the hearing check is for. On loudspeakers both hear each, so there it is
+/// always [`Self::Both`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ear {
+    /// The front left channel alone.
+    Left,
+    /// The front right channel alone.
+    Right,
+    /// The same tone from both.
+    Both,
+}
+
+/// The most a tone may be turned down, dB ([`ProbeSound::Tone`]).
+pub const TONE_MOST_DOWN: u8 = 70;
+/// [`ProbeSound::Tone`]'s `down` for a tone that is not there: exact silence, asked for, played
+/// and reported like any other, so that answers given to silence can be told.
+pub const TONE_SILENT: u8 = 255;
+
+/// Whether `hz` and `down` name a tone there is: a frequency of [`HEARING_HZ`], turned down by at
+/// most [`TONE_MOST_DOWN`] or silent. Another is refused, never played as the nearest.
+#[must_use]
+pub const fn tone_is_known(hz: u8, down: u8) -> bool {
+    (hz as usize) < HEARING_BANDS && (down <= TONE_MOST_DOWN || down == TONE_SILENT)
+}
+
+/// Whether a stream at `rate` can carry the tone at [`HEARING_HZ`]`[hz]`, its warble included: at
+/// 16 kHz the one at 8 kHz cannot be played, and is dropped rather than heard as another.
+#[must_use]
+pub fn tone_fits(hz: u8, rate: f64) -> bool {
+    HEARING_HZ
+        .get(usize::from(hz))
+        .is_some_and(|&hz| f64::from(hz) * 1.05 <= 0.45 * rate)
+}
+
 /// What a test sound plays (design §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeSound {
@@ -1077,6 +1468,18 @@ pub enum ProbeSound {
     /// A microphone measurement's signal (design §5.2): the timing bursts or the bass sweep.
     /// Not offered by the channel check's pages.
     Measure(MeasureKind),
+    /// The hearing check's tone: three soft pulses for one ear at [`HEARING_HZ`]`[hz]`, turned down
+    /// by `down` dB from the loudest there is, [`TONE_SILENT`] for silence. How loud that is does not
+    /// depend on [`Listening`] or on "Louder": it is always the headphones' row, −42 dBFS RMS.
+    Tone { ear: Ear, hz: u8, down: u8 },
+}
+
+impl ProbeSound {
+    /// Whether it is a microphone measurement's signal.
+    #[must_use]
+    pub const fn is_measure(self) -> bool {
+        matches!(self, Self::Measure(_))
+    }
 }
 
 /// The calibration window's request for a test sound ([`crate::messages::UiToAudio::PlayProbe`]).
@@ -1187,15 +1590,22 @@ pub enum MeasureKind {
     },
     /// The bass sweep on all bass-capable positions.
     Bass,
+    /// The full-range sweeps, one position after the other.
+    Full { channels: [Option<Position>; 2] },
+    /// The subwoofer's alignment: the front pair, then the subwoofer.
+    Sub,
 }
 
 impl MeasureKind {
-    /// The positions a timing burst plays on, in slot order.
+    /// The positions a signal is timed on, in the order they play: none for the bass sweep, which
+    /// plays on every one at once.
     #[must_use]
     pub fn positions(&self) -> Vec<Position> {
         match self {
             Self::Timing { channels } => channels.iter().flatten().copied().collect(),
             Self::Bass => Vec::new(),
+            Self::Full { channels } => channels.iter().flatten().copied().collect(),
+            Self::Sub => vec![Position::FrontLeft, Position::FrontRight, Position::Lfe],
         }
     }
 }
@@ -1582,6 +1992,187 @@ levels_db = { FL = -1.5 }
         assert_eq!(again, read);
         read.extra.clear();
         assert_eq!(read, entry(FULL));
+    }
+
+    /// The hearing check's part and the full-range response, as later engineers' windows save them.
+    const SIDES: &str = r#"
+hearing_on = true
+hearing_left_db = [0.0, 0.0, 0.5, 1.5, 3.0, 4.5, 6.0]
+hearing_right_db = [0.0, 0.0, 0.0, 0.0, 1.2, 2.4, 0.0]
+hearing_left_at = [-52.0, -55.0, -58.0, -45.0, -40.0, -30.0, -10.0]
+hearing_right_at = [-52.0, -55.0, -58.0, -55.0, -50.0, -45.0, 1.0]
+hearing_both = false
+response_on = true
+response_left = ["PK 2000 -2.5 1", "PK 6000 3 0.7"]
+response_right = ["PK 900 1.1 0.5"]
+"#;
+
+    fn sides() -> OutputCalibration {
+        entry(&format!("{FULL}{SIDES}"))
+    }
+
+    #[test]
+    fn an_entry_of_before_the_hearing_check_is_written_back_byte_for_byte() {
+        let before = "device = \"d\"\nport = \"p\"\nname = \"n\"\nprofile = \"x\"\n\
+                      profile_on = true\npreamp_db = -5.2\nfilters = [\"PK 250 -1.8 0.6\"]\n\
+                      speakers_on = true\nswap_front = true\ninvert = [\"FR\"]\ntiming_on = true\n\
+                      room_on = true\nroom_cuts = [\"PK 63 -4.5 5.2\"]\n\n\
+                      [levels_db]\nFL = -1.5\n\n[delays_ms]\nFL = 1.2\n";
+        let read = entry(before);
+        assert!(read.extra.is_empty());
+        assert!(read.spec().hearing.is_none() && read.spec().response.is_none());
+        let written = toml::to_string(&read).expect("serialise");
+        assert!(!written.contains("hearing") && !written.contains("response"));
+        // The keys keep the order 1.2 gave them; what it wrote is what comes out.
+        assert_eq!(
+            toml::to_string(&entry(&written)).expect("serialise"),
+            written
+        );
+        for line in before.lines() {
+            assert!(written.contains(line), "{line} in {written}");
+        }
+        assert_eq!(
+            written.split_whitespace().count(),
+            before.split_whitespace().count(),
+            "nothing more is written: {written}"
+        );
+    }
+
+    #[test]
+    fn the_hearing_check_and_the_response_are_read_played_and_written_back() {
+        let read = sides();
+        assert!(read.extra.is_empty());
+        let spec = read.spec();
+        let hearing = spec.hearing.expect("on and usable");
+        assert_eq!(hearing.left_db, [0.0, 0.0, 0.5, 1.5, 3.0, 4.5, 6.0]);
+        assert_eq!(hearing.right_db[5], 2.4);
+        let response = spec.response.expect("on and usable");
+        assert_eq!((response.left().len(), response.right().len()), (2, 1));
+        assert_eq!(response.left()[1].text(), "PK 6000 3 0.7");
+        assert!(!spec.compare_hearing);
+        let thresholds = read.hearing_thresholds().expect("whole");
+        assert_eq!(thresholds[0][6], -10.0);
+        assert_eq!(thresholds[1][6], HEARING_NOT_HEARD);
+        let written = toml::to_string(&read).expect("serialise");
+        assert_eq!(entry(&written), read);
+        assert!(!written.contains("hearing_both"), "only what is there");
+        assert!(written.contains("2.4"), "as it was read: {written}");
+
+        let summary = read.summary().expect("plays");
+        assert!(
+            summary.ends_with("hearing on, full range corrected"),
+            "{summary}"
+        );
+        let mut off = read.clone();
+        off.hearing_on = false;
+        off.response_on = false;
+        assert_eq!(off.spec().hearing, None);
+        assert_eq!(off.spec().response, None);
+        assert!(off.hearing_thresholds().is_some(), "kept while off");
+
+        let mut alone = OutputCalibration::new("d", "");
+        assert!(alone.is_empty());
+        alone.hearing_right_at = vec![0.0; HEARING_BANDS];
+        assert!(!alone.is_empty(), "thresholds are worth keeping");
+        alone = OutputCalibration::new("d", "");
+        alone.response_left = vec!["PK 2000 -2.5 1".to_owned()];
+        assert!(!alone.is_empty());
+    }
+
+    #[test]
+    fn an_older_program_keeps_the_new_keys_word_for_word() {
+        // What 1.2 does with a key it does not know: it lands in the flattened table and is
+        // written back. Modelled by an entry of only that.
+        #[derive(Deserialize, Serialize)]
+        struct Older {
+            device: String,
+            #[serde(flatten)]
+            extra: toml::Table,
+        }
+        let new = toml::to_string(&sides()).expect("serialise");
+        let older: Older = toml::from_str(&new).expect("1.2 reads it");
+        assert!(older.extra.contains_key("hearing_left_at"));
+        let back = toml::to_string(&older).expect("1.2 writes it");
+        assert_eq!(entry(&back), sides());
+    }
+
+    #[test]
+    fn a_damaged_hearing_check_or_response_is_off_alone() {
+        let whole = sides().spec();
+        for (from, to) in [
+            ("hearing_on = true", "hearing_on = 1"),
+            ("4.5, 6.0]", "4.5, 6.5]"),
+            ("4.5, 6.0]", "4.5, -0.5]"),
+            ("4.5, 6.0]", "4.5, nan]"),
+            ("4.5, 6.0]", "4.5]"),
+            ("4.5, 6.0]", "4.5, 6.0, 1.0]"),
+            ("4.5, 6.0]", "4.5, \"x\"]"),
+            ("hearing_left_at = [", "hearing_left_at = [true, "),
+        ] {
+            let text = SIDES.replace(from, to);
+            assert_ne!(text, SIDES);
+            let damaged = entry(&format!("{FULL}{text}"));
+            let reason = damaged.hearing_spec().expect_err(to);
+            assert!(!reason.contains("6.5"), "no value in the log: {reason}");
+            let spec = damaged.spec();
+            assert_eq!(spec.hearing, None, "{to}");
+            assert_eq!(spec.response, whole.response);
+            assert_eq!(spec.profile, whole.profile);
+            assert_eq!(spec.speakers, whole.speakers);
+        }
+        for (from, to) in [
+            ("response_on = true", "response_on = \"yes\""),
+            ("PK 900 1.1 0.5", "PK 349 1.1 0.5"),
+            ("PK 900 1.1 0.5", "PK 900 3.1 0.5"),
+            ("PK 900 1.1 0.5", "PK 900 -6.1 0.5"),
+            ("PK 900 1.1 0.5", "PK 900 1.1 2.1"),
+            ("PK 900 1.1 0.5", "LSC 900 1.1 0.5"),
+            ("PK 900 1.1 0.5", "PK 900 1.1 0.5 1"),
+            ("[\"PK 900 1.1 0.5\"]", "[900]"),
+        ] {
+            let text = SIDES.replace(from, to);
+            assert_ne!(text, SIDES);
+            let damaged = entry(&format!("{FULL}{text}"));
+            assert!(damaged.response_spec().is_err(), "{to}");
+            let spec = damaged.spec();
+            assert_eq!(spec.response, None, "{to}");
+            assert_eq!(spec.hearing, whole.hearing);
+        }
+        let seven = vec!["\"PK 900 1 1\""; 7].join(", ");
+        let many = SIDES.replace("\"PK 900 1.1 0.5\"", &seven);
+        assert!(entry(&format!("{FULL}{many}")).response_spec().is_err());
+    }
+
+    #[test]
+    fn a_side_part_that_changes_nothing_is_not_played() {
+        let flat = entry(
+            "device = \"d\"\nhearing_on = true\nhearing_left_db = [0, 0, 0, 0, 0, 0, 0]\n\
+             response_on = true\nresponse_left = [\"PK 900 0 1\"]\n",
+        );
+        assert!(flat.extra.is_empty(), "whole numbers are numbers");
+        assert_eq!(flat.spec(), CalibrationSpec::default());
+        let one = entry("device = \"d\"\nhearing_on = true\nhearing_left_db = [0,0,0,0,0,0,1]\n");
+        assert!(one.spec().hearing.is_some_and(|spec| {
+            spec.right_db == [0.0; HEARING_BANDS] && spec.left_db[6] == 1.0
+        }));
+        // Thresholds that make no sense give none; the gains play all the same.
+        let mut odd = sides();
+        odd.hearing_left_at[2] = 0.5;
+        assert_eq!(odd.hearing_thresholds(), None);
+        assert!(odd.spec().hearing.is_some());
+    }
+
+    #[test]
+    fn a_tone_is_one_of_those_there_are_and_only_where_the_stream_carries_it() {
+        assert!(tone_is_known(0, 0) && tone_is_known(6, TONE_MOST_DOWN));
+        assert!(tone_is_known(3, TONE_SILENT));
+        assert!(!tone_is_known(7, 0) && !tone_is_known(255, 0));
+        assert!(!tone_is_known(0, 71) && !tone_is_known(0, 254));
+        for hz in 0..7 {
+            assert!(tone_fits(hz, 44_100.0) && tone_fits(hz, 22_050.0));
+        }
+        assert!(!tone_fits(6, 16_000.0) && tone_fits(5, 16_000.0));
+        assert!(!tone_fits(7, 48_000.0) && !tone_fits(0, f64::NAN));
     }
 
     #[test]
