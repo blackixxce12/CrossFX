@@ -892,24 +892,27 @@ fn restored_composite(entry: &EndpointEntry, fresh: &EndpointSnapshot) -> Option
     }
 }
 
-/// The journal entry for writing `plan` on the endpoint. `unfinished`: `old_entry` is of a
-/// registration that was interrupted, which this run finishes.
+/// The journal entry for writing `plan` on the endpoint. `continues`: this run finishes the
+/// registration `old_entry` is of, or puts it back in order; it is not a new one over a removal
+/// that waited for a restart.
 fn entry_from_plan(
     guid: &str,
     plan: &EligiblePlan,
     fresh: &EndpointSnapshot,
     old_entry: Option<EndpointEntry>,
-    unfinished: bool,
+    continues: bool,
     run_id: &str,
 ) -> EndpointEntry {
     if let Some(mut entry) = old_entry {
         // Existing ownership record: keep its earliest prior and creator where the list still
         // carries our CLSID or the prior matches; update the written list when we write again.
         if plan.needs_composite_write {
-            if !plan.already_listed && !unfinished {
-                // Our CLSID was gone (a removal waiting for a restart, another program) and this
-                // run puts it back, so a rollback of this run takes it out again. A write that an
-                // interrupted run announced and never made stays that run's.
+            if !plan.already_listed && !continues {
+                // A removal waiting for a restart had taken our CLSID out and this run puts it
+                // back, so a rollback of this run takes it out again. Gone without a removal (a
+                // driver update cleared the list), it is still the registration set up before,
+                // which a rollback keeps; and a write that an interrupted run announced and never
+                // made stays that run's.
                 entry.added_by = run_id.to_owned();
             }
             if entry.composite_prior == plan.composite_prior || plan.already_listed {
@@ -3017,7 +3020,7 @@ fn register_core<O: Os>(
                     &plan,
                     &fresh,
                     old_entry.clone(),
-                    unfinished,
+                    unfinished || !removal_pending_before,
                     &run_id,
                 );
                 let adopted_new_entry = old_entry.is_none();

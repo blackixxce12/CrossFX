@@ -309,6 +309,7 @@ use crate::{
 };
 
 pub use apo::{disengage_apo_all_registered, disengage_capture_all_registered};
+pub use endpoints::is_cable_name;
 pub use probe::{
     MicrophoneProbe, ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe,
     session_meters,
@@ -990,6 +991,12 @@ pub(crate) trait System {
     /// Non-elevated shared-mode Initialize-only capture probe for the load watchdog (§4.4):
     /// never starts a stream, never reads microphone sound.
     fn probe_capture_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe;
+    /// The same Initialize-only question asked of a playback endpoint, for the render load
+    /// watchdog: whether an ordinary shared stream can be opened there now. Never starts a stream,
+    /// never plays anything.
+    fn probe_render_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe;
+    /// The process the Windows audio service runs in; `None` when it cannot be read.
+    fn audio_service_pid(&mut self) -> Option<u32>;
     /// Write the encoded capture control blob into the endpoint's CAPX `User` store (capture
     /// FMTID, PID 2).
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
@@ -1738,6 +1745,16 @@ impl System for Windows {
             .unwrap_or(capture_apo::SharedCaptureProbe::Unavailable)
     }
 
+    fn probe_render_shared(&mut self, endpoint_id: &str) -> capture_apo::SharedCaptureProbe {
+        // The probe asks nothing about the direction: a client of the endpoint's own mix format,
+        // shared, initialised and dropped.
+        self.probe_capture_shared(endpoint_id)
+    }
+
+    fn audio_service_pid(&mut self) -> Option<u32> {
+        apo::current_audiosrv_pid()
+    }
+
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
         apo::write_capture_blob_with(&self.enumerator, endpoint_id, bytes)
     }
@@ -2009,12 +2026,24 @@ impl Lane {
 /// Leaving APO for a lane mode waits for the effect to acknowledge the disengaged blob before
 /// the output lane starts its stream again (TECH-11): a fresh heartbeat with
 /// `applied_generation >= generation` and a state other than Processing, or
-/// [`apo::APO_DISENGAGE_WAIT`] at most.
+/// [`apo::APO_DISENGAGE_WAIT`] at most — the rest of the engaged lease while the blob could not be
+/// written, since the effect processes on until then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ApoDisengage {
-    since: Instant,
+    until: Instant,
     generation: u32,
     endpoints: Vec<String>,
+    /// The endpoint the effect ran on, while the disengaged blob is not written there.
+    unwritten: Option<String>,
+}
+
+/// The endpoints a disengaged blob could not be written to, tried again until it is or the lease
+/// of the engaged one before it is up: from then on the effect has disengaged by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApoDisengageRetry {
+    endpoints: Vec<String>,
+    next: Instant,
+    until: Instant,
 }
 
 /// What one run of a lane's rules chose, and what it spent choosing it.
@@ -2184,6 +2213,10 @@ pub(crate) struct Engine<S: System> {
     /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are
     /// its own (K8).
     fxsound_listed: HashSet<String>,
+    /// The recording endpoints known this run to be a virtual device's, there or not any more: a
+    /// cable uninstalled is still no microphone that will be plugged in again
+    /// ([`Self::capture_selected_microphone_id`]).
+    virtual_inputs: HashSet<String>,
     /// The FxSound driver's devnodes and the install's facts as last read
     /// ([`System::driver_scan`]).
     scan: driver::Scan,
@@ -2291,19 +2324,31 @@ pub(crate) struct Engine<S: System> {
     /// Whether the synthetic meters currently hold non-silent APO meter data (so stale/missing
     /// meters or a stopped effect zero them once).
     apo_meters_active: bool,
-    /// Since when the APO target has played audio without a fresh Processing heartbeat: the
+    /// Since when the APO target has played audio without the effect ever showing itself: the
     /// negative load verdict's timer (rev 4 R4-D39; SEC-1).
     apo_playing_without_hb_since: Option<Instant>,
     /// The last "is anything playing to the target?" session check: throttled to
     /// [`apo::APO_HEARTBEAT_POLL`], reset on engage/target change.
     apo_watchdog_playing_at: Option<Instant>,
     apo_watchdog_playing: bool,
+    /// When the shared probe before the negative load verdict succeeded: the verdict waits one
+    /// more heartbeat poll and playing check after it.
+    apo_load_probed_at: Option<Instant>,
+    /// The endpoints the effect is known to have loaded on, by a fresh heartbeat of any state, each
+    /// with the audio service's process then. What plays there without a heartbeat bypasses the
+    /// effect (an exclusive stream) and says nothing about its registration. Forgotten with the
+    /// registration, on `RefreshApo` and when the audio service restarts.
+    apo_load_evidence: Vec<(String, Option<u32>)>,
+    /// Heartbeats written before this FILETIME are of the effect that evidence was forgotten for.
+    apo_load_evidence_from: u64,
     /// Retry gate after a failed CAPX write.
     apo_retry_at: Option<Instant>,
     /// When the APO facts are probed again periodically.
     apo_next_probe: Instant,
     /// The disengage acknowledgement waited for while leaving APO for a lane mode (TECH-11).
     apo_disengage_pending: Option<ApoDisengage>,
+    /// The disengaged blob's failed writes ([`Self::retry_apo_disengage`]).
+    apo_disengage_retry: Option<ApoDisengageRetry>,
     /// Set by [`UiToAudio::DisengageApo`] while the app runs the remove helper: disengage and do
     /// not re-engage until `RefreshApo` clears it, even though the resolution still says APO.
     apo_suspended: bool,
@@ -2460,6 +2505,11 @@ impl<S: System> Engine<S> {
             crossfx_ours: Vec::new(),
             seen_left: None,
             fxsound_listed: HashSet::new(),
+            virtual_inputs: options
+                .input_device_is_cable
+                .then(|| options.input_device.clone())
+                .into_iter()
+                .collect(),
             scan: driver::Scan::default(),
             // Read at the start ([`Self::start`]).
             console: true,
@@ -2508,9 +2558,13 @@ impl<S: System> Engine<S> {
             apo_playing_without_hb_since: None,
             apo_watchdog_playing_at: None,
             apo_watchdog_playing: false,
+            apo_load_probed_at: None,
+            apo_load_evidence: Vec::new(),
+            apo_load_evidence_from: 0,
             apo_retry_at: None,
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
+            apo_disengage_retry: None,
             apo_suspended: false,
             capture_probe: capture_apo::CaptureProbe::default(),
             capture_path: None,
@@ -2663,6 +2717,15 @@ impl<S: System> Engine<S> {
                         .iter()
                         .filter(|endpoint| {
                             endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
+                        })
+                        .map(|endpoint| endpoint.id.clone()),
+                );
+                self.virtual_inputs.extend(
+                    self.endpoints
+                        .iter()
+                        .filter(|endpoint| {
+                            endpoint.direction == DeviceDirection::Input
+                                && endpoint.virtual_kind().is_some()
                         })
                         .map(|endpoint| endpoint.id.clone()),
                 );
@@ -3457,7 +3520,28 @@ impl<S: System> Engine<S> {
         self.apo_facts = facts;
         self.apo_registered = probe.registered;
         self.apo_listed = probe.listed;
+        let listed = &self.apo_listed;
+        self.apo_load_evidence
+            .retain(|(id, _)| listed.iter().any(|listed| listed == id));
+        if !self.apo_load_evidence.is_empty()
+            && let Some(service) = self.system.audio_service_pid()
+            && self
+                .apo_load_evidence
+                .iter()
+                .any(|(_, then)| then.is_some_and(|then| then != service))
+        {
+            // The restarted service builds every graph anew, with whatever is registered now.
+            self.forget_apo_load_evidence();
+        }
         changed
+    }
+
+    /// Forget where the effect was seen loaded, and the heartbeats written so far with it.
+    fn forget_apo_load_evidence(&mut self) {
+        self.apo_load_evidence.clear();
+        self.apo_load_evidence_from = self.system.now_filetime();
+        self.apo_playing_without_hb_since = None;
+        self.apo_load_probed_at = None;
     }
 
     /// Remove our CLSID from `ids` (path U, SEC-1), logging each failure and the summary.
@@ -3526,6 +3610,8 @@ impl<S: System> Engine<S> {
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;
         self.apo_watchdog_playing = false;
+        self.apo_load_probed_at = None;
+        self.forget_apo_load_evidence();
         self.devices_dirty = true;
         self.reprobe_apo_facts();
         self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
@@ -3725,7 +3811,12 @@ impl<S: System> Engine<S> {
             .user_selected
             .clone();
         if !user.is_empty() && registered.iter().any(|id| id == &user) {
-            if self.asleep_since.is_none() {
+            // A default whose new endpoint is not listed yet may be the user's next pick: left
+            // where it went until that is decided ([`Self::decide_default`]).
+            let undecided = !self.pending.get(DeviceDirection::Output).is_empty();
+            // The original FxSound claims the default for its own device while it runs: written
+            // back here on every beat, the two would fight over it.
+            if self.asleep_since.is_none() && !undecided && self.original.is_none() {
                 for role in [Role::Console, Role::Multimedia] {
                     let current = self.defaults.get(DeviceDirection::Output).get(role);
                     if current != Some(user.as_str()) {
@@ -3744,6 +3835,7 @@ impl<S: System> Engine<S> {
     fn apply_apo_output_rules(&mut self, now: Instant) {
         self.last_now = now;
         self.stop_lane(DeviceDirection::Output, Stop::HandBack);
+        let asleep = self.asleep_since.is_some();
         {
             let lane = &mut self.lanes.output;
             lane.held = false;
@@ -3752,6 +3844,11 @@ impl<S: System> Engine<S> {
             lane.exclusive = None;
             lane.wake = None;
             lane.wake_mute_until = None;
+            if !asleep {
+                // The wait after a wake ends here, with no stream to hear again: the lane that
+                // follows APO mode must not start silent.
+                lane.system_mute = false;
+            }
             lane.missing.clear();
             lane.last_error = None;
             lane.attempts = 0;
@@ -3810,27 +3907,91 @@ impl<S: System> Engine<S> {
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;
         self.apo_watchdog_playing = false;
+        self.apo_load_probed_at = None;
         self.apo_retry_at = None;
         self.apo_session.last_write_error = None;
         self.write_silent_apo_meters();
     }
 
     /// Write a disengaged blob to `endpoints` with the next generation, stamping the session as
-    /// disengaged. Returns the generation written.
+    /// disengaged. A failed write is tried again ([`Self::retry_apo_disengage`]). Returns the
+    /// generation written.
     fn write_disengage(&mut self, endpoints: &[String], params: &DspParams, now: Instant) -> u32 {
         let now_ft = self.system.now_filetime();
         let blob = self.apo_session.next_blob(false, *params, now_ft);
         let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+        let mut failed = Vec::new();
         for id in endpoints {
             if let Err(error) = self.system.write_apo_blob(id, &bytes) {
                 log::warn!("APO mode: could not write the disengaged blob to {id}: {error}");
+                failed.push(id.clone());
             }
         }
+        let lease = Duration::from_millis(u64::from(crossfx_core::apo::APO_LEASE_MS));
+        let engaged_until = self
+            .apo_session
+            .last_push
+            .filter(|_| self.apo_session.engaged)
+            .map(|at| at + lease);
+        self.apo_disengage_retry =
+            engaged_until
+                .filter(|_| !failed.is_empty())
+                .map(|until| ApoDisengageRetry {
+                    endpoints: failed,
+                    next: now + Duration::from_millis(200),
+                    until,
+                });
         let generation = blob.generation;
         self.apo_session.record_write(None, blob, now);
         self.reset_apo_runtime_status();
         self.apo_last_change_generation = generation;
         generation
+    }
+
+    /// Write the disengaged blob again where it could not be written, every 200 ms while the
+    /// session stays disengaged and the engaged lease before it runs.
+    fn retry_apo_disengage(&mut self, now: Instant) {
+        let Some(mut retry) = self.apo_disengage_retry.take() else {
+            return;
+        };
+        let Some(blob) = self.apo_session.last_blob.filter(|blob| !blob.engaged) else {
+            return;
+        };
+        if now >= retry.until {
+            return;
+        }
+        if now >= retry.next {
+            retry.next = now + Duration::from_millis(200);
+            let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+            let mut written = Vec::new();
+            retry
+                .endpoints
+                .retain(|id| match self.system.write_apo_blob(id, &bytes) {
+                    Ok(()) => {
+                        written.push(id.clone());
+                        false
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "APO mode: writing the disengaged blob to {id} again failed: {error}"
+                        );
+                        true
+                    }
+                });
+            if let Some(pending) = self.apo_disengage_pending.as_mut()
+                && pending
+                    .unwritten
+                    .as_ref()
+                    .is_some_and(|id| written.contains(id))
+            {
+                // The effect has it now: the ordinary wait for its acknowledgement.
+                pending.unwritten = None;
+                pending.until = pending.until.min(now + apo::APO_DISENGAGE_WAIT);
+            }
+        }
+        if !retry.endpoints.is_empty() {
+            self.apo_disengage_retry = Some(retry);
+        }
     }
 
     /// Disengage the APO at once (power off, detach, sleep, shutdown, the original FxSound,
@@ -3857,6 +4018,7 @@ impl<S: System> Engine<S> {
     fn leave_apo(&mut self, wait_for_lane: bool, now: Instant) {
         self.last_now = now;
         let was_engaged = self.apo_session.engaged || self.apo_session.active_endpoint.is_some();
+        let active = self.apo_session.active_endpoint.clone();
         let endpoints = self.apo_disengage_endpoints(None);
         let generation = if was_engaged {
             let params = self.drain_apo_output_events();
@@ -3872,10 +4034,22 @@ impl<S: System> Engine<S> {
             None
         };
         if wait_for_lane && let Some(generation) = generation {
+            // Only where the effect ran, and only while that device is there: one that went plays
+            // nothing, and the write to it fails for good.
+            let retry = self.apo_disengage_retry.as_ref();
+            let unwritten = active.filter(|active| {
+                retry.is_some_and(|retry| retry.endpoints.contains(active))
+                    && self.endpoints.iter().any(|endpoint| endpoint.id == *active)
+            });
+            let bounded = now + apo::APO_DISENGAGE_WAIT;
+            let until = retry
+                .filter(|_| unwritten.is_some())
+                .map_or(bounded, |retry| bounded.max(retry.until));
             self.apo_disengage_pending = Some(ApoDisengage {
-                since: now,
+                until,
                 generation,
                 endpoints,
+                unwritten,
             });
             self.lanes.output.needs_rules = self.lanes.output.enabled;
         }
@@ -3884,15 +4058,20 @@ impl<S: System> Engine<S> {
 
     /// Check the disengage acknowledgement while leaving APO for a lane (TECH-11): a fresh
     /// heartbeat with `applied_generation >= generation` and a state other than Processing ends
-    /// the wait; so does [`apo::APO_DISENGAGE_WAIT`], with a warning. Once done the output lane's
-    /// rules run again.
+    /// the wait; so does its end ([`ApoDisengage`]), with a warning. While the blob is not written
+    /// where the effect ran, another endpoint's answer says nothing of the effect that still
+    /// processes there. Once done the output lane's rules run again.
     fn check_apo_disengage_ack(&mut self, now: Instant) {
         let Some(pending) = self.apo_disengage_pending.clone() else {
             return;
         };
         let now_ft = self.system.now_filetime();
         let mut acknowledged = false;
-        for id in &pending.endpoints {
+        for id in pending
+            .endpoints
+            .iter()
+            .filter(|_| pending.unwritten.is_none())
+        {
             if let Some(hb) = self.system.read_apo_heartbeat(id)
                 && apo::heartbeat_acknowledges_disengage(&hb, now_ft, pending.generation)
             {
@@ -3900,13 +4079,12 @@ impl<S: System> Engine<S> {
                 break;
             }
         }
-        let timed_out = now.saturating_duration_since(pending.since) >= apo::APO_DISENGAGE_WAIT;
+        let timed_out = now >= pending.until;
         if acknowledged || timed_out {
             if timed_out && !acknowledged {
                 log::warn!(
-                    "APO mode: the effect did not acknowledge the disengage within {:?}; \
-                     starting the output lane anyway",
-                    apo::APO_DISENGAGE_WAIT
+                    "APO mode: the effect did not acknowledge the disengage in time; starting the \
+                     output lane anyway"
                 );
             }
             self.apo_disengage_pending = None;
@@ -4021,6 +4199,13 @@ impl<S: System> Engine<S> {
         self.apo_heartbeat_processing = heartbeat
             .as_ref()
             .is_some_and(|hb| apo::heartbeat_processing(hb, now_ft));
+        if self.apo_heartbeat_fresh
+            && heartbeat.is_some_and(|hb| hb.written_at >= self.apo_load_evidence_from)
+            && !self.apo_loaded_on(target)
+        {
+            let service = self.system.audio_service_pid();
+            self.apo_load_evidence.push((target.to_owned(), service));
+        }
         if self.apo_heartbeat_processing {
             self.apo_playing_without_hb_since = None;
             if self.apo_load_failed {
@@ -4077,28 +4262,38 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The load watchdog (rev 4 R4-D39; SEC-1): while the target really plays audio, the target
-    /// must produce a fresh Processing heartbeat within [`apo::APO_LOAD_TIMEOUT`]; otherwise the
-    /// verdict is negative and path U removes our CLSID from every listed endpoint.
+    /// Whether the effect was seen loaded on `target` ([`Self::apo_load_evidence`]).
+    fn apo_loaded_on(&self, target: &str) -> bool {
+        self.apo_load_evidence.iter().any(|(id, _)| id == target)
+    }
+
+    /// The load watchdog (rev 4 R4-D39; SEC-1): while the target plays audio, the effect must have
+    /// shown itself there within [`apo::APO_LOAD_TIMEOUT`]; otherwise the verdict is negative and
+    /// path U removes our CLSID from every listed endpoint.
     ///
-    /// While the effect reports fresh Processing there is nothing to watch: return before any COM
-    /// call. A terminal heartbeat state (`unsupported_format`, `out_of_memory`, the obsolete
-    /// `fxsound_endpoint`) — fresh or stale, for this engagement — proves the effect loaded and
-    /// deliberately passes through, so it is not negative load evidence either; only a missing,
-    /// stale or `pass_through`/`disengaged` non-Processing heartbeat while the target plays for
-    /// [`apo::APO_LOAD_TIMEOUT`] is. The playing check is throttled to
-    /// [`apo::APO_HEARTBEAT_POLL`] and uses one session enumeration.
+    /// A session plays the same whatever its stream's mode, and an exclusive stream goes past every
+    /// effect: playback with no heartbeat proves nothing by itself. So the verdict needs an effect
+    /// that never showed itself — any fresh heartbeat since its registration, `pass_through` and
+    /// `disengaged` included, or a terminal state (`unsupported_format`, `out_of_memory`, the
+    /// obsolete `fxsound_endpoint`), proves it loaded — and an endpoint that opens in shared mode
+    /// ([`System::probe_render_shared`]): one held exclusively, or that does not open at all, is no
+    /// evidence, and is asked again after another timeout. After a probe that opened, the verdict
+    /// waits one [`apo::APO_HEARTBEAT_POLL`] more, for a heartbeat of the effect the probe itself
+    /// loaded, and for an exclusive stream that ended just before it to stop counting as playing.
+    ///
+    /// With the effect known to be loaded there is nothing to watch: return before any COM call.
+    /// The playing check is throttled to [`apo::APO_HEARTBEAT_POLL`] and uses one session
+    /// enumeration.
     fn tend_apo_load_watchdog(&mut self, target: &str, now: Instant) {
-        if self.apo_heartbeat_processing {
+        let loaded = self.apo_heartbeat_processing
+            || self.apo_loaded_on(target)
+            || self
+                .apo_last_heartbeat
+                .as_ref()
+                .is_some_and(apo::heartbeat_terminal);
+        if loaded {
             self.apo_playing_without_hb_since = None;
-            return;
-        }
-        if self
-            .apo_last_heartbeat
-            .as_ref()
-            .is_some_and(apo::heartbeat_terminal)
-        {
-            self.apo_playing_without_hb_since = None;
+            self.apo_load_probed_at = None;
             return;
         }
         let due = self
@@ -4114,13 +4309,31 @@ impl<S: System> Engine<S> {
         }
         if !self.apo_watchdog_playing {
             self.apo_playing_without_hb_since = None;
+            self.apo_load_probed_at = None;
             return;
         }
         let since = *self.apo_playing_without_hb_since.get_or_insert(now);
         if now.saturating_duration_since(since) < apo::APO_LOAD_TIMEOUT {
             return;
         }
+        let Some(probed) = self.apo_load_probed_at else {
+            let answer = self.system.probe_render_shared(target);
+            if answer == capture_apo::SharedCaptureProbe::Shared {
+                self.apo_load_probed_at = Some(now);
+            } else {
+                log::debug!(
+                    "APO mode: {target} plays without a heartbeat, but does not open in shared \
+                     mode ({answer:?}): no load verdict"
+                );
+                self.apo_playing_without_hb_since = None;
+            }
+            return;
+        };
+        if now.saturating_duration_since(probed) < apo::APO_HEARTBEAT_POLL {
+            return;
+        }
         self.apo_playing_without_hb_since = None;
+        self.apo_load_probed_at = None;
         self.apo_negative_load_verdict(target, now);
     }
 
@@ -4130,7 +4343,7 @@ impl<S: System> Engine<S> {
     fn apo_negative_load_verdict(&mut self, target: &str, now: Instant) {
         self.last_now = now;
         log::warn!(
-            "APO mode: no fresh Processing heartbeat while {target} plays for {:?}: marking the \
+            "APO mode: no heartbeat of the effect while {target} plays for {:?}: marking the \
              APO not loaded and removing {CLSID} from the endpoints (path U)",
             apo::APO_LOAD_TIMEOUT,
             CLSID = crossfx_core::apo::CLSID_RENDER_APO
@@ -4141,7 +4354,7 @@ impl<S: System> Engine<S> {
         if !ids.iter().any(|id| id == target) {
             ids.push(target.to_owned());
         }
-        self.run_path_u(&ids, "playback without a Processing heartbeat");
+        self.run_path_u(&ids, "playback without a heartbeat");
         self.reprobe_apo_facts();
         self.resolve_mode();
         self.publish_apo_status(now, true);
@@ -4154,6 +4367,9 @@ impl<S: System> Engine<S> {
     /// lane-mode stages and do not run in APO mode (1.2.0 scope); the mute bit travels in `params`.
     fn sync_apo(&mut self, now: Instant) {
         self.last_now = now;
+        // Before the early return: a stale engaged blob must not outlive a transient failure, in
+        // whatever mode the engine is by now.
+        self.retry_apo_disengage(now);
         if !self.apo_effective() && !self.apo_session.engaged {
             self.apo_heartbeat_fresh = false;
             self.apo_heartbeat_processing = false;
@@ -4240,6 +4456,7 @@ impl<S: System> Engine<S> {
                         self.apo_playing_without_hb_since = None;
                         self.apo_watchdog_playing_at = None;
                         self.apo_watchdog_playing = false;
+                        self.apo_load_probed_at = None;
                         log::info!("APO mode: engaged on {}", self.friendly_name(&target));
                         self.publish_apo_status(now, true);
                     }
@@ -4491,6 +4708,22 @@ impl<S: System> Engine<S> {
                 log::info!(
                     "APO mode: {node_name} is not a registered hardware output; the target stays"
                 );
+                let told = self.lanes.output.attached.clone();
+                if !self.lanes.output.enabled {
+                    // Picking a device switches the lane on, whichever device it then plays to.
+                    log::info!("enabling the output lane");
+                    self.lanes.output.enabled = true;
+                    self.apply_rules(DeviceDirection::Output, now);
+                }
+                self.publish_attachment(DeviceDirection::Output);
+                if self.lanes.output.attached == told {
+                    // The app shows the pick until the lane answers for it, and nothing about the
+                    // lane changed: told again where it stands.
+                    self.notify(AudioToUi::Attached {
+                        direction: DeviceDirection::Output,
+                        node_name: told,
+                    });
+                }
             }
             return;
         }
@@ -5313,6 +5546,9 @@ impl<S: System> Engine<S> {
     /// The desktop picked `picked` as the default device of `direction`: whether the lane takes it
     /// as the user's own pick and follows it there — it is a real device, the lane is on and
     /// follows the system's default device, with no ranking (`docs/spec/12-audio-io.md` §21, 4a).
+    /// In APO mode a ranking says nothing: the effect runs where the sound goes, there is no claim
+    /// to leave a role with the user on, and a pick not taken here would be undone by
+    /// [`Self::apo_pick_target`] on the next beat.
     ///
     /// The power may be off, and the lane hold no claim: a pick made then is the device the lane
     /// plays to once it is on, as on Linux. Never the recording side of a cable, for the input
@@ -5331,7 +5567,9 @@ impl<S: System> Engine<S> {
             return false;
         }
         let lane = self.lanes.get(direction);
-        if !lane.enabled || !self.preference.get(direction).ranking.is_empty() {
+        let ranked = !self.preference.get(direction).ranking.is_empty()
+            && !(direction == DeviceDirection::Output && self.apo_effective());
+        if !lane.enabled || ranked {
             return false;
         }
         let memory = self.memory.get_mut(direction);
@@ -5894,15 +6132,20 @@ impl<S: System> Engine<S> {
             .and_then(|placed| placed.before.clone())
     }
 
+    /// The default the device rules start from, among `devices`.
+    fn users_default(&self, direction: DeviceDirection, devices: &[DeviceInfo]) -> Option<String> {
+        if self.is_blind(direction) {
+            // Nothing says which device is the user's: the likeliest ([`likely`]).
+            self.likeliest(direction, devices)
+        } else {
+            self.rules_default(direction)
+        }
+    }
+
     /// Ask the device rules for a lane's device, and remember what they saw.
     fn choose(&mut self, direction: DeviceDirection, ours: &str, now: Instant) -> Choice {
         let devices = self.device_infos();
-        let current = if self.is_blind(direction) {
-            // Nothing says which device is the user's: the likeliest ([`likely`]).
-            self.likeliest(direction, &devices)
-        } else {
-            self.rules_default(direction)
-        };
+        let current = self.users_default(direction, &devices);
         let selection = devices::choose_device(
             &devices,
             direction,

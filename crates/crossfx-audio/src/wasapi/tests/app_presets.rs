@@ -308,6 +308,39 @@ fn a_failed_listing_holds_the_choice_for_three_seconds_then_nobody() {
 }
 
 #[test]
+fn a_listing_that_failed_once_is_asked_again_at_the_next_tick() {
+    let (mut h, endpoint) = watching();
+    let game = key("game.exe");
+    let music = key("music.exe");
+    h.fake().names.insert(100, "game.exe".to_owned());
+    h.fake().names.insert(200, "music.exe".to_owned());
+    h.fake()
+        .app_sessions
+        .insert(endpoint.clone(), vec![sound(100, true, loud())]);
+    h.send(UiToAudio::SetAppRoutes(vec![
+        rule_route(&game),
+        rule_route(&music),
+    ]));
+    h.forget();
+    h.fake().playback_fails = true;
+    h.tick(Duration::from_millis(200));
+    assert!(h.messages().is_empty(), "held");
+    // Meanwhile the game closed and the player began.
+    h.fake().playback_fails = false;
+    h.fake()
+        .app_sessions
+        .insert(endpoint, vec![sound(200, true, loud())]);
+    h.tick(Duration::from_millis(200));
+    let messages = h.messages();
+    let lists = stream_lists(&messages);
+    assert_eq!(
+        lists.last().and_then(|list| last_binary(list)),
+        Some("music.exe"),
+        "who plays is read again at once"
+    );
+}
+
+#[test]
 fn a_meter_that_cannot_be_read_counts_active_as_heard() {
     let (mut h, endpoint) = watching();
     let game = key("game.exe");

@@ -22,6 +22,7 @@ use super::defaults::{Defaults, Role};
 use super::endpoints::{self, Endpoint};
 use super::enhancers;
 use super::format::{MixFormat, StreamFormat};
+use super::likely;
 use super::original;
 use crate::AudioError;
 use crate::devices::{self, Preference, SelectionMemory};
@@ -349,6 +350,52 @@ pub struct ModeProbe {
     pub microphone: MicrophoneProbe,
 }
 
+/// The microphone the capture APO is for among `all`: `wanted` where it is listed, else `default`
+/// — and for a virtual device, which no effect can be on, the real one the lane's rules choose,
+/// as the engine has it (`Engine::capture_selected_microphone_id`). Without a run's memory: that
+/// is the engine's own.
+fn microphone_of(
+    all: &[Endpoint],
+    wanted: Option<&str>,
+    default: Option<&str>,
+    ranking: Vec<String>,
+) -> Option<String> {
+    let listed = |id: &str| {
+        all.iter()
+            .find(|endpoint| endpoint.direction == DeviceDirection::Input && endpoint.id == id)
+    };
+    let named = wanted
+        .and_then(listed)
+        .or_else(|| default.and_then(listed))?;
+    if named.virtual_kind().is_none() {
+        return Some(named.id.clone());
+    }
+    let real: Vec<_> = all
+        .iter()
+        .filter(|endpoint| {
+            endpoint.direction == DeviceDirection::Input && endpoint.virtual_kind().is_none()
+        })
+        .map(|endpoint| endpoint.to_device_info(0))
+        .collect();
+    let likeliest = likely::order(all, DeviceDirection::Input, |_| likely::Evidence::default());
+    devices::choose_device(
+        &real,
+        DeviceDirection::Input,
+        "",
+        default
+            .filter(|id| real.iter().any(|device| device.name == *id))
+            .or(likeliest.first().map(String::as_str)),
+        &[],
+        &SelectionMemory::default(),
+        &Preference {
+            ranking,
+            ..Preference::default()
+        },
+    )
+    .ok()
+    .map(|selection| selection.target)
+}
+
 impl ModeProbe {
     /// Read the facts, on a thread of its own in the multithreaded apartment, as
     /// [`crate::InstalledCables::read`] does.
@@ -356,15 +403,20 @@ impl ModeProbe {
     /// # Errors
     /// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
     pub fn read() -> Result<Self, AudioError> {
-        Self::read_for_input(None)
+        Self::read_for_input(None, Vec::new())
     }
 
     /// Read the facts with `selected_input` as the selected microphone endpoint id (the settings'
-    /// saved input device), or the Windows default microphone when absent or not listed.
+    /// saved input device), or the Windows default microphone when absent or not listed; where
+    /// that is a virtual cable, the microphone the input lane would choose, the devices ranked as
+    /// `ranking` says ([`microphone_of`]).
     ///
     /// # Errors
     /// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
-    pub fn read_for_input(selected_input: Option<&str>) -> Result<Self, AudioError> {
+    pub fn read_for_input(
+        selected_input: Option<&str>,
+        ranking: Vec<String>,
+    ) -> Result<Self, AudioError> {
         let wanted = selected_input
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
@@ -390,16 +442,12 @@ impl ModeProbe {
                 let apo = super::apo::probe_apo_facts(&all, &scan.install, console);
                 let mut facts = super::driver::facts(&all, &scan, |_| !console, apo.facts);
                 facts.mode.outside_console = !console;
-                let selected_id = wanted
-                    .as_deref()
-                    .filter(|id| all.iter().any(|endpoint| endpoint.id == *id))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        enumerator
-                            .defaults(DeviceDirection::Input)
-                            .main()
-                            .map(str::to_owned)
-                    });
+                let selected_id = microphone_of(
+                    &all,
+                    wanted.as_deref(),
+                    enumerator.defaults(DeviceDirection::Input).main(),
+                    ranking,
+                );
                 let capture = super::apo::probe_capture_facts(
                     &enumerator,
                     &all,
@@ -822,6 +870,38 @@ fn name_of(all: &[Endpoint], id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_self_tests_microphone_is_never_a_cable() {
+        use super::microphone_of;
+        use crate::wasapi::endpoints::tests::{cable, microphone};
+        let [_, cable_out] = cable();
+        let mic = microphone();
+        let both = [cable_out.clone(), mic.clone()];
+        let (cable_id, mic_id) = (Some(cable_out.id.as_str()), Some(mic.id.as_str()));
+        for (wanted, default) in [
+            (cable_id, cable_id),
+            (cable_id, mic_id),
+            (None, cable_id),
+            (None, mic_id),
+            (mic_id, cable_id),
+        ] {
+            assert_eq!(
+                microphone_of(&both, wanted, default, Vec::new()).as_deref(),
+                mic_id,
+                "{wanted:?} {default:?}"
+            );
+        }
+        assert_eq!(
+            microphone_of(
+                std::slice::from_ref(&cable_out),
+                cable_id,
+                cable_id,
+                Vec::new()
+            ),
+            None
+        );
+    }
+
     #[test]
     fn the_endpoint_list_is_read_and_has_both_directions() {
         match super::endpoint_list() {

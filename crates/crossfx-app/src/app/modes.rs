@@ -128,6 +128,18 @@ impl App {
         (*mode == AudioInputMode::Apo).then(|| INPUT_APO_NEEDS_SETUP_NOTE.to_owned())
     }
 
+    /// The name of the microphone the capture APO is for, as the engine last said, while listed.
+    fn effects_microphone(&self) -> Option<String> {
+        let id = self.apo_microphone.as_ref()?.endpoint.as_deref()?;
+        self.state
+            .devices
+            .iter()
+            .find(|device| {
+                device.direction == crossfx_core::DeviceDirection::Input && device.name == id
+            })
+            .map(|device| device.description.clone())
+    }
+
     /// Take the engine's audio input resolution: keep it, raise the input N7 notice when an
     /// explicit choice newly cannot run and another path runs instead, refresh the microphone
     /// pane and the paper record (`mic_apo_due`), and publish `--watch`.
@@ -215,9 +227,9 @@ impl App {
 
     /// The selected microphone endpoint the capture APO is due on (`mic_apo_due`, plan 2.2):
     /// the bare braced endpoint GUID (helper canonical), or the empty string when it is known not
-    /// due. `None` means the engine has not reported any capture snapshot yet (startup ordering,
-    /// before the first `ApoMicrophone`): the caller must preserve the stored record and never
-    /// clear a registration on that race.
+    /// due. `None` means it is not known: the engine has not reported any capture snapshot yet
+    /// (startup ordering, before the first `ApoMicrophone`), the selected microphone is not
+    /// connected, or Windows and not the user chose it. The caller must then preserve the stored record and never clear a registration.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
         if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
@@ -242,7 +254,50 @@ impl App {
         let setting_up_input = self.apo_input_setup || self.apo_input_completion;
         let chosen_apo = self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
             || resolution.chosen.chosen() == AudioInputMode::Apo;
+        // The selected microphone is not connected right now (a USB microphone unplugged, or not
+        // there yet at a start) and nothing else rules the capture APO out. That is not a
+        // decision against it: its registration stays in the registry with the device's key, and
+        // waking task C here would remove what only another administrator prompt can put back.
+        // An `apo` choice keeps it even while a free cable stands in; `auto` only where it would
+        // use the APO once the devices are back.
+        let either_cable = self.settings.audio_input_mode.chosen() == AudioInputMode::Cable
+            || resolution.chosen.chosen() == AudioInputMode::Cable;
+        // The same headset may be the only output too: `auto` then loses the APO output for want
+        // of a device, not for another output, and that is no decision either.
+        let output_away = !chosen_apo
+            && !either_cable
+            && !resolution.facts.output_apo
+            && !resolution.facts.cable_free
+            && self.output_apo_but_for_a_device();
+        let apo_expected = !either_cable
+            && (chosen_apo
+                || output_away
+                || (resolution.facts.output_apo && !resolution.facts.cable_free));
+        let apo_reason = resolution.status(InputEntry::Apo).reason;
+        if apo_reason == Some(InputReason::NoMicrophone) && apo_expected {
+            return None;
+        }
         let selected = snapshot.endpoint.as_deref().filter(|id| !id.is_empty());
+        // Windows moves its default microphone by itself, and the lane follows it: that decides
+        // nothing about the registration the user made on another one (V-B-2). Only the user's own
+        // word on a microphone, a pick or a set-up, moves the record there, or clears it when that
+        // microphone cannot have the effect.
+        let users = selected.is_some() && self.users_microphone.as_deref() == selected;
+        let unfit = matches!(
+            resolution.facts.selected,
+            SelectedMicrophone::Ineligible { reason }
+                if apo_reason == Some(InputReason::from_endpoint_code(reason))
+        );
+        // The resolution comes before the snapshot: until the two agree, the reason may be another
+        // microphone's than the one the snapshot names.
+        let agree = snapshot.path == resolution.path.key()
+            && resolution
+                .path
+                .reason()
+                .is_none_or(|reason| snapshot.state == reason.code());
+        if unfit && apo_expected && !(users && agree) {
+            return None;
+        }
         // While an APO helper runs or waits for its resolution, the engine can briefly lose
         // the audio service, microphone or eligibility; do not clear the stored due then,
         // since waking task C on that transient would remove the registration the helper just
@@ -287,6 +342,16 @@ impl App {
             InputPath::None(InputReason::InputOff) | InputPath::Cable | InputPath::None(_) => false,
         };
         if !eligible_due {
+            // With the output's device away the microphone itself, still here, may be fine.
+            let microphone_ready = matches!(
+                apo_reason,
+                None | Some(
+                    InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded
+                )
+            );
+            if output_away && microphone_ready {
+                return None;
+            }
             return cleared();
         }
         if resolution.chosen.chosen() == AudioInputMode::Cable && resolution.unavailable.is_some() {
@@ -294,12 +359,36 @@ impl App {
             return cleared();
         }
         let Some(endpoint) = selected else {
-            return cleared();
+            // The resolution has the microphone and the snapshot, which comes after it, does not
+            // yet (it was just plugged in): which one it is follows at once.
+            return None;
         };
         match crossfx_core::apo::canonical_endpoint_guid(endpoint) {
-            Some(guid) => Some(guid),
+            Some(guid) => {
+                // An empty or unreadable record names no microphone to keep.
+                let recorded =
+                    crossfx_core::apo::canonical_endpoint_guid(self.mode_record.mic_apo_due());
+                (users || recorded.is_none_or(|recorded| recorded == guid)).then_some(guid)
+            }
             None => cleared(),
         }
+    }
+
+    /// Whether the output is the APO, or would be if a device for it were connected:
+    /// `NoEligibleDevice` is all that stands against it, so no other output is in its place by
+    /// choice. The output's resolution comes before the input's: with the device back it is the
+    /// APO while the input's facts still say otherwise.
+    fn output_apo_but_for_a_device(&self) -> bool {
+        self.audio_mode.as_ref().is_some_and(|resolution| {
+            let mut facts = resolution.facts;
+            if facts.apo.reason() == Some(Reason::NoEligibleDevice) {
+                facts.apo.eligible_endpoints = 1;
+                // With no device none can be listed: what is left of the set-up says it was made.
+                facts.apo.registered = facts.apo.registration_present;
+            }
+            crossfx_core::audio_mode::resolve(&resolution.chosen, &facts).effective
+                == Some(Entry::Apo)
+        })
     }
 
     /// Whether this copy's host and install can use the capture APO at all (resolution facts:
@@ -495,6 +584,7 @@ impl App {
             driver_remove_available,
             driver_busy: self.driver_busy(),
             input: self.audio_input.clone(),
+            microphone: self.effects_microphone(),
         }
     }
 
@@ -565,14 +655,20 @@ impl App {
         let offer_due = PLATFORM.audio_modes && self.driver_offer_due();
         // The driver lost (N4, N5, N9; the driver design §4.2, §4.9): said instead of N7 where the
         // same change makes both, since it says what happened to the driver and what to do. An
-        // explicit removal just said so with its own notice.
-        let quiet_loss = std::mem::take(&mut self.driver_setup.quiet_loss);
+        // explicit removal just said so with its own notice, and one whose helper still runs will:
+        // the device goes well before the helper ends.
+        let removing = self.driver_setup.removing();
+        let quiet_loss = std::mem::take(&mut self.driver_setup.quiet_loss)
+            || (removing
+                && before.as_ref().and_then(|before| before.effective)
+                    == Some(Entry::FxsoundCrossfx));
         let lost =
             !offer_due && !quiet_loss && PLATFORM.audio_modes && self.driver_loss(before.as_ref());
         if !offer_due
             && !lost
             && let Some((unavailable, effective)) = n7_now
             && n7_now != n7_before
+            && !(removing && unavailable.entry == Entry::FxsoundCrossfx)
         {
             let local_install = self.local_driver_install_available();
             self.raise_notice(Words::new(move || {

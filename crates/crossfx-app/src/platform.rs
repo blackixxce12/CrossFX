@@ -61,6 +61,22 @@ pub fn cable_missing() -> bool {
     }
 }
 
+/// Whether `name`, a device's in the Sound settings, is a virtual cable's by the name alone
+/// (`crossfx_audio::is_cable_name`): what the settings still say of a cable that is not listed.
+/// Always `false` on Linux, which has none.
+#[must_use]
+pub fn is_cable_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        crossfx_audio::is_cable_name(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// Whether [`open_device_page`] opens the device's own page, as Windows 11 has one, and not the
 /// list of devices.
 #[must_use]

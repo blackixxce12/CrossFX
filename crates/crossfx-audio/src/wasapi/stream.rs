@@ -96,7 +96,7 @@ use super::format::StreamFormat;
 use super::pc_sound::{self, PcSoundThread};
 use super::presence::Presence;
 use super::pump::LaneRing;
-use super::ring::{HISTORY_FRAMES, Targets, quantum_frames};
+use super::ring::{HISTORY_FRAMES, PacketClock, Targets, quantum_frames};
 use crate::lane_dsp::{Echo, InputDsp, LaneDsp, MUTE_FADE_SECONDS};
 use crate::pc_mix::{PcMixPlan, PcMixSession, PcRing, PcState};
 use crate::{AudioError, LANE_CHANNELS, RING_CAPACITY_FRAMES};
@@ -1133,7 +1133,7 @@ fn stream(
         pc,
         pc_thread,
         pending_pc,
-        synthetic_due: None,
+        silent_mic: SilentMic::default(),
         packet_frames: opened.packet.max(1),
     };
     let outcome = lane.run(dsp, shared, &capture, &render);
@@ -1792,8 +1792,8 @@ struct Pump {
     pc_thread: Option<PcSoundThread>,
     /// A PC-sound plan waiting for the single capture slot to become free.
     pending_pc: Option<PendingPc>,
-    /// When synthetic silent microphone packets next keep an active PC mix running.
-    synthetic_due: Option<f64>,
+    /// When silent packets stand in for a microphone that stopped, under an active PC mix.
+    silent_mic: SilentMic,
     /// Frames in one microphone capture packet.
     packet_frames: usize,
 }
@@ -1838,6 +1838,49 @@ const fn input_packet_is_sound(
     pc_active: bool,
 ) -> bool {
     packet_has_sound || wants_to_run || pc_active
+}
+
+/// When silent packets stand in for the microphone's under an active PC mix, on the lane's time
+/// line. Only a microphone that has stopped is stood in for: one that delivers is never lost, only
+/// late (`super::ring`, "A source that stops"), its packets may come in bursts of up to
+/// [`PacketClock::BURST_SECONDS`], and silence put between two of them would be a hole in the
+/// voice, and frames too many in the ring.
+#[derive(Debug, Default)]
+struct SilentMic {
+    /// When the microphone last delivered; the stream's start until it has.
+    last_real: f64,
+    /// When the next silent packet is due, once the microphone has stopped.
+    due: Option<f64>,
+}
+
+impl SilentMic {
+    /// How many silent packets of `length` seconds to run now, at `at`: none while the microphone
+    /// delivers (`heard`) or may still be between two bursts, and one a packet's length after
+    /// that, however late the wakes come.
+    fn packets_due(&mut self, at: f64, length: f64, heard: bool, pc_active: bool) -> usize {
+        if heard {
+            self.last_real = at;
+        }
+        let patience = PacketClock::BURST_SECONDS + length;
+        if heard || !pc_active || at - self.last_real <= patience {
+            self.due = None;
+            return 0;
+        }
+        // The thread was away for longer than the ring bridges: nothing to catch up with.
+        let mut due = self.due.filter(|due| at - due <= patience).unwrap_or(at);
+        let mut packets = 0;
+        while due <= at {
+            due += length;
+            packets += 1;
+        }
+        self.due = Some(due);
+        packets
+    }
+
+    /// Whether silence stands in for the microphone now.
+    const fn stands_in(&self) -> bool {
+        self.due.is_some()
+    }
 }
 
 /// The stream thread's side of the PC sound: reads the ring and mixes after the chain.
@@ -2108,10 +2151,10 @@ impl Pump {
         shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
     }
 
-    /// While the PC mix is active, keep the input chain running even if the microphone delivers
-    /// no packets (or only silence): synthesize silent microphone packets at the capture packet
-    /// cadence so the post-chain mixer still runs and the lane does not go idle. When real
-    /// packets arrive they drive the lane and the synthetic schedule resets.
+    /// While the PC mix is active, keep the input chain running even if the microphone has stopped
+    /// delivering: silent packets at the capture side's cadence, so that the post-chain mixer
+    /// still runs and the lane does not go idle ([`SilentMic`]). A microphone that delivers, if
+    /// only silence, drives the lane by itself.
     fn feed_pc_silence(
         &mut self,
         dsp: &mut LaneDsp,
@@ -2121,41 +2164,20 @@ impl Pump {
         at: f64,
         muted: bool,
     ) {
-        if !pc_active {
-            self.synthetic_due = None;
-            return;
+        let frames = self.packet_frames.max(1);
+        let length = frames as f64 / f64::from(self.lane.rate().max(1));
+        let stood_in = self.silent_mic.stands_in();
+        let packets = self
+            .silent_mic
+            .packets_due(at, length, heard_packets > 0, pc_active);
+        if !stood_in
+            && self.silent_mic.stands_in()
+            && let Some(pc) = self.pc.as_mut()
+        {
+            pc.session.catch_up(&pc.ring);
         }
-        let duration = self.packet_frames.max(1) as f64 / f64::from(self.lane.rate().max(1));
-        if heard_packets > 0 {
-            self.synthetic_due = Some(at + duration);
-            return;
-        }
-        if self.lane.is_idle() {
-            self.take(
-                dsp,
-                shared,
-                Packet::Silence(self.packet_frames.max(1)),
-                None,
-                at,
-                muted,
-            );
-            self.synthetic_due = Some(at + duration);
-            return;
-        }
-        match self.synthetic_due {
-            Some(due) if at >= due => {
-                self.take(
-                    dsp,
-                    shared,
-                    Packet::Silence(self.packet_frames.max(1)),
-                    None,
-                    at,
-                    muted,
-                );
-                self.synthetic_due = Some(at + duration);
-            }
-            Some(_) => {}
-            None => self.synthetic_due = Some(at + duration),
+        for _ in 0..packets {
+            self.take(dsp, shared, Packet::Silence(frames), None, at, muted);
         }
     }
 }
@@ -2297,6 +2319,104 @@ mod tests {
         );
         assert!(!woke.is_idle());
         assert!(!woke.settle_idle(0.3));
+    }
+
+    #[test]
+    fn a_microphone_that_delivers_is_never_padded_under_a_pc_mix() {
+        // Wakes every millisecond, as the render side's and the far end's may come at any phase.
+        // How many packets come at once, and how many milliseconds late every third time is.
+        for (burst, late) in [(1, 0), (1, 3), (1, 9), (2, 0), (2, 5), (4, 3), (10, 5)] {
+            let mut mic = SilentMic::default();
+            let mut synthetic = 0;
+            let mut next = 0;
+            let mut round = 0;
+            for ms in 0..5_000 {
+                let heard = ms == next + if round % 3 == 2 { late } else { 0 };
+                if heard {
+                    round += 1;
+                    next += burst * 10;
+                }
+                synthetic += mic.packets_due(f64::from(ms) / 1000.0, 0.01, heard, true);
+            }
+            assert_eq!(synthetic, 0, "bursts of {burst}, {late} ms late");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_stopped_is_stood_in_for_at_its_own_pace() {
+        // Whatever the wakes' phase and pace, longer than a packet too, and whether it ever
+        // delivered or not.
+        for (length, wake) in [(0.01, 0.010_7), (0.01, 0.004), (0.003, 0.01), (0.01, 0.015)] {
+            for delivered in [true, false] {
+                let mut mic = SilentMic::default();
+                let start = if delivered { 1.0 } else { 0.0 };
+                if delivered {
+                    assert_eq!(mic.packets_due(start, length, true, true), 0);
+                }
+                let mut packets = 0;
+                let mut at = start;
+                while at < start + 2.0 {
+                    at += wake;
+                    let due = mic.packets_due(at, length, false, true);
+                    assert!(due == 0 || at - start > PacketClock::BURST_SECONDS + length);
+                    packets += due;
+                }
+                let wanted = (2.0 - PacketClock::BURST_SECONDS - length) / length;
+                assert!(
+                    (packets as f64 - wanted).abs() <= 2.0 + 2.0 * wake / length,
+                    "{packets} packets of {length} s at wakes of {wake} s, {wanted} wanted"
+                );
+                // It is back: at once no more silence, and none until it stops again.
+                assert_eq!(mic.packets_due(at + 0.1, length, true, true), 0);
+                assert_eq!(mic.packets_due(at + 0.15, length, false, true), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_microphone_is_not_caught_up_after_a_stall_or_without_a_pc_mix() {
+        let mut mic = SilentMic::default();
+        assert_eq!(mic.packets_due(5.0, 0.01, false, false), 0);
+        // The mix begins long after the microphone stopped: one packet, not five seconds of them.
+        assert_eq!(mic.packets_due(5.001, 0.01, false, true), 1);
+        // Nor what the thread slept through.
+        assert_eq!(mic.packets_due(9.0, 0.01, false, true), 1);
+    }
+
+    #[test]
+    fn the_pc_sound_does_not_lag_after_the_microphone_paused() {
+        // Packets of 10 ms both ways and a wake every millisecond, as `Pump::feed_pc_silence`
+        // runs them. How long each pause is, in milliseconds, and how often one comes.
+        for (pause, every) in [(1_000, 100_000), (80, 100_000), (80, 2_000), (105, 1_500)] {
+            let ring = PcRing::new();
+            let mut session = PcMixSession::new(48_000, 2);
+            session.set_state(true, false);
+            let mut mic = SilentMic::default();
+            let mut since_pause = 0;
+            for ms in 0..20_000 {
+                if ms % 10 == 0 {
+                    ring.push_stereo(&[0.2; 480 * 2]);
+                }
+                let paused = ms >= 1_000 && (ms - 1_000) % every < pause;
+                since_pause = if paused { 0 } else { since_pause + 1 };
+                let heard = !paused && ms % 10 == 5;
+                let stood_in = mic.stands_in();
+                let packets = mic.packets_due(f64::from(ms) / 1000.0, 0.01, heard, true);
+                if !stood_in && mic.stands_in() {
+                    session.catch_up(&ring);
+                    assert!(ring.fill() <= 961, "{pause}/{every}: {}", ring.fill());
+                }
+                for _ in 0..packets + usize::from(heard) {
+                    session.mix(&mut [0.0; 480 * 2], 2, &ring);
+                }
+                // The target and 40 ms, and the packet that came last.
+                assert!(
+                    since_pause < 1_000 || ring.fill() <= 960 + 1_920 + 480,
+                    "{pause}/{every} at {ms} ms: {}",
+                    ring.fill()
+                );
+            }
+        }
     }
 
     #[test]

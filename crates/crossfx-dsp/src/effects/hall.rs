@@ -1453,9 +1453,19 @@ impl Hall {
             Phase::Idle => {}
             Phase::Engaged => {
                 self.parked = false;
-                self.start_from_rest();
+                self.start_waiting_switch_or_rest();
             }
             Phase::Ringing(_) => self.go_idle(),
+        }
+    }
+
+    /// From rest on an empty tank, as the type asked for: a change of type that waited for the
+    /// old wet to fade has nothing left to wait for. Raising the old type's wet instead would
+    /// keep it from ever reaching the zero [`Hall::end_block`] waits for.
+    fn start_waiting_switch_or_rest(&mut self) {
+        match self.pending_switch.take() {
+            Some(target) => self.switch_now(target),
+            None => self.start_from_rest(),
         }
     }
 
@@ -1479,8 +1489,8 @@ impl Hall {
     /// Every glide landed, and a tail fading away gone: an engaged stage is then at its wet level,
     /// on an empty tank.
     fn land(&mut self) {
-        if self.ending {
-            self.start_from_rest();
+        if self.ending || self.pending_switch.is_some() {
+            self.start_waiting_switch_or_rest();
         }
         self.gains.settle();
         self.decay = self.decay_target;
@@ -2016,6 +2026,73 @@ mod tests {
         let mut silence = vec![0.0; 2 * 480];
         hall.process(&mut silence, 2);
         assert!(silence.iter().all(|s| s.abs() < 1e-20));
+    }
+
+    #[test]
+    fn a_type_changed_while_the_lane_stood_still_plays_when_it_starts_again() {
+        let custom = |algorithm| {
+            ModeReverb::Custom(ReverbDspParams {
+                algorithm,
+                ..ReverbDspParams::default()
+            })
+            .sanitised()
+        };
+        let hall_type = ModeReverb::Hall { strength: 60 };
+        let types = [
+            hall_type,
+            custom(ReverbAlgorithm::Cathedral),
+            custom(ReverbAlgorithm::Plate),
+        ];
+        let playing = |mode| {
+            let mut hall = Hall::new(48_000.0);
+            hall.set_mode(mode);
+            for _ in 0..100 {
+                hall.process(&mut music(480), 2);
+            }
+            assert_eq!(hall.applied, mode);
+            hall
+        };
+        for from in types {
+            for to in types {
+                if from == to {
+                    continue;
+                }
+                // A pause; the type is changed in it; the first block after it drops the tail.
+                let mut hall = playing(from);
+                hall.set_mode(to);
+                hall.drop_tail();
+                hall.process(&mut music(480), 2);
+                assert_eq!(hall.applied, to);
+                assert_eq!(hall.pending_switch, None);
+                // From rest: the wet fades in, no step.
+                assert!(hall.gains.wet.value() < hall.wet_target);
+                for _ in 0..100 {
+                    hall.process(&mut music(480), 2);
+                }
+                assert!((hall.gains.wet.value() - hall.wet_target).abs() < 1e-6);
+
+                // The tail told to end during the change's own fade, then a reset or a settle.
+                for settle in [false, true] {
+                    let mut hall = playing(from);
+                    hall.set_mode(to);
+                    hall.end_tail(TailEnd::Moved);
+                    if settle {
+                        hall.settle();
+                    } else {
+                        hall.reset();
+                    }
+                    assert_eq!(hall.applied, to);
+                    assert_eq!(hall.pending_switch, None);
+                    assert!((hall.gains.wet.value() - hall.wet_target).abs() < 1e-6);
+                }
+            }
+        }
+        // Off chosen in the pause wins over the change before it.
+        let mut hall = playing(hall_type);
+        hall.set_mode(custom(ReverbAlgorithm::Plate));
+        hall.set_mode(ModeReverb::Off);
+        hall.drop_tail();
+        assert!(!hall.is_engaged());
     }
 
     #[test]

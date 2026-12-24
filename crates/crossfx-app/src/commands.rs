@@ -658,6 +658,8 @@ fn next_device(app: &App, lane: DeviceDirection) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, d)| d.direction == lane)
+        // No microphone: a key pressed for the next one saved a cable as the user's own.
+        .filter(|(_, d)| lane != DeviceDirection::Input || !d.is_virtual)
         .map(|(i, _)| i)
         .collect();
     let position = app
@@ -5464,6 +5466,17 @@ mod tests {
         run(&mut a, &[Command::Output(OutputCommand::Next)]);
         assert_eq!(a.state.selected_output, Some(1));
         assert_eq!(a.state.selected_input, Some(2));
+    }
+
+    #[test]
+    fn next_input_steps_over_a_virtual_cable() {
+        let mut a = app();
+        a.state.devices = mixed_devices();
+        a.state.devices[2].is_virtual = true;
+        for _ in 0..2 {
+            run(&mut a, &[Command::Input(InputCommand::Next)]);
+            assert_eq!(a.state.selected_input, Some(3));
+        }
     }
 
     #[test]

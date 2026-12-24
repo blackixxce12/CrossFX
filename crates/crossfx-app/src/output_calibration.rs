@@ -204,8 +204,9 @@ pub(crate) struct MicOption {
 }
 
 /// The measurements' K5 parts of the draft before the first timing or room edit: what a fresh
-/// timing run, a retry, `Louder` or Back starts from, so trims never accumulate across attempts
-/// (and K1 levels and K2 profiles in the draft survive untouched).
+/// timing run, a retry, `Louder` or Back starts from, so an abandoned or failed attempt leaves
+/// nothing behind (the levels of positions not measured and K2 profiles in the draft survive
+/// untouched).
 #[derive(Debug, Clone, PartialEq)]
 struct MeasureBaseline {
     levels_db: BTreeMap<String, f32>,
@@ -768,11 +769,12 @@ impl Wizard {
     }
 
     /// Fold the complete timing measurement's readings into the draft, from the pre-measurement
-    /// baseline: levels against the globally quietest measured channel (added to a K1 cut already
-    /// in the baseline, within the position's cap), delays for the nearer/earlier channels to
-    /// meet the latest arrival (rounded to 0.01 ms, below 0.1 ms treated as none; capped at
-    /// 20 ms). The baseline is restored first, so a new trim of 0 clears a stale K5 trim and K1/K2
-    /// stay as they were.
+    /// baseline: levels against the globally quietest measured channel (within the position's cap),
+    /// delays for the nearer/earlier channels to meet the latest arrival (rounded to 0.01 ms, below
+    /// 0.1 ms treated as none; capped at 20 ms). Both replace what a measured position had, K1's
+    /// level by ear included: the probe goes past the lane's calibration, so the readings are of
+    /// the speakers without it, and a new trim of 0 clears an old one. The baseline is restored
+    /// first; a position not measured (the LFE) keeps its level.
     fn apply_timing_readings(&mut self, readings: &[TimingReading]) {
         self.restore_timing_baseline();
         self.timing_capped = false;
@@ -784,8 +786,7 @@ impl Wizard {
                     self.timing_capped = true;
                 }
                 let range = position.level_range();
-                let base = self.draft.levels_db.get(&key).copied().unwrap_or(0.0);
-                let level = (base + trim).clamp(*range.start(), *range.end());
+                let level = trim.clamp(*range.start(), *range.end());
                 if level.abs() < 0.005 {
                     self.draft.levels_db.remove(&key);
                 } else {

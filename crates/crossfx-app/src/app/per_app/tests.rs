@@ -2255,6 +2255,40 @@ fn glide_params_go_flat_through_a_layout_change_and_interpolate_effects() {
     assert!(!layout_changed(&start, &start));
 }
 
+#[test]
+fn a_glide_never_plays_the_curve_of_an_equalizer_that_is_off() {
+    use super::glide_params;
+    let mut off = DspParams {
+        eq_on: false,
+        ..DspParams::default()
+    };
+    off.band_boost_db[0] = 10.0;
+    let mut on = DspParams {
+        eq_on: true,
+        ..DspParams::default()
+    };
+    on.band_boost_db[0] = 4.0;
+    // Off to on: the curve rises from flat, not from the hidden +10 dB.
+    let first = glide_params(&off, &on, 0.05);
+    assert!(first.eq_on);
+    assert!((first.band_boost_db[0] - 0.2).abs() < 1e-5, "{first:?}");
+    // On to off: the curve that is heard fades away before the equalizer goes off.
+    let first = glide_params(&on, &off, 0.05);
+    assert!(first.eq_on);
+    assert!((first.band_boost_db[0] - 3.8).abs() < 1e-5, "{first:?}");
+    let last = glide_params(&on, &off, 0.95);
+    assert!(last.eq_on && (last.band_boost_db[0] - 0.2).abs() < 1e-5);
+    // The end is the target exactly, its hidden gains included.
+    let end = glide_params(&on, &off, 1.0);
+    assert!(!end.eq_on);
+    assert_eq!(end.band_boost_db[0], 10.0);
+    // Off on both sides stays off; on both sides moves as before.
+    assert!(!glide_params(&off, &off, 0.5).eq_on);
+    let mut other = on;
+    other.band_boost_db[0] = 8.0;
+    assert_eq!(glide_params(&on, &other, 0.5).band_boost_db[0], 6.0);
+}
+
 #[cfg(windows)]
 mod windows_rule_tests {
     use super::*;
@@ -3042,13 +3076,185 @@ mod windows_rule_tests {
     }
 
     #[test]
-    fn a_failed_stash_giving_way_clears_on_ordinary_undo_and_preset_select() {
+    fn a_rule_that_ended_on_a_failed_stash_gives_the_own_preset_back_after_the_autosave() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Left,
+            PowerOff,
+        }
+        for end in [End::Left, End::PowerOff] {
+            let (mut app, _engine, dir) = started();
+            select_output(&mut app, "Gaming");
+            app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "RulePreset");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            block_autosave(dir.path());
+            match end {
+                End::Left => force(&mut app, None, t + Duration::from_millis(100)),
+                End::PowerOff => app.end_rule_on_power_off(t + Duration::from_millis(100)),
+            }
+            assert!(app.apps.rule_stash_failed, "{end:?}");
+            assert_eq!(app.app_rule_in_force(), None, "{end:?}");
+            assert_eq!(heard(&app), Some("RulePreset"), "{end:?}");
+            assert_eq!(app.rule_deadline(t), None, "{end:?}: nothing to retry yet");
+            // The disk is writable again: the next autosave keeps the edits, and the user's own
+            // preset is back without another rule or a pick.
+            std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+            if end == End::PowerOff {
+                app.state.power = false;
+            }
+            let due = app.autosave_due.expect("an edit is due to autosave");
+            app.poll_audio_at(due + Duration::from_secs(1));
+            app.poll_audio_at(due + Duration::from_secs(5));
+            assert_eq!(heard(&app), Some("Music"), "{end:?}");
+            assert_eq!(app.settings().output_preset, "Music", "{end:?}");
+            assert!(!app.apps.own_preset_due, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn overwriting_leaves_the_applications_preset_alone_until_the_own_one_is_back() {
+        let (mut app, _engine, dir) = started();
+        select_output(&mut app, "Gaming");
+        app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
+        app.settings.output_preset = "Music".to_owned();
+        app.settings_dirty = true;
+        rule(&mut app, &battlefield(), "RulePreset");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.apps.last_auto_switch = None;
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        block_autosave(dir.path());
+        force(&mut app, None, t + Duration::from_millis(100));
+        assert!(app.apps.own_preset_due);
+        let file = dir.path().join("user").join("RulePreset.fac");
+        let saved = std::fs::read(&file).expect("the rule's preset");
+        let words = tr_args(RULE_BY_APP_JUST_CHANGED, &["RulePreset"]);
+
+        let menu = app.preset_menu();
+        assert!(!menu.overwrite);
+        assert!(menu.save_new, "the edits can still go under a new name");
+        app.state.dismiss_notification();
+        app.handle(&[UiAction::SavePreset]);
+        assert_eq!(app.state.notification.as_deref(), Some(words.as_str()));
+        assert!(app.state.preset().is_some_and(|p| p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+        assert!(!app.overwrite_preset_opened_for(OUT, "RulePreset"));
+        assert_eq!(
+            run_line(&mut app, &["--overwrite_preset"]).stderr,
+            words,
+            "the command line too"
+        );
+        assert_eq!(std::fs::read(&file).expect("still there"), saved);
+
+        // An autosave that fails is tried again by itself, and then the own preset is back and
+        // the commands act on it as ever.
+        let due = app.autosave_due.expect("an edit is due to autosave");
+        app.poll_audio_at(due);
+        assert!(app.apps.own_preset_due);
+        let again = app.autosave_due.expect("tried again without another edit");
+        std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+        app.poll_audio_at(again);
+        app.poll_audio_at(again + Duration::from_secs(5));
+        assert_eq!(heard(&app), Some("Music"));
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 2.0)]);
+        assert!(app.preset_menu().undo);
+        app.handle(&[UiAction::UndoPresetChanges]);
+        assert!(app.state.preset().is_some_and(|p| !p.modified));
+        assert_eq!(app.settings().output_preset, "Music");
+    }
+
+    #[test]
+    fn undo_gives_the_own_preset_back_while_the_preset_folder_cannot_be_written() {
+        #[derive(Clone, Copy, Debug)]
+        enum Undo {
+            Button,
+            Menu,
+            CommandLine,
+        }
+        for (undo, power) in [
+            (Undo::Button, true),
+            (Undo::Button, false),
+            (Undo::Menu, true),
+            (Undo::CommandLine, true),
+        ] {
+            let (mut app, _engine, dir) = started();
+            app.settings.output_preset = "Music".to_owned();
+            app.settings_dirty = true;
+            rule(&mut app, &battlefield(), "Gaming");
+            let t = Instant::now();
+            force(&mut app, Some(battlefield()), t);
+            app.apps.last_auto_switch = None;
+            app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+            // A file where the user presets' folder is to be: nothing of theirs can be written.
+            let user = dir.path().join("user");
+            let _ = std::fs::remove_dir_all(&user);
+            std::fs::write(&user, b"in the way").expect("block the folder");
+            if power {
+                force(&mut app, None, t + Duration::from_millis(100));
+            } else {
+                app.end_rule_on_power_off(t + Duration::from_millis(100));
+                app.state.power = false;
+            }
+            assert!(app.apps.own_preset_due, "{undo:?} {power}");
+            select_output(&mut app, "Volume Boost");
+            assert_eq!(heard(&app), Some("Gaming"), "a pick cannot stash the edits");
+            assert!(app.preset_menu().undo, "{undo:?} {power}");
+            match undo {
+                Undo::Button => app.handle(&[UiAction::UndoPresetChanges]),
+                Undo::Menu => app.handle(&[UiAction::UndoPresetChangesFor {
+                    direction: OUT,
+                    name: "Gaming".to_owned(),
+                }]),
+                Undo::CommandLine => {
+                    assert_eq!(run_line(&mut app, &["--undo_preset"]).stderr, "");
+                }
+            }
+            app.poll_audio_at(t + Duration::from_secs(5));
+            app.poll_audio_at(t + Duration::from_secs(10));
+            assert_eq!(heard(&app), Some("Music"), "{undo:?} {power}");
+            assert!(app.state.preset().is_some_and(|p| !p.modified));
+            assert_eq!(app.settings().output_preset, "Music", "{undo:?} {power}");
+            assert!(!app.apps.own_preset_due, "{undo:?} {power}");
+            // And presets can be picked again.
+            select_output(&mut app, "Volume Boost");
+            assert_eq!(heard(&app), Some("Volume Boost"), "{undo:?} {power}");
+        }
+    }
+
+    #[test]
+    fn a_pick_after_a_failed_stash_is_the_users_own_and_nothing_takes_it_back() {
+        let (mut app, _engine, dir) = started();
+        rule(&mut app, &battlefield(), "Gaming");
+        let t = Instant::now();
+        force(&mut app, Some(battlefield()), t);
+        app.apps.last_auto_switch = None;
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 3.0)]);
+        block_autosave(dir.path());
+        force(&mut app, None, t + Duration::from_millis(100));
+        assert!(app.apps.own_preset_due);
+        std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
+        select_output(&mut app, "Volume Boost");
+        app.poll_audio_at(t + Duration::from_secs(90));
+        assert_eq!(heard(&app), Some("Volume Boost"));
+        assert_eq!(app.settings().output_preset, "Volume Boost");
+        assert!(!app.apps.own_preset_due);
+        assert_eq!(app.rule_deadline(t + Duration::from_secs(91)), None);
+    }
+
+    #[test]
+    fn a_failed_stash_giving_way_clears_on_save_as_and_preset_select() {
         #[derive(Clone, Copy, Debug)]
         enum Action {
-            Undo,
+            SaveAs,
             Select,
         }
-        for action in [Action::Undo, Action::Select] {
+        for action in [Action::SaveAs, Action::Select] {
             let (mut app, _engine, dir) = started();
             select_output(&mut app, "Gaming");
             app.handle(&[UiAction::SavePresetAs("RulePreset".to_owned())]);
@@ -3068,7 +3274,10 @@ mod windows_rule_tests {
             assert_eq!(heard(&app), Some("RulePreset"), "{action:?}");
             std::fs::remove_file(dir.path().join("user").join("AutoSave")).expect("unblock");
             match action {
-                Action::Undo => app.handle(&[UiAction::UndoPresetChanges]),
+                Action::SaveAs => {
+                    app.handle(&[UiAction::SavePresetAs("Kept".to_owned())]);
+                    assert_eq!(app.settings().output_preset, "Kept");
+                }
                 Action::Select => select_output(&mut app, "Gaming"),
             }
             assert!(

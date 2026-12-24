@@ -71,7 +71,7 @@ use crossfx_ui::state::{
 use crossfx_dsp::preset::{MusicLevels, preset_params};
 
 use super::{
-    App, LaneControls, PresetVoicing, apply_microphone_settings, lane_index, voice_params,
+    App, LaneControls, PresetVoicing, Refusal, apply_microphone_settings, lane_index, voice_params,
 };
 use crate::events::AppEvent;
 use crossfx_core::i18n::tr_args;
@@ -157,6 +157,11 @@ pub(super) struct AppPresets {
     /// rule, the store, the word from the engine or the power changes, or until the edits are
     /// gone or a successful explicit operation/autosave clears the way.
     pub(super) rule_stash_failed: bool,
+    /// The rule ended, but the user's own preset could not come back because the unsaved edits of
+    /// the one heard could not be stashed: no rule is claimed any more, and the own preset is
+    /// loaded as soon as the way is clear. Ends when that happens, when another rule takes the
+    /// lane, or when what is heard becomes the user's own by their own hand.
+    pub(super) own_preset_due: bool,
     /// The target preset whose load failed automatically, to avoid retrying it every frame.
     pub(super) rule_load_failed: Option<String>,
     /// The 1 s parameter glide in progress after an automatic switch while sound is playing.
@@ -206,6 +211,12 @@ pub(super) fn layout_changed(start: &DspParams, target: &DspParams) -> bool {
     start.num_bands != target.num_bands || start.bands().0 != target.bands().0
 }
 
+/// Why Overwrite and Undo are refused while the user's own preset is due back: what the command
+/// line says just after an automatic switch, naming the application's `preset` still heard.
+pub(super) fn own_preset_due_text(preset: &str) -> String {
+    tr_args(RULE_BY_APP_JUST_CHANGED, &[preset])
+}
+
 /// One step of the glide at `t` in `0.0..=1.0`: effects move straight over the whole second;
 /// the equalizer's gains move straight when the layout is the same, or go flat over the first
 /// half, change layout at the midpoint and rise over the second half (design S §3.4).
@@ -220,10 +231,23 @@ pub(super) fn glide_params(start: &DspParams, target: &DspParams, t: f32) -> Dsp
         );
     }
     if !layout_changed {
-        let n = usize::from(target.num_bands);
-        for i in 0..n {
-            out.band_boost_db[i] =
-                start.band_boost_db[i] + (target.band_boost_db[i] - start.band_boost_db[i]) * t;
+        if t >= 1.0 {
+            return out;
+        }
+        // An equalizer that is off keeps its gains in the snapshot, but nobody hears them: such
+        // a side is flat for the move, and the equalizer runs until the other side has faded.
+        out.eq_on = start.eq_on || target.eq_on;
+        let heard = |side: &DspParams, band: usize| {
+            if side.eq_on {
+                side.band_boost_db[band]
+            } else {
+                0.0
+            }
+        };
+        let bands = usize::from(target.num_bands);
+        for (i, slot) in out.band_boost_db.iter_mut().enumerate().take(bands) {
+            let from = heard(start, i);
+            *slot = from + (heard(target, i) - from) * t;
         }
         return out;
     }
@@ -1487,6 +1511,33 @@ impl App {
             .then(|| tr_args(RULE_BY_APP_JUST_CHANGED, &[name.as_str()]))
     }
 
+    /// Whether the lane being edited still plays an application's preset whose rule has ended,
+    /// with the user's own due back: what is heard is then not the user's to save or undo.
+    pub(super) fn own_preset_due_here(&self) -> bool {
+        self.apps.own_preset_due && self.state.direction == DeviceDirection::Output
+    }
+
+    /// [`Self::own_preset_due_here`] as the refusal of a command that would act on `preset`.
+    pub(super) fn own_preset_not_due(&self, preset: &str) -> Result<(), Refusal> {
+        if self.own_preset_due_here() {
+            Err(Refusal::OwnPresetDue {
+                preset: preset.to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse Overwrite, with the words for it, while the user's own preset is due back.
+    pub(super) fn refused_while_own_preset_due(&mut self) -> bool {
+        if !self.own_preset_due_here() {
+            return false;
+        }
+        let preset = self.output_heard_name().unwrap_or_default();
+        self.raise_notice(own_preset_due_text(&preset));
+        true
+    }
+
     /// Tell the controller whether a control is held down in the window: automatic switches wait
     /// while one is, and for 2 s after.
     pub fn set_rule_control_held(&mut self, held: bool, now: Instant) {
@@ -1698,7 +1749,10 @@ impl App {
         }
         self.apps.rule_stash_failed = false;
         self.apps.rule_load_failed = None;
-        if self.apps.rule_in_force.is_none() && self.apps.rule_override.is_none() {
+        if self.apps.rule_in_force.is_none()
+            && self.apps.rule_override.is_none()
+            && !self.apps.own_preset_due
+        {
             if self.apps.glide.is_some() {
                 self.finish_glide();
             }
@@ -1716,6 +1770,7 @@ impl App {
         }
         self.apps.rule_in_force = None;
         self.apps.rule_override = None;
+        self.apps.own_preset_due = false;
         if !heard_own && let Some(own) = own {
             // A glide in progress is kept until this switch succeeds: a failed stash or a load
             // that fails must still land the old target instead of stranding an intermediate
@@ -1771,6 +1826,11 @@ impl App {
         if self.apps.rule_stash_failed && !self.output_preset_is_modified() {
             self.apps.rule_stash_failed = false;
         }
+        if self.apps.own_preset_due && self.apps.rule_stash_failed && self.autosave_due.is_none() {
+            // Overwriting is refused until the own preset is back, so the stash that holds it up
+            // is tried again without waiting for another edit.
+            self.autosave_due = Some(now + super::AUTOSAVE_INTERVAL);
+        }
         if self.apps.rule_stash_failed || self.apps.rule_load_failed.is_some() {
             return;
         }
@@ -1779,9 +1839,12 @@ impl App {
             {
                 self.refresh_rule_ui();
             }
-            return;
+            if !self.apps.own_preset_due {
+                return;
+            }
         }
-        let wanted = self.apps.rule_wanted.clone();
+        // With the power off nobody is wanted, and only the user's own preset may be due.
+        let wanted = self.apps.rule_wanted.clone().filter(|_| self.state.power);
         let wanted_rule =
             wanted
                 .as_ref()
@@ -1797,13 +1860,17 @@ impl App {
                 });
         let Some((rule_app, rule_name)) = wanted_rule else {
             // Nobody with a valid rule is wanted: if a rule or an override was in force, give
-            // way to the user's own preset.
-            if self.apps.rule_in_force.is_none() && self.apps.rule_override.is_none() {
+            // way to the user's own preset, and so does one that ended without giving it back.
+            if self.apps.rule_in_force.is_none()
+                && self.apps.rule_override.is_none()
+                && !self.apps.own_preset_due
+            {
                 self.refresh_rule_ui();
                 return;
             }
             if let Some(own) = self.user_own_output_preset() {
                 if self.output_heard_name().as_deref() == Some(own.as_str()) {
+                    self.apps.own_preset_due = false;
                     self.apps.rule_in_force = None;
                     self.apps.rule_override = None;
                     self.refresh_rule_ui();
@@ -1816,6 +1883,7 @@ impl App {
             } else {
                 self.apps.rule_in_force = None;
                 self.apps.rule_override = None;
+                self.apps.own_preset_due = false;
                 self.refresh_rule_ui();
             }
             return;
@@ -1877,6 +1945,7 @@ impl App {
         if self.output_heard_name().as_deref() == Some(rule_name.as_str()) {
             self.apps.rule_in_force = Some(rule_app);
             self.apps.rule_override = None;
+            self.apps.own_preset_due = false;
             self.apps.rule_stash_failed = false;
             self.apps.rule_load_failed = None;
             self.refresh_rule_ui();
@@ -1981,6 +2050,7 @@ impl App {
                 self.apps.glide = None;
                 self.apps.rule_in_force = new_rule;
                 self.apps.rule_override = new_override;
+                self.apps.own_preset_due = false;
                 self.apps.rule_stash_failed = false;
                 self.apps.rule_load_failed = None;
                 if record_auto_switch {
@@ -2017,9 +2087,11 @@ impl App {
                 if new_rule.is_none() && new_override.is_none() {
                     // Giving way to the user's own was refused because the heard preset could
                     // not be stashed: the sound stays as it is, but the rule state ends so the
-                    // window and status do not claim a rule that is no longer wanted.
+                    // window and status do not claim a rule that is no longer wanted. The own
+                    // preset is still owed, once the edits are safe.
                     self.apps.rule_in_force = None;
                     self.apps.rule_override = None;
+                    self.apps.own_preset_due = true;
                 }
                 self.refresh_rule_ui();
                 false
@@ -2033,6 +2105,7 @@ impl App {
                 self.apps.rule_load_failed = Some(target_name.to_owned());
                 self.apps.rule_in_force = None;
                 self.apps.rule_override = None;
+                self.apps.own_preset_due = false;
                 // The user's own preset stays (design S §7): when a rule that was already in
                 // force fails to give way to another, its own comes back rather than the old
                 // rule's preset lingering under no rule.
@@ -2156,7 +2229,7 @@ impl App {
             (None, None) => self.apps.rule_override.is_some(),
             (Some(_), Some(_)) => true,
         };
-        if pending && self.state.power {
+        if (pending && self.state.power) || self.apps.own_preset_due {
             Some(now + Duration::from_millis(100))
         } else {
             None

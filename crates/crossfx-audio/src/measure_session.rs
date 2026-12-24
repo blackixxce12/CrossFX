@@ -651,13 +651,35 @@ mod tests {
 
     /// Poll until `closed` is set (detached workers close on their own poll interval).
     fn wait_closed(closed: &AtomicBool) {
-        for _ in 0..500 {
-            if closed.load(Ordering::SeqCst) {
-                return;
-            }
+        let since = Instant::now();
+        while !closed.load(Ordering::SeqCst) {
+            assert!(since.elapsed() < THREAD_LIMIT, "worker did not close");
             std::thread::sleep(Duration::from_millis(2));
         }
-        panic!("worker did not close");
+    }
+
+    /// How long a test waits for another thread at most: far longer than one takes on a loaded
+    /// computer, and never waited out where the thread does its part.
+    const THREAD_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Poll at `now`, the test's own time standing still, until the worker thread has opened and
+    /// the pre-roll has begun.
+    fn wait_opened(measurement: &mut Measurement, now: Instant) {
+        let since = Instant::now();
+        while !matches!(measurement.phase, Phase::PreRoll { .. }) {
+            assert!(since.elapsed() < THREAD_LIMIT, "worker did not open");
+            assert_eq!(
+                measurement.poll(now, ProbeReport::default()),
+                MeasureStep::None
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether the measurement waits for a thread of its own: the test's time, which runs faster
+    /// than the clock, must stand still then.
+    fn waits_for_a_thread(measurement: &Measurement) -> bool {
+        matches!(measurement.phase, Phase::Opening { .. } | Phase::Analysing)
     }
 
     /// A worker writing `samples` at `rate` into the ring once opened; sets `opened` and
@@ -671,13 +693,15 @@ mod tests {
     ) -> Worker {
         Worker::spawn(move |stop, ring, ready_tx| {
             opened.store(true, Ordering::SeqCst);
-            let _ = ready_tx.send(ready);
             if ready.is_err() {
+                let _ = ready_tx.send(ready);
                 closed.store(true, Ordering::SeqCst);
                 return;
             }
+            // The frames first: a test that has seen the worker open finds them there.
             ring.configure(rate);
             ring.extend(&samples);
+            let _ = ready_tx.send(ready);
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -856,11 +880,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut measurement = Measurement::start(request(12, timing_kind()), worker, now);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(
-            measurement.poll(now, ProbeReport::default()),
-            MeasureStep::None
-        );
+        wait_opened(&mut measurement, now);
         assert_eq!(
             measurement.poll(
                 now + Duration::from_millis(500),
@@ -885,12 +905,7 @@ mod tests {
         let worker = fake_worker(48_000.0, Vec::new(), opened, closed, Ok(()));
         let now = Instant::now();
         let mut measurement = Measurement::start(request(8, timing_kind()), worker, now);
-        // Let the worker report that it opened; the poll then enters the pre-roll.
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            measurement.poll(now, ProbeReport::default()),
-            MeasureStep::None
-        );
+        wait_opened(&mut measurement, now);
         // Still no frames 1.6 s later: refused, never armed.
         assert_eq!(
             measurement.poll(now + Duration::from_millis(1600), ProbeReport::default()),
@@ -947,8 +962,12 @@ mod tests {
         let mut step = MeasureStep::None;
         let mut phase = ProbePhase::Idle;
         let mut armed = false;
-        for _ in 0..4000 {
+        while start.elapsed() < THREAD_LIMIT {
             step = measurement.poll(at, report(9, phase));
+            if step == MeasureStep::None && waits_for_a_thread(&measurement) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             match &step {
                 MeasureStep::None => {}
                 MeasureStep::Arm { sound } => {
@@ -985,7 +1004,6 @@ mod tests {
                 }
             }
             at += Duration::from_millis(20);
-            std::thread::sleep(Duration::from_millis(1));
         }
         match step {
             MeasureStep::Finished {
@@ -1085,11 +1103,15 @@ mod tests {
         let mut armed_at: Option<Instant> = None;
         let mut playing_at: Option<Instant> = None;
         let mut finished = None;
-        // Every tick is 200 ms, the engines' supervisor period (the real analysis thread needs
-        // a little wall time in a debug build before the next poll sees its result). The probe
-        // starts as late as the lane allows (PROBE_START_LIMIT after arming), the worst case.
-        for _ in 0..400 {
+        // Every tick is 200 ms, the engines' supervisor period; none passes while a thread of the
+        // measurement's own is waited for. The probe starts as late as the lane allows
+        // (PROBE_START_LIMIT after arming), the worst case.
+        while start.elapsed() < THREAD_LIMIT {
             let step = measurement.poll(at, report(21, phase));
+            if step == MeasureStep::None && waits_for_a_thread(&measurement) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             match step {
                 MeasureStep::Arm { .. } => {
                     armed_at = Some(at);
@@ -1122,7 +1144,6 @@ mod tests {
                 }
             }
             at += Duration::from_millis(200);
-            std::thread::sleep(Duration::from_millis(20));
         }
         let outcome = finished
             .expect("finished")

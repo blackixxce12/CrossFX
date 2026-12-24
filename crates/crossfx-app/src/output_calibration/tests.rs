@@ -1712,6 +1712,45 @@ fn timing_retries_louder_again_and_back_replace_trims_and_zero_trim_removes_old(
 }
 
 #[test]
+fn a_new_timing_measurement_replaces_the_levels_saved_before_it() {
+    // The probe goes past the calibration, so the speakers read the same with the old cut saved.
+    for (right, expected) in [(-3.0, Some(-3.0)), (0.0, None)] {
+        let mut saved = OutputCalibration::new(DEVICE, "");
+        saved.speakers_on = true;
+        saved.levels_db.insert("FL".to_owned(), -3.0);
+        saved.levels_db.insert("LFE".to_owned(), -4.0);
+        let context = Context {
+            table: vec![saved],
+            ..mic_context()
+        };
+        let (mut wizard, now) = on_measure_page(context);
+        let request = measure_requests(&wizard.act(OcAction::MeasureStart, now))[0].clone();
+        wizard.measured(
+            request.generation,
+            Ok(timing_result(
+                vec![
+                    reading(Position::FrontLeft, 0.0, 0.0, 40.0),
+                    reading(Position::FrontRight, right, 0.0, 40.0),
+                ],
+                40.0,
+            )),
+        );
+        let levels = &wizard.draft().levels_db;
+        assert_eq!(levels.get("FL").copied(), expected);
+        assert!(!levels.contains_key("FR"));
+        assert_eq!(levels.get("LFE"), Some(&-4.0), "not measured, not touched");
+
+        // Another try and a failure give back what was saved.
+        let again = measure_requests(&wizard.act(OcAction::MeasureAgain, now))[0].clone();
+        wizard.measured(
+            again.generation,
+            Err(MeasureFault::TooNoisy { snr_db: 12.0 }),
+        );
+        assert_eq!(wizard.draft().levels_db.get("FL"), Some(&-3.0));
+    }
+}
+
+#[test]
 fn timing_group_marker_level_mismatch_and_bass_conflict_refuse_only_that_step() {
     // Timing groups compare the repeated reference marker level across captures.
     let (mut wizard, now) = open_with(surround(), mic_context());
