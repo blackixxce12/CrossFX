@@ -57,7 +57,7 @@ pub fn served_rev() -> u32 {
 }
 
 /// FNV-1a (64 bit) of the template with its line ends as LF, the revision it belongs to.
-pub const TEMPLATE_CHECKSUM: (u32, u64) = (8, 0xd332_f621_081a_a5f6);
+pub const TEMPLATE_CHECKSUM: (u32, u64) = (8, 0x2d10_2a92_d75d_7e12);
 
 /// The template, as built into CrossFX.
 pub const TEMPLATE: &str = include_str!("../../../../assets/browser/crossfx.user.js.in");

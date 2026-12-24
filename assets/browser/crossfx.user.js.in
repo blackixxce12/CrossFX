@@ -1503,10 +1503,11 @@ function createCrossfx(env) {
   // The stall guard: three waits in 30 s while the rate is ours, a wait within 1 s after a
   // seek not counting, give the element back for a time. Only above normal speed, which empties the
   // buffer sooner than the page counts on: at 1x and below, a page left alone would wait the same.
+  // Nor while Hold is down: its speed ends with the key, and must not take the lasting one with it.
   function onWaiting(rec) {
     const at = now();
     rec.smoothSince = at;
-    if (!rec.ours || rec.expected <= 1 || at - rec.seekAt <= SEEK_GRACE_MS) return;
+    if (!rec.ours || rec.expected <= 1 || local.hold || at - rec.seekAt <= SEEK_GRACE_MS) return;
     rec.waits = recent(rec.waits, at, STALL_WINDOW_MS);
     rec.waits[rec.waits.length] = at;
     if (rec.waits.length >= STALL_WAITS) {

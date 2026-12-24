@@ -189,6 +189,32 @@ test('keys: Hold ends with the window\'s blur, the tab, the page, ten minutes, a
   });
 });
 
+test('keys: buffer waits while Hold is down take neither Hold nor the mode away (N12-2)', function () {
+  [{ mode: 'slowed', rate: 0.85 }, { mode: 'speed', rate: 1.25 }].forEach(function (mode) {
+    var t = keysBoot(mode);
+    var el = playingMedia(t, { duration: 600 });
+    t.clock.advance(20);
+    shift(t, 'KeyV');
+    for (var i = 0; i < 4; i++) {
+      el.fire('waiting');
+      t.clock.advance(500);
+    }
+    assert.equal(el.playbackRate, 2, 'the key is still down');
+    t.page.key('keyup', { code: 'KeyV', shiftKey: true });
+    assert.equal(el.playbackRate, mode.rate);
+    assert.equal(t.cf.debug().record(el).stalled, false);
+    assert.equal(tap(t, 'KeyZ').prevented, true, 'Slower acts');
+    tap(t, 'KeyX');
+    assert.equal(el.playbackRate, mode.rate);
+    // The mode's own speed is guarded as before, and none of Hold's waits is counted with its own.
+    el.fire('waiting');
+    el.fire('waiting');
+    assert.equal(el.playbackRate, mode.rate);
+    el.fire('waiting');
+    assert.equal(el.playbackRate, mode.rate > 1 ? 1 : mode.rate);
+  });
+});
+
 test('keys: what is typed goes to the page', function () {
   var t = keysBoot();
   var el = playingMedia(t);
