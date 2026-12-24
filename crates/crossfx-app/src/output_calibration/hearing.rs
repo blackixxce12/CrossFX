@@ -552,9 +552,16 @@ impl Wizard {
         copy_check(entry, &mut self.draft);
     }
 
+    /// `entry` as a preview plays it: with the check as saving it would leave it. Not for saving
+    /// itself, which has to see who switched the check off.
+    pub(super) fn as_saved(&self, mut entry: OutputCalibration) -> OutputCalibration {
+        self.fit_hearing(&mut entry);
+        entry
+    }
+
     /// Fit the check of `entry` to its profile, and switch it on again if only the profile kept it
     /// off; whether the profile keeps it off now.
-    pub(super) fn fit_hearing(&self, entry: &mut OutputCalibration) -> bool {
+    fn fit_hearing(&self, entry: &mut OutputCalibration) -> bool {
         let Some(was) = &self.saved else {
             return false;
         };

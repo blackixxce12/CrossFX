@@ -1500,12 +1500,11 @@ impl Wizard {
             .clone()
             .unwrap_or_else(|| fresh_draft(&self.device, &self.port, None, &self.context.name));
         draft.put_into(&mut entry);
-        self.fit_hearing(&mut entry);
         Some(entry)
     }
 
     fn profile_preview(&self) -> Vec<Command> {
-        match self.profile_entry() {
+        match self.profile_entry().map(|entry| self.as_saved(entry)) {
             Some(entry) if self.comparing => vec![Command::Compared(
                 entry,
                 Compare {

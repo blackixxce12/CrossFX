@@ -616,6 +616,33 @@ fn a_check_the_profile_leaves_nothing_to_do_is_off_until_a_profile_does() {
     assert!(!off.hearing_on);
 }
 
+/// The same by the profile page's own buttons.
+#[test]
+fn a_profile_saved_or_removed_on_its_page_rests_the_check_and_brings_it_back() {
+    let mut entry = with_check();
+    entry.name = "Headphones".to_owned();
+    let at = vec![-55.0, -55.0, -55.0, -50.0, -45.0, -40.0, -35.0];
+    entry.hearing_left_at.clone_from(&at);
+    entry.hearing_right_at = at;
+    let thresholds = entry.hearing_thresholds().expect("a whole set");
+    put_gains(&mut entry, &gains(&thresholds, &[0.0; HEARING_BANDS]));
+    let (mut wizard, now) = open_with(with_table(entry.clone()));
+    wizard.act(OcAction::OpenProfile, now);
+    let file = b"Preamp: -12 dB\nFilter 1: ON HSC Fc 2000 Hz Gain 12 dB Q 0.7\n";
+    let commands = wizard.import(Some("One ParametricEQ.txt"), Some(file));
+    let [Command::Preview(Some(heard))] = commands.as_slice() else {
+        panic!("{commands:?}");
+    };
+    assert!(!heard.hearing_on, "nothing left to raise");
+    let on = saved(&wizard.act(OcAction::SaveProfile, now));
+    assert!(on == *heard, "what was heard is what is saved");
+    assert_eq!(wizard.view().message.as_deref(), Some(NOTHING_LEFT));
+    wizard.act(OcAction::OpenProfile, now);
+    let off = saved(&wizard.act(OcAction::RemoveProfile, now));
+    assert!(off.hearing_on && off.hearing_left_db == entry.hearing_left_db);
+    assert_eq!(wizard.view().message, None);
+}
+
 #[test]
 fn a_saved_check_is_removed_alone_and_the_entry_with_it_when_nothing_else_is_in_it() {
     let mut both = saved_profile();
