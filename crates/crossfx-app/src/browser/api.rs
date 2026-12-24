@@ -20,6 +20,7 @@ use super::managers::{self, ManagerStatus};
 use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
 use super::script::{self, SiteLists};
 use super::secrets::{Secrets, constant_time_eq};
+use super::site_print::{self, PrintKey};
 
 /// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
 pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
@@ -696,6 +697,10 @@ pub struct Core {
     version: u64,
     mode_since: u64,
     served: Snapshot,
+    /// The fingerprints of the served rules' sites, in the rules' order ([`site_print`]), worked
+    /// out once for each snapshot; and what they are made with.
+    rule_prints: Vec<u64>,
+    print_key: Option<PrintKey>,
     pending: Option<Snapshot>,
     last_bump_ms: Option<u64>,
     engaged: bool,
@@ -722,7 +727,8 @@ pub struct Core {
 
 impl std::fmt::Debug for Core {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the secrets or a nonce.
+        // Never the secrets, a nonce or a site: the snapshot says how many rules there are, and
+        // [`ResolvedRule`] keeps its site to itself.
         f.debug_struct("Core")
             .field("port", &self.port)
             .field("version", &self.version)
@@ -762,6 +768,8 @@ impl Core {
     pub fn new(setup: CoreSetup) -> Self {
         Self {
             instance: setup.instance,
+            print_key: PrintKey::new(setup.secrets.proof()),
+            rule_prints: Vec::new(),
             secrets: setup.secrets,
             port: setup.port,
             ports: setup.ports,
@@ -851,6 +859,10 @@ impl Core {
 
     fn apply(&mut self, snapshot: Snapshot, new_mode: bool, now_ms: u64) {
         self.served = snapshot;
+        self.rule_prints = self.print_key.map_or_else(Vec::new, |key| {
+            let rules = self.served.rules.iter();
+            rules.map(|rule| key.print(&rule.host)).collect()
+        });
         self.pending = None;
         self.version += 1;
         if new_mode {
@@ -1203,13 +1215,14 @@ impl Core {
 
     /// The rule for the site of the frame that asks, if there is one: the first of the
     /// fingerprints it sends (`u`, then `y`: the most exact name first,
-    /// [`crossfx_core::site_rules::site_tails`]) that is one of a rule's.
-    ///
-    /// Not matched yet: the fingerprint (`browser::site_print`) comes with R-6. A script sends
-    /// none before it either, so every frame has the common state.
-    #[allow(clippy::unused_self, clippy::missing_const_for_fn)] // until then
-    fn rule_for(&self, _request: &Request) -> Option<&ResolvedRule> {
-        None
+    /// [`crossfx_core::site_rules::site_tails`]) that is one of a rule's. The fingerprints live no
+    /// longer than this call: no log, status or client entry has them.
+    fn rule_for(&self, request: &Request) -> Option<&ResolvedRule> {
+        if self.rule_prints.is_empty() {
+            return None;
+        }
+        let at = site_print::matching(&site_print::sent(request), &self.rule_prints)?;
+        self.served.rules.get(at)
     }
 
     fn state(&mut self, request: &Request, cx: &Context<'_>) -> Response {
