@@ -287,6 +287,8 @@ pub(crate) struct Context {
     pub default_mic: Option<String>,
     /// The calibration files of microphones, as saved.
     pub mic_files: Vec<MicCalibration>,
+    /// The rate the output plays at, Hz, as the engine last said; 0 where it is not known.
+    pub output_rate: u32,
     /// The output lane is muted: measurement is refused (`OutputMuted`).
     pub muted: bool,
     /// APO mode with an effect of an older CrossFX still loaded: calibration and measurement do not

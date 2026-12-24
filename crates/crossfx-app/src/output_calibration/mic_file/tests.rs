@@ -392,6 +392,26 @@ fn where_it_is_not_possible_the_page_says_why() {
     assert_eq!(message(&wizard), tr(EFFECT_OUTDATED));
     assert!(act(&mut wizard, MicFileAction::Place(0), now).is_empty());
 
+    // A rate too low for the sweeps, before any bass plays; one that is not known is no reason.
+    for (rate, fits) in [(32_000, false), (48_000, true), (0, true)] {
+        let (mut wizard, now) = measuring(mic_context());
+        let slow = Context {
+            output_rate: rate,
+            mic_files: wizard.context.mic_files.clone(),
+            ..mic_context()
+        };
+        wizard.set_context(slow);
+        assert_eq!(page(&wizard).can_measure, fits, "{rate}");
+        let why = if fits {
+            String::new()
+        } else {
+            tr(FULL_LOW_RATE)
+        };
+        assert_eq!(message(&wizard), why, "{rate}");
+        let commands = act(&mut wizard, MicFileAction::Place(0), now);
+        assert_eq!(!measure_requests(&commands).is_empty(), fits, "{rate}");
+    }
+
     // The engine's own word.
     let (mut wizard, now) = measuring(mic_context());
     let commands = act(&mut wizard, MicFileAction::Place(0), now);

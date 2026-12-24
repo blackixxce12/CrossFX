@@ -371,6 +371,7 @@ impl App {
             mics,
             default_mic,
             mic_files: self.settings.mic_calibrations.clone(),
+            output_rate: self.audio_status_for(DeviceDirection::Output).sample_rate,
             muted: params.mute,
             effect_outdated: self.apo_effect_outdated(),
             power_off: self.power_ends_the_lane(),

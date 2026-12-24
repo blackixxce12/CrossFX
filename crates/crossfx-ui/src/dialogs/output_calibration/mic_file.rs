@@ -34,6 +34,7 @@ pub const MIC_TOO_NARROW: &str = "The file does not cover enough of the range.";
 pub const FULL_MEASURE: &str = "Full range";
 pub const FULL_NEEDS_FILE: &str =
     "Full-range correction needs the microphone's own calibration file.";
+pub const FULL_LOW_RATE: &str = "This output's sample rate is too low for the full range.";
 pub const FULL_INTRO: &str = "At each of five places CrossFX plays the bass, then each front \
                               speaker over the whole range. Start where you listen and move the \
                               microphone a little each time.";
@@ -418,6 +419,7 @@ mod tests {
             (FULL_DIFFER, ""),
             // The messages over the buttons.
             (FULL_NEEDS_FILE, ""),
+            (FULL_LOW_RATE, ""),
             (MIC_COMMAS, ""),
             (MIC_NOT_A_FILE, ""),
             (MIC_TOO_NARROW, ""),

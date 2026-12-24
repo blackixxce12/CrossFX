@@ -23,7 +23,8 @@ use crossfx_dsp::full_range::{self, Analysis};
 use crossfx_dsp::measure::{RoomAnalysis, SNR_LOUDER_DB, analyse_room, bass_grid};
 use crossfx_dsp::side_eq::verify_response;
 use crossfx_ui::dialogs::output_calibration::mic_file::{
-    FULL_DIFFER, FULL_NEEDS_FILE, FULL_NOTHING, MIC_COMMAS, MIC_NOT_A_FILE, MIC_TOO_NARROW,
+    FULL_DIFFER, FULL_LOW_RATE, FULL_NEEDS_FILE, FULL_NOTHING, MIC_COMMAS, MIC_NOT_A_FILE,
+    MIC_TOO_NARROW,
 };
 use crossfx_ui::dialogs::output_calibration::{
     BASS_HEADING, COULD_NOT_READ, FULL_RANGE, FullRangeResult, FullRangeView, LINE_NOT_SUPPORTED,
@@ -300,6 +301,12 @@ impl Wizard {
     fn full_range_obstacle(&self) -> Option<String> {
         if self.layout.front_pair().is_none() {
             return Some(tr(NO_SIDES));
+        }
+        // Said here, before a place's bass plays for nothing: the lane only drops the sweeps after
+        // it, which looks like an interruption.
+        let rate = self.context.output_rate;
+        if rate != 0 && !full_range::fits(f64::from(rate)) {
+            return Some(tr(FULL_LOW_RATE));
         }
         self.mic_file().is_none().then(|| tr(FULL_NEEDS_FILE))
     }
