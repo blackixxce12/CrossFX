@@ -193,6 +193,7 @@ impl Shots<'_> {
                     level: Some("id".to_owned()),
                     kept: true,
                     by_hand: false,
+                    apo: false,
                 });
                 written += self.settings("settings-audio-no-cable", &settings);
             }
@@ -777,6 +778,7 @@ fn demo_settings(platform: Platform, tab: SettingsTab, parity: WindowsParity) ->
             level: None,
             kept: false,
             by_hand: false,
+            apo: false,
         }),
         ..SettingsState::default()
     };

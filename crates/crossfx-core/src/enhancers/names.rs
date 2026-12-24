@@ -42,7 +42,8 @@ pub struct EffectFile {
 
 /// Whose effect `file` is, for "installed effects: …": the short name of a maker known here,
 /// otherwise the product and the company the file names. `None` for Windows' own effects, and for
-/// a file that names neither.
+/// a file that names neither; nor for CrossFX's own effect, which is on the device in APO mode: a
+/// device's own effects are meant.
 #[must_use]
 pub fn product(file: &EffectFile) -> Option<String> {
     let company = file.company.to_lowercase();
@@ -53,6 +54,13 @@ pub fn product(file: &EffectFile) -> Option<String> {
         text.split(|c: char| !(c.is_alphanumeric() || c == '&'))
             .any(|part| part == word)
     };
+    if path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name == crate::apo::APO_DLL_NAME)
+    {
+        return None;
+    }
     let known = if company.contains("dolby laboratories") {
         "Dolby"
     } else if word(&company, "dts") || word(&company, "xperi") {
@@ -191,6 +199,15 @@ mod tests {
                 r"C:\Windows\System32\WMALFXGFXDSP.dll",
                 "Microsoft Corporation",
                 "Microsoft® Windows® Operating System"
+            ),
+            None
+        );
+        // In APO mode CrossFX's own effect stands on the very devices looked at.
+        assert_eq!(
+            named(
+                r"C:\Program Files\CrossFX\Crossfx_APO.dll",
+                "CrossFX",
+                "CrossFX"
             ),
             None
         );

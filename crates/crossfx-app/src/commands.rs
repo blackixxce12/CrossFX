@@ -3230,7 +3230,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         power: state.power,
         audio: if !app.has_audio() {
             "unavailable"
-        } else if state.audio_active {
+        } else if app.sound_is_processed() {
             "processing"
         } else {
             "idle"

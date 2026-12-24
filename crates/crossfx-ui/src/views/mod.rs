@@ -29,7 +29,8 @@ pub mod titlebar;
 
 use crate::assets::{AssetCache, FxImage};
 use crate::layout;
-use crate::state::{MICROPHONE_NEEDS_CABLE, PresetEntry, UiAction, UiResponse, UiState};
+use crate::modes::NO_APO_MARK;
+use crate::state::{PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
 use crate::widgets::{
@@ -348,7 +349,7 @@ pub fn is_bluetooth_microphone(device: &AudioDevice) -> bool {
 pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String> {
     // Why the list is greyed is said whatever the tips are set to.
     if direction == DeviceDirection::Input && state.microphone_needs_cable {
-        return Some(tr(MICROPHONE_NEEDS_CABLE));
+        return Some(needs_cable_words(state));
     }
     if state.hide_tooltips {
         return None;
@@ -357,6 +358,17 @@ pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String>
         .device_for(direction)
         .filter(|device| is_bluetooth_microphone(device))
         .map(|_| tr(BLUETOOTH_MICROPHONE_TIP))
+}
+
+/// Why the microphones are grey, as a click on one says it.
+fn needs_cable_words(state: &UiState) -> String {
+    crate::dialogs::settings::microphone_needs_cable_notice(state.microphone_could_use_apo)
+}
+
+/// What follows the name of a microphone the APO cannot be used on
+/// ([`UiState::microphones_without_apo`]): short, for the Settings say why.
+fn no_apo_suffix() -> String {
+    format!(" · {}", tr(NO_APO_MARK))
 }
 
 /// One row of a device menu **(CrossFX addition)**.
@@ -451,10 +463,17 @@ impl DeviceMenu {
     }
 
     fn push_devices(&mut self, state: &UiState, direction: DeviceDirection) {
+        let mark = no_apo_suffix();
         for (index, device) in state.devices.iter().enumerate() {
             if device.direction == direction {
                 self.rows.push(DeviceRow::Device(index));
-                self.labels.push(device.description.clone());
+                let marked = direction == DeviceDirection::Input
+                    && state.microphones_without_apo.contains(&device.name);
+                self.labels.push(if marked {
+                    format!("{}{mark}", device.description)
+                } else {
+                    device.description.clone()
+                });
                 self.greyed
                     .push(direction == DeviceDirection::Input && state.microphone_needs_cable);
             }
@@ -523,13 +542,15 @@ impl DeviceMenu {
             .map(|((row, _), title)| SectionHeader::new(*row, title))
             .collect();
         let placeholder = tr("Off");
-        let needs_cable = tr(MICROPHONE_NEEDS_CABLE);
+        let needs_cable = needs_cable_words(state);
+        let mark = no_apo_suffix();
         let (box_response, picked) = FxComboBox::new(&self.labels, self.selected)
             .placeholder(&placeholder)
             .current(self.unlisted.as_deref())
             .separator_before(self.separator)
             .headers(&headers)
             .greyed(&self.greyed, &needs_cable)
+            .keep_suffix(&mark)
             .accent(accent)
             .show(ui, rect, palette, assets, id_salt);
         if let Some(row) = picked {
@@ -1198,6 +1219,23 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_without_the_apo_is_marked_after_its_name() {
+        let state = UiState {
+            microphones_without_apo: vec![lanes().devices[3].name.clone()],
+            ..lanes()
+        };
+        for menu in [
+            DeviceMenu::lane(&state, DeviceDirection::Input),
+            DeviceMenu::both(&state),
+        ] {
+            let marked: Vec<_> = menu.labels.iter().filter(|l| l.contains("APO")).collect();
+            assert_eq!(marked, ["Webcam · no APO"], "{:?}", menu.labels);
+        }
+        let output = DeviceMenu::lane(&state, DeviceDirection::Output);
+        assert_eq!(output.labels, ["Off", "Speakers", "Headphones"]);
+    }
+
+    #[test]
     fn a_direction_with_no_devices_is_just_off_and_no_rule() {
         let state = UiState {
             devices: vec![device("Speakers", DeviceDirection::Output)],
@@ -1345,6 +1383,24 @@ mod tests {
                 assert_eq!(switched, !missing, "{view:?}: {actions:?}");
             }
         }
+    }
+
+    #[test]
+    fn grey_microphones_name_the_apo_too_where_it_could_be_used() {
+        let mut state = UiState {
+            microphone_needs_cable: true,
+            ..lanes()
+        };
+        let tip = |state: &UiState| device_tip(state, DeviceDirection::Input);
+        assert_eq!(
+            tip(&state).as_deref(),
+            Some(crate::state::MICROPHONE_NEEDS_CABLE)
+        );
+        state.microphone_could_use_apo = true;
+        assert_eq!(
+            tip(&state).as_deref(),
+            Some(crate::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO)
+        );
     }
 
     #[test]

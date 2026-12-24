@@ -360,7 +360,7 @@ pub struct Cli {
     pub audio_mode: Option<crossfx_core::AudioMode>,
 
     /// The microphone's audio input on Windows (Settings > Experimental > Audio input, 1.2.1):
-    /// `auto`, `apo` ("CrossFX microphone (APO)") or `cable`, in any case; saved independently of
+    /// `auto`, `apo` (APO for the microphone) or `cable`, in any case; saved independently of
     /// `--audio-mode`. `apo` is saved and set up in Settings by its confirmation, with a
     /// deterministic note on stderr and no prompt from the command line.
     #[arg(

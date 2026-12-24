@@ -31,6 +31,7 @@ use crossfx_core::enhancers::{
     Spatial, VoiceClarity, findings,
 };
 use crossfx_core::i18n::{self, LANGUAGES};
+use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
 use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
 use crossfx_core::site_rules::normalise_site;
@@ -1816,6 +1817,23 @@ fn every_language_fits_every_string_of_the_audio_input_tab_at_its_own_size() {
                 },
             ),
         ];
+        // The word on the selected microphone, for everything that can stand in the way.
+        for obstacle in microphone_obstacles() {
+            for others in [true, false] {
+                let mut state = base();
+                state.cable_missing = true;
+                state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
+                state.settings.input_enabled = true;
+                state.modes = unfit_microphone(obstacle.clone(), others);
+                let window = format!("{code} audio-input {obstacle:?} {others}");
+                found.extend(problems(
+                    &window,
+                    WINDOW_SIZE,
+                    &settings_window(&state),
+                    |p| designed_cut(&window, p),
+                ));
+            }
+        }
         for (what, mode, input_facts) in cases {
             let mut state = base();
             state.settings.audio_input_mode = mode.clone();
@@ -3068,9 +3086,83 @@ fn every_language_fits_the_capture_microphone_pane_in_its_states() {
                 &settings_window(&state),
                 |p| designed_cut(&window, p),
             ));
+            if *what != "vendor effects" {
+                continue;
+            }
+            state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
+            for obstacle in microphone_obstacles() {
+                for others in [true, false] {
+                    state.modes = ModesPane {
+                        resolution: state.modes.resolution.clone(),
+                        ..unfit_microphone(obstacle.clone(), others)
+                    };
+                    state.audio_input = state.modes.input.clone();
+                    state.microphones = vec![priority("a", "Laptop", None)];
+                    let window = format!("{code} settings-microphone {obstacle:?} {others}");
+                    found.extend(problems(
+                        &window,
+                        WINDOW_SIZE,
+                        &settings_window(&state),
+                        |p| designed_cut(&window, p),
+                    ));
+                }
+            }
         }
         found
     });
+}
+
+/// Everything that can stand in the APO's way on a microphone.
+fn microphone_obstacles() -> Vec<MicrophoneObstacle> {
+    vec![
+        MicrophoneObstacle::EnhancementsOff,
+        MicrophoneObstacle::VendorEffects,
+        MicrophoneObstacle::EffectPack,
+        MicrophoneObstacle::DeviceFormat,
+        MicrophoneObstacle::Virtual,
+        MicrophoneObstacle::CombinedBluetooth,
+        MicrophoneObstacle::DriverNotWorking,
+        MicrophoneObstacle::NoEffectSettings,
+        MicrophoneObstacle::Unreadable,
+        MicrophoneObstacle::Bus("SOUNDWIRE".to_owned()),
+        MicrophoneObstacle::Bus(String::new()),
+    ]
+}
+
+/// The APO chosen for a microphone `obstacle` stands in the way on, beside two that would do or
+/// none.
+fn unfit_microphone(obstacle: MicrophoneObstacle, others: bool) -> ModesPane {
+    use crossfx_core::audio_mode::{InputFacts, SelectedMicrophone, resolve_input};
+    let reason = match obstacle {
+        MicrophoneObstacle::EnhancementsOff => "enhancements_off",
+        MicrophoneObstacle::VendorEffects => "vendor_effects",
+        _ => "ineligible",
+    };
+    let facts = InputFacts {
+        windows_11: true,
+        installed: true,
+        mic_apo: crossfx_core::apo::MicApo::Default,
+        input_enabled: true,
+        output_apo: true,
+        selected: SelectedMicrophone::Ineligible { reason },
+        ..InputFacts::default()
+    };
+    let fit = |id: &str, name: &str, obstacle| MicrophoneFit {
+        endpoint: id.to_owned(),
+        name: name.to_owned(),
+        obstacle,
+    };
+    let mut microphones = vec![fit("a", "Microphone Array (Laptop)", Some(obstacle))];
+    if others {
+        microphones.push(fit("b", "Microphone (Fifine)", None));
+        microphones.push(fit("c", "Webcam", None));
+    }
+    ModesPane {
+        input: Some(resolve_input(&crossfx_core::AudioInputMode::Apo, &facts)),
+        microphone_id: Some("a".to_owned()),
+        microphones,
+        ..ModesPane::default()
+    }
 }
 
 #[test]

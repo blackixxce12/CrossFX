@@ -30,10 +30,10 @@ use super::settings::{AudioTab, SettingsAction, SettingsState, experimental, par
 use super::{DialogResponse, TextButton, draw_fitted, link_in, normal_font, small_font};
 use crate::modes::{
     self, APO_BUSY_TIP, APO_REMOVE, AUDIO_INPUT_HEADING, AUDIO_OUTPUT_HEADING, ApoPrimary,
-    CHOOSE_AUTOMATICALLY, DETAILS, InputLine, Line, ModesPane, REMOVE_DRIVER_BUTTON,
-    REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
+    CHOOSE_ANOTHER_MICROPHONE, CHOOSE_AUTOMATICALLY, DETAILS, InputLine, Line, ModesPane,
+    NO_OTHER_MICROPHONE, REMOVE_DRIVER_BUTTON, REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
 };
-use crate::state::NoticeLink;
+use crate::state::{GET_VB_CABLE, NoticeLink};
 use crate::theme::{FxColor, Palette};
 use crossfx_core::apo_offers::Side;
 use crossfx_core::audio_mode::{Entry, InputEntry, Reason};
@@ -1019,6 +1019,36 @@ fn draw_input_pane(
             rects.input_note,
             Align2::LEFT_CENTER,
         );
+    } else if let Some(verdict) = modes_pane.microphone_verdict() {
+        let [first, second, third] = verdict_lines(rects.input_note);
+        let said = [Some(&verdict.text), verdict.why.as_ref()];
+        for (text, line) in said.into_iter().zip([first, second]) {
+            if let Some(text) = text {
+                draw_fitted(
+                    ui.painter(),
+                    text,
+                    small_font(),
+                    palette.color(FxColor::DefaultText),
+                    line,
+                    Align2::LEFT_CENTER,
+                );
+            }
+        }
+        // A long name or reason is cut in its line; here it is whole.
+        let said = Rect::from_min_max(first.min, second.max);
+        ui.interact(said, id.with("microphone-verdict"), Sense::hover())
+            .on_hover_text(verdict.line());
+        if verdict.unfit {
+            focus_inside |= other_microphones_line(
+                ui,
+                third,
+                modes_pane,
+                state.cable_missing,
+                palette,
+                id.with("other-microphones"),
+                response,
+            );
+        }
     }
 
     let column = caption_column(ui.ctx());
@@ -1154,6 +1184,116 @@ fn draw_input_pane(
         ui.data_mut(|data| data.insert_temp(remembered_id, next));
         ui.ctx().request_repaint();
     }
+}
+
+/// The three lines of the note area: the word on the selected microphone, why, and the others.
+#[must_use]
+pub fn verdict_lines(note: Rect) -> [Rect; 3] {
+    let height = note.height() / 3.0;
+    std::array::from_fn(|index| {
+        Rect::from_min_size(
+            pos2(note.left(), note.top() + index as f32 * height),
+            vec2(note.width(), height),
+        )
+    })
+}
+
+/// How many microphones [`other_microphones_line`] names: more would each be cut to a few letters.
+/// The rest are in the microphones' lists, where the ones that do not suit are marked.
+pub const OTHER_MICROPHONES: usize = 3;
+
+/// The microphones the APO can be used on in place of the selected one, each a link that chooses
+/// it; without any, that there is none and the virtual cable that works with all of them. Returns
+/// whether a link has the keyboard focus.
+pub(super) fn other_microphones_line(
+    ui: &mut Ui,
+    line: Rect,
+    modes_pane: &ModesPane,
+    cable_missing: bool,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) -> bool {
+    let others = modes_pane.other_microphones();
+    let hint = palette.color(FxColor::HintText);
+    if others.is_empty() {
+        let mut room = line;
+        let mut focused = false;
+        if cable_missing {
+            let label = tr(GET_VB_CABLE);
+            let width = small_width(ui.ctx(), &label).min(line.width() / 2.0);
+            let rect = Rect::from_min_max(pos2(line.right() - width, line.top()), line.max);
+            room.max.x = rect.left() - geometry::BUTTON_GAP;
+            let link = link_in(
+                ui,
+                rect,
+                &label,
+                small_font(),
+                palette,
+                Align2::RIGHT_CENTER,
+                id.with("vb-cable"),
+            );
+            focused = link.has_focus();
+            if link.clicked() {
+                response.push(SettingsAction::GetVbCable);
+            }
+        }
+        draw_fitted(
+            ui.painter(),
+            &tr(NO_OTHER_MICROPHONE),
+            small_font(),
+            hint,
+            room,
+            Align2::LEFT_CENTER,
+        );
+        return focused;
+    }
+    let caption = tr(CHOOSE_ANOTHER_MICROPHONE);
+    let width = small_width(ui.ctx(), &caption).min(line.width() / 2.0);
+    let caption_rect = Rect::from_min_size(line.min, vec2(width, line.height()));
+    draw_fitted(
+        ui.painter(),
+        &caption,
+        small_font(),
+        hint,
+        caption_rect,
+        Align2::LEFT_CENTER,
+    );
+    let mut left = caption_rect.right() + geometry::BUTTON_GAP;
+    let shown = others.len().min(OTHER_MICROPHONES);
+    let needs: Vec<f32> = others[..shown]
+        .iter()
+        .map(|microphone| small_width(ui.ctx(), &microphone.name).ceil())
+        .collect();
+    let mut focused = false;
+    for (index, microphone) in others.into_iter().take(shown).enumerate() {
+        // The room is shared alike, and a name takes what the shorter ones after it leave.
+        let after = &needs[index + 1..];
+        let room = line.right() - left - geometry::BUTTON_GAP * after.len() as f32;
+        let share = (room / (after.len() + 1) as f32).max(0.0);
+        let taken: f32 = after.iter().map(|need| need.min(share)).sum();
+        let width = needs[index].min((room - taken).max(0.0));
+        let rect = Rect::from_min_size(pos2(left, line.top()), vec2(width, line.height()));
+        let link = link_in(
+            ui,
+            rect,
+            &microphone.name,
+            small_font(),
+            palette,
+            Align2::LEFT_CENTER,
+            id.with(&microphone.endpoint),
+        );
+        focused |= link.has_focus();
+        let link = link.on_hover_text(match &microphone.obstacle {
+            Some(obstacle) => format!("{}\n{}", microphone.name, modes::obstacle_text(obstacle)),
+            None => microphone.name.clone(),
+        });
+        if link.clicked() {
+            response.push(SettingsAction::PickMicrophone(microphone.endpoint.clone()));
+        }
+        left = rect.right() + geometry::BUTTON_GAP;
+    }
+    focused
 }
 
 /// What a click on an action button does: VB-CABLE's page has an action of its own, the other
@@ -2474,7 +2614,8 @@ mod tests {
         let frame = harness.frame(&output, vec![]);
         assert!(frame.texts.iter().any(|t| t == "Audio output"));
         assert!(frame.texts.iter().any(|t| t == "Audio input"));
-        assert!(!frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"));
+        // Entry 1 of the output list alone: the input one is not drawn on this tab.
+        assert_eq!(frame.texts.iter().filter(|t| *t == "APO").count(), 1);
 
         assert_eq!(
             harness.click(&output, rects.input_tab.center(), PointerButton::Primary),
@@ -2485,11 +2626,7 @@ mod tests {
         let mut input = output.clone();
         input.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
         let frame = harness.frame(&input, vec![]);
-        assert!(
-            frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"),
-            "{:?}",
-            frame.texts
-        );
+        assert!(frame.texts.iter().any(|t| t == "APO"), "{:?}", frame.texts);
         assert!(frame.texts.iter().any(|t| t == "Virtual cable"));
         assert!(
             frame
@@ -2708,6 +2845,71 @@ mod tests {
                 .is_empty(),
             "choosing the cable already chosen changes nothing"
         );
+    }
+
+    #[test]
+    fn an_unfit_microphone_is_told_with_the_reason_and_what_to_choose_instead() {
+        use crossfx_core::audio_mode::SelectedMicrophone;
+        use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
+        let microphone = |id: &str, obstacle| MicrophoneFit {
+            endpoint: id.to_owned(),
+            name: format!("Microphone {id}"),
+            obstacle,
+        };
+        let mut facts = input_facts();
+        facts.selected = SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        };
+        let rects = rects(pane());
+        let [_, _, line] = verdict_lines(rects.input_note);
+        let mut state = input_state(AudioInputMode::Apo, facts);
+        state.modes.microphone_id = Some("a".to_owned());
+        state.modes.microphones = vec![
+            microphone("a", Some(MicrophoneObstacle::Bus("SOUNDWIRE".to_owned()))),
+            microphone("b", Some(MicrophoneObstacle::VendorEffects)),
+            microphone("c", None),
+        ];
+        let mut harness = Harness::new();
+        let frame = harness.frame(&state, vec![]);
+        for text in [
+            "APO cannot be used on “Microphone a”.",
+            "It is connected through “SOUNDWIRE”, where APO has not been confirmed to work.",
+            "Choose another microphone:",
+            "Microphone c",
+            "Microphone b",
+        ] {
+            assert!(
+                frame.texts.iter().any(|t| t == text),
+                "{text}: {:?}",
+                frame.texts
+            );
+        }
+        let caption = small_width(&harness.ctx, "Choose another microphone:");
+        let first = pos2(
+            line.left() + caption + geometry::BUTTON_GAP + 4.0,
+            line.center().y,
+        );
+        assert_eq!(
+            harness.click(&state, first, PointerButton::Primary),
+            [SettingsAction::PickMicrophone("c".to_owned())]
+        );
+
+        // Nothing else to choose: the cable is the way, offered where none is installed.
+        state.modes.microphones.truncate(1);
+        for missing in [true, false] {
+            state.cable_missing = missing;
+            let mut harness = Harness::new();
+            let frame = harness.frame(&state, vec![]);
+            let none = i18n::tr(NO_OTHER_MICROPHONE);
+            assert!(frame.texts.contains(&none), "{:?}", frame.texts);
+            let at = pos2(line.right() - 4.0, line.center().y);
+            let expected: &[SettingsAction] = if missing {
+                &[SettingsAction::GetVbCable]
+            } else {
+                &[]
+            };
+            assert_eq!(harness.click(&state, at, PointerButton::Primary), expected);
+        }
     }
 
     #[test]

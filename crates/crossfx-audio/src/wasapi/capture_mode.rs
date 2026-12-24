@@ -1205,6 +1205,7 @@ impl<S: System> Engine<S> {
                         self.capture_retry_at = None;
                         self.reset_capture_heartbeat();
                         log::info!("capture APO: engaged on {}", self.friendly_name(&target));
+                        self.effects.devices_changed(now);
                         self.publish_capture_status(now, true);
                     }
                     Err(error) => {
@@ -1324,6 +1325,9 @@ impl<S: System> Engine<S> {
         }
         snapshot.raw_processed =
             matches!(decision.path, MicApoPath::Apo) && self.capture_probe.raw_processed;
+        snapshot
+            .microphones
+            .clone_from(&self.capture_probe.microphones);
         snapshot.meters = self.capture_meters.state;
         snapshot.alignment = self.capture_meters.live().map(|meters| meters.alignment);
         snapshot
@@ -1371,6 +1375,7 @@ impl<S: System> Engine<S> {
             && a.reason == b.reason
             && a.pc_sound_in_mic_blocked == b.pc_sound_in_mic_blocked
             && a.meters == b.meters
+            && a.microphones == b.microphones
             && Self::capture_heartbeat_meaningful_eq(a.heartbeat.as_ref(), b.heartbeat.as_ref())
     }
 

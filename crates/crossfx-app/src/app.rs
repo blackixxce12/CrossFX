@@ -1234,6 +1234,7 @@ impl App {
         self.poll_effect_setup();
         self.poll_driver_setup(now);
 
+        let was_playing = self.sound_is_processed();
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
             self.drive_calibration(now, &Meters::default(), false);
@@ -1245,7 +1246,6 @@ impl App {
         let shown = engine.meters(self.state.direction);
         let microphone = engine.meters(DeviceDirection::Input);
         let played = engine.meters(DeviceDirection::Output);
-        let was_playing = self.state.audio_active;
         show_meters(&mut self.state, &shown, &microphone);
 
         // Drained first and acted on after, in arrival order, once the engine is no longer
@@ -1269,7 +1269,7 @@ impl App {
         }
         // The tray's processing icon is the logo's and the visualizer's "sound is playing", which
         // no event names: redrawn when it starts or stops, not on every buffer.
-        if self.state.audio_active != was_playing {
+        if self.sound_is_processed() != was_playing {
             self.tray_stale = true;
         }
 
@@ -1288,6 +1288,24 @@ impl App {
             .unwrap_or_default();
         self.drive_output_calibration(probe, now);
         self.hold_microphone_as_needed();
+    }
+
+    /// Whether sound passes through the shown lane's processing, for `--status`'s `audio` and the
+    /// tray's icon: its meters say so ([`UiState::audio_active`]), with one exception. The effect
+    /// on a microphone writes its meters only while the microphone's page is in sight, and it works
+    /// whether or not anybody looks: without them its own word, the lane's status, is taken.
+    pub(crate) fn sound_is_processed(&self) -> bool {
+        use crossfx_core::apo::CaptureMetersState;
+        self.state.audio_active
+            || (self.state.direction == DeviceDirection::Input
+                && lane_running(&self.state, DeviceDirection::Input)
+                && self.apo_microphone.as_ref().is_some_and(|microphone| {
+                    microphone.processing
+                        && !matches!(
+                            microphone.meters,
+                            CaptureMetersState::Live | CaptureMetersState::Listening
+                        )
+                }))
     }
 
     /// Act on one thing the audio thread said. Crate-visible so the tests of what follows from a
@@ -1788,7 +1806,8 @@ impl App {
     /// `setOutput` and so becomes the device the lane is saved on.
     ///
     /// Nothing for a lane that is switched off, for one already on it, or while the system's
-    /// default decides: none of those is the list's to move. Never a virtual cable either, which
+    /// default decides, as it always does for an output that runs the APO: none of those is the
+    /// list's to move. Never a virtual cable either, which
     /// [`priority::learn`] neither puts first nor names here: one just installed is no device
     /// anybody plugged in to listen to, and a cable the app picked would be the user's pick to
     /// the engine, and saved as their device. Quietly, as the engine's own moves are, and without
@@ -1802,6 +1821,7 @@ impl App {
             || self.settings.follow_system_default
             || self.attached(lane) == Some(newcomer)
             || cable
+            || (lane == DeviceDirection::Output && self.output_runs_the_apo())
             || (lane == DeviceDirection::Input && self.cable_missing)
         {
             return None;
@@ -1873,6 +1893,8 @@ impl App {
     /// Refresh the no-cable flag and the lane selections after the sound mode or cable state
     /// changed: APO mode with the capture APO lets the microphone be picked without a cable.
     pub(super) fn refresh_microphone_cable(&mut self) {
+        self.mark_microphones();
+        self.state.microphone_could_use_apo = self.capture_apo_supported();
         let needs = self.cable_missing && !self.capture_microphone_pickable();
         if self.state.microphone_needs_cable != needs {
             self.state.microphone_needs_cable = needs;
@@ -4897,11 +4919,11 @@ impl App {
         };
         crate::tray::TrayState {
             power: self.state.power,
-            // The shown lane's non-silent buffers, as the window's logo, the visualizer and
-            // `--status`'s `audio` read them: the original's one `audio_process_on_` drives all
+            // As `--status`'s `audio`: the shown lane's non-silent buffers, which the window's
+            // logo and the visualizer read too: the original's one `audio_process_on_` drives all
             // of them (`docs/spec/05-controller-model.md`). Not the lane's `audio_state`, which
             // stays `processing` while a paused stream keeps the device running on silence.
-            processing: self.state.audio_active,
+            processing: self.sound_is_processed(),
             theme: self.state.theme,
             theme_preset: self.state.theme_preset,
             output,
@@ -6974,6 +6996,7 @@ impl App {
             A::GetVbCable => {
                 self.open_vb_cable_page();
             }
+            A::PickMicrophone(id) => self.pick_microphone(id),
             A::MicrophoneNeedsCable => {
                 state.tab = crossfx_ui::dialogs::settings::SettingsTab::Experimental;
                 state.experimental_audio_tab = crossfx_ui::dialogs::settings::AudioTab::Input;
@@ -17646,6 +17669,33 @@ mod tests {
                 ["alsa_input.webcam", MIC]
             );
         }
+    }
+
+    /// In APO mode the engine takes no output the effect is not set up on: a newcomer saved as the
+    /// lane's would be its device in the next mode, though it never played.
+    #[test]
+    fn a_prioritised_newcomer_takes_no_output_in_apo_mode() {
+        let mut settings = saved_settings(OUT);
+        settings.prioritize_new_output = true;
+        let (mut app, engine, _dir) = listed_with(settings, HEADPHONES);
+        app.audio_mode = apo_in_force();
+        let saved = app.settings.device_name(OUT).to_owned();
+        let _ = engine.take_sent();
+        let mut more = two_lane_devices();
+        more.push(device("alsa_output.usb-dac", OUT, false));
+        more.push(device("alsa_input.webcam", IN, false));
+        engine.feed(AudioToUi::Devices(more));
+        app.poll_audio();
+        assert_eq!(app.settings.device_name(OUT), saved);
+        let sent = engine.take_sent();
+        assert_eq!(
+            select_devices(&sent),
+            [&UiToAudio::SelectDevice {
+                node_name: "alsa_input.webcam".to_owned(),
+                direction: IN,
+            }],
+            "a microphone is prioritised all the same: {sent:?}"
+        );
     }
 
     #[test]

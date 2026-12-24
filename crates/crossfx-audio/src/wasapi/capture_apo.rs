@@ -14,6 +14,7 @@ use crossfx_core::apo::{
 };
 use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
 use crossfx_core::messages::InputDspParams;
+use crossfx_core::microphone_fit::MicrophoneFit;
 
 /// The capture APO fact probe as the engine reads it (Windows backend; fake in tests).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub(crate) struct CaptureProbe {
     pub registered: Vec<String>,
     /// Listed capture endpoints missing their context key.
     pub missing_context: Vec<String>,
+    /// Every connected microphone and what stands in the effect's way on it.
+    pub microphones: Vec<MicrophoneFit>,
     /// The capture COM class/AudioEngine/DLL registration is present and valid.
     pub com_ok: bool,
     /// Windows 11 (build >= 22000).
@@ -509,6 +512,7 @@ pub(crate) fn status_snapshot(
         // The engine's, which has them ([`super::capture_meters`]).
         meters: CaptureMetersState::Off,
         alignment: None,
+        microphones: Vec::new(),
     }
 }
 

@@ -13,7 +13,7 @@ use crossfx_core::apo::{
     ApoStatusSnapshot,
 };
 
-fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
+pub(super) fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
     apo::ApoProbe {
         facts: ApoFacts {
             shipped: true,

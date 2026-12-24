@@ -94,15 +94,15 @@ pub enum NoticeLink {
     /// button of the offer after the original FxSound is gone.
     InstallDriver,
     /// "Audio input:": opens Settings > Experimental > Audio input (1.2.1), where the microphone
-    /// path is chosen between CrossFX microphone (APO) and a virtual cable.
+    /// path is chosen between APO for the microphone and a virtual cable.
     AudioInput,
 }
 
 /// The button that opens Settings > Experimental > Audio input ([`NoticeLink::AudioInput`]).
 pub const AUDIO_INPUT_BUTTON: &str = "Audio input:";
 /// What that button does, on hover.
-pub const AUDIO_INPUT_NOTE: &str = "Choose how the microphone is processed: CrossFX microphone \
-                                    (APO) or a virtual cable.";
+pub const AUDIO_INPUT_NOTE: &str = "Choose how the microphone is processed: with APO or \
+                                    through a virtual cable.";
 /// The button that installs the FxSound driver CrossFX's setup carries ([`NoticeLink::InstallDriver`]).
 pub const INSTALL_DRIVER_BUTTON: &str = "Install driver";
 /// What it does, on hover.
@@ -204,6 +204,10 @@ pub const LEVEL_NOT_THROUGH: &str = "The sound does not go through CrossFX now."
 pub const LEVEL_UNKNOWN: &str = "The volume of %s cannot be read.";
 /// The lane plays to a virtual device the user picked.
 pub const LEVEL_VIRTUAL: &str = "%s is a virtual device: there is nothing to level.";
+/// The output runs through the APO: no virtual device stands before the real one, so the two
+/// levels "Level" brings together are one.
+pub const LEVEL_APO: &str = "In APO mode there is nothing to level: there is no virtual device, \
+                             and Windows' slider sets the whole volume.";
 /// A device that is not low, with [`OPEN_WINDOWS_SETTINGS`]
 /// ([`crossfx_core::quiet_output::Quiet::by_hand`]).
 pub const LEVEL_OWN: &str = "%s sets its volume itself.";
@@ -569,6 +573,10 @@ pub const PC_SOUND_MIC: &str = "Your PC's sound along with the microphone";
 /// The honest explanation and privacy warning under that setting.
 pub const PC_SOUND_MIC_HINT: &str = "Adds to the processed microphone only what programs play through CrossFX's output device (or the default playback device). A recording program, with its windows, child processes and every process of the same executable, is left out completely; Windows system sounds are not added. Requires per-process loopback (Windows 11, or Windows 10 build 20348 and newer) and works only while a recording program is running; on older Windows, or whenever recording programs or processes cannot be identified, nothing is added. A program that captures only playback (loopback) cannot be detected.";
 
+/// What is added to that while the microphone goes through the APO, which has nowhere to mix in.
+pub const PC_SOUND_IN_APO_MODE: &str = "APO cannot add the PC's sound: with this on the \
+                                        microphone needs a virtual cable.";
+
 impl PcSoundTrouble {
     /// The short line shown under the setting, translated.
     #[must_use]
@@ -805,6 +813,12 @@ pub struct UiState {
     /// microphones are greyed, and a click on one brings the notice that says so. Set by the
     /// application; never on Linux.
     pub microphone_needs_cable: bool,
+    /// Whether the APO could process the microphone instead: the words of why the list is grey
+    /// name both ways then.
+    pub microphone_could_use_apo: bool,
+    /// The ids of the microphones the list marks "no APO": the APO processes the microphone, or
+    /// would, and cannot be used on these ([`crate::modes::ModesPane::microphone_mark`]).
+    pub microphones_without_apo: Vec<String>,
 
     // ---- per-application presets -------------------------------------------------------------
     /// Every application the engine has moved onto a route of its own, both lanes, in the order
@@ -909,6 +923,8 @@ impl Default for UiState {
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
             microphone_needs_cable: false,
+            microphone_could_use_apo: false,
+            microphones_without_apo: Vec::new(),
             routed_apps: Vec::new(),
             rule_app: None,
             speed_mode: SpeedMode::Original,

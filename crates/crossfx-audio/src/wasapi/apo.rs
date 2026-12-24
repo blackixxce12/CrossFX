@@ -53,6 +53,7 @@ use crossfx_core::apo::{
 use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
 use crossfx_core::messages::{DspEvent, DspParams, TailEnd};
+use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, PROPERTYKEY};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoTaskMemAlloc, STGM_READ, STGM_READWRITE};
@@ -1122,27 +1123,41 @@ fn capture_lists_state(data: &CaptureRegData) -> (bool, bool, bool) {
     (malformed, misplaced || (others && !ours), ours)
 }
 
+/// What keeps the effect off a microphone whatever Windows keeps about its effects: the device
+/// itself. The buses are [`HARDWARE_ENUMERATORS`], the helper's list too: `SOUNDWIRE` (Microsoft's
+/// own SDCA class driver makes the microphones of new laptops there) and AMD's `ACP` are not on it,
+/// for nothing of Microsoft's says that Windows runs another program's composite effect on them.
+fn device_obstacle(endpoint: &Endpoint) -> Option<MicrophoneObstacle> {
+    if endpoint_is_fxsound_classified(endpoint) {
+        Some(MicrophoneObstacle::Virtual)
+    } else if !on_hardware_bus(&endpoint.enumerator) {
+        Some(MicrophoneObstacle::of_bus(&endpoint.enumerator))
+    } else if endpoint
+        .parent
+        .as_ref()
+        .is_some_and(|parent| !parent.working)
+    {
+        Some(MicrophoneObstacle::DriverNotWorking)
+    } else {
+        None
+    }
+}
+
 /// Evaluate one capture endpoint's eligibility and list state (fail closed, mirroring the
 /// helper's `evaluate_capture`).
 fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> CaptureEndpointEval {
-    let structural = endpoint.direction == DeviceDirection::Input
-        && on_hardware_bus(&endpoint.enumerator)
-        && !endpoint_is_fxsound_classified(endpoint)
-        && !endpoint
-            .parent
-            .as_ref()
-            .is_some_and(|parent| !parent.working);
-    if !structural {
-        return CaptureEndpointEval {
-            reason: Some("ineligible"),
-            ..CaptureEndpointEval::default()
-        };
+    if endpoint.direction != DeviceDirection::Input {
+        return CaptureEndpointEval::refused("ineligible", MicrophoneObstacle::Virtual);
+    }
+    if let Some(obstacle) = device_obstacle(endpoint) {
+        return CaptureEndpointEval::refused("ineligible", obstacle);
     }
     let (malformed, foreign, ours) = capture_lists_state(data);
     let listed = data.has_fx_properties && !data.combined_bluetooth && ours;
     let context = data.context_key;
     let mut eval = CaptureEndpointEval {
         reason: None,
+        obstacle: None,
         listed,
         context,
         missing_context: listed && !context,
@@ -1150,21 +1165,33 @@ fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> Capt
     };
     if data.combined_bluetooth || !data.has_fx_properties {
         eval.reason = Some("ineligible");
+        eval.obstacle = Some(if data.combined_bluetooth {
+            MicrophoneObstacle::CombinedBluetooth
+        } else {
+            MicrophoneObstacle::NoEffectSettings
+        });
         eval.listed = false;
         eval.missing_context = false;
         return eval;
     }
     if malformed || foreign {
         eval.reason = Some("vendor_effects");
+        eval.obstacle = Some(if malformed {
+            MicrophoneObstacle::Unreadable
+        } else {
+            MicrophoneObstacle::VendorEffects
+        });
         return eval;
     }
     match data.disable_sysfx {
         FxValue::Malformed => {
             eval.reason = Some("ineligible");
+            eval.obstacle = Some(MicrophoneObstacle::Unreadable);
             return eval;
         }
         FxValue::Present(1) => {
             eval.reason = Some("enhancements_off");
+            eval.obstacle = Some(MicrophoneObstacle::EnhancementsOff);
             return eval;
         }
         _ => {}
@@ -1172,16 +1199,19 @@ fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> Capt
     match (&data.effect_pack_active, &data.effect_pack_name) {
         (FxValue::Malformed, _) | (_, FxValue::Malformed) => {
             eval.reason = Some("effect_pack");
+            eval.obstacle = Some(MicrophoneObstacle::Unreadable);
             return eval;
         }
         (FxValue::Present(true), FxValue::Present(name)) => {
             if !crossfx_core::apo::is_windows_default_mic_pack(name) {
                 eval.reason = Some("effect_pack");
+                eval.obstacle = Some(MicrophoneObstacle::EffectPack);
                 return eval;
             }
         }
         (FxValue::Present(true), FxValue::Absent) => {
             eval.reason = Some("effect_pack");
+            eval.obstacle = Some(MicrophoneObstacle::EffectPack);
             return eval;
         }
         (FxValue::Absent | FxValue::Present(false), _) => {}
@@ -1189,16 +1219,19 @@ fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> Capt
     match data.format_channels {
         FxValue::Malformed | FxValue::Absent => {
             eval.reason = Some("device_format");
+            eval.obstacle = Some(MicrophoneObstacle::DeviceFormat);
             return eval;
         }
         FxValue::Present(channels) if !capture_channels_in_scope(channels) => {
             eval.reason = Some("device_format");
+            eval.obstacle = Some(MicrophoneObstacle::DeviceFormat);
             return eval;
         }
         FxValue::Present(_) => {}
     }
     if !data.capture_modes_well_formed {
         eval.reason = Some("ineligible");
+        eval.obstacle = Some(MicrophoneObstacle::Unreadable);
         return eval;
     }
     eval.registered = eval.listed && eval.context;
@@ -1246,15 +1279,28 @@ pub(crate) fn probe_capture_facts(
     let mut listed = Vec::new();
     let mut registered = Vec::new();
     let mut missing_context = Vec::new();
-    for endpoint in endpoints.iter().filter(|endpoint| {
-        endpoint.direction == DeviceDirection::Input
-            && on_hardware_bus(&endpoint.enumerator)
-            && !endpoint_is_fxsound_classified(endpoint)
-    }) {
+    let mut microphones = Vec::new();
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.direction == DeviceDirection::Input)
+    {
+        let mut fit = MicrophoneFit {
+            endpoint: endpoint.id.clone(),
+            name: endpoint.friendly_name.clone(),
+            obstacle: device_obstacle(endpoint),
+        };
+        if fit.obstacle.is_some() {
+            microphones.push(fit);
+            continue;
+        }
         let Some(data) = read_capture_registry(&endpoint.id) else {
+            fit.obstacle = Some(MicrophoneObstacle::Unreadable);
+            microphones.push(fit);
             continue;
         };
         let eval = evaluate_capture_endpoint(endpoint, &data);
+        fit.obstacle.clone_from(&eval.obstacle);
+        microphones.push(fit);
         if eval.listed {
             listed.push(endpoint.id.clone());
             if eval.missing_context {
@@ -1312,6 +1358,7 @@ pub(crate) fn probe_capture_facts(
         listed,
         registered,
         missing_context,
+        microphones,
         com_ok,
         windows_11,
         arm64,
@@ -1348,13 +1395,26 @@ struct CaptureRegData {
     context_key: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CaptureEndpointEval {
     reason: Option<&'static str>,
+    /// What `reason` stands for, in full: several share a code.
+    obstacle: Option<MicrophoneObstacle>,
     listed: bool,
     context: bool,
     missing_context: bool,
     registered: bool,
+}
+
+impl CaptureEndpointEval {
+    /// A device the effect has no place on.
+    fn refused(reason: &'static str, obstacle: MicrophoneObstacle) -> Self {
+        Self {
+            reason: Some(reason),
+            obstacle: Some(obstacle),
+            ..Self::default()
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2553,6 +2613,90 @@ mod tests {
         assert!(!effect_meets_raw(&CaptureEndpointEval::default(), &data));
         data.raw_listed = false;
         assert!(!effect_meets_raw(&on, &data));
+    }
+
+    #[test]
+    fn every_refused_microphone_has_the_obstacle_that_refuses_it() {
+        use MicrophoneObstacle as Obstacle;
+        type Change<'a> = &'a dyn Fn(&mut CaptureRegData);
+        let microphone = |bus: &str| {
+            let mut ep = endpoint(
+                "{0.0.1.00000000}.{c1c1c1c1-1111-4222-8333-444444444444}",
+                DeviceDirection::Input,
+                "Microphone (USB Audio)",
+                "Microphone",
+                "USB Audio",
+            );
+            ep.enumerator = bus.to_owned();
+            ep
+        };
+        let of = |ep: &Endpoint, change: &dyn Fn(&mut CaptureRegData)| {
+            let mut data = capture_reg_data();
+            change(&mut data);
+            let eval = evaluate_capture_endpoint(ep, &data);
+            assert_eq!(
+                eval.reason.is_some(),
+                eval.obstacle.is_some(),
+                "a refusal has both: {eval:?}"
+            );
+            eval.obstacle
+        };
+        for bus in HARDWARE_ENUMERATORS {
+            assert_eq!(of(&microphone(bus), &|_| {}), None, "{bus}");
+        }
+        for (bus, expected) in [
+            ("ROOT", Obstacle::Virtual),
+            // Real microphones: never called virtual, and never said to be of no use.
+            ("SOUNDWIRE", Obstacle::Bus("SOUNDWIRE".to_owned())),
+            ("ACP", Obstacle::Bus("ACP".to_owned())),
+            ("", Obstacle::Bus(String::new())),
+        ] {
+            assert_eq!(of(&microphone(bus), &|_| {}), Some(expected), "{bus}");
+        }
+        let mut broken = microphone("USB");
+        broken.parent = Some(crate::wasapi::endpoints::Parent::default());
+        assert_eq!(of(&broken, &|_| {}), Some(Obstacle::DriverNotWorking));
+        let maker = |data: &mut CaptureRegData| {
+            data.clsid_lists = vec![(
+                13,
+                FxValue::Present(vec!["{55555555-5555-4555-8555-555555555555}".to_owned()]),
+            )];
+        };
+        let changes: [(Change<'_>, Obstacle); 9] = [
+            (
+                &|d| d.combined_bluetooth = true,
+                Obstacle::CombinedBluetooth,
+            ),
+            (&|d| d.has_fx_properties = false, Obstacle::NoEffectSettings),
+            (&maker, Obstacle::VendorEffects),
+            (
+                &|d| d.clsid_lists = vec![(14, FxValue::Malformed)],
+                Obstacle::Unreadable,
+            ),
+            (
+                &|d| d.disable_sysfx = FxValue::Present(1),
+                Obstacle::EnhancementsOff,
+            ),
+            (
+                &|d| d.disable_sysfx = FxValue::Malformed,
+                Obstacle::Unreadable,
+            ),
+            (
+                &|d| d.effect_pack_active = FxValue::Present(true),
+                Obstacle::EffectPack,
+            ),
+            (
+                &|d| d.format_channels = FxValue::Present(9),
+                Obstacle::DeviceFormat,
+            ),
+            (
+                &|d| d.capture_modes_well_formed = false,
+                Obstacle::Unreadable,
+            ),
+        ];
+        for (change, expected) in changes {
+            assert_eq!(of(&microphone("USB"), change), Some(expected));
+        }
     }
 
     #[test]

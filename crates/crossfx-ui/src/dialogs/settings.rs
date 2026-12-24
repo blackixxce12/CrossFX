@@ -65,14 +65,14 @@ use super::{
     draw_wrapped, link, link_in, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane};
+use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane, NO_APO_MARK};
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
     LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
-    PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, RULE_BY_APP_FRONT, RULE_BY_APP_HEADING,
-    RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
-    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    PC_SOUND_IN_APO_MODE, PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, RULE_BY_APP_FRONT,
+    RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET, SCRIPT_FETCHED_NOTICE,
+    STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1251,20 +1251,11 @@ impl SettingsState {
     /// output mode).
     #[must_use]
     pub fn capture_apo_mode(&self) -> bool {
-        use crossfx_core::audio_mode::{InputEntry, InputPath, InputReason};
         self.settings.audio_input_mode.chosen() == crossfx_core::AudioInputMode::Apo
-            || self.audio_input.as_ref().is_some_and(|resolution| {
-                matches!(resolution.path, InputPath::Apo)
-                    || resolution.intended == Some(InputEntry::Apo)
-                    || matches!(
-                        resolution.path,
-                        InputPath::None(
-                            InputReason::NotSetUp
-                                | InputReason::RestartPending
-                                | InputReason::NotLoaded
-                        )
-                    )
-            })
+            || self
+                .audio_input
+                .as_ref()
+                .is_some_and(crossfx_core::audio_mode::InputResolution::wants_the_apo)
     }
 
     /// Whether the host facts in the input resolution allow the capture APO at all (Windows 11
@@ -1281,6 +1272,16 @@ impl SettingsState {
             let apo = resolution.facts.apo;
             apo.shipped && apo.windows_11 && !apo.arm64 && apo.installed && !apo.smart_app_control
         })
+    }
+
+    /// Whether Settings > Audio offers VB-CABLE under the devices: on Windows, with no virtual
+    /// cable installed, while the output could use one ([`ModesPane::output_wants_cable`]). The
+    /// microphone's own offer is the Microphone tab's.
+    #[must_use]
+    pub fn output_offers_cable(&self) -> bool {
+        self.platform == Platform::WINDOWS
+            && self.cable_missing
+            && self.modes.output_wants_cable(&self.settings.audio_mode)
     }
 
     /// Whether a microphone may be picked without a virtual cable: the host supports the capture
@@ -1319,6 +1320,9 @@ impl SettingsState {
                 },
             )
         } else if snapshot.path == "none" && self.capture_pane_active() {
+            if let Some(verdict) = self.microphone_obstacle() {
+                return Some(verdict.text);
+            }
             let text = match snapshot.state.as_str() {
                 "not_set_up" => tr("Not set up yet"),
                 "not_registered" => tr(MIC_CAPTURE_NOT_REGISTERED),
@@ -1354,6 +1358,27 @@ impl SettingsState {
         } else {
             None
         }
+    }
+
+    /// The word on the selected microphone while something stands in the APO's way on it.
+    fn microphone_obstacle(&self) -> Option<crate::modes::MicrophoneVerdict> {
+        self.modes
+            .microphone_verdict()
+            .filter(|verdict| verdict.why.is_some())
+    }
+
+    /// Whether the Microphone pane names the other microphones, in the row of the set-up button:
+    /// the APO is due, and cannot be used on the selected one.
+    fn offers_other_microphones(&self) -> bool {
+        self.capture_pane_active()
+            && self
+                .capture_microphone
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.path == "none")
+            && self
+                .modes
+                .microphone_verdict()
+                .is_some_and(|verdict| verdict.unfit)
     }
 
     /// Path E's action when the capture APO is due on the microphone but not set up, registration
@@ -1472,8 +1497,44 @@ impl SettingsState {
                 Meters::Listening => Some(tr(MIC_METERS_LISTENING_MAIN_WINDOW)),
                 meters => capture_meters_note(meters),
             });
-        let lines: Vec<String> = meters.into_iter().chain(self.capture_raw_hint()).collect();
+        // The line may be too long for its place: here it is whole.
+        let obstacle = self
+            .microphone_obstacle()
+            .filter(|_| meters.is_none())
+            .map(|verdict| verdict.line());
+        let lines: Vec<String> = meters
+            .into_iter()
+            .chain(obstacle)
+            .chain(self.capture_raw_hint())
+            .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Whether the output runs through the APO.
+    fn output_runs_the_apo(&self) -> bool {
+        self.modes
+            .resolution
+            .as_ref()
+            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+    }
+
+    /// Why no microphone can be calibrated now; `None` when one can.
+    #[must_use]
+    pub fn calibrate_microphone_inert(&self) -> Option<String> {
+        let needs_cable =
+            self.cable_missing && self.platform == Platform::WINDOWS && !self.capture_apo_supported;
+        if needs_cable {
+            // An unfit microphone has a way out besides the cable: another one.
+            let obstacle = self
+                .microphone_obstacle()
+                .filter(|_| self.capture_pane_active());
+            Some(obstacle.map_or_else(
+                || self.microphone_needs_cable_hint(),
+                |verdict| verdict.line(),
+            ))
+        } else {
+            (!self.has_microphone).then(|| tr("No microphone is selected."))
+        }
     }
 
     /// The no-cable hover/notice text, preferring the capture APO wording where supported.
@@ -1638,6 +1699,18 @@ impl SettingsState {
         self.pc_sound_trouble.and_then(PcSoundTrouble::reason)
     }
 
+    /// The tooltip of "Your PC's sound along with the microphone": what it does, and, while the
+    /// microphone goes through the APO, that it cannot be had there.
+    #[must_use]
+    pub fn pc_sound_hint(&self) -> String {
+        let hint = tr(PC_SOUND_MIC_HINT);
+        if self.capture_pane_active() {
+            format!("{hint}\n\n{}", tr(PC_SOUND_IN_APO_MODE))
+        } else {
+            hint
+        }
+    }
+
     /// The line under "Echo cancellation", or `None` when there is nothing to say. It says
     /// `unavailable` only for a fault: the engine gave a reason, which follows the word, short and
     /// translated — or the microphone lane is delivering and the canceller still is not there.
@@ -1770,6 +1843,8 @@ pub enum SettingsAction {
     Font(FontAction),
     /// Settings ▸ Audio's "Get VB-CABLE…": open VB-Audio's page ([`crate::state::VB_CABLE_PAGE`]).
     GetVbCable,
+    /// Choose the microphone of this device id, as the main window's list does.
+    PickMicrophone(String),
 
     // ---- help pane ----------------------------------------------------------------------------
     /// Open a URL in the user's browser.
@@ -2380,6 +2455,18 @@ pub const PRIORITY_TOOLTIP: &str = "Use Shift+Up or Shift+Down to change the dev
 /// The switch under the list that hands the choice of device to the system (U4, the original's
 /// issue #629). A CrossFX addition.
 pub const FOLLOW_SYSTEM_DEFAULT: &str = "Follow the system's default device";
+/// Why "Prioritize" is grey while [`FOLLOW_SYSTEM_DEFAULT`] is ticked.
+pub const PRIORITIZE_WHILE_FOLLOWING: &str =
+    "Not used while the system's default device is followed.";
+/// What the list's order does in APO mode, where the engine works where the sound goes.
+pub const ORDER_IN_APO_MODE: &str = "In APO mode CrossFX works on Windows' default playback \
+                                     device, whatever the order of this list.";
+/// The two switches there: they are the microphones' too.
+pub const SWITCH_IN_APO_MODE: &str = "In APO mode CrossFX works on Windows' default playback \
+                                      device: this switch is for microphones only.";
+/// Why "Calibrate…" is grey: the output lane is on no device.
+pub const CALIBRATE_NO_DEVICE: &str = "CrossFX plays on no device now: there is nothing to \
+                                       calibrate.";
 
 /// `(20, 50, 220, 14)`.
 #[must_use]
@@ -2476,8 +2563,8 @@ pub fn reset_button_rect(pane: Rect, size: Vec2) -> Rect {
 }
 
 /// Where the Audio pane's device list ends on Windows, and what is under it: the row about the real
-/// output's volume ([`SettingsState::quiet_output`]) and, with no virtual cable installed
-/// ([`SettingsState::cable_missing`]), the offer of VB-CABLE. Nothing moves with what they say.
+/// output's volume ([`SettingsState::quiet_output`]) and, where the output could use a virtual cable
+/// and none is installed ([`SettingsState::output_offers_cable`]), the offer of VB-CABLE. Nothing moves with what they say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputLayout {
     /// The list, as tall as a whole number of rows.
@@ -2542,6 +2629,9 @@ pub struct QuietOutputRow {
     pub kept: bool,
     /// CrossFX cannot level it: Windows' settings are offered instead.
     pub by_hand: bool,
+    /// The output runs through the APO: "Level" stays grey, and without its tooltip, which tells
+    /// what CrossFX's own playback would do to the device.
+    pub apo: bool,
 }
 
 /// A button at the left of `row`, as wide as its `label` needs, and the words beside it.
@@ -2642,7 +2732,7 @@ fn quiet_output_row(
     let label = level_label(quiet);
     let note = if quiet.kept {
         Some(tr(STOP_LEVELLING_NOTE))
-    } else if quiet.by_hand {
+    } else if quiet.by_hand || quiet.apo {
         None
     } else {
         Some(tr(LEVEL_NOTE))
@@ -2704,7 +2794,7 @@ fn audio_pane(
     );
 
     let windows = state.platform == Platform::WINDOWS;
-    let layout = windows.then(|| output_layout(pane, state.cable_missing));
+    let layout = windows.then(|| output_layout(pane, state.output_offers_cable()));
     output_preference(
         ui,
         layout.map_or_else(|| output_list_rect(pane), |layout| layout.list),
@@ -2742,7 +2832,7 @@ fn audio_pane(
     });
     let hit = match &state.output_calibration {
         Some(tip) => hit.on_hover_text(tip),
-        None => hit,
+        None => hit.on_hover_text(tr(CALIBRATE_NO_DEVICE)),
     };
     if hit.clicked() && state.output_calibration.is_some() {
         response.push(SettingsAction::OpenOutputCalibration);
@@ -2761,9 +2851,11 @@ fn audio_pane(
     }
 
     // While the system's default decides, the list places a new device but no longer picks one,
-    // so "Prioritize" has nothing to say and is greyed out.
+    // so "Prioritize" has nothing to say and is greyed out. In APO mode both switches still hold
+    // for the microphones, and say that for the speakers they do not.
     let following = state.settings.follow_system_default;
-    if toggle(
+    let note = state.output_runs_the_apo().then(|| tr(SWITCH_IN_APO_MODE));
+    let mut hit = toggle_response(
         ui,
         prioritize_toggle_rect(pane),
         &tr(PRIORITIZE_NEW_OUTPUT),
@@ -2771,12 +2863,18 @@ fn audio_pane(
         !following,
         palette,
         id.with("prioritize"),
-    ) {
+    );
+    if following {
+        hit = hit.on_hover_text(tr(PRIORITIZE_WHILE_FOLLOWING));
+    } else if let Some(note) = &note {
+        hit = hit.on_hover_text(note);
+    }
+    if hit.clicked() {
         response.push(SettingsAction::SetPrioritizeNewOutput(
             !state.settings.prioritize_new_output,
         ));
     }
-    if toggle(
+    let mut hit = toggle_response(
         ui,
         follow_toggle_rect(pane),
         &tr(FOLLOW_SYSTEM_DEFAULT),
@@ -2784,7 +2882,11 @@ fn audio_pane(
         true,
         palette,
         id.with("follow"),
-    ) {
+    );
+    if let Some(note) = &note {
+        hit = hit.on_hover_text(note);
+    }
+    if hit.clicked() {
         response.push(SettingsAction::SetFollowSystemDefault(!following));
     }
 
@@ -2937,8 +3039,13 @@ fn output_preference(
     if !state.settings.hide_help_tooltips {
         // `ListBox::setTooltip` (`FxOutputPreference.cpp:316`), suppressed by the General pane's
         // "Hide help tips" checkbox like every other tooltip in the app.
+        let tip = if state.output_runs_the_apo() {
+            tr(ORDER_IN_APO_MODE)
+        } else {
+            PRIORITY_TOOLTIP.to_owned()
+        };
         let _ = hovered.on_hover_text(
-            egui::RichText::new(PRIORITY_TOOLTIP)
+            egui::RichText::new(tip)
                 .font(small_font())
                 .color(palette.color(FxColor::DefaultText)),
         );
@@ -2964,10 +3071,15 @@ fn output_preference(
                 if click.clicked() {
                     response.push(SettingsAction::SelectDeviceRow(index));
                 }
+                if state.output_runs_the_apo() {
+                    // The list's own tip is seen only beside its rows.
+                    click.on_hover_text(tr(ORDER_IN_APO_MODE));
+                }
                 let list = RowList {
                     direction: DeviceDirection::Output,
                     count,
                     presets: &state.presets,
+                    marks: &[],
                 };
                 device_row(
                     ui, row, index, device, selected, list, palette, assets, response,
@@ -3068,6 +3180,8 @@ struct RowList<'a> {
     direction: DeviceDirection,
     count: usize,
     presets: &'a [String],
+    /// The devices with [`NO_APO_MARK`] after their name: their ids, and why.
+    marks: &'a [(String, String)],
 }
 
 impl RowList<'_> {
@@ -3187,12 +3301,28 @@ fn device_row(
     } else {
         palette.color(FxColor::HintText)
     };
+    let mark = list.marks.iter().find(|(marked, _)| *marked == device.id);
+    let mut text = name;
+    if let Some((_, why)) = mark {
+        // At the end of the name's room, so that a long name is cut and not the mark.
+        let drawn = draw_truncated(
+            ui.painter(),
+            &tr(NO_APO_MARK),
+            small_font(),
+            palette.color(FxColor::HintText),
+            Rect::from_min_max(pos2(name.center().x, name.top()), name.max),
+            Align2::RIGHT_CENTER,
+        );
+        text.max.x = drawn.left() - device_row::MARGIN;
+        ui.interact(name, id.with("no-apo"), Sense::hover())
+            .on_hover_text(why);
+    }
     draw_truncated(
         ui.painter(),
         &device.label(index),
         normal_font(),
         colour,
-        name,
+        text,
         Align2::LEFT_CENTER,
     );
 
@@ -4271,8 +4401,8 @@ pub fn capture_meters_note(meters: crossfx_core::apo::CaptureMetersState) -> Opt
 
 /// The no-cable notice where the capture APO is supported: APO mode processes the microphone
 /// without a cable.
-pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone through a virtual cable \
-                                               (VB-CABLE) or with CrossFX microphone (APO). \
+pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone with APO or through a \
+                                               virtual cable (VB-CABLE). \
                                                Choose in Settings > Experimental > Audio input.";
 
 /// Whether no cable can be chosen for the microphone, preferring the capture APO wording where
@@ -4798,6 +4928,16 @@ fn microphone_pane(
                 {
                     let _ = button.on_hover_text(tip);
                 }
+            } else if state.offers_other_microphones() {
+                super::mode_pane::other_microphones_line(
+                    ui,
+                    echo_reference_row_rect(pane),
+                    &state.modes,
+                    state.cable_missing,
+                    palette,
+                    id.with("other-microphones"),
+                    response,
+                );
             } else if state.capture_echo_value().is_some() {
                 let row = echo_reference_row_rect(pane);
                 let label = tr(ECHO_REFERENCE);
@@ -4863,7 +5003,7 @@ fn microphone_pane(
             palette,
             id.with("pc-sound"),
         )
-        .on_hover_text(tr(PC_SOUND_MIC_HINT));
+        .on_hover_text(state.pc_sound_hint());
         if hit.clicked() {
             response.push(SettingsAction::SetPcSoundInMic(
                 !state.settings.pc_sound_in_mic,
@@ -4883,19 +5023,28 @@ fn microphone_pane(
 
     let (label, size) = calibrate_button_size(ui);
     let button = calibrate_button_rect_on(pane, size, state.platform);
-    if TextButton::new(&label)
-        .enabled(state.has_microphone && !needs_cable)
-        .show(ui, button, palette, id.with("calibrate"))
-        .clicked()
-    {
+    let inert = state.calibrate_microphone_inert();
+    let hit = TextButton::new(&label).enabled(inert.is_none()).show(
+        ui,
+        button,
+        palette,
+        id.with("calibrate"),
+    );
+    if hit.clicked() {
         response.push(SettingsAction::OpenCalibration);
     }
+    if let Some(why) = inert {
+        hit.on_hover_text(why);
+    }
 
-    // The capture APO path may add a wrapped RAW hint under the calibration button (the Voice
-    // Clarity note is in the selector's Details); the preference heading and list then follow
-    // it down, keeping the
-    // remaining room (the list scrolls).
-    let raw_hint = state.capture_raw_hint();
+    // The capture APO path may add a wrapped note under the calibration button: the RAW hint while
+    // it runs (the Voice Clarity note is in the selector's Details), what stands in its way while
+    // it does not. The preference heading and list then follow it down, keeping the remaining
+    // room (the list scrolls).
+    let raw_hint = state.capture_raw_hint().or_else(|| {
+        let shown = state.platform.echo_cancel && state.capture_pane_active();
+        state.microphone_obstacle().filter(|_| shown)?.why
+    });
     let hint_rect = raw_hint.as_ref().map(|_| {
         let top = button.bottom() + microphone_gap(state.platform);
         Rect::from_min_size(
@@ -5052,10 +5201,21 @@ fn input_preference(
     let needs_cable = state.cable_missing
         && state.platform == Platform::WINDOWS
         && !state.capture_can_pick_microphone();
+    let marks: Vec<(String, String)> = state
+        .microphones
+        .iter()
+        .filter_map(|device| {
+            let why = state
+                .modes
+                .microphone_mark(&device.id, &state.settings.audio_input_mode)?;
+            Some((device.id.clone(), why))
+        })
+        .collect();
     let list = RowList {
         direction: DeviceDirection::Input,
         count: state.microphones.len(),
         presets: &state.input_presets,
+        marks: &marks,
     };
     ui.scope_builder(UiBuilder::new().max_rect(rows).id_salt(id), |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -8868,6 +9028,112 @@ mod tests {
         );
         // While the system decides, where a new device goes decides nothing.
         assert!(click_settings(&state, prioritize).is_empty());
+    }
+
+    /// What the window says of the point `at` when the pointer rests there.
+    fn tip_over(state: &SettingsState, at: egui::Pos2) -> Vec<String> {
+        let mut window = Window::new(ThemeMode::Dark);
+        window.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let _ = window.frame(state, Vec::new());
+        let before = painted(&window.frame(state, Vec::new()).1);
+        // A frame to hover, one to lay the tip out, one that paints it.
+        window.frame(state, vec![egui::Event::PointerMoved(at)]);
+        window.frame(state, Vec::new());
+        let mut after = painted(&window.frame(state, Vec::new()).1);
+        after.retain(|text| !before.contains(text));
+        after
+    }
+
+    /// The settings on Windows with the output on the APO.
+    fn in_apo_mode() -> SettingsState {
+        use crossfx_core::audio_mode::{ModeFacts, Resolution, resolve};
+        let mut state = populated();
+        state.platform = Platform::WINDOWS;
+        state.modes.resolution = Some(Resolution {
+            effective: Some(Entry::Apo),
+            ..resolve(&AudioMode::Apo, &ModeFacts::default())
+        });
+        state
+    }
+
+    #[test]
+    fn the_devices_switches_say_what_they_do_in_apo_mode_and_why_one_is_grey() {
+        let pane = shown_pane();
+        let prioritize = prioritize_toggle_rect(pane).left_center() + vec2(9.0, 0.0);
+        let follow = follow_toggle_rect(pane).left_center() + vec2(9.0, 0.0);
+        // In APO mode both work, for the microphones.
+        let mut state = in_apo_mode();
+        assert_eq!(
+            click_settings(&state, prioritize),
+            [SettingsAction::SetPrioritizeNewOutput(true)]
+        );
+        for at in [prioritize, follow] {
+            assert_eq!(tip_over(&state, at), [SWITCH_IN_APO_MODE]);
+        }
+        let list = output_list_rect(pane);
+        let row = pos2(list.left() + 60.0, list.top() + 30.0);
+        assert_eq!(tip_over(&state, row), [ORDER_IN_APO_MODE]);
+        state.settings.follow_system_default = true;
+        assert_eq!(tip_over(&state, prioritize), [PRIORITIZE_WHILE_FOLLOWING]);
+        // In another mode there is nothing to add.
+        state.modes.resolution = None;
+        assert_eq!(tip_over(&state, follow), [""; 0]);
+        assert_eq!(tip_over(&state, row), [""; 0]);
+    }
+
+    #[test]
+    fn grey_calibration_buttons_say_what_is_missing() {
+        let mut state = microphone_state();
+        state.platform = Platform::WINDOWS;
+        assert_eq!(state.calibrate_microphone_inert(), None);
+        state.has_microphone = false;
+        assert_eq!(
+            state.calibrate_microphone_inert().as_deref(),
+            Some("No microphone is selected.")
+        );
+        // Without a cable that comes first: with it there is a microphone to select.
+        state.cable_missing = true;
+        assert_eq!(
+            state.calibrate_microphone_inert().as_deref(),
+            Some(MICROPHONE_NEEDS_CABLE)
+        );
+        state.capture_apo_supported = true;
+        state.has_microphone = true;
+        assert_eq!(state.calibrate_microphone_inert(), None);
+
+        let mut state = in_apo_mode();
+        assert_eq!(state.output_calibration, None);
+        state.quiet_output = None;
+        let layout = output_layout(shown_pane(), state.output_offers_cable());
+        let button = pos2(layout.button.right() - 10.0, layout.button.center().y);
+        assert_eq!(tip_over(&state, button), [CALIBRATE_NO_DEVICE]);
+        state.output_calibration = Some("as it is".to_owned());
+        assert_eq!(tip_over(&state, button), ["as it is"]);
+    }
+
+    #[test]
+    fn the_pcs_sound_says_that_the_apo_cannot_add_it_only_where_the_apo_is() {
+        let mut state = microphone_state();
+        assert_eq!(state.pc_sound_hint(), PC_SOUND_MIC_HINT);
+        state.capture_microphone = Some(crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        });
+        state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
+        state.audio_input = Some(crossfx_core::audio_mode::resolve_input(
+            &crossfx_core::AudioInputMode::Apo,
+            &crossfx_core::audio_mode::InputFacts {
+                windows_11: true,
+                installed: true,
+                mic_apo: crossfx_core::apo::MicApo::Default,
+                ..crossfx_core::audio_mode::InputFacts::default()
+            },
+        ));
+        assert!(state.capture_pane_active());
+        assert!(state.pc_sound_hint().ends_with(PC_SOUND_IN_APO_MODE));
     }
 
     #[test]
@@ -14085,6 +14351,7 @@ mod tests {
                 level: Some("id".to_owned()),
                 kept: false,
                 by_hand: false,
+                apo: false,
             }),
             ..SettingsState::default()
         };
@@ -14283,12 +14550,60 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_pane_offers_no_cable_where_the_output_runs_without_one() {
+        use crossfx_core::audio_mode::{ApoFacts, DriverState, ModeFacts, resolve};
+        let apo = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let driver = ModeFacts {
+            other_driver: Some(DriverState::Working),
+            ..ModeFacts::default()
+        };
+        for (chosen, facts, offered) in [
+            (AudioMode::Apo, apo, false),
+            (AudioMode::Auto, apo, false),
+            // The user wants the cable, and CrossFX runs something else meanwhile.
+            (AudioMode::Cable, apo, true),
+            (AudioMode::Auto, driver, false),
+            // Nothing runs: a cable is one way out.
+            (AudioMode::Auto, ModeFacts::default(), true),
+        ] {
+            let mut state = SettingsState {
+                platform: Platform::WINDOWS,
+                cable_missing: true,
+                ..SettingsState::default()
+            };
+            state.settings.audio_mode = chosen.clone();
+            state.modes.resolution = Some(resolve(&chosen, &facts));
+            let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+            let drawn = painted(&shapes);
+            for text in [GET_VB_CABLE, NO_CABLE] {
+                assert_eq!(
+                    drawn.iter().any(|drawn| drawn == text),
+                    offered,
+                    "{chosen:?}: {drawn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_volume_row_and_the_vb_cable_offer_fit_in_every_language() {
         use crate::dialogs::tests::{every_translation, test_context};
         use crate::state::{
-            KEPT_OUTPUT, LEVEL_FAILED, LEVEL_FULL, LEVEL_IN_USE, LEVEL_NOT_THROUGH, LEVEL_OWN,
-            LEVEL_ROW_NAME_CHARS, LEVEL_TOO_QUIET, LEVEL_UNKNOWN, LEVEL_VIRTUAL, LEVELLING_STOPPED,
-            QUIET_OUTPUT, SILENT_MUTED, SILENT_ZERO, level_row_name,
+            KEPT_OUTPUT, LEVEL_APO, LEVEL_FAILED, LEVEL_FULL, LEVEL_IN_USE, LEVEL_NOT_THROUGH,
+            LEVEL_OWN, LEVEL_ROW_NAME_CHARS, LEVEL_TOO_QUIET, LEVEL_UNKNOWN, LEVEL_VIRTUAL,
+            LEVELLING_STOPPED, QUIET_OUTPUT, SILENT_MUTED, SILENT_ZERO, level_row_name,
         };
         let ctx = test_context();
         let layout = output_layout(pane_rect(content()), true);
@@ -14315,6 +14630,7 @@ mod tests {
                 LEVEL_TOO_QUIET,
                 LEVEL_IN_USE,
                 LEVEL_FULL,
+                LEVEL_APO,
                 LEVEL_NOT_THROUGH,
                 LEVEL_OWN,
                 LEVEL_UNKNOWN,

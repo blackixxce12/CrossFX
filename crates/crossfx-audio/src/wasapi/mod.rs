@@ -4538,6 +4538,7 @@ impl<S: System> Engine<S> {
                         self.apo_watchdog_playing = false;
                         self.apo_load_probed_at = None;
                         log::info!("APO mode: engaged on {}", self.friendly_name(&target));
+                        self.effects.devices_changed(now);
                         self.publish_apo_status(now, true);
                     }
                     Err(error) => {

@@ -995,10 +995,10 @@ pub const fn mic_path_pc_sound_requires_cable(facts: &MicApoFacts) -> bool {
     facts.pc_sound_in_mic
 }
 
-/// One of the two microphone input entries (1.2.1): CrossFX microphone (APO) or a virtual cable.
+/// One of the two microphone input entries (1.2.1): APO for the microphone or a virtual cable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputEntry {
-    /// "CrossFX microphone (APO)" (`apo`): the capture APO in Windows' audio engine.
+    /// "APO" (`apo`), as the entry of the Audio output tab is called: the capture APO in Windows' audio engine.
     Apo,
     /// "Virtual cable" (`cable`): the ordinary microphone lane through a virtual cable.
     Cable,
@@ -1026,11 +1026,13 @@ impl InputEntry {
         }
     }
 
-    /// The entry's English label (a translation key).
+    /// The entry's English label (a translation key) on the Audio input tab. Both tabs call the
+    /// mode "APO": the tab says which sound it is about. A text that stands outside the tabs must
+    /// say so itself ("APO for the microphone").
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Apo => "CrossFX microphone (APO)",
+            Self::Apo => "APO",
             Self::Cable => "Virtual cable",
         }
     }
@@ -1172,6 +1174,21 @@ impl InputReason {
             Self::NoMicrophone => "No microphone is selected.",
             Self::PcSoundInMic => "PC's sound with the microphone is on; it needs a virtual cable",
         }
+    }
+
+    /// Whether the reason is the selected microphone's, so that another one may do. The cable's
+    /// path never gives one of these.
+    #[must_use]
+    pub const fn is_of_the_microphone(self) -> bool {
+        matches!(
+            self,
+            Self::EnhancementsOff
+                | Self::VendorEffects
+                | Self::EffectPack
+                | Self::DeviceFormat
+                | Self::Ineligible
+                | Self::NoMicrophone
+        )
     }
 
     /// The reason for an endpoint's short ineligibility code, falling back to `ineligible`.
@@ -1353,6 +1370,15 @@ impl InputResolution {
     #[must_use]
     pub const fn status(&self, entry: InputEntry) -> InputEntryStatus {
         self.entries[entry.index()]
+    }
+
+    /// Whether the microphone goes through the APO, or would but for what stands in its way: the
+    /// question is then which microphone can have it, not whether there is a cable.
+    #[must_use]
+    pub fn wants_the_apo(&self) -> bool {
+        self.effective == Some(InputEntry::Apo)
+            || self.intended == Some(InputEntry::Apo)
+            || matches!(self.path, InputPath::None(reason) if reason.is_of_the_microphone())
     }
 
     /// Whether the capture APO is registered or pending (for the Remove APO action).

@@ -641,7 +641,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "crate::AudioMode::is_auto")]
     pub audio_mode: crate::AudioMode,
     /// The microphone's audio input choice (Windows only, 1.2.1): `auto` (free cable first, as in
-    /// 1.2.0), `apo` (CrossFX microphone) or `cable` (virtual cable). Independent of
+    /// 1.2.0), `apo` (APO for the microphone) or `cable` (virtual cable). Independent of
     /// [`Settings::audio_mode`]; absent in 1.2.0 files and read as `auto`; unknown values are kept
     /// verbatim. Linux keeps and ignores it.
     #[serde(default, skip_serializing_if = "crate::AudioInputMode::is_auto")]

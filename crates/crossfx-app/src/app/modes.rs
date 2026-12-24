@@ -32,6 +32,7 @@ use crossfx_core::audio_mode::{
 };
 use crossfx_core::i18n::tr;
 use crossfx_core::messages::UiToAudio;
+use crossfx_core::microphone_fit::MicrophoneFit;
 use crossfx_core::{AudioInputMode, AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::modes::{self, APO_CALLS_NOTICE, Halt, ModesPane};
@@ -73,6 +74,15 @@ impl App {
     #[must_use]
     pub const fn audio_mode(&self) -> Option<&Resolution> {
         self.audio_mode.as_ref()
+    }
+
+    /// Whether the output runs through the APO now — the mode in effect, not the one chosen: with
+    /// `apo` chosen and unavailable the sound goes by another way, and that way's rules hold.
+    #[must_use]
+    pub fn output_runs_the_apo(&self) -> bool {
+        self.audio_mode
+            .as_ref()
+            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
     }
 
     /// The `audio_mode` of `--status` and `--watch`: `None` where [`App::audio_mode`] is.
@@ -138,6 +148,63 @@ impl App {
                 device.direction == crossfx_core::DeviceDirection::Input && device.name == id
             })
             .map(|device| device.description.clone())
+    }
+
+    /// The microphones of the device list with what the engine said of the APO on each, in the
+    /// list's order and by its names: a cable's recording side is none of them.
+    fn listed_microphones(&self) -> Vec<MicrophoneFit> {
+        let Some(snapshot) = &self.apo_microphone else {
+            return Vec::new();
+        };
+        self.state
+            .devices
+            .iter()
+            .filter(|device| device.direction == crossfx_core::DeviceDirection::Input)
+            .filter_map(|device| {
+                let fit = snapshot
+                    .microphones
+                    .iter()
+                    .find(|fit| fit.endpoint == device.name)?;
+                Some(MicrophoneFit {
+                    name: device.description.clone(),
+                    ..fit.clone()
+                })
+            })
+            .collect()
+    }
+
+    /// Bring the marks of the main window's microphone list up to date.
+    pub(super) fn mark_microphones(&mut self) {
+        // By the engine's word alone, not the device list's: the two arrive one after the other.
+        let marked = self.apo_microphone.as_ref().map_or_else(Vec::new, |told| {
+            let pane = ModesPane {
+                input: self.audio_input.clone(),
+                microphones: told.microphones.clone(),
+                ..ModesPane::default()
+            };
+            let ids = told.microphones.iter().map(|fit| &fit.endpoint);
+            ids.filter(|id| {
+                pane.microphone_mark(id, &self.settings.audio_input_mode)
+                    .is_some()
+            })
+            .cloned()
+            .collect()
+        });
+        if self.state.microphones_without_apo != marked {
+            self.state.microphones_without_apo = marked;
+        }
+    }
+
+    /// Choose the microphone of device id `id`, from the Settings: the main window's pick.
+    pub(super) fn pick_microphone(&mut self, id: &str) {
+        let index = self.state.devices.iter().position(|device| {
+            device.direction == crossfx_core::DeviceDirection::Input && device.name == id
+        });
+        match index {
+            Some(index) => self.select_device(index, crossfx_core::DeviceDirection::Input),
+            // Unplugged since the link was drawn.
+            None => log::info!("the microphone picked in the settings is gone"),
+        }
     }
 
     /// Take the engine's audio input resolution: keep it, raise the input N7 notice when an
@@ -459,18 +526,10 @@ impl App {
     #[must_use]
     pub fn capture_microphone_mode(&self) -> bool {
         self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
-            || self.audio_input.as_ref().is_some_and(|resolution| {
-                matches!(resolution.path, InputPath::Apo)
-                    || resolution.intended == Some(InputEntry::Apo)
-                    || matches!(
-                        resolution.path,
-                        InputPath::None(
-                            InputReason::NotSetUp
-                                | InputReason::RestartPending
-                                | InputReason::NotLoaded
-                        )
-                    )
-            })
+            || self
+                .audio_input
+                .as_ref()
+                .is_some_and(InputResolution::wants_the_apo)
     }
 
     /// What the helper's `EngineState` record said for the status: `registered_by` and
@@ -625,6 +684,11 @@ impl App {
             driver_busy: self.driver_busy(),
             input: self.audio_input.clone(),
             microphone: self.effects_microphone(),
+            microphone_id: self
+                .apo_microphone
+                .as_ref()
+                .and_then(|snapshot| snapshot.endpoint.clone()),
+            microphones: self.listed_microphones(),
             former_port: self.knows_former_port(),
             raw_processed: self
                 .apo_microphone
@@ -747,11 +811,7 @@ impl App {
         if self.apo_calls_notified || !PLATFORM.audio_modes {
             return;
         }
-        let apo_effective = self
-            .audio_mode
-            .as_ref()
-            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo));
-        if apo_effective && !self.settings.input_enabled {
+        if self.output_runs_the_apo() && !self.settings.input_enabled {
             self.apo_calls_notified = true;
             self.raise_notice(Words::new(|| tr(APO_CALLS_NOTICE)));
         }
