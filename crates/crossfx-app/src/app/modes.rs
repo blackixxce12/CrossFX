@@ -196,12 +196,25 @@ impl App {
     }
 
     /// Choose the microphone of device id `id`, from the Settings: the main window's pick.
+    ///
+    /// The Settings name other microphones where the APO cannot be used on the selected one, for
+    /// the APO's sake. Where nothing but a cable that is not there would process the picked one,
+    /// the APO is chosen with it: the pick alone would be refused.
     pub(super) fn pick_microphone(&mut self, id: &str) {
         let index = self.state.devices.iter().position(|device| {
             device.direction == crossfx_core::DeviceDirection::Input && device.name == id
         });
         match index {
-            Some(index) => self.select_device(index, crossfx_core::DeviceDirection::Input),
+            Some(index) => {
+                if self.microphone_needs_cable_now()
+                    && !self.capture_microphone_pickable()
+                    && self.capture_apo_system_supported()
+                    && self.apo_microphone.is_some()
+                {
+                    self.set_audio_input_mode(AudioInputMode::Apo);
+                }
+                self.select_device(index, crossfx_core::DeviceDirection::Input);
+            }
             // Unplugged since the link was drawn.
             None => log::info!("the microphone picked in the settings is gone"),
         }

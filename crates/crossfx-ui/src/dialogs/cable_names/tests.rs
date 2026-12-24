@@ -153,6 +153,21 @@ fn an_administrator_is_offered_only_where_windows_asks_for_one() {
 }
 
 #[test]
+fn the_dialog_says_to_choose_a_device_again_in_programs_that_go_by_the_name() {
+    let mut state = on_windows(named());
+    state.cable_names_open = true;
+    let (_, texts) = frame(&egui::Context::default(), &state, Vec::new());
+    for note in [NAMES_NOTE, BY_NAME_NOTE, BARE_NOTE] {
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.split_whitespace().eq(note.split_whitespace())),
+            "{note} in {texts:?}"
+        );
+    }
+}
+
+#[test]
 fn each_device_is_said_with_the_name_it_had() {
     let pane = CableNamesPane {
         names: CableNames {

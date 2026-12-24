@@ -692,8 +692,9 @@ pub struct Settings {
     )]
     pub original_fxsound_toasted: bool,
     /// The devices of VB-Audio's virtual cable are called "CrossFX Output" and "CrossFX Input"
-    /// while CrossFX stands on it ([`crate::cable_names`]; Windows). On by default; the three keys
-    /// read leniently and are written only when not their defaults. Linux keeps and ignores them.
+    /// while a lane of CrossFX uses them ([`crate::cable_names`]; Windows). On by default; the
+    /// three keys read leniently and are written only when not their defaults. Linux keeps and
+    /// ignores them.
     #[serde(
         default = "crate::cable_names::serde_fields::on",
         deserialize_with = "crate::cable_names::serde_fields::names",

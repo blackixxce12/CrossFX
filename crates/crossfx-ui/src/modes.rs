@@ -422,7 +422,7 @@ const APO_DETAILS_MICROPHONE: &str = "The microphone is chosen separately in Set
 /// What of CrossFX there is nothing for in this mode, and what does it instead.
 const APO_DETAILS_WITHOUT: &str = "Not used in this mode: “Level” (Windows' slider sets the whole \
                                    volume) and the order of the output devices (Windows' default \
-                                   device decides). Everything else works as in the other modes.";
+                                   device decides).";
 const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effect. Windows asks for \
                                      administrator permission and may restart the audio service.";
 const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
@@ -1210,7 +1210,8 @@ impl ModesPane {
     }
 
     /// Whether the microphone's effect waits for a consent of the user's: Windows' enhancements
-    /// are off there, or its maker has effects of its own.
+    /// are off there, or its maker has effects of its own. Effects that cannot be read stand under
+    /// the same reason, and no consent helps there.
     #[must_use]
     pub fn input_needs_consent(&self) -> bool {
         self.input_options()
@@ -1218,6 +1219,9 @@ impl ModesPane {
                 self.input_reason(InputEntry::Apo),
                 Some(InputReason::VendorEffects | InputReason::EnhancementsOff)
             )
+            && !self
+                .microphone_verdict()
+                .is_some_and(|verdict| verdict.unfit)
     }
 
     /// The label of the button to the effect's options on the microphone, where that is the

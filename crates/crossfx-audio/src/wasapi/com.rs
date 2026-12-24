@@ -751,6 +751,7 @@ impl Device {
             friendly_name: text(&PKEY_Device_FriendlyName),
             description: text(&PKEY_Device_DeviceDesc),
             interface_name: text(&PKEY_DeviceInterface_FriendlyName),
+            name_was: None,
             adapter_was: None,
             enumerator: text(&PKEY_Device_EnumeratorName),
             container,

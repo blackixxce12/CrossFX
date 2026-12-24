@@ -1388,8 +1388,12 @@ impl SettingsState {
 
     /// Path E's action when the capture APO is due on the microphone but not set up, registration
     /// incomplete, not loaded or waiting for a restart: one confirmation and UAC, like entry 1.
+    /// None on a microphone the APO cannot be used on, where the row names others.
     #[must_use]
     pub fn capture_setup_action(&self) -> Option<SettingsAction> {
+        if self.offers_other_microphones() {
+            return None;
+        }
         if self.capture_setup_by_options() {
             return Some(SettingsAction::OpenEffectSetup(Side::Microphone));
         }
@@ -10996,6 +11000,71 @@ mod tests {
             let calibrate = at(CALIBRATE_MICROPHONE).expect("there");
             let asked = window.click(&state, calibrate.center());
             assert_eq!(asked.is_empty(), grey, "{asked:?}");
+        }
+    }
+
+    /// Effects that cannot be read stand under the same reason as the maker's own, and nobody can
+    /// agree to them: no "Set up…" there, but the microphones the APO can be used on.
+    #[test]
+    fn a_microphone_with_unreadable_effects_names_others_and_offers_no_set_up() {
+        use crate::views::testing::texts;
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        use crossfx_core::audio_mode::{InputFacts, SelectedMicrophone, resolve_input};
+        use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
+        for (obstacle, sets_up) in [
+            (MicrophoneObstacle::Unreadable, false),
+            (MicrophoneObstacle::VendorEffects, true),
+        ] {
+            let facts = InputFacts {
+                windows_11: true,
+                installed: true,
+                mic_apo: crossfx_core::apo::MicApo::Default,
+                input_enabled: true,
+                output_apo: true,
+                selected: SelectedMicrophone::Ineligible {
+                    reason: "vendor_effects",
+                },
+                ..InputFacts::default()
+            };
+            let chosen = crossfx_core::AudioInputMode::Apo;
+            let mut state = microphone_state();
+            state.platform = Platform::WINDOWS;
+            state.has_microphone = true;
+            state.settings.audio_mode = AudioMode::Apo;
+            state.settings.audio_input_mode = chosen.clone();
+            state.settings.input_enabled = true;
+            state.capture_apo_supported = true;
+            state.audio_input = Some(resolve_input(&chosen, &facts));
+            state.modes = ModesPane {
+                input: state.audio_input.clone(),
+                microphone_id: Some("this".to_owned()),
+                microphones: [("this", Some(obstacle.clone())), ("other", None)]
+                    .map(|(id, obstacle)| MicrophoneFit {
+                        endpoint: id.to_owned(),
+                        name: format!("The {id} one"),
+                        obstacle,
+                    })
+                    .to_vec(),
+                ..ModesPane::default()
+            };
+            state.capture_microphone = Some(ApoMicrophoneSnapshot {
+                path: "none".to_owned(),
+                state: "vendor_effects".to_owned(),
+                reason: Some("vendor_effects".to_owned()),
+                ..ApoMicrophoneSnapshot::default()
+            });
+            assert_eq!(state.modes.input_needs_consent(), sets_up, "{obstacle:?}");
+            assert_eq!(
+                state.capture_setup_action(),
+                sets_up.then_some(SettingsAction::OpenEffectSetup(Side::Microphone)),
+                "{obstacle:?}"
+            );
+            let mut window = Window::new(ThemeMode::Dark);
+            window.frame(&state, Vec::new());
+            let drawn = texts(&window.frame(&state, Vec::new()).1);
+            let shows = |part: &str| drawn.iter().any(|(text, ..)| text.contains(part));
+            assert_eq!(shows("The other one"), !sets_up, "{drawn:?}");
+            assert_eq!(shows(&tr(APO_SET_UP)), sets_up, "{drawn:?}");
         }
     }
 

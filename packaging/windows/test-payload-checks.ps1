@@ -589,6 +589,15 @@ if ($HelperExe) {
         }
         if ($static -notcontains 'kernel32.dll') { throw "no kernel32.dll among $($static -join ', ')" }
     }
+    # This helper is `cargo test`'s, whose C runtime is a DLL; everything else it imports, the
+    # shipped one does. So a call of a DLL that is no KnownDLL fails here, before the installers.
+    Test-Case 'T-B6: nothing but the C runtime is imported statically beyond the allowed DLLs' {
+        $runtime = @(Get-RuntimeImports $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
+        $static = @(Get-ImportedDlls $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
+        $stray = @(Get-StrayImports $static | Where-Object { $runtime -notcontains $_ })
+        if ($stray.Count -gt 0) { throw "$($stray -join ', ') of $($static -join ', ')" }
+        if (@(Get-StrayImports @('kernel32.dll', 'propsys.dll')) -join ',' -ne 'propsys.dll') { throw 'propsys.dll is let through' }
+    }
     Test-Case 'T-B6: a copy without the link flag fails' {
         $copy = Join-Path $WorkDir 'helper-no-flag.exe'
         $image = Read-PeImage $HelperExe

@@ -56,14 +56,15 @@ impl CableNaming {
     }
 }
 
-/// `crossfx-driver-setup.exe cable-names`' arguments for `wish`.
+/// `crossfx-driver-setup.exe cable-names`' arguments for `wish`, `lanes` being what the engine says
+/// is to have CrossFX's names ([`CableNames::lanes`]): the helper puts back what it is not given.
 fn helper_arguments(lanes: &Lanes, wish: Wish) -> String {
-    if !wish.names {
+    if !wish.names || *lanes == Lanes::UNUSED {
         return "cable-names --restore".to_owned();
     }
     let mut arguments = "cable-names --give".to_owned();
     for (switch, id) in [("--output", &lanes.output), ("--input", &lanes.input)] {
-        if let Some(id) = id {
+        if let Some(id) = id.on() {
             arguments.push_str(&format!(" {switch} {id}"));
         }
     }

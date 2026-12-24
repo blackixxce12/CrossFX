@@ -3809,16 +3809,17 @@ fn a_picked_cable_never_becomes_the_effects_microphone() {
 #[cfg(windows)]
 mod effect_setup;
 
-#[test]
-fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_settings() {
+/// Two microphones on a PC with no cable, the first selected and impossible for the APO, which the
+/// second is good for.
+fn beside_a_microphone_without_the_apo(
+    chosen: &AudioInputMode,
+    output_apo: bool,
+) -> (App, InputFacts) {
     use crossfx_core::DeviceDirection;
     use crossfx_core::microphone_fit::{MicrophoneFit, MicrophoneObstacle};
-    if !PLATFORM.audio_modes {
-        return;
-    }
     let ids = ["built-in", "usb"];
     let facts = InputFacts {
-        output_apo: true,
+        output_apo,
         selected: SelectedMicrophone::Ineligible {
             reason: "ineligible",
         },
@@ -3840,8 +3841,14 @@ fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_set
             is_virtual: false,
         })
         .to_vec();
-    tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
-    tell_input(&mut a, &AudioInputMode::Auto, facts);
+    a.settings.audio_input_mode = chosen.clone();
+    let output = if output_apo {
+        AudioMode::Apo
+    } else {
+        AudioMode::Auto
+    };
+    tell(&mut a, resolved(&output, ModeFacts::default()));
+    tell_input(&mut a, chosen, facts);
     let mut snapshot = capture_snapshot("none", "ineligible", None);
     snapshot.endpoint = Some(ids[0].to_owned());
     // The engine's names and order are its own, and it knows of a cable the list leaves out.
@@ -3859,7 +3866,18 @@ fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_set
         obstacle,
     })
     .to_vec();
-    a.receive(AudioToUi::ApoMicrophone(Some(snapshot.clone())));
+    a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+    (a, facts)
+}
+
+#[test]
+fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_settings() {
+    use crossfx_core::DeviceDirection;
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let ids = ["built-in", "usb"];
+    let (mut a, facts) = beside_a_microphone_without_the_apo(&AudioInputMode::Auto, true);
 
     let marked = |a: &App, id: &str| {
         let marks = &a.state.microphones_without_apo;
@@ -3896,4 +3914,61 @@ fn a_microphone_without_the_apo_is_marked_and_another_can_be_chosen_from_the_set
     a.set_audio_input_mode(AudioInputMode::Cable);
     tell_input(&mut a, &AudioInputMode::Cable, facts);
     assert!(a.state.microphones_without_apo.is_empty());
+}
+
+/// The output is not the APO's, so with no cable the microphone goes nowhere: the link to another
+/// microphone chose nothing and asked for a cable.
+#[test]
+fn another_microphone_for_the_apo_brings_the_apo_with_it() {
+    use crossfx_core::DeviceDirection;
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    for chosen in [AudioInputMode::Auto, AudioInputMode::Cable] {
+        let (mut a, _) = beside_a_microphone_without_the_apo(&chosen, false);
+        let engine = crate::audio_link::FakeEngine::new();
+        a.engine = Some(crate::audio_link::AudioLink::Fake(engine.clone()));
+        let verdict = a.modes_pane().microphone_verdict();
+        assert!(verdict.is_some_and(|it| it.unfit), "the link is drawn");
+        assert!(!a.capture_microphone_pickable());
+        let mut settings = a.settings_state();
+        a.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::PickMicrophone("usb".to_owned()),
+            &mut settings,
+        );
+        assert_eq!(a.settings.device_name(DeviceDirection::Input), "usb");
+        assert_eq!(a.settings.audio_input_mode, AudioInputMode::Apo);
+        assert_eq!(settings.settings.audio_input_mode, AudioInputMode::Apo);
+        let sent = engine.take_sent();
+        let at = |wanted: &UiToAudio| sent.iter().position(|it| it == wanted);
+        let mode = at(&UiToAudio::SetAudioInputMode(AudioInputMode::Apo));
+        let pick = at(&UiToAudio::SelectDevice {
+            node_name: "usb".to_owned(),
+            direction: DeviceDirection::Input,
+        });
+        assert!(mode.is_some() && mode < pick, "{sent:?}");
+        assert_eq!(a.state.notification, None, "no word of a cable");
+    }
+}
+
+/// `auto` with the output in the APO mode and no cable: "Off" in the microphones' list, and back.
+#[test]
+fn a_microphone_switched_off_in_the_apo_mode_is_switched_on_from_the_list() {
+    use crossfx_core::DeviceDirection;
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let (mut a, facts) = beside_a_microphone_without_the_apo(&AudioInputMode::Auto, true);
+    a.detach_lane(DeviceDirection::Input);
+    let off = InputFacts {
+        input_enabled: false,
+        ..facts
+    };
+    tell_input(&mut a, &AudioInputMode::Auto, off);
+    assert!(!a.settings.input_enabled);
+    assert!(!a.state.microphone_needs_cable, "the list is not grey");
+    a.select_device(1, DeviceDirection::Input);
+    assert!(a.settings.input_enabled);
+    assert_eq!(a.state.selection(DeviceDirection::Input), Some(1));
+    assert_eq!(a.state.notification, None);
 }

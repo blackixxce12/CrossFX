@@ -58,9 +58,9 @@ use windows::Win32::Media::Audio::{
     ERole, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCommunications, eConsole,
     eMultimedia, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree};
-use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::System::Variant::{VT_BSTR, VT_LPWSTR};
 use windows_core::{HRESULT, PCWSTR, PWSTR};
 
 /// `IPolicyConfig` itself (crate docs), declared in a module of its own: the macro defines the
@@ -319,20 +319,25 @@ fn string_variant(text: &str) -> windows_core::Result<PROPVARIANT> {
     Ok(value)
 }
 
-/// The text a variant holds; "" for an empty one.
+/// The text a variant holds; "" for one that holds none.
+///
+/// Read by its tag, not with `PropVariantToStringAlloc`: that one, and `PROPVARIANT`'s own
+/// conversions and comparison, are propsys.dll's, which is no KnownDLL. The driver helper links
+/// this crate, runs elevated out of a folder of the setup's, and may import no such DLL (T-B6).
 #[allow(unsafe_code)]
 fn text_of(value: &PROPVARIANT) -> String {
-    // SAFETY: `value` is a live variant; the string is `CoTaskMemAlloc`ed for us, read once and
-    // freed once. An empty variant is an error, and reads as "".
+    // SAFETY: `value` is a live variant, which keeps its string; the tag says which member of the
+    // union is set, and a string that is there ends with a NUL. A BSTR has its length before it and
+    // may be null, which reads as "".
     unsafe {
-        PropVariantToStringAlloc(value).map_or_else(
-            |_| String::new(),
-            |text| {
-                let read = text.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(text.as_ptr().cast_const().cast()));
-                read
-            },
-        )
+        let inner = &value.Anonymous.Anonymous;
+        match inner.vt {
+            VT_LPWSTR if !inner.Anonymous.pwszVal.is_null() => {
+                String::from_utf16_lossy(inner.Anonymous.pwszVal.as_wide())
+            }
+            VT_BSTR => String::from_utf16_lossy(&inner.Anonymous.bstrVal),
+            _ => String::new(),
+        }
     }
 }
 
@@ -382,6 +387,29 @@ mod tests {
             assert_eq!(text_of(&value), text);
         }
         assert_eq!(text_of(&PROPVARIANT::default()), "");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_variant_is_read_by_its_tag() {
+        // SAFETY: the tag and the member of the union are set together, and the variants' `Drop`
+        // frees what they own: the BSTR; nothing of a null string or of a number.
+        let (bstr, null, number) = unsafe {
+            let mut bstr = PROPVARIANT::default();
+            let inner = &mut *bstr.Anonymous.Anonymous;
+            inner.vt = VT_BSTR;
+            inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new("CABLE Output".into());
+            let mut null = PROPVARIANT::default();
+            (*null.Anonymous.Anonymous).vt = VT_LPWSTR;
+            let mut number = PROPVARIANT::default();
+            let inner = &mut *number.Anonymous.Anonymous;
+            inner.vt = windows::Win32::System::Variant::VT_UI4;
+            inner.Anonymous.ulVal = 7;
+            (bstr, null, number)
+        };
+        assert_eq!(text_of(&bstr), "CABLE Output");
+        assert_eq!(text_of(&null), "");
+        assert_eq!(text_of(&number), "");
     }
 
     #[test]
