@@ -137,7 +137,10 @@ pub fn quick_rows_in(mode: SpeedMode, rate: Option<f64>, wide: bool) -> Vec<(f64
 
 /// The status line of the speed modes (design §3.3), the first line of Settings ▸ Browser's
 /// status and of the selector's tooltip: whether the browser script is connected, and if it is,
-/// how many players play in the mode. Plural-free: the tables have no plural forms.
+/// how many players it changes now. Not how many play, nor in which mode: the script counts only
+/// those it changes, and a site rule or a speed set on the page can differ from the mode, so that
+/// a player may be changed in Normal and left alone in Slowed. Plural-free: the tables have no
+/// plural forms.
 #[must_use]
 pub fn status_line(browser: &BrowserSummary) -> String {
     status_line_in(&tr, browser)
@@ -156,11 +159,11 @@ pub fn status_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
     if browser.frames > 0 {
         return if browser.playing > 0 {
             fill(
-                tr("Players in this mode: %s"),
+                tr("Players CrossFX is changing: %s"),
                 &[&browser.playing.to_string()],
             )
         } else {
-            tr("No player is playing in the browser")
+            tr("CrossFX is not changing any player in the browser")
         };
     }
     if browser.script_seen == 0 {
@@ -608,7 +611,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             status_line_in(&english, &idle),
-            "No player is playing in the browser"
+            "CrossFX is not changing any player in the browser"
         );
         let playing = BrowserSummary {
             playing: 2,
@@ -616,7 +619,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             status_line_in(&english, &playing),
-            "Players in this mode: 2"
+            "Players CrossFX is changing: 2"
         );
         let busy = BrowserSummary {
             ports_busy: true,
@@ -805,7 +808,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             segment_tip_in(&english, &state, SpeedMode::Speed),
-            "Speed, 1.25×\nNo player is playing in the browser\nClick again to choose the speed"
+            "Speed, 1.25×\nCrossFX is not changing any player in the browser\nClick again to choose the \
+             speed"
         );
     }
 

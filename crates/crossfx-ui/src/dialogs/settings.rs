@@ -14613,7 +14613,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(plain.contains(&"Connected, script revision 1".to_owned()));
-        assert!(plain.contains(&"Players in this mode: 2".to_owned()));
+        assert!(plain.contains(&"Players CrossFX is changing: 2".to_owned()));
         for absent in [
             SCRIPT_CHECKLIST,
             SCRIPT_KEY_LOST,

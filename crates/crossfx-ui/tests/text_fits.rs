@@ -2490,6 +2490,63 @@ fn every_language_fits_what_a_grey_microphone_says() {
     });
 }
 
+/// What is wrong with the tooltip of the speed selector in the Pro window's `state`, if anything.
+fn speed_tip_problem(code: &str, state: &UiState) -> Option<String> {
+    // Slowed + Reverb has the longest first line, and the segment farthest to the right.
+    let mode = SpeedMode::SlowedReverb;
+    let tip = speed::segment_tip(state, mode);
+    let at = views::speed::segments(views::speed::SELECTOR)
+        .into_iter()
+        .find(|(other, _)| *other == mode)
+        .map(|(_, rect)| rect.center())
+        .expect("its segment");
+    let mut scratch = ViewScratch::new();
+    let mut assets = AssetCache::new();
+    let size = views::window_size(ViewMode::Pro);
+    let hover = [vec![Event::PointerMoved(at)], Vec::new()];
+    let painted = paint(size, &hover, |ui| {
+        ui.ctx().all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let palette = Palette::new(ThemeMode::Dark);
+        let _ = views::show(ui, state, &mut scratch, palette, &mut assets);
+    });
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    match painted.iter().find(|p| p.text == tip) {
+        Some(p) if !p.elided && screen.contains_rect(p.rect) => None,
+        Some(p) => Some(format!(
+            "{code}: the tip {tip:?} leaves the window: {:?}",
+            p.rect
+        )),
+        None => Some(format!("{code}: no tip {tip:?}")),
+    }
+}
+
+/// Where a script does answer: the status line says how many players CrossFX changes, or none.
+#[test]
+fn every_language_fits_the_speed_selectors_tip_while_the_script_answers() {
+    in_every_language(|code| {
+        let tip = |playing| {
+            let state = UiState {
+                view: ViewMode::Pro,
+                browser: BrowserSummary {
+                    listening: true,
+                    frames: 2,
+                    playing,
+                    // The longest it can be: one more line.
+                    duplicates: 1,
+                    script_seen: 1,
+                    ..BrowserSummary::default()
+                },
+                ..UiState::default()
+            };
+            speed_tip_problem(code, &state)
+        };
+        [0, 12].into_iter().filter_map(tip).collect()
+    });
+}
+
 /// Finding o3 of 1.1.1: where no script ever connected, and where one does not answer.
 #[test]
 fn every_language_fits_what_a_greyed_speed_mode_says_in_its_tip_and_in_the_notice() {
@@ -2529,39 +2586,11 @@ fn every_language_fits_what_a_greyed_speed_mode_says_in_its_tip_and_in_the_notic
                 }
             }
 
-            // Slowed + Reverb has the longest first line, and the segment farthest to the right.
             let state = UiState {
                 view: ViewMode::Pro,
                 ..state
             };
-            let mode = SpeedMode::SlowedReverb;
-            let tip = speed::segment_tip(&state, mode);
-            let at = views::speed::segments(views::speed::SELECTOR)
-                .into_iter()
-                .find(|(other, _)| *other == mode)
-                .map(|(_, rect)| rect.center())
-                .expect("its segment");
-            let mut scratch = ViewScratch::new();
-            let mut assets = AssetCache::new();
-            let size = views::window_size(ViewMode::Pro);
-            let hover = [vec![Event::PointerMoved(at)], Vec::new()];
-            let painted = paint(size, &hover, |ui| {
-                ui.ctx().all_styles_mut(|style| {
-                    style.interaction.tooltip_delay = 0.0;
-                    style.interaction.show_tooltips_only_when_still = false;
-                });
-                let palette = Palette::new(ThemeMode::Dark);
-                let _ = views::show(ui, &state, &mut scratch, palette, &mut assets);
-            });
-            let screen = Rect::from_min_size(Pos2::ZERO, size);
-            match painted.iter().find(|p| p.text == tip) {
-                Some(p) if !p.elided && screen.contains_rect(p.rect) => {}
-                Some(p) => found.push(format!(
-                    "{code}: the tip {tip:?} leaves the window: {:?}",
-                    p.rect
-                )),
-                None => found.push(format!("{code}: no tip {tip:?}")),
-            }
+            found.extend(speed_tip_problem(code, &state));
         }
         found
     });
