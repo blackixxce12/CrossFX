@@ -5044,6 +5044,8 @@ impl<S: System> Engine<S> {
 
     fn go_to_sleep(&mut self, now: Instant) {
         self.interrupt_measure(now);
+        // A test sound's stream of silence would hold the device while the system tries to rest.
+        self.forget_probe();
         if self.asleep_since.is_none() {
             log::info!("the system is going to sleep: both lanes fall silent until it wakes");
             self.asleep_since = Some(now);

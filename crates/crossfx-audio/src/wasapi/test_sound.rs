@@ -12,10 +12,15 @@
 //!   So, like any player, the engine plays a stream of silence into the lane's own virtual device
 //!   ([`Silence`]) for the request, and for [`PROBE_SILENCE_AFTER`] after it is over. Packets flow
 //!   and the pump's silence path is left as it is: it only counts a request as sound
-//!   (`LaneDsp::wants_to_run`). This is not a second stream to the real device. Never longer than
-//!   the longest a request can last ([`SILENCE_LONGEST`]); its session is hidden, and CrossFX's own
-//!   process is in no list of applications. In APO mode the effect plays the sound on the real
-//!   device, and the silence goes there ([`super::apo_stages`]).
+//!   (`LaneDsp::wants_to_run`). This is not a second stream to the real device; its session is
+//!   hidden, and CrossFX's own process is in no list of applications. In APO mode the effect plays
+//!   the sound on the real device, and the silence goes there ([`super::apo_stages`]).
+//! * **How long the silence stays.** For as long as sounds are asked for one after another — the
+//!   hearing check's tones, for minutes — one stream runs on ([`Engine::run_silence`]), and the
+//!   engine ends it on its beat ([`Engine::tend_probe`]): a second after a stop, and otherwise no
+//!   later than the longest the last request can last ([`SILENCE_LONGEST`]). It goes at once with
+//!   the lane: another device, sleep, the end. Its thread ends by itself too, after two minutes,
+//!   but only for an engine that is stuck; a chain longer than that is given the next stream first.
 //!
 //! The thread that plays the silence is the real system's ([`Silence::start`]); the engine reaches
 //! it through `System::play_silence`, which the tests fake. No device's volume is written; for a
@@ -37,8 +42,8 @@ use super::com::{self, Woken};
 use super::format::StreamFormat;
 use super::{Engine, System};
 
-/// The longest the stream of silence plays for one request: its wait to start, the longest a test
-/// sound lasts, and the second after it.
+/// The longest the stream of silence stays after the last request: its wait to start, the longest a
+/// test sound lasts, and the second after it.
 pub(crate) const SILENCE_LONGEST: Duration = Duration::from_millis(
     PROBE_START_LIMIT.as_millis() as u64
         + (crossfx_dsp::probe::LONGEST_SECONDS * 1000.0) as u64
@@ -191,7 +196,7 @@ impl<S: System> Engine<S> {
     ) -> bool {
         let ends = now + longest;
         if self.apo_effective() {
-            self.run_apo_silence(&runs_on, now, ends);
+            self.run_silence(&runs_on, now, ends);
             self.ask_apo_probe(arm, runs_on, now);
             return true;
         }
@@ -206,15 +211,7 @@ impl<S: System> Engine<S> {
             );
             return false;
         }
-        match self.probe_silence.as_mut() {
-            Some((_, until)) => *until = ends,
-            None => {
-                self.probe_silence = self
-                    .system
-                    .play_silence(&runs_on, longest)
-                    .map(|silence| (silence, ends));
-            }
-        }
+        self.run_silence(&runs_on, now, ends);
         // An idle lane waits long for its packets: it is told at once.
         self.wake_output_stream();
         true
@@ -261,8 +258,8 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The output lane stops: its test sound and the silence behind it go with it, and any
-    /// measurement is ended (the capture closed, the probe faded out).
+    /// The output lane stops, or the system goes to sleep: the test sound and the silence behind it
+    /// go, and any measurement is ended (the capture closed, the probe faded out).
     pub(super) fn forget_probe(&mut self) {
         self.interrupt_measure(Instant::now());
         self.stop_apo_probe();

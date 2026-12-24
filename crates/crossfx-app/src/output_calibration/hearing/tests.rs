@@ -329,6 +329,38 @@ fn a_tone_cut_off_or_refused_is_not_answered() {
 }
 
 #[test]
+fn a_tone_that_starts_and_never_ends_pauses_the_check() {
+    // The lane fell asleep under it: its last word stands at "Playing" for ever (N14-1).
+    let (mut wizard, now) = open_with(context());
+    let first = start(&mut wizard, Listener::Headphones, now);
+    let playing = ProbeReport {
+        generation: first.generation,
+        phase: ProbePhase::Playing,
+        slider_limits: false,
+    };
+    // The longest a sound may take, its wait to start included, is waited out.
+    for tenths in 0..=66 {
+        let at = now + Duration::from_millis(100 * tenths);
+        assert!(wizard.tick(playing, at).is_empty(), "{tenths}");
+    }
+    assert_eq!(page(&wizard).stage, HearingStage::Asking);
+    let later = now + Duration::from_secs(8);
+    assert_eq!(wizard.tick(playing, later), [Command::Stop]);
+    assert_eq!(page(&wizard).stage, HearingStage::Paused);
+    assert!(wizard.view().message.is_some(), "and says why");
+    assert!(wizard.tick(playing, later).is_empty(), "once");
+    assert!(act(&mut wizard, HearingAction::Answer(true), later).is_empty());
+    let again = only(&act(&mut wizard, HearingAction::GoOn, later));
+    assert_eq!(again.sound, first.sound);
+    ended(
+        &mut wizard,
+        again.generation,
+        later + Duration::from_secs(2),
+    );
+    assert!(page(&wizard).answerable);
+}
+
+#[test]
 fn another_volume_mode_mute_or_rate_starts_the_check_again() {
     let at = |db: f32| ProbeVolume {
         levels_db: vec![db; 2],

@@ -180,6 +180,8 @@ struct Fake {
     effects_answer: Waited<EffectFacts>,
     /// The endpoints the engine played silence into, for the calibration's test sound.
     silences: Vec<String>,
+    /// When each of them ends by itself, on `filetime`'s clock.
+    silence_ends: Vec<u64>,
     /// The canned APO facts probe.
     apo_probe: apo::ApoProbe,
     /// Blob writes the engine made, in order: the endpoint and the decoded blob.
@@ -679,8 +681,10 @@ impl System for Fake {
         std::mem::replace(&mut self.effects_answer, Waited::Pending)
     }
 
-    fn play_silence(&mut self, id: &str, _: Duration) -> Option<Box<dyn std::any::Any>> {
+    fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>> {
         self.silences.push(id.to_owned());
+        let ticks = u64::try_from(longest.as_nanos() / 100).unwrap_or(u64::MAX);
+        self.silence_ends.push(self.filetime.saturating_add(ticks));
         Some(Box::new(()))
     }
 
@@ -1178,6 +1182,7 @@ fn harness_kept(
         effects_wanted: Vec::new(),
         effects_answer: Waited::Pending,
         silences: Vec::new(),
+        silence_ends: Vec::new(),
         apo_probe: apo::ApoProbe::default(),
         apo_writes: Vec::new(),
         apo_heartbeats: HashMap::new(),
@@ -1583,6 +1588,93 @@ fn a_test_sound_goes_to_the_output_lane_with_silence_into_its_virtual_device() {
     assert!(h.engine.probe_silence.is_some());
     h.engine.stop_lane(OUT, Stop::Keep);
     assert!(h.engine.probe_silence.is_none());
+}
+
+/// The hearing check asks for a tone every few seconds for minutes, with nothing else playing: at no
+/// moment of it may the lane be left without a stream of silence that still runs, or its tone never
+/// starts or never ends (N14-1). And it goes as after a single sound: on a stop, with the lane, when
+/// the system sleeps, and by itself when nobody asks any more.
+#[test]
+fn a_chain_of_tones_never_outlives_its_silence() {
+    use crossfx_core::calibration::{
+        Ear, Listening, PROBE_SILENCE_AFTER, ProbeRequest, ProbeSound,
+    };
+    let mut h = harness();
+    h.start();
+    let ask = |h: &mut Harness, generation: u32| {
+        h.send(UiToAudio::PlayProbe(ProbeRequest {
+            generation,
+            device: speakers().id,
+            port: String::new(),
+            sound: ProbeSound::Tone {
+                ear: Ear::Left,
+                hz: 1,
+                down: 20,
+            },
+            listening: Listening::Headphones,
+            step: 0,
+        }));
+        let asked = (h.events.output.try_iter())
+            .any(|event| matches!(event, DspEvent::Probe(arm) if arm.generation == generation));
+        assert!(asked, "tone {generation} reaches the lane");
+    };
+    let runs = |h: &mut Harness| {
+        h.engine.probe_silence.is_some()
+            && (h.fake().silence_ends.last().copied()).is_some_and(|ends| ends > h.fake().filetime)
+    };
+    for generation in 1..=45 {
+        ask(&mut h, generation);
+        for beat in 0..18 {
+            assert!(runs(&mut h), "tone {generation}, beat {beat}");
+            h.tick(Duration::from_millis(200));
+        }
+    }
+    let virtual_device = fxsound().id;
+    assert_eq!(
+        h.fake().silences,
+        [virtual_device.clone(), virtual_device],
+        "162 s of tones: one stream, and the next before it ended"
+    );
+
+    h.send(UiToAudio::StopProbe);
+    h.tick(PROBE_SILENCE_AFTER + Duration::from_millis(100));
+    assert!(h.engine.probe_silence.is_none(), "stopped");
+    ask(&mut h, 46);
+    assert!(runs(&mut h), "a new stream after a stop");
+    assert_eq!(h.fake().silences.len(), 3);
+    h.tick(test_sound::SILENCE_LONGEST + Duration::from_millis(100));
+    assert!(h.engine.probe_silence.is_none(), "nobody asked again");
+    ask(&mut h, 47);
+    h.engine.stop_lane(OUT, Stop::Keep);
+    assert!(h.engine.probe_silence.is_none(), "the lane left its device");
+}
+
+/// Sleep takes the silence of a chain of tones with it, and so does the end of the engine: no
+/// stream is left to run out its own two minutes.
+#[test]
+fn sleep_and_the_end_take_the_silence_of_the_tones_with_them() {
+    use crossfx_core::calibration::{Listening, ProbeRequest, ProbeSound};
+    let request = ProbeRequest {
+        generation: 1,
+        device: speakers().id,
+        port: String::new(),
+        sound: ProbeSound::Channel(0),
+        listening: Listening::Headphones,
+        step: 0,
+    };
+    let mut h = harness();
+    h.start();
+    h.send(UiToAudio::PlayProbe(request.clone()));
+    assert!(h.engine.probe_silence.is_some());
+    h.send(UiToAudio::SystemSleeping(true));
+    assert!(h.engine.probe_silence.is_none(), "asleep");
+
+    let mut h = harness();
+    h.start();
+    h.send(UiToAudio::PlayProbe(request));
+    assert!(h.engine.probe_silence.is_some());
+    h.engine.shutdown();
+    assert!(h.engine.probe_silence.is_none(), "over");
 }
 
 /// K5 measurement requests on Windows: refused with the closed reason for another device

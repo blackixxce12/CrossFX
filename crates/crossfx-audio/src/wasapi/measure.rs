@@ -204,7 +204,7 @@ impl<S: System> Engine<S> {
             && let Some(runs_on) = self.probe_runs_on()
         {
             // Windows sets the effect up while the microphone opens, not when the signal is due.
-            self.run_apo_silence(&runs_on, now, now + MEASURE_PENDING_LIMIT);
+            self.run_silence(&runs_on, now, now + MEASURE_PENDING_LIMIT);
         }
         log::info!(
             "calibration: measurement {} started on {:?}",

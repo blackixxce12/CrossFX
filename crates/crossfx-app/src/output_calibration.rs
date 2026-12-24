@@ -16,7 +16,8 @@
 //!   or port. With a volume leveller behind CrossFX, headphones stay at the first two steps.
 //! * A sound ends by itself (the lane counts it); it also ends on Stop, Escape, another page, the
 //!   window closed or hidden, the power or the sound mode changed. One that has not started three
-//!   seconds after it was asked for is given up, and the page says that it could not be played.
+//!   seconds after it was asked for is given up, and so is one that started and does not end
+//!   ([`SOUND_LONGEST`]); the page says that it could not be played.
 //! * No device's volume is written: the levels set here are the lane's own cuts.
 
 mod catalogue;
@@ -27,7 +28,7 @@ mod subwoofer;
 pub(crate) use hearing::refit_hearing;
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossfx_core::calibration::{
     BassPosition, Compare, DELAY_MS, Layout, Listening, MEASURE_PENDING_LIMIT, MeasureAvailability,
@@ -58,6 +59,16 @@ pub(crate) const PHASE_ROUNDS: u8 = 5;
 
 /// How far the middle page's centre slider goes either way, dB: the front pair's cut.
 const CENTRE_RANGE_DB: f32 = 6.0;
+
+/// The longest a sound that started may take from its request to its end: its wait to start, the
+/// longest a sound lasts, and a second to hear of it. A net under the engine's own word: a lane
+/// that stops in the middle of a sound says nothing more, and the page would say "Playing…" for
+/// ever.
+const SOUND_LONGEST: Duration = Duration::from_millis(
+    PROBE_START_LIMIT.as_millis() as u64
+        + (crossfx_dsp::probe::LONGEST_SECONDS * 1000.0) as u64
+        + 1000,
+);
 
 /// What the window asks of the app.
 #[derive(Debug, Clone, PartialEq)]
@@ -1356,8 +1367,12 @@ impl Wizard {
                 ProbePhase::Idle | ProbePhase::Waiting => {}
             }
         }
-        if !sent.started && !sent.over && now.saturating_duration_since(sent.at) > PROBE_START_LIMIT
-        {
+        let longest = if sent.started {
+            SOUND_LONGEST
+        } else {
+            PROBE_START_LIMIT
+        };
+        if !sent.over && now.saturating_duration_since(sent.at) > longest {
             sent.over = true;
             self.message = Some(Message::CouldNotPlay);
             commands.push(Command::Stop);

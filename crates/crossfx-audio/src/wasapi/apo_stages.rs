@@ -57,14 +57,15 @@ pub(super) struct StagesLink {
     request: Option<Request>,
     /// [`ApoProbeArm::id`] of the last request written.
     last_id: u64,
+    /// The stream of silence in `Engine::probe_silence`, in every sound mode.
     silence: Option<SilentStream>,
 }
 
-/// The silent stream that makes Windows run the effect.
+/// The silent stream that makes Windows run the effect, or the output lane (`test_sound`).
 struct SilentStream {
     /// The endpoint it runs into.
     device: String,
-    /// Since when the effect there has had one (UTC `FILETIME`).
+    /// Since when the endpoint has had one (UTC `FILETIME`): what the effect there runs for.
     since: u64,
     /// When the stream ends by itself.
     ends: Instant,
@@ -195,10 +196,10 @@ impl<S: System> Engine<S> {
         self.apo_stages.silence = None;
     }
 
-    /// Keep the silent stream on `target` running until `ends`. One that would end by itself before
-    /// is replaced with the next already open, so the effect runs on; one on another device runs
-    /// another effect, and goes.
-    pub(super) fn run_apo_silence(&mut self, target: &str, now: Instant, ends: Instant) {
+    /// Keep the silent stream on `target` running until `ends`, for a request of any sound mode.
+    /// One that would end by itself before is replaced with the next already open, so the effect or
+    /// the lane runs on; one on another device runs another, and goes.
+    pub(super) fn run_silence(&mut self, target: &str, now: Instant, ends: Instant) {
         let lasts = self
             .apo_stages
             .silence
