@@ -59,6 +59,9 @@ pub const PREPARE_FOR_SLEEP: &str = "PrepareForSleep";
 pub const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
 /// The session's property that says whether its screen is locked.
 pub const LOCKED_HINT: &str = "LockedHint";
+/// What `GetSession` takes for the caller's own session, or the user's graphical one for a caller
+/// in none.
+const AUTO_SESSION: &str = "auto";
 /// The standard interface whose `PropertiesChanged` tells of it.
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -287,13 +290,17 @@ fn watch(
             }
         };
         let finding = tokio::time::timeout(SESSION_TIMEOUT, subscribe_to_the_lock(&connection));
-        let mut locks = match until_stopped(finding, &mut stopped).await {
+        let found = match until_stopped(finding, &mut stopped).await {
             Some(found) => found.ok().flatten(),
             None => None,
         };
-        if locks.is_none() {
-            log::debug!("logind has no session of CrossFX's to watch for the screen lock");
-        }
+        let mut locks = if let Some((changes, already)) = found {
+            locked.store(already, Ordering::Relaxed);
+            Some(changes)
+        } else {
+            log::debug!("logind has no session of the user's to watch for the screen lock");
+            None
+        };
         state.set(WatchState::Listening);
         log::info!("watching for suspend: logind's {PREPARE_FOR_SLEEP} on the system bus");
 
@@ -355,47 +362,71 @@ async fn subscribe(bus: &SleepBus) -> Result<(Connection, MessageStream), String
     Ok((connection, signals))
 }
 
-/// Ask for the property changes of the session CrossFX runs in; `None` when logind knows of none.
-async fn subscribe_to_the_lock(connection: &Connection) -> Option<MessageStream> {
+/// Ask for the property changes of the user's session, and whether it is locked already; `None`
+/// when logind knows of no session.
+async fn subscribe_to_the_lock(connection: &Connection) -> Option<(MessageStream, bool)> {
     let session = session_path(connection).await?;
-    let rule = lock_rule(session).ok()?;
-    MessageStream::for_match_rule(rule, connection, None)
+    let changes = MessageStream::for_match_rule(lock_rule(session.clone()).ok()?, connection, None)
         .await
-        .ok()
+        .ok()?;
+    // Asked only now: a change that comes meanwhile waits in the stream, and overrides the answer.
+    let locked = locked_now(connection, &session).await.unwrap_or(false);
+    Some((changes, locked))
 }
 
-/// The object of the session CrossFX runs in: the one the environment names, else the one its
-/// process is in. A CrossFX the systemd user manager started is in none, and has the first.
+/// The `LockedHint` of `session` now; `None` when logind does not say.
+async fn locked_now(connection: &Connection, session: &OwnedObjectPath) -> Option<bool> {
+    let answer = connection
+        .call_method(
+            Some(LOGIND),
+            session,
+            Some(PROPERTIES),
+            "Get",
+            &(LOGIND_SESSION, LOCKED_HINT),
+        )
+        .await
+        .ok()?;
+    let hint: OwnedVariant = answer.body().deserialize().ok()?;
+    bool::try_from(&hint).ok()
+}
+
+/// The object of the session whose screen CrossFX is on: the one the environment names, else what
+/// logind calls `auto`, else the one the process is in. A CrossFX the systemd user manager
+/// started — `crossfx.service`, or a desktop that is services itself, as GNOME — is in no session
+/// and is told of none; `auto` is then the user's graphical one. A logind too old for `auto`
+/// refuses it as it does any name it does not know.
 async fn session_path(connection: &Connection) -> Option<OwnedObjectPath> {
     let named = std::env::var("XDG_SESSION_ID")
         .ok()
         .filter(|id| !id.is_empty());
-    let mut answer = None;
-    if let Some(id) = named {
-        answer = connection
-            .call_method(
-                Some(LOGIND),
-                LOGIND_PATH,
-                Some(LOGIND_MANAGER),
-                "GetSession",
-                &(id,),
-            )
-            .await
-            .ok();
+    for id in named.as_deref().into_iter().chain([AUTO_SESSION]) {
+        if let Some(session) = ask_for_session(connection, "GetSession", &(id,)).await {
+            return Some(session);
+        }
     }
-    if answer.is_none() {
-        answer = connection
-            .call_method(
-                Some(LOGIND),
-                LOGIND_PATH,
-                Some(LOGIND_MANAGER),
-                "GetSessionByPID",
-                &(std::process::id(),),
-            )
-            .await
-            .ok();
-    }
-    answer?.body().deserialize::<OwnedObjectPath>().ok()
+    ask_for_session(connection, "GetSessionByPID", &(std::process::id(),)).await
+}
+
+/// The session logind's manager gives for `method`; `None` when it knows of none.
+async fn ask_for_session<B>(
+    connection: &Connection,
+    method: &str,
+    which: &B,
+) -> Option<OwnedObjectPath>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let answer = connection
+        .call_method(
+            Some(LOGIND),
+            LOGIND_PATH,
+            Some(LOGIND_MANAGER),
+            method,
+            which,
+        )
+        .await
+        .ok()?;
+    answer.body().deserialize().ok()
 }
 
 /// The property changes of `session`, from logind only.
@@ -625,6 +656,66 @@ mod tests {
             .block_on(client.connection().request_name(LOGIND))
             .expect("the name is free");
         client
+    }
+
+    /// logind's manager as a CrossFX in no session meets it: only `auto` names one.
+    struct Manager;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl Manager {
+        #[allow(clippy::unused_self)]
+        fn get_session(&self, id: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+            if id == AUTO_SESSION {
+                Ok(session())
+            } else {
+                Err(zbus::fdo::Error::Failed(format!("no session {id}")))
+            }
+        }
+    }
+
+    /// The user's graphical session, its screen locked before CrossFX started.
+    struct LockedSession;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl LockedSession {
+        #[zbus(property)]
+        #[allow(clippy::unused_self)]
+        fn locked_hint(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_crossfx_in_no_session_hears_of_the_users_screen_locked_before_it_started() {
+        let Some(bus) = PrivateBus::start_system_like() else {
+            return;
+        };
+        let logind = bus.client();
+        logind
+            .block_on(async {
+                let server = logind.connection().object_server();
+                server.at(LOGIND_PATH, Manager).await?;
+                server.at(session(), LockedSession).await?;
+                logind.connection().request_name(LOGIND).await
+            })
+            .expect("a logind");
+        let (watch, _rx) = listening(&bus);
+        assert!(watch.screen_locked(), "locked before CrossFX started");
+        let properties = HashMap::from([(LOCKED_HINT, zbus::Variant::from(false))]);
+        logind
+            .block_on(logind.connection().emit_signal(
+                None::<()>,
+                session(),
+                PROPERTIES,
+                "PropertiesChanged",
+                &(LOGIND_SESSION, properties, Vec::<String>::new()),
+            ))
+            .expect("the signal is sent");
+        let deadline = Instant::now() + PATIENCE;
+        while watch.screen_locked() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watch.screen_locked(), "unlocked since");
     }
 
     fn say(client: &Client, sleeping: bool) {
