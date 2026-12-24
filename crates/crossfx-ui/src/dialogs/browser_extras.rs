@@ -100,8 +100,10 @@ pub const ADD: &str = "Add";
 pub const CANCEL: &str = "Cancel";
 /// The ✕ of a rule.
 pub const REMOVE: &str = "Remove";
-/// Why the form does not add a site.
-pub const NOT_A_SITE: &str = "This is not a site address";
+/// Why the form does not add a site. A home server's address opens in the browser all the same, so
+/// it is said that such a one can have no rule, not that it is none.
+pub const NOT_A_SITE: &str = "Type a site's name, such as example.com. IP addresses and names \
+                              without a dot cannot have a rule.";
 pub const SITE_TWICE: &str = "There is a rule for this site already";
 /// [`MAX_SITE_RULES`] rules, or a longer list written by hand.
 pub const SITES_FULL: &str = "The list is full: only the first %s rules work.";

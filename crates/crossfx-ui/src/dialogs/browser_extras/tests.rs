@@ -640,6 +640,17 @@ fn the_form_adds_a_site_and_says_what_is_wrong_with_it() {
         window.frame(&state, vec![Event::Text(text.to_owned())]);
         window.frame(&state, Vec::new());
     };
+    // A home server's address is no mistake of typing: why it is refused is said.
+    for address in ["http://192.168.1.10:8096/web/", "http://nas:8096"] {
+        retype(&mut window, address);
+        assert!(window.press(&state, enter()).is_empty(), "{address}");
+        window.frame(&state, Vec::new());
+        let form = parts(&window);
+        let said = lines(&form).concat();
+        for why in ["IP addresses", "without a dot", "cannot have a rule"] {
+            assert!(said.contains(why), "{address}: {said:?}");
+        }
+    }
     retype(&mut window, "https://www.youtube.com/watch?v=1");
     assert_eq!(lines(&parts(&window)), [SITE_TWICE]);
     assert!(window.press(&state, enter()).is_empty());
