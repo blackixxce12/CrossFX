@@ -2320,6 +2320,23 @@ fn the_packages_apo_item_is_the_helpers_to_offer() {
             ],
         ]
     );
+    // An answer given on the page does not reach a repair chosen after going back from it (N6-3),
+    // and the command line's word does, where the page was not opened.
+    let repair: Vec<&str> = tags(&common, "Publish")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Dialog") == Some("MaintenanceTypeDlg"))
+        .collect();
+    assert_eq!(repair.len(), 1);
+    for (name, value) in [
+        ("Control", "RepairButton"),
+        ("Property", "APOCHOICE"),
+        ("Value", "auto"),
+        // Before the standard NewDialog, whose Order is 1.
+        ("Order", "0"),
+        ("Condition", "ApoAsked"),
+    ] {
+        assert_eq!(attribute(repair[0], name), Some(value));
+    }
     let page = &common[common.find("<Dialog Id=\"ApoDlg\"").expect("ApoDlg")..];
     let page = &page[..page.find("</Dialog>").expect("its end")];
     let answer = page

@@ -871,7 +871,9 @@
          used (ApoOffer, run by the button that opens the page), the box is empty and grey, and the
          line below it says why. ApoText's own value is for an ApoOffer that did not run. The events
          added to the standard pages have higher Orders than theirs: of several NewDialog events of
-         one button Windows Installer takes the last. -->
+         one button Windows Installer takes the last. Repair passes the page by, so an answer given
+         there before going back is dropped (its Order is before the standard events'); with the
+         page never opened, APOCHOICE is the command line's word and stays. -->
     <Property Id="ApoText" Value="Not available: this computer could not be checked." />
     <UI>
       <ui:WixUI Id="WixUI_FeatureTree" />
@@ -912,6 +914,8 @@
       <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="ApoDlg" Order="11" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ApoDlg" Order="12"
                Condition="NOT Installed OR WixUI_InstallMode = &quot;Change&quot;" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Property="APOCHOICE" Value="auto"
+               Order="0" Condition="ApoAsked" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchCrossFX"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
     </UI>
