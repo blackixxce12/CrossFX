@@ -813,6 +813,17 @@
          matches none; %h is the helper's quoted path, which keeps the line within the 255
          characters of the CustomAction table's Target column (ICE03). Checked against a stand-in
          program for the codes -1, 0 to 5, 9, 15, 30 and 0xC0000409 (engineer-4.md). -->
+    <!-- Before it, what UninstallRepair was not let put back of the names CrossFX gave VB-Audio's
+         virtual cable: the helper's "cable-names - -restore", elevated. It exits 2 with nothing to
+         do; no outcome of it stops the uninstall. -->
+    <SetProperty Id="CableNamesRestore" Sequence="execute" Before="CableNamesRestore"
+                 Value="&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; cable-names --restore" />
+    <CustomAction Id="CableNamesRestore" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CableNamesRestore" After="UninstallRepair"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <SetProperty Id="FxvadRemove" Sequence="execute" Before="FxvadRemove"
                  Value="&quot;[System64Folder]cmd.exe&quot; /d /s /v:on /c &quot;for %h in (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;) do @(%h remove --dry-run &amp; set e=!errorlevel!&amp; if !e!==0 (%h remove) else if !e!==3 (%h remove) else if !e!==4 (%h forget) else if !e!==15 (%h forget))&quot;" />
     <CustomAction Id="FxvadRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"

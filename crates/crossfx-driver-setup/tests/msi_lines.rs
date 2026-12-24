@@ -5,6 +5,7 @@
 
 #![cfg(windows)]
 
+use crossfx_core::cable_names::{Lanes, Wish};
 use crossfx_driver_setup::cli::{Command, parse};
 
 const HELPER: &str = "[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
@@ -101,6 +102,11 @@ fn every_line_the_msi_runs_the_helper_with_is_one_of_its_own() {
         // FxvadInstallRollback.
         Command::Rollback {
             record_id: run_id.to_owned(),
+        },
+        // CableNamesRestore.
+        Command::CableNames {
+            lanes: Lanes::default(),
+            wish: Wish::default(),
         },
         // FxvadRemove: the dry run, then remove on 0 or 3, forget on 4 (foreign driver) or 15
         // (another session).

@@ -88,6 +88,9 @@ pub enum NoticeLink {
     /// "Device effects…", with the notice of a finding about the devices' effects: Settings > Audio
     /// with that dialog open.
     DeviceEffects,
+    /// "Cable names…", with the notice of the virtual cable's new names: Settings > Audio with that
+    /// dialog open.
+    CableNames,
     /// "Install driver": install the FxSound driver CrossFX's setup carries from the installed
     /// helper and package, after the window's confirmation (`crossfx-driver-setup.exe install`).
     /// Shown in place of the setup/releases link where the files are present locally, and as the
@@ -135,6 +138,13 @@ pub const RULE_BY_APP_LONG: &str = "The application's preset applies to all the 
 
 /// The button that opens the dialog of [`crate::dialogs::device_effects`].
 pub const DEVICE_EFFECTS_BUTTON: &str = "Device effects…";
+
+/// The button that opens the dialog of [`crate::dialogs::cable_names`].
+pub const CABLE_NAMES_BUTTON: &str = "Cable names…";
+/// The one notice of the virtual cable's new names: the old one of the device the user picks in
+/// other programs, and the new.
+pub const CABLE_NAMED: &str = "The virtual cable has new names: %s is now %s. To have the old \
+                               names back, open Settings > Audio > Cable names…";
 
 /// The notice that the real device is muted, while there is sound to be heard from it.
 pub const SILENT_MUTED: &str = "No sound: %s is muted in Windows.";
@@ -337,6 +347,7 @@ impl NoticeLink {
             Self::ProcessAgain => tr(PROCESS_AGAIN_LINK),
             Self::WindowsSettings(_) | Self::LevelByHand(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
+            Self::CableNames => tr(CABLE_NAMES_BUTTON),
             Self::InstallDriver => tr(INSTALL_DRIVER_BUTTON),
             Self::AudioInput => tr(AUDIO_INPUT_BUTTON),
             Self::Level(_) => tr(LEVEL_BUTTON),
@@ -376,6 +387,7 @@ impl NoticeLink {
             | Self::WindowsSettings(_)
             | Self::LevelByHand(_)
             | Self::DeviceEffects
+            | Self::CableNames
             | Self::LeaveQuiet(_) => return None,
         })
     }
@@ -400,6 +412,7 @@ impl NoticeLink {
             | Self::LevelByHand(_)
             | Self::LeaveQuiet(_)
             | Self::DeviceEffects
+            | Self::CableNames
             | Self::InstallDriver
             | Self::AudioInput => None,
         }

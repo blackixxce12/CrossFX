@@ -40,6 +40,7 @@ use crossfx_core::{
     Settings, SiteRule, SpeedMode, ThemeMode, ViewMode, WindowsParity,
 };
 use crossfx_ui::dialogs::browser_extras::{self, Editing, KeyRefusal, Recording, SiteDraft};
+use crossfx_ui::dialogs::cable_names::{self, CableNamesPane, HelperTrouble};
 use crossfx_ui::dialogs::device_effects::{self, DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::mode_pane;
 use crossfx_ui::dialogs::settings::{
@@ -48,8 +49,8 @@ use crossfx_ui::dialogs::settings::{
 };
 use crossfx_ui::modes::{self, Halt, Line, ModesPane};
 use crossfx_ui::state::{
-    ADDITIONS_SCRIPT_REV, BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble,
-    levelled_notice, quiet_notice, silent_notice,
+    ADDITIONS_SCRIPT_REV, BrowserSummary, CABLE_NAMED, CABLE_NAMES_BUTTON, NoticeLink, PresetEntry,
+    SpeedReverbTrouble, levelled_notice, quiet_notice, silent_notice,
 };
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, speed, typeface, views};
 use egui::epaint::ClippedShape;
@@ -2349,6 +2350,81 @@ fn device_effects_pane() -> DeviceEffectsPane {
     }
 }
 
+/// The dialog "Cable names" with everything it can say at once.
+fn cable_names_pane() -> CableNamesPane {
+    use crossfx_core::cable_names::{CableNames, INPUT, Named, OUTPUT, OUTPUT_16CH, Refusal, Wish};
+    let side = |direction, now: &str, before: &str, users| Named {
+        id: String::new(),
+        name: now.to_owned(),
+        adapter: String::new(),
+        direction,
+        now: format!("{now} (VB-Audio Virtual Cable)"),
+        before: format!("{before} (VB-Audio Virtual Cable)"),
+        users,
+    };
+    CableNamesPane {
+        wish: Wish {
+            names: true,
+            bare: true,
+        },
+        names: CableNames {
+            sides: vec![
+                side(DeviceDirection::Output, OUTPUT, "CABLE Input", false),
+                side(DeviceDirection::Output, OUTPUT_16CH, "CABLE In 16ch", true),
+                side(DeviceDirection::Input, INPUT, "CABLE Output", false),
+            ],
+            refused: Some(Refusal::AccessDenied),
+            microphone: Some(format!("{INPUT} (VB-Audio Virtual Cable)")),
+            ..CableNames::default()
+        },
+        busy: false,
+        trouble: Some(HelperTrouble::Failed),
+    }
+}
+
+#[test]
+fn every_language_fits_the_cable_names_dialog_its_button_and_its_notice() {
+    let pane = cable_names_pane();
+    in_every_language(|code| {
+        let mut state = SettingsState::new(Settings::default());
+        state.platform = Platform::WINDOWS;
+        state.cable_names = pane.clone();
+        let mut found = Vec::new();
+        // The button in the pane's title row, beside "Device effects…".
+        let label = i18n::tr(CABLE_NAMES_BUTTON);
+        let button = settings_window(&state)
+            .into_iter()
+            .filter(|p| p.text == label)
+            .collect::<Vec<_>>();
+        assert_eq!(button.len(), 1, "{code}: the button is there, whole");
+        found.extend(problems(
+            &format!("{code} cable names button"),
+            WINDOW_SIZE,
+            &button,
+            |p| !p.elided,
+        ));
+        state.cable_names_open = true;
+        let mut painted = settings_window(&state);
+        let title = i18n::tr(cable_names::CABLE_NAMES_TITLE);
+        let at = painted
+            .iter()
+            .rposition(|p| p.text == title)
+            .expect("the dialog is drawn");
+        found.extend(problems(
+            &format!("{code} cable names"),
+            WINDOW_SIZE,
+            &painted.split_off(at),
+            |p| {
+                !p.elided
+                    && p.rect.left() >= p.clip.left() - SLACK
+                    && p.rect.right() <= p.clip.right() + SLACK
+                    && p.rect.top() < p.clip.bottom()
+            },
+        ));
+        found
+    });
+}
+
 #[test]
 fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devices() {
     let pane = device_effects_pane();
@@ -2388,6 +2464,11 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
             .map(|text| (text, NoticeLink::DeviceEffects))
             .collect();
         assert_eq!(notices.len(), 2);
+        let side = cable_names_pane().names.sides.swap_remove(2);
+        notices.push((
+            i18n::tr_args(CABLE_NAMED, &[&side.before, &side.now]),
+            NoticeLink::CableNames,
+        ));
         for why in [Why::Muted, Why::Zero] {
             notices.push((
                 silent_notice(why, REAL_SPEAKERS),

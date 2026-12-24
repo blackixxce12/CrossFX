@@ -63,6 +63,7 @@
 //! ([`plan`]): the microphone mixed into what they route through it would be theirs to hear.
 
 use crossfx_core::audio_mode::{DriverState, Entry, ModeFacts};
+use crossfx_core::cable_names::{self, VbAudio, without_instance_number};
 use crossfx_core::fxvad::{self, Classification, DeviceFacts};
 use crossfx_core::{AudioDevice, DeviceDirection};
 
@@ -82,6 +83,9 @@ pub(crate) struct Endpoint {
     pub(crate) description: String,
     /// `PKEY_DeviceInterface_FriendlyName`: the adapter, "Realtek(R) Audio".
     pub(crate) interface_name: String,
+    /// The adapter's name CrossFX took away at the user's wish (`super::cable_names`), by its own
+    /// journal: what the endpoint is still known by.
+    pub(crate) adapter_was: Option<String>,
     /// `PKEY_Device_EnumeratorName`: the bus the device is on — `HDAUDIO`, `USB`, `BTHENUM`
     /// (Bluetooth A2DP), `BTHHFENUM` (Bluetooth hands-free), `ROOT` (a software device).
     pub(crate) enumerator: String,
@@ -146,32 +150,18 @@ impl VirtualKind {
 /// knows. No virtual device is enumerated on any of them (module docs, "The virtual devices").
 const HARDWARE_BUSES: [&str; 6] = ["USB", "HDAUDIO", "PCI", "INTELAUDIO", "ACPI", "1394"];
 
-/// `name` with the number Windows puts in front of a second device of the same name taken off:
-/// "2- vb-audio virtual cable" is "vb-audio virtual cable". A name that only starts with a digit
-/// is left as it is.
-fn without_instance_number(name: &str) -> &str {
-    let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
-    if rest.len() == name.len() {
-        return name;
-    }
-    rest.strip_prefix("- ").unwrap_or(name)
-}
-
 /// The cable an adapter's name, in lower case, says it is.
 fn cable_adapter(adapter: &str) -> Option<VirtualKind> {
     // Only here, where the name is matched: the adapter's name as Windows gives it, number
     // and all, is what tells one instance's twin from another's (`capture_twin`).
-    let adapter = without_instance_number(adapter.trim());
-    if adapter.starts_with("vb-audio virtual cable") {
-        Some(VirtualKind::VbCable)
-    } else if adapter.starts_with("vb-audio cable ") || adapter.starts_with("vb-audio hi-fi cable")
-    {
-        Some(VirtualKind::VbAudioCable)
-    } else if adapter == "virtual audio cable" || adapter.starts_with("virtual audio cable ") {
-        Some(VirtualKind::VirtualAudioCable)
-    } else {
-        None
+    match cable_names::vb_audio(adapter) {
+        Some(VbAudio::Cable) => return Some(VirtualKind::VbCable),
+        Some(VbAudio::Other) => return Some(VirtualKind::VbAudioCable),
+        None => {}
     }
+    let adapter = without_instance_number(adapter.trim());
+    (adapter == "virtual audio cable" || adapter.starts_with("virtual audio cable "))
+        .then_some(VirtualKind::VirtualAudioCable)
 }
 
 /// The adapter an endpoint's friendly name, in lower case, ends with in brackets:
@@ -184,10 +174,12 @@ fn adapter_in_brackets(friendly: &str) -> &str {
 }
 
 /// Whether `friendly`, the name the Sound settings show, is a virtual cable's: all there is to
-/// tell by for a device that is not there any more, whose name the settings still have.
+/// tell by for a device that is not there any more, whose name the settings still have. The names
+/// CrossFX gives a cable are, too, with its adapter's or without.
 #[must_use]
 pub fn is_cable_name(friendly: &str) -> bool {
     cable_adapter(adapter_in_brackets(&friendly.to_lowercase())).is_some()
+        || cable_names::is_our_label(friendly)
 }
 
 impl Endpoint {
@@ -202,12 +194,31 @@ impl Endpoint {
         if self.on_hardware_bus() {
             return None;
         }
-        cable_adapter(&self.adapter_in_lower_case())
+        // The adapter's name is not always there ([`Self::adapter`]), and only VB-CABLE's own ids
+        // are known: they add what the name does not say, and never speak against it.
+        cable_adapter(&self.adapter_in_lower_case()).or_else(|| {
+            let parent = self.parent.as_ref()?;
+            cable_names::is_vb_cable(parent.service.as_deref(), &parent.hardware_ids)
+                .then_some(VirtualKind::VbCable)
+        })
+    }
+
+    /// The adapter's name, as it was where CrossFX took it away.
+    pub(crate) fn adapter(&self) -> &str {
+        self.adapter_was.as_deref().unwrap_or(&self.interface_name)
+    }
+
+    /// What two cables of a kind are put in order by: the adapter's name, a second device of the
+    /// same name ("2- VB-Audio Virtual Cable") after the first.
+    fn adapter_order(&self) -> (&str, &str) {
+        let adapter = self.adapter().trim();
+        let name = without_instance_number(adapter);
+        (name, adapter.strip_suffix(name).unwrap_or_default())
     }
 
     /// The adapter's name, in lower case.
     fn adapter_in_lower_case(&self) -> String {
-        let adapter = self.interface_name.to_lowercase();
+        let adapter = self.adapter().to_lowercase();
         if adapter.is_empty() {
             // An endpoint whose adapter says nothing is named after it in brackets.
             adapter_in_brackets(&self.friendly_name.to_lowercase()).to_owned()
@@ -252,6 +263,11 @@ impl Endpoint {
             adapter_name: &self.interface_name,
             on_hardware_bus: self.on_hardware_bus(),
         })
+    }
+
+    /// Whether this is a cable's sixteen-channel way in: "CABLE In 16ch", or CrossFX's name for it.
+    fn is_16ch(&self) -> bool {
+        self.label().to_ascii_lowercase().contains("16ch")
     }
 
     /// The instance id of the endpoint's parent devnode, when it was read.
@@ -437,9 +453,7 @@ pub(crate) fn capture_twin<'a>(
         .filter(|endpoint| {
             endpoint.direction == DeviceDirection::Input
                 && endpoint.virtual_kind() == Some(kind)
-                && endpoint
-                    .interface_name
-                    .eq_ignore_ascii_case(&render.interface_name)
+                && endpoint.adapter().eq_ignore_ascii_case(render.adapter())
         })
         .collect();
     match same_adapter.as_slice() {
@@ -614,8 +628,11 @@ pub(crate) fn plan_auto(
 /// Choose each lane's virtual device among `endpoints`.
 ///
 /// The output lane takes the best playback endpoint of a virtual device the effective sound mode
-/// allows (`kinds`): [`VirtualKind`]'s order, then the name, so that the choice does not change
-/// with the order the endpoints are listed in. The input lane takes the best cable with a recording
+/// allows (`kinds`): [`VirtualKind`]'s order, then the adapter's name, so that the choice does not
+/// change with the order the endpoints are listed in — nor with the names CrossFX itself gives a
+/// cable (`super::cable_names`), which would send a lane to and fro between two of them. Of one
+/// cable's two playback endpoints the sixteen-channel one comes last: the other is the one named
+/// "CrossFX Output", and what is played into one is not heard by a lane on the other. The input lane takes the best cable with a recording
 /// side that is not the output lane's — while the output lane is on: with the speakers' lane off, a
 /// machine with one cable can process its microphone through it. The output lane's choice is made
 /// whether or not it is on, because it is also the device a default left behind by a killed run is
@@ -656,6 +673,8 @@ pub(crate) fn plan(
     renders.sort_by(|(a_kind, a), (b_kind, b)| {
         a_kind
             .cmp(b_kind)
+            .then_with(|| a.adapter_order().cmp(&b.adapter_order()))
+            .then_with(|| a.is_16ch().cmp(&b.is_16ch()))
             .then_with(|| a.label().cmp(b.label()))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -919,6 +938,7 @@ pub(crate) mod tests {
             friendly_name: friendly.to_owned(),
             description: description.to_owned(),
             interface_name: adapter.to_owned(),
+            adapter_was: None,
             enumerator: "HDAUDIO".to_owned(),
             container: None,
             form_factor: Some(match direction {
@@ -2187,16 +2207,16 @@ pub(crate) mod tests {
         let on = plan(&all, OutputKinds::Cables, true, None, |_| false);
         let output = on.output.expect("the speakers on the cable");
         assert_eq!(
-            output.render, in_16ch.id,
-            "sorted by name: \"CABLE In \" first"
+            output.render, cable_in.id,
+            "\"CrossFX Output\", never the 16-channel one"
         );
         assert_eq!(
             on.input, None,
-            "never \"CABLE Input\" beside \"CABLE In 16ch\""
+            "never \"CABLE In 16ch\" beside \"CABLE Input\""
         );
         assert!(!on.input_in_use);
         // Nor does it keep standing on the other way in.
-        let kept = plan(&all, OutputKinds::Cables, true, Some(&cable_in.id), |_| {
+        let kept = plan(&all, OutputKinds::Cables, true, Some(&in_16ch.id), |_| {
             false
         });
         assert_eq!(kept.input, None);
@@ -2225,10 +2245,93 @@ pub(crate) mod tests {
         let mut two = all.to_vec();
         two.extend([second_in.clone(), second_out.clone()]);
         let both = plan(&two, OutputKinds::Cables, true, None, |_| false);
-        assert_eq!(both.output.map(|device| device.render), Some(in_16ch.id));
+        assert_eq!(both.output.map(|device| device.render), Some(cable_in.id));
         assert_eq!(
             both.input.map(|device| (device.render, device.capture)),
             Some((second_in.id, Some(second_out.id)))
         );
+    }
+
+    /// `endpoint` renamed as `super::cable_names` does it, with its adapter's name or without.
+    fn renamed(endpoint: &Endpoint, name: &str, bare: bool) -> Endpoint {
+        let adapter = &endpoint.interface_name;
+        Endpoint {
+            friendly_name: if bare {
+                name.to_owned()
+            } else {
+                format!("{name} ({adapter})")
+            },
+            description: name.to_owned(),
+            interface_name: if bare { String::new() } else { adapter.clone() },
+            adapter_was: bare.then(|| adapter.clone()),
+            ..endpoint.clone()
+        }
+    }
+
+    #[test]
+    fn the_names_crossfx_gives_change_nothing_of_what_the_lanes_choose() {
+        let [cable_in, cable_out] = cable();
+        let [a_in, a_out] = cable_a();
+        let before = [cable_16ch(), cable_in, cable_out, a_in, a_out];
+        for bare in [false, true] {
+            // In the order the lanes would be named in, and in the other.
+            for names in [
+                [
+                    "CrossFX Output 16ch",
+                    "CrossFX Output",
+                    "CABLE Output",
+                    "CABLE-A Input",
+                    "CrossFX Input",
+                ],
+                [
+                    "CABLE In 16ch",
+                    "CABLE Input",
+                    "CrossFX Input",
+                    "CrossFX Output",
+                    "CABLE-A Output",
+                ],
+            ] {
+                let after: Vec<Endpoint> = before
+                    .iter()
+                    .zip(names)
+                    .map(|(endpoint, name)| renamed(endpoint, name, bare))
+                    .collect();
+                let chosen = |endpoints: &[Endpoint]| {
+                    let plan = plan(endpoints, OutputKinds::Cables, true, None, |_| false);
+                    (
+                        plan.output.map(|device| device.render),
+                        plan.input.map(|device| (device.render, device.capture)),
+                    )
+                };
+                assert_eq!(chosen(&after), chosen(&before));
+            }
+        }
+    }
+
+    #[test]
+    fn vb_cable_is_known_by_its_driver_whatever_it_is_called() {
+        let nameless = Endpoint {
+            parent: Some(Parent {
+                service: Some("VBAudioVACMME".to_owned()),
+                ..Parent::default()
+            }),
+            ..virtual_endpoint("{0.0.1.00000000}.{x}", IN, "Voice", "Voice", "")
+        };
+        assert_eq!(nameless.virtual_kind(), Some(VirtualKind::VbCable));
+        assert!(!nameless.may_have_the_effect(), "it is no microphone");
+        // A name is believed before the ids, and a bus hardware is on before either.
+        let other = Endpoint {
+            interface_name: "VB-Audio Cable A".to_owned(),
+            ..nameless.clone()
+        };
+        assert_eq!(other.virtual_kind(), Some(VirtualKind::VbAudioCable));
+        let usb = Endpoint {
+            enumerator: "USB".to_owned(),
+            ..nameless
+        };
+        assert_eq!(usb.virtual_kind(), None);
+        for gone in ["CrossFX Input", "CrossFX Output (VB-Audio Virtual Cable)"] {
+            assert!(is_cable_name(gone), "{gone}");
+        }
     }
 }

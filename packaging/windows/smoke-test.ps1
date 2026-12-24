@@ -411,7 +411,7 @@ function Assert-Extras([string]$what, [bool]$desktop, [bool]$autostart) {
 # lowered at the next start) - and with them the folder, which goes only when nothing is left in
 # it. An upgrade keeps them all.
 $localRemoved = @('notification.png', 'guard-restart.toml', 'guard.log', 'guard.old.log', 'last-panic.txt', 'last-panic-guard.txt', 'update-check.toml', 'opra.jsonl', 'opra.toml')
-$localKept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml', 'fxsound-level.toml')
+$localKept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml', 'cable-names.toml', 'fxsound-level.toml')
 # CrossFX's scratch files (<name>.toml.tmp, and .<name>.<pid>.<n>.tmp from crossfx_core::atomic), left
 # when CrossFX is killed between a write and its rename: its own, whatever file they were for, so
 # a real uninstall removes them (*.tmp) and an upgrade keeps them as it keeps everything.

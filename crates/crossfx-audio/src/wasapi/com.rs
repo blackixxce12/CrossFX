@@ -409,6 +409,7 @@ impl Enumerator {
                 }
             }
         }
+        super::cable_names::recognise(&mut endpoints);
         Ok(endpoints)
     }
 
@@ -491,8 +492,10 @@ impl Enumerator {
                 // SAFETY: the device is alive, owned by this frame.
                 let state = unsafe { device.GetState() }.ok()?.0;
                 let device = Device(device);
+                let mut endpoint = device.describe(direction).ok()?;
+                super::cable_names::recognise(std::slice::from_mut(&mut endpoint));
                 Some(KnownEndpoint {
-                    endpoint: device.describe(direction).ok()?,
+                    endpoint,
                     state,
                     listens: device.listens(),
                 })
@@ -748,6 +751,7 @@ impl Device {
             friendly_name: text(&PKEY_Device_FriendlyName),
             description: text(&PKEY_Device_DeviceDesc),
             interface_name: text(&PKEY_DeviceInterface_FriendlyName),
+            adapter_was: None,
             enumerator: text(&PKEY_Device_EnumeratorName),
             container,
             form_factor,

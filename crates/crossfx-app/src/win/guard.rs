@@ -747,6 +747,9 @@ pub fn run_uninstalling() -> i32 {
         }
     };
     repair_with_settings("uninstalling", false);
+    // The names CrossFX gave the virtual cable go back to what they were; the helper does the same
+    // after this for those only an administrator may change.
+    crossfx_audio::restore_cable_names();
     0
 }
 

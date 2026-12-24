@@ -764,6 +764,8 @@ dependencies = [
 name = "crossfx-policy"
 version = "1.2.2"
 dependencies = [
+ "crossfx-core",
+ "log",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]

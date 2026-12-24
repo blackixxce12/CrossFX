@@ -38,6 +38,7 @@ const OTHER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
 // The FxSound driver's first defaults and the coexistence rules (the driver design §4.5, §4.7).
 mod browsers;
+mod cable_names;
 mod coexistence;
 
 // The low real device, and "Level".
@@ -260,6 +261,12 @@ struct Fake {
     /// Paths asked of the fake names worker, and the answers it will give when polled.
     name_requests: Arc<std::sync::Mutex<Vec<String>>>,
     name_answers: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
+    /// What was asked of the cable's names, and the names it is given for it.
+    cable_asked: Vec<(
+        crossfx_core::cable_names::Lanes,
+        crossfx_core::cable_names::Wish,
+    )>,
+    cable_named: crossfx_core::cable_names::CableNames,
 }
 
 /// The fake names worker: records requests; answers are put in by the test.
@@ -495,6 +502,23 @@ impl Drop for LiveVolume {
 }
 
 impl System for Fake {
+    fn name_cable(
+        &mut self,
+        lanes: &crossfx_core::cable_names::Lanes,
+        wish: crossfx_core::cable_names::Wish,
+    ) -> crossfx_core::cable_names::CableNames {
+        self.cable_asked.push((lanes.clone(), wish));
+        for side in &self.cable_named.sides {
+            for endpoint in &mut self.endpoints {
+                if endpoint.id == side.id {
+                    endpoint.description.clone_from(&side.name);
+                    endpoint.friendly_name.clone_from(&side.now);
+                }
+            }
+        }
+        self.cable_named.clone()
+    }
+
     fn endpoint_raw_support(&mut self, id: &str) -> Option<bool> {
         self.raw_support.get(id).copied().flatten()
     }
@@ -1235,6 +1259,8 @@ fn harness_kept(
         front_pid: None,
         name_requests: Arc::default(),
         name_answers: Arc::default(),
+        cable_asked: Vec::new(),
+        cable_named: crossfx_core::cable_names::CableNames::default(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover, params, dsp_events, meters) = lanes_with_everything_for_tests();
@@ -7208,9 +7234,9 @@ fn the_original_fxsound_running_changes_no_sound_mode() {
 #[test]
 fn the_mode_moving_the_speakers_onto_the_microphone_s_cable_stops_the_microphone_first() {
     // FxSound's driver for the speakers, VB-Cable with its two ways in for the microphone, which
-    // stands on "CABLE In 16ch" (it sorts first) with a call recording from "CABLE Output". Then
-    // the user chooses the cable for the speakers: they take "CABLE In 16ch" too, and the
-    // microphone may not stay on "CABLE Input", which plays into the same "CABLE Output".
+    // stands on "CABLE Input" (it sorts first) with a call recording from "CABLE Output". Then
+    // the user chooses the cable for the speakers: they take "CABLE Input" too, and the
+    // microphone may not go to "CABLE In 16ch", which plays into the same "CABLE Output".
     let [cable_in, cable_out] = cable();
     let in_16ch = cable_16ch();
     let mut h = harness_with(
@@ -7239,16 +7265,16 @@ fn the_mode_moving_the_speakers_onto_the_microphone_s_cable_stops_the_microphone
             .virtual_device
             .as_ref()
             .map(|device| device.render.clone()),
-        Some(in_16ch.id.clone())
+        Some(cable_in.id.clone())
     );
     h.forget();
     h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
     let did = h.did();
-    let (stopped, started) = microphone_stopped_and_speakers_started(&did, &in_16ch.id);
+    let (stopped, started) = microphone_stopped_and_speakers_started(&did, &cable_in.id);
     assert!(stopped < started, "{did:?}");
     assert!(
         !did.iter()
-            .any(|did| matches!(did, Did::Started(IN, _, render) if *render == cable_in.id)),
+            .any(|did| matches!(did, Did::Started(IN, _, render) if *render == in_16ch.id)),
         "never onto the other way into the same cable: {did:?}"
     );
     assert!(h.messages().contains(&AudioToUi::Error {
@@ -7260,8 +7286,8 @@ fn the_mode_moving_the_speakers_onto_the_microphone_s_cable_stops_the_microphone
 #[test]
 fn the_speakers_on_one_way_into_the_cable_leave_the_microphone_none_of_the_other() {
     // The cable chosen for the speakers; VB-Cable alone, with its two ways in. A microphone picked
-    // then has no cable of its own: never "CABLE Input" while the speakers play into "CABLE In
-    // 16ch", both heard from "CABLE Output".
+    // then has no cable of its own: never "CABLE In 16ch" while the speakers play into "CABLE
+    // Input", both heard from "CABLE Output".
     let [cable_in, cable_out] = cable();
     let mut h = harness_with(
         vec![
@@ -7281,7 +7307,7 @@ fn the_speakers_on_one_way_into_the_cable_leave_the_microphone_none_of_the_other
     h.start();
     assert_eq!(
         h.did().first(),
-        Some(&Did::Started(OUT, cable_16ch().id, speakers().id))
+        Some(&Did::Started(OUT, cable_in.id.clone(), speakers().id))
     );
     h.forget();
     h.send(UiToAudio::SelectDevice {

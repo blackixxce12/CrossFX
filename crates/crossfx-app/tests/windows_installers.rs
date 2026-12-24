@@ -1265,6 +1265,45 @@ fn the_uninstallers_lower_what_a_run_left_raised_before_removing_anything() {
     }
 }
 
+/// Both uninstallers have the elevated helper put back the virtual cable's names the user's own
+/// repair was not let change (1.3.0): after `--uninstalling`, before the driver step, on a real
+/// uninstall only, and with no say in whether it goes on.
+#[test]
+fn the_uninstallers_give_the_virtual_cable_its_names_back() {
+    let iss = text("crossfx.iss");
+    let common = outside_fxvad(&iss);
+    let names = routine(&common, "procedure CableNamesUninstallStep;");
+    assert!(
+        names.contains("RunHelper('cable-names --restore', Code, Lines);"),
+        "{names}"
+    );
+    for never in ["Abort", "MsgBox", "RaiseException"] {
+        assert!(!names.contains(never), "{never}");
+    }
+    let step = &iss[iss.find("    usUninstall:").expect("usUninstall")..];
+    let at = |call: &str| step.find(call).unwrap_or_else(|| panic!("no {call}"));
+    assert!(at("RepairBeforeUninstall;") < at("CableNamesUninstallStep;"));
+    assert!(at("CableNamesUninstallStep;") < at("DriverUninstallStep;"));
+
+    let wxs = text("crossfx.wxs");
+    let common = outside_wix_fxvad(&wxs);
+    let action = tag_with(&common, "CustomAction", "Id", "CableNamesRestore");
+    assert_eq!(attribute(action, "Execute"), Some("deferred"));
+    assert_eq!(attribute(action, "Impersonate"), Some("no"));
+    assert_eq!(attribute(action, "Return"), Some("ignore"));
+    let data = tag_with(&common, "SetProperty", "Id", "CableNamesRestore");
+    assert_eq!(
+        attribute(data, "Value"),
+        Some("&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; cable-names --restore")
+    );
+    let sequenced = tag_with(&common, "Custom", "Action", "CableNamesRestore");
+    assert_eq!(attribute(sequenced, "After"), Some("UninstallRepair"));
+    assert_eq!(
+        attribute(sequenced, "Condition"),
+        Some("REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE")
+    );
+}
+
 /// The setup program's texts in 1.2.0: no `[Run]` row runs either helper, the driver sentences
 /// stay 1.1.0's, and the APO's own progress/uninstall sentences are present in both languages
 /// (R4-D43); Smart App Control is named as a limitation of the unsigned 1.x (section 3.4.6).
@@ -2112,7 +2151,7 @@ const LOCAL_REMOVED: [(&str, &str); 9] = [
 /// uninstallers' `crossfx.exe --uninstalling` since 1.1.5, and by the next start where that could
 /// not (another account's files, a device unplugged then) — and the user's choice of levelling.
 /// Deleted, a reinstall would find no record of such a device and leave it up for good.
-const LOCAL_KEPT: [(&str, &str); 4] = [
+const LOCAL_KEPT: [(&str, &str); 5] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
     (
         "claimed-defaults.toml",
@@ -2122,6 +2161,8 @@ const LOCAL_KEPT: [(&str, &str); 4] = [
         "fxvad-defaults-done.toml",
         "crates/crossfx-audio/src/wasapi/first_defaults.rs",
     ),
+    // Gone by itself once every name is put back; kept while one is not.
+    ("cable-names.toml", "crates/crossfx-core/src/cable_names.rs"),
     (
         "fxsound-level.toml",
         "crates/crossfx-audio/src/wasapi/level.rs",

@@ -265,6 +265,8 @@ pub use wasapi::is_cable_name;
 /// original FxSound. Read only: nothing is changed (`wasapi::probe`).
 #[cfg(windows)]
 pub use wasapi::probe as wasapi_probe;
+#[cfg(windows)]
+pub use wasapi::restore_cable_names;
 /// The sound mode's facts as the Windows engine would read them, read only, for `--self-test`
 /// (`wasapi::probe::ModeProbe`).
 #[cfg(windows)]

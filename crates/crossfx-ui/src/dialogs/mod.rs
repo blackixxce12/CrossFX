@@ -33,6 +33,7 @@
 //! [`egui::ViewportCommand::StartDrag`], which is what [`ChromeResponse::drag_started`] is for).
 
 pub mod browser_extras;
+pub mod cable_names;
 pub mod calibration;
 pub mod changelog;
 pub mod device_effects;

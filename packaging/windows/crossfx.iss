@@ -2420,6 +2420,17 @@ begin
   end;
 end;
 
+// The names CrossFX gave VB-Audio's virtual cable, for what crossfx.exe --uninstalling, before
+// this, was not let put back: where only an administrator may change them. Nothing to do, on
+// nearly every PC, is exit code 2. No outcome of it stops the uninstall.
+procedure CableNamesUninstallStep;
+var
+  Code: Integer;
+  Lines: TArrayOfString;
+begin
+  RunHelper('cable-names --restore', Code, Lines);
+end;
+
 procedure DriverUninstallStep;
 var
   Code, Answer, Default: Integer;
@@ -2655,6 +2666,7 @@ begin
       begin
         CloseRunningProgram;
         RepairBeforeUninstall;
+        CableNamesUninstallStep;
         ApoUninstallStep;
         DriverUninstallStep;
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
@@ -2678,7 +2690,8 @@ begin
     // again after a reinstall), claimed-defaults.toml (the defaults CrossFX holds, with the user's
     // own picks in it), fxvad-defaults-done.toml (the first defaults done, so that a reinstall
     // over a device that stayed never moves a role the user has picked since) and
-    // fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
+    // cable-names.toml (the names the virtual cable had before CrossFX, there only while one could
+    // not be put back) and fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
     // the real devices the user levelled with "Level": where each was heard, and whether a run
     // left it raised). The last is the record by which a device left raised is lowered: by
     // RepairBeforeUninstall above, which leaves it saying the device is down, and by the next
