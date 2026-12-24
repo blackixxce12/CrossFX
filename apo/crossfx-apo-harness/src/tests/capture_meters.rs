@@ -149,6 +149,17 @@ fn stamped(buffer: *const f32, now: f64, age: f64) -> APO_CONNECTION_PROPERTY_V2
 /// are too old to use. They must not cost the stream its time stamps for the rest of the lock.
 #[test]
 fn a_backlog_of_reference_packets_does_not_cost_the_stamps() {
+    backlog_keeps_the_stamps(480);
+}
+
+/// VB-2: the ring of a reference with large packets has fewer places than the backlog counts
+/// (16 here), so that a full ring is a backlog too.
+#[test]
+fn a_full_ring_of_large_reference_packets_does_not_cost_the_stamps_either() {
+    backlog_keeps_the_stamps(30_000);
+}
+
+fn backlog_keeps_the_stamps(most_frames: u32) {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const EP: &str = "{0.0.1.00000000}.{f6000000-0004-4111-8111-111111111111}";
     let _hooks = HooksGuard::watcher_and_context_keys(&[EP]).with_fake_clock(1_000.0);
@@ -160,7 +171,7 @@ fn a_backlog_of_reference_packets_does_not_cost_the_stamps() {
     let reference = APO_CONNECTION_DESCRIPTOR {
         Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
         pBuffer: 0,
-        u32MaxFrameCount: 480,
+        u32MaxFrameCount: most_frames,
         pFormat: ManuallyDrop::new(Some(FakeMediaType::float32(1, 48_000))),
         u32Signature: 0,
     };

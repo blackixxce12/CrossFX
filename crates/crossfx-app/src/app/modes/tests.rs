@@ -1820,6 +1820,46 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
     );
 }
 
+/// VB-1: the effect works for another program while nobody asks for its meters: before the first
+/// ones, and while the helper has the microphone. The strip shows no value then, and the zeros
+/// it has are none: it said that the noise reduction cannot run at this rate.
+#[cfg(windows)]
+#[test]
+fn the_strip_takes_the_meters_nobody_asked_for_as_not_known() {
+    use crossfx_core::apo::CaptureMetersState as Meters;
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.settings.input_enabled = true;
+    a.state.denoise_on = true;
+    a.state.denoise_level = crossfx_core::DenoiseLevel::Medium;
+    a.receive(AudioToUi::Status {
+        direction: DeviceDirection::Input,
+        status: crossfx_core::AudioStatus {
+            processing: true,
+            sample_rate: 48_000,
+            channels: 1,
+            ..Default::default()
+        },
+    });
+    let mut strip = |meters| {
+        a.receive(AudioToUi::ApoMicrophone(Some(ApoMicrophoneSnapshot {
+            meters,
+            ..capture_snapshot("apo", "engaged", None)
+        })));
+        a.state.selected_input = Some(0);
+        assert!(a.state.input_active, "the effect works");
+        let told = status(&mut a)["apo"]["microphone"]["meters"].clone();
+        let texts = crossfx_ui::views::pro::strip_slots(&a.state).map(|slot| slot.text);
+        (a.state.capture_meters, texts, told)
+    };
+    let (_, waiting, _) = strip(Meters::Waiting);
+    let (state, texts, told) = strip(Meters::Off);
+    assert_eq!((state, texts), (Meters::Waiting, waiting));
+    assert_eq!(told, "off", "the status keeps the engine's word");
+    let (state, texts, _) = strip(Meters::Live);
+    assert_eq!(state, Meters::Live);
+    assert_ne!(texts, strip(Meters::Off).1, "live zeros are values");
+}
+
 #[cfg(windows)]
 #[test]
 fn capture_watch_ignores_renewals_and_frames_but_emits_state_echo_cap_reference_and_freshness() {
