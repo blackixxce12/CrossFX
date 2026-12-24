@@ -6893,9 +6893,9 @@ impl<S: System> Engine<S> {
 
     /// Where echo cancellation stands, as the GUI is told it ([`echo::report`]).
     fn echo_report(&self, now: Instant) -> (bool, String) {
-        let effect = self.capture_meters.live();
+        let effect = self.capture_effect_at_work();
         let microphone = match self.lanes.input.stream.as_ref() {
-            None if effect.is_some_and(|meters| meters.echo_cancel) => {
+            None if effect.is_some_and(|heartbeat| heartbeat.echo_cancel) => {
                 echo::Microphone::Cancelling(stream::EchoState::Running)
             }
             None => echo::Microphone::Closed,

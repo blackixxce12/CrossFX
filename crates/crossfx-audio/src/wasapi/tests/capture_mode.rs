@@ -2199,10 +2199,47 @@ fn live_meters_are_asked_for_at_once_shown_and_no_longer_asked_for() {
     assert!(told[0].1.engaged && !told[0].1.meters);
     h.tick(BEAT);
     assert_eq!(meters_state(&h), CaptureMetersState::Off);
-    assert!(h.messages().iter().any(|message| matches!(
+    // The effect works on: only who looks has changed.
+    assert!(!h.messages().iter().any(|message| matches!(
         message,
         AudioToUi::Status { direction: IN, status } if !status.processing
     )));
+}
+
+/// N4-1: what the lane is said to do is what the effect does, whoever looks at the page.
+#[test]
+fn the_lanes_status_does_not_depend_on_the_page() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.tick(BEAT);
+    let status = |h: &Harness| {
+        let running = h.engine.echo_report(h.now).0;
+        (h.engine.lanes.input.last_status.processing, running)
+    };
+    assert_eq!(status(&h), (false, false), "nobody records");
+    h.forget();
+    beats(&mut h, 40, 1, somebody);
+    assert_eq!(status(&h), (true, true), "the page was never open");
+    let messages = h.messages();
+    assert!(messages.contains(&AudioToUi::EchoCancel {
+        running: true,
+        detail: String::new(),
+    }));
+    h.send(UiToAudio::KeepInputAwake(true));
+    beats(&mut h, 40, 1, somebody);
+    h.send(UiToAudio::KeepInputAwake(false));
+    beats(&mut h, 40, 1, somebody);
+    assert_eq!(status(&h), (true, true));
+    let messages = h.messages();
+    let turns = messages.iter().filter(|message| match message {
+        AudioToUi::Status { direction, status } => *direction == IN && !status.processing,
+        AudioToUi::EchoCancel { running, .. } => !running,
+        _ => false,
+    });
+    assert_eq!(turns.count(), 0, "neither went and came back");
+    // Nobody records any more: the last heartbeat gets old.
+    beats(&mut h, 200, 1, nobody);
+    assert_eq!(status(&h), (false, false));
 }
 
 #[test]
@@ -2336,6 +2373,11 @@ fn the_effect_of_an_earlier_version_is_recognised_and_the_microphone_let_go() {
     beats(&mut h, 60, 0, only_crossfx);
     assert_eq!(meters_state(&h), CaptureMetersState::OldEffect);
     assert_eq!(open_now(&h), 0);
+    assert!(
+        h.engine.lanes.input.last_status.processing,
+        "it processes all the same"
+    );
+    beats(&mut h, 200, 0, nobody);
     assert!(!h.engine.lanes.input.last_status.processing);
     beats(&mut h, 600, 0, only_crossfx);
     assert_eq!(h.fake().capture_listened.len(), 1, "it is believed");

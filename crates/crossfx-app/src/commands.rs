@@ -2761,7 +2761,8 @@ pub struct LaneStatus {
     pub app_rule: Option<AppRuleStatus>,
     /// Whether the lane is processing audio right now.
     pub active: bool,
-    /// Seconds of audio the lane has processed since CrossFX started.
+    /// Seconds of audio the lane has processed since CrossFX started; of an effect inside
+    /// Windows, since its stream started.
     pub processed_secs: u64,
     /// The lane's own ring.
     pub ring: LaneRingStatus,
