@@ -5,11 +5,15 @@
 //! installation log and every entry returns `ERROR_SUCCESS`. Nothing here panics (the release
 //! profile aborts on a panic, which would end the custom action server): no `unwrap`, no indexing.
 
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_SUCCESS, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE_INFO, INSTALLSTATE, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL,
@@ -17,13 +21,18 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
     MsiGetFeatureStateW, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW,
     MsiSetFeatureStateW, MsiSetMode, MsiSetPropertyW,
 };
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
+};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
     RRF_SUBKEY_WOW6464KEY, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows_core::{GUID, PCWSTR, PWSTR};
 
+use crossfx_apo_setup::OFFER_LIMIT;
 use crossfx_apo_setup::offer::{Offer, apo_offer_here};
 use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE, APO_STATE_KEY};
 use crossfx_core::fxvad::{self, RegValue};
@@ -416,17 +425,80 @@ fn said_choice(install: MSIHANDLE) -> Choice {
         .in_run(is_set(install, "Installed"))
 }
 
-/// The APO helper's answer about this computer, logged; `None` when it could not be found out.
+/// The APO helper's answer about this computer, logged; `None` when it could not be found out, or
+/// not in the time the helper's own verb has for it: the wizard's button, or every other
+/// installation of the computer, waits meanwhile.
 fn ask_offer(install: MSIHANDLE, action: &str) -> Option<Offer> {
-    let (offer, said) = match apo_offer_here() {
-        Ok(offer) => {
+    let (offer, said) = match answer_within(OFFER_LIMIT, apo_offer_here) {
+        Some(Ok(offer)) => {
             let said = offer.lines().join(", ");
             (Some(offer), said)
         }
-        Err(error) => (None, format!("could not be checked: {error}")),
+        Some(Err(error)) => (None, format!("could not be checked: {error}")),
+        None => (
+            None,
+            format!(
+                "could not be checked: no answer within {} s",
+                OFFER_LIMIT.as_secs()
+            ),
+        ),
     };
     set_logged(install, action, APO_SAID_PROPERTY, &said);
     offer
+}
+
+/// `ask`'s answer from a thread of its own, or `None` when that has not ended within `limit`. A
+/// system call that does not return cannot be ended from outside: its thread stays behind, and this
+/// DLL with it ([`ModuleHold`]), until Windows Installer's process ends.
+fn answer_within<T: Send + 'static>(
+    limit: Duration,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let hold = ModuleHold::take()?;
+    // Not `thread::spawn`, which panics where Windows has no thread to give.
+    let thread = std::thread::Builder::new().spawn(ask).ok()?;
+    let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // The thread's end, not its answer, is waited for: until then it runs this DLL's code.
+    // SAFETY: the handle is the live thread's, which `thread` owns.
+    let ended = unsafe { WaitForSingleObject(HANDLE(thread.as_raw_handle()), limit) };
+    if ended == WAIT_OBJECT_0 {
+        thread.join().ok()
+    } else {
+        std::mem::forget(hold);
+        None
+    }
+}
+
+/// Keeps this DLL loaded: Windows Installer unloads it after each action, which must not take the
+/// code away from a thread that still runs. Given back when dropped; forgotten, it stays for the
+/// process's life. Not `GET_MODULE_HANDLE_EX_FLAG_PIN`, which has no way back: Windows Installer
+/// could then never delete its temporary copy of the DLL, even where the answer came at once.
+struct ModuleHold(HMODULE);
+
+impl ModuleHold {
+    fn take() -> Option<Self> {
+        let mut module = HMODULE::default();
+        let address = ModuleHold::take as fn() -> Option<Self> as usize;
+        // SAFETY: with `FROM_ADDRESS` the name is read as an address, here one of this module's; an
+        // out-pointer to a local.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(address as *const u16),
+                &raw mut module,
+            )
+        }
+        .ok()?;
+        Some(Self(module))
+    }
+}
+
+impl Drop for ModuleHold {
+    fn drop(&mut self) {
+        // SAFETY: gives back the one reference `take` got. Windows Installer's own keeps the DLL
+        // loaded while the entry point that asked runs.
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
 }
 
 fn read_page(install: MSIHANDLE) -> Page {
@@ -825,7 +897,29 @@ fn log(install: MSIHANDLE, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::explicitly_requests_driver;
+    use std::time::{Duration, Instant};
+
+    use super::{answer_within, explicitly_requests_driver};
+
+    #[test]
+    fn a_question_that_does_not_come_back_is_given_up() {
+        assert_eq!(answer_within(Duration::from_secs(60), || 7), Some(7));
+        let asked = Instant::now();
+        let never = answer_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(30));
+            7
+        });
+        assert_eq!(never, None);
+        assert!(asked.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn this_computer_is_asked_with_the_helpers_limit() {
+        let source = include_str!("msi.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(product.contains("answer_within(OFFER_LIMIT, apo_offer_here)"));
+        assert!(!product.contains("apo_offer_here()"));
+    }
 
     #[test]
     fn only_an_addlocal_token_naming_the_driver_or_all_is_an_explicit_request() {

@@ -50,8 +50,9 @@ use crate::exit::Exit;
 /// The watchdog's margin over the run's step-checked deadline.
 const WATCHDOG_MARGIN: Duration = Duration::from_secs(10);
 
-/// `offer`'s whole time limit.
-const OFFER_LIMIT: Duration = Duration::from_secs(20);
+/// The time the question what the installers may offer has: `offer`'s whole time limit, and the
+/// `.msi`'s wait for the same answer.
+pub const OFFER_LIMIT: Duration = Duration::from_secs(20);
 
 /// The watchdog's line, written without the stdout lock before `TerminateProcess`.
 const WATCHDOG_LINE: &str =

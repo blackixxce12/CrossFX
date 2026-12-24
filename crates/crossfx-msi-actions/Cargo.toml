@@ -25,12 +25,15 @@ crossfx-core = { workspace = true }
 # (FxvadOutcomeEnsure) is the same write: the one place of it.
 crossfx-hardening = { workspace = true }
 # Windows Installer's handle, properties, run mode and log (`ApplicationInstallationAndServicing`);
-# the outcome values (`Registry`); the clock (`SystemInformation`). GUIDs come from windows-core.
+# the outcome values (`Registry`); the clock (`SystemInformation`); the question about this computer
+# with a limit (`LibraryLoader`, `Threading`). GUIDs come from windows-core.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 windows-core = { workspace = true }
