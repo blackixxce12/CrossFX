@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The page tools in real engines (1.3.0): the A-B repeat (R-9).
+// The page tools in real engines (1.3.0): the page's keys with Hold (R-7) and the
+// A-B repeat (R-9).
 'use strict';
 
 // `page` of /v1/state as CrossFX 1.3.0 serves it with the suggested keys, without the badge.
@@ -75,6 +76,67 @@ module.exports = [
         await page.evaluate(() => window.__crossfxE2E.copies[0].debug().tools.loopNext());
         await h.waitFor('past B once the repeat is off', async () => (await player(page)).at > loop.b + 0.5 * rate);
       }
+    },
+  },
+  {
+    name: 'tools: the keys change this page\'s speed, Hold lasts while it is down, and what is typed is the page\'s',
+    async run(h) {
+      h.crossfx.serve({ page: TOOLS });
+      const page = await startPlayer(h);
+      const rateIs = (rate, what) => h.waitFor(what, async () => {
+        const s = await player(page);
+        return Math.abs(s.rate - rate) < 0.001 ? s : false;
+      });
+      const heard = () => page.evaluate(() => window.e2e.keys.filter((k) => !k.endsWith('ShiftLeft')));
+      await page.keyboard.press('Shift+KeyX');
+      await rateIs(1.05, 'Faster');
+      await page.keyboard.press('Shift+KeyZ');
+      await page.keyboard.press('Shift+KeyZ');
+      await rateIs(0.95, 'Slower twice');
+      await page.keyboard.down('Shift');
+      await page.keyboard.down('KeyV');
+      await rateIs(2, 'Hold');
+      // The key's own repeats, and Shift let go first.
+      await page.keyboard.up('Shift');
+      await page.keyboard.down('KeyV');
+      await h.sleep(300);
+      await rateIs(2, 'still held');
+      await page.keyboard.up('KeyV');
+      await rateIs(0.95, 'the speed before Hold');
+      h.assert((await heard()).length === 0, 'the page heard none of them: ' + JSON.stringify(await heard()));
+
+      await page.keyboard.press('Shift+KeyC');
+      const normal = await rateIs(1, 'Normal speed');
+      h.assert(normal.pitch === true, 'the page\'s own pitch flag is back: ' + JSON.stringify(normal));
+
+      // Typed into a field and into an editable text; without Shift; and forged by the page.
+      await page.click('#field');
+      await page.keyboard.press('Shift+KeyX');
+      h.assert(await page.evaluate(() => document.getElementById('field').value) === 'X', 'the field got its letter');
+      await page.click('#editor');
+      await page.keyboard.press('Shift+KeyX');
+      h.assert((await page.evaluate(() => document.getElementById('editor').textContent)).includes('X'),
+        'the editable text got its letter');
+      await page.click('#play');
+      await page.keyboard.press('KeyX');
+      await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent('keydown',
+        { code: 'KeyX', key: 'X', shiftKey: true, bubbles: true, cancelable: true, composed: true })));
+      h.assert((await player(page)).rate === 1, 'none of these changed the speed');
+      h.assert((await heard()).filter((k) => k === 'keydown KeyX').length === 4, 'the page heard all four: '
+        + JSON.stringify(await heard()));
+
+      // A-B by its key.
+      await page.keyboard.press('Shift+KeyB');
+      h.assert(await page.evaluate(() => window.__crossfxE2E.copies[0].debug().tools.loop() !== null), 'A is set');
+
+      // The power off: `page` goes, and the keys with it.
+      delete h.crossfx.state.page;
+      h.crossfx.serve({ mode: 'original' });
+      await h.waitFor('no key listeners', () => page.evaluate(() => !window.__crossfxE2E.copies[0].debug().tools.keysOn));
+      await page.keyboard.press('Shift+KeyX');
+      h.assert((await player(page)).rate === 1, 'the key does nothing any more');
+      h.assert(h.crossfx.stateQueries().every((q) => Object.keys(q).every((name) => 'cvimprqxthejwosdkz'.includes(name))),
+        'no query says anything of the keys');
     },
   },
 ];

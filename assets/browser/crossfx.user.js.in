@@ -256,6 +256,13 @@ function createCrossfx(env) {
   const PAGE_WORD_MAX = 60;
   const HOLD_RATE_MIN = 1.05;
   const HOLD_RATE = 2;
+  const STEP = 0.05;                     // one press of Slower or Faster
+  const HOLD_MAX_MS = 600000;            // Hold ends by itself: its keyup may never come
+  // The listeners of the page's keys, there only while a key is set.
+  const KEY_EVENTS = ObjectFreeze(['keydown', 'keyup', 'blur', 'pagehide']);
+  const KEYS_OPTIONS = ObjectFreeze({ capture: true, passive: false });   // it may cancel the key
+  const TYPED_ROLES = ObjectFreeze(['textbox', 'searchbox', 'combobox']);
+  const UNTYPED_INPUTS = ObjectFreeze(['button', 'checkbox', 'radio', 'range']);
   // The A-B repeat (R-9): the shortest stretch, how far before the end B may be (a stretch up to
   // the very end would end the track first), and when a jump back is judged: still not near A
   // then, the player does not let itself be moved, and the repeat ends.
@@ -538,6 +545,12 @@ function createCrossfx(env) {
   let loopTimer = null;
   let judgeTimer = null;
   let gestureAt = -Infinity;
+  // The page's keys (R-7): listened to; the code that holds Hold down; the codes whose keydown the
+  // page did not get, so that it does not get their keyup either.
+  let keysOn = false;
+  let heldCode = '';
+  let holdTimer = null;
+  let eaten = [];
   // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
   const fx = {
     ctx: null,
@@ -587,6 +600,7 @@ function createCrossfx(env) {
   const soundListener = guard(onSoundEvent);
   const gestureListener = guard(onGesture);
   const loopListener = guard(onLoopEvent);
+  const keyListener = guard(onKeyEvent);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
 
@@ -869,8 +883,8 @@ function createCrossfx(env) {
   }
   function goQuiet() {
     if (quiet) return;
+    dropPageTools();             // before the restore: the end of Hold applies the mode again
     restoreAll();
-    dropPageTools();
     quiet = true;
     stopTimers();
     stopAudioTimers();
@@ -1213,6 +1227,7 @@ function createCrossfx(env) {
   }
   function onVisibility() {
     if (quiet || inert) return;
+    endHold();
     if (safeRead(safeRead(win, 'document'), 'visibilityState') === 'visible') scanAll();
   }
   function addDiscoveryListeners() {
@@ -3305,10 +3320,15 @@ function createCrossfx(env) {
   function syncPageTools() {
     const tools = pageTools();
     if (tools === null || !(tools.badge || toolKey(tools, 'loop') !== null)) dropLoop();
+    if (tools === null || toolKey(tools, 'hold') === null) endHold();
+    hearKeys(tools !== null && tools.keys.length > 0);
   }
-  // With the fail-safe, the quiet state and a fault.
+  // With the fail-safe, the quiet state and a fault. A speed set on this page is kept: after a
+  // fail-safe it comes back with the rest (takeState says when it ends).
   function dropPageTools() {
     dropLoop();
+    endHold();
+    hearKeys(false);
   }
   // How much of the element is seen in the frame, in CSS pixels squared; 0 for a sound alone.
   function visibleArea(el) {
@@ -3339,6 +3359,179 @@ function createCrossfx(env) {
       bestMarks = marks;
     });
     return best;
+  }
+
+  // The speed set on this page (R-7, R-8): on every element of the frame the modes may speed up or
+  // slow down, until the mode changes in CrossFX or the page is left.
+  function canSpeed(rec) {
+    const verdict = eligibility(rec);
+    if (verdict === 'yes') return true;
+    // Given up after a fight with the page: the user's own step takes it again (localChanged).
+    return rec.givenUp && !rec.stalled && canLoop(rec);
+  }
+  function anySpeedable() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && canSpeed(rec)) found = true;
+    });
+    return found;
+  }
+  // A step of the user's is no fight with the page: without this a key held down would use up
+  // the budget of writes.
+  function localChanged() {
+    rearmAll();
+    applyAll();
+    reverbEvaluate(null, false);
+  }
+  // The speed without one set here: the mode's, or in Normal the player's own.
+  function ownSpeed() {
+    if (applied.rate !== null) return applied.rate;
+    const rec = pickPlayer(canSpeed);
+    const rate = rec === null ? 1 : rec.ours ? rec.pageRate : readRateValue(rec.el, 'playbackRate');
+    return typeof rate === 'number' && NumberIsFinite(rate) && rate > 0 ? rate : 1;
+  }
+  function stepRate(step) {
+    const own = ownSpeed();
+    const from = local.rate !== null ? local.rate : own;
+    const to = clamp(MathRound((from + step) * 100) / 100, RATE_MIN, RATE_MAX);
+    // Back at the speed there would be anyway: that one is in force again, and follows CrossFX.
+    local.rate = fixed3(to) === fixed3(own) ? null : to;
+    localChanged();
+  }
+  // 1x. In Normal the players are given back rather than held at 1, so that the page's own speed
+  // menu goes on working; one that is at another speed of the page's is set to 1 once.
+  function resetRate() {
+    local.rate = applied.rate === null || fixed3(applied.rate) === fixed3(1) ? null : 1;
+    localChanged();
+    if (applied.rate !== null || local.hold) return;
+    forEachRecord(function (rec) {
+      if (!rec.ours && canSpeed(rec) && readRateValue(rec.el, 'playbackRate') !== 1) writeRateValue(rec.el, 'playbackRate', 1);
+    });
+  }
+  function startHold(code) {
+    heldCode = code;
+    local.hold = true;
+    if (holdTimer !== null) clearTimer(holdTimer);
+    holdTimer = later(endHold, HOLD_MAX_MS);
+    localChanged();
+  }
+  function endHold() {
+    if (holdTimer !== null) clearTimer(holdTimer);
+    holdTimer = null;
+    heldCode = '';
+    if (!local.hold) return;
+    local.hold = false;
+    localChanged();
+  }
+
+  // The keys (R-7): one physical key, alone or with Shift, that the user chose in CrossFX; none is
+  // chosen at first. Never with Ctrl, Alt or the system key, which belong to the browser, the
+  // system and AltGr. The key is the user's own press only (isTrusted), never one typed into
+  // something, and is left to the page where there is no player it could act on.
+  function hearKeys(on) {
+    if (on === keysOn) return;
+    keysOn = on;
+    eaten = [];
+    for (let i = 0; i < KEY_EVENTS.length; i++) {
+      if (on) listen(KEY_EVENTS[i], keyListener, KEYS_OPTIONS);
+      else unlisten(KEY_EVENTS[i], keyListener, true);
+    }
+  }
+  function onKeyEvent(event) {
+    if (safeRead(event, 'isTrusted') !== true) return;
+    const type = safeRead(event, 'type');
+    if (type === 'keydown') {
+      onKeyDown(event);
+      return;
+    }
+    if (type === 'keyup') {
+      const code = safeRead(event, 'code');
+      const at = indexIn(eaten, code);
+      if (at >= 0) {
+        eat(event);
+        const kept = [];
+        for (let i = 0; i < eaten.length; i++) if (i !== at) kept[kept.length] = eaten[i];
+        eaten = kept;
+      }
+      if (heldCode !== '' && code === heldCode) endHold();
+      return;
+    }
+    // The window's own blur; one of an element inside it only moves the focus within the page.
+    if (type === 'blur' && typeof safeRead(safeRead(event, 'target'), 'nodeType') === 'number') return;
+    eaten = [];
+    endHold();
+  }
+  function onKeyDown(event) {
+    const tools = pageTools();
+    if (tools === null) return;
+    const code = safeRead(event, 'code');
+    // Its own repeats, also after Shift was let go first.
+    if (indexIn(eaten, code) >= 0 && code === heldCode) {
+      eat(event);
+      return;
+    }
+    if (safeRead(event, 'ctrlKey') || safeRead(event, 'altKey') || safeRead(event, 'metaKey')) return;
+    const shift = safeRead(event, 'shiftKey') === true;
+    let key = null;
+    for (let i = 0; i < tools.keys.length; i++) {
+      if (tools.keys[i].code === code && tools.keys[i].shift === shift) key = tools.keys[i];
+    }
+    if (key === null || isComposing(event) || isTyping(event)) return;
+    if (key.action === 'loop' ? loopedRecord() === null && pickPlayer(canLoop) === null : !anySpeedable()) return;
+    eat(event);
+    if (indexIn(eaten, code) < 0) eaten[eaten.length] = code;
+    if (key.action === 'slower') stepRate(-STEP);
+    else if (key.action === 'faster') stepRate(STEP);
+    else if (safeRead(event, 'repeat') === true) return;   // the others: one press, one action
+    else if (key.action === 'reset') resetRate();
+    else if (key.action === 'hold') startHold(code);
+    else loopNext();
+  }
+  function eat(event) {
+    try {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } catch (e) { /* the page gets the key too */ }
+  }
+  // An input method at work, or AltGr on a system that does not report it as Ctrl+Alt.
+  function isComposing(event) {
+    if (safeRead(event, 'isComposing') === true || safeRead(event, 'keyCode') === 229) return true;
+    try {
+      return event.getModifierState('AltGraph') === true;
+    } catch (e) {
+      return false;
+    }
+  }
+  // Whether the key goes into something one types in: where it was pressed, seen from the window
+  // (a closed shadow tree shows its host alone), or where the focus is, through open shadow trees.
+  function isTyping(event) {
+    const doc = safeRead(win, 'document');
+    if (safeRead(doc, 'designMode') === 'on') return true;
+    let focus = safeRead(doc, 'activeElement');
+    let target = safeRead(event, 'target');
+    try {
+      const path = event.composedPath();
+      if (safeRead(path, 'length') > 0) target = path[0];
+    } catch (e) { /* the target then */ }
+    if (isTypedIn(target, focus)) return true;
+    for (let depth = 0; focus !== null && typeof focus === 'object' && depth < SHADOW_DEPTH_MAX; depth++) {
+      if (isTypedIn(focus, focus)) return true;
+      focus = safeRead(safeRead(focus, 'shadowRoot'), 'activeElement');
+    }
+    return false;
+  }
+  function isTypedIn(node, focus) {
+    const name = safeRead(node, 'localName');
+    if (typeof name !== 'string') return false;
+    if (name === 'textarea' || name === 'select') return true;
+    if (name === 'input') return indexIn(UNTYPED_INPUTS, safeRead(node, 'type')) < 0;
+    if (safeRead(node, 'isContentEditable') === true) return true;
+    try {
+      const role = node.getAttribute('role');
+      if (typeof role === 'string' && indexIn(TYPED_ROLES, strToLowerCase(role)) >= 0) return true;
+    } catch (e) { /* no role */ }
+    // A custom element in focus that shows no shadow tree may have a field in a closed one.
+    return node === focus && strIndexOf(name, '-') >= 0 && !isShadowRoot(safeRead(node, 'shadowRoot'));
   }
 
   // The A-B repeat (R-9), of one element a frame: its own events and a timer aimed at B, only
@@ -3940,6 +4133,7 @@ function createCrossfx(env) {
     if (previous === null || previous.modeSince !== next.modeSince || next.page === null) {
       local.rate = null;
       local.hold = false;
+      endHold();                 // nothing is written here: the answer's own pass follows
     }
     // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
     // every element's fight budget (§2.1.5).
@@ -4095,6 +4289,8 @@ function createCrossfx(env) {
       polling: pollingWanted,
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
       tools: {
+        keysOn: keysOn,
+        holding: heldCode,
         loopNext: loopNext,
         loop: function () {
           const rec = loopedRecord();

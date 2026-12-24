@@ -102,6 +102,7 @@ function makeTarget(object) {
       if (phase === 'capture' && !l.capture) continue;
       if (l.once) this.removeEventListener(l.type, l.fn, l.capture);
       l.fn.call(this, event);
+      if (event.stopped) return;
     }
   };
   object.dispatchEvent = function (event) {
@@ -155,6 +156,7 @@ function timeRanges(list) {
 function makeElement(localName, attributes) {
   var el = {
     localName: localName,
+    nodeType: 1,
     _attributes: {},
     setAttribute: function (name, value) {
       this._attributes[name] = String(value);
@@ -394,6 +396,32 @@ function makePage(options) {
       event.composedPath = function () {
         return (path || []).slice();
       };
+      win._fire(event, 'capture');
+    },
+    // The user's own key on `target` (default: the body, i.e. nothing in particular), which has the
+    // focus. `props`: code, key, shiftKey, repeat and the like, and `path` for composedPath().
+    // Returns the event: `prevented`, and `stopped` once nobody after the listener got it.
+    key: function (type, props, target) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.shiftKey = event.ctrlKey = event.altKey = event.metaKey = event.repeat = false;
+      event.prevented = event.stopped = false;
+      event.preventDefault = function () { this.prevented = true; };
+      event.stopImmediatePropagation = function () { this.stopped = true; };
+      event.target = target || makeElement('body');
+      doc.activeElement = event.target;
+      event.composedPath = function () {
+        return this.path || [this.target, doc, win];
+      };
+      for (var name in props || {}) event[name] = props[name];
+      win._fire(event, 'capture');
+      return event;
+    },
+    // An event of the window itself, or of a node in it seen on its way down: blur, pagehide.
+    windowEvent: function (type, target) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.target = target || win;
       win._fire(event, 'capture');
     },
     // The tab becomes visible (or hidden): a visibilitychange from the document.
