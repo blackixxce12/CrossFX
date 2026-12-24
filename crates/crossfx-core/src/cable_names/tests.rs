@@ -711,3 +711,14 @@ fn a_name_nobody_recorded_is_the_one_its_cable_lacks() {
     assert_eq!(factory_name(Output, ["CABLE Input"]), "CABLE In 16ch");
     assert_eq!(factory_name(Output, ["Games"]), "CABLE In 16ch");
 }
+
+#[test]
+fn a_cable_known_by_its_adapter_s_name_alone_keeps_it() {
+    let mut pc = pc();
+    pc.sides.extend(second());
+    let mic = format!("{OUT}-a");
+    pc.run(&lanes(Some(WIDE), Some(&mic)), BARE);
+    assert_eq!((pc.name(WIDE), pc.name(&mic)), (OUTPUT, INPUT));
+    assert_eq!(pc.side(WIDE).adapter, "");
+    assert_eq!(pc.side(&mic).adapter, "VB-Audio Cable A");
+}

@@ -7,7 +7,8 @@
 //! Virtual Cable". Only the names are changed unless the user also asks for the second
 //! ([`Wish::bare`]), because the adapter's name is what CrossFX 1.2 and other programs know the
 //! cable by. This module knows it without: by the parent devnode's service and hardware id
-//! ([`is_vb_cable`]), and by the journal of what was changed ([`Journal::adapter_of`]).
+//! ([`is_vb_cable`]), and by the journal of what was changed ([`Journal::adapter_of`]). Cables A to
+//! D and the Hi-Fi Cable have no such ids that are known, so their adapter's name always stays.
 //!
 //! # Someone else's names
 //!
@@ -545,6 +546,11 @@ fn step(
     what: What,
     name: &str,
 ) -> Option<Step> {
+    if what == What::Adapter && !side.standard {
+        // Nothing else tells what it is: hidden, it would be a microphone like any other to
+        // another account of this PC, and to CrossFX itself without its journal.
+        return None;
+    }
     let now = side.now(what);
     let value = match what {
         What::Name => name,
