@@ -1021,9 +1021,15 @@ impl Os for FakeOs {
             return Err(OsError::new("write_setting", 5));
         }
         assert!(key.allowed_on(flow), "{key:?} on {flow:?}");
+        let has_key = |has_fx_properties: bool| has_fx_properties || !key.in_fx_properties();
         let there = match flow {
-            Flow::Capture => self.capture_endpoints.iter().any(|ep| ep.guid == guid),
-            Flow::Render => self.find_ep(guid).is_some(),
+            Flow::Capture => self
+                .capture_endpoints
+                .iter()
+                .any(|ep| ep.guid == guid && has_key(ep.has_fx_properties)),
+            Flow::Render => self
+                .find_ep(guid)
+                .is_some_and(|ep| has_key(ep.has_fx_properties)),
         };
         if !there {
             return Err(OsError::new("write_setting", 2));

@@ -581,6 +581,148 @@ fn an_older_removal_in_between_does_not_lose_the_makers_list() {
     }
 }
 
+/// The next run after such a removal may change the choice, and may be cut short in the middle: the
+/// record still explains the missing list.
+#[test]
+fn a_run_cut_short_after_an_older_removal_loses_nothing() {
+    for (name, system, first, left, then) in [(
+        "a list of ours alone",
+        realtek as fn() -> FakeOs,
+        INSTEAD,
+        None,
+        BESIDE,
+    )] {
+        for cut in 0.. {
+            let mut os = system();
+            let before = values(&mut os);
+            run(&mut os, first);
+            os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, left.clone());
+            let start = os.mutations;
+            os.dead_after = Some(start + cut);
+            run(&mut os, then);
+            let finished = os.mutations <= start + cut;
+            os.clear_faults();
+            let what = format!("{name}, cut after {cut}");
+            assert_loadable(&mut os, &what);
+            remove(&mut os, true);
+            assert_clean(&mut os, &before, &what);
+            if finished {
+                break;
+            }
+        }
+    }
+}
+
+/// An update of the driver takes the maker's list away, and ours with it: the old one does not come
+/// back over the effects the microphone has now.
+#[test]
+fn a_list_the_driver_took_away_does_not_come_back() {
+    // Ours held the maker's effects too, so no removal of CrossFX's leaves nothing.
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, None);
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(6, crate::os::FxValue::Present(vec![V3.to_owned()]));
+    let mut repaired = os.clone();
+    assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+    assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+    assert_eq!(os.settings_record, None);
+    // A repair joins the new effect, and a removal after it leaves that one alone.
+    let report = run(&mut repaired, PLAIN);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V3]
+    );
+    remove(&mut repaired, true);
+    assert_eq!(
+        repaired.setting(Flow::Capture, MIC, SettingKey::ModeList),
+        None
+    );
+
+    // Ours stood alone, so an older removal may have deleted it; but the maker's classes are gone.
+    for (known, back) in [(&[V1, V2] as &[&str], true), (&[V1], false), (&[], false)] {
+        let mut os = realtek();
+        let before = values(&mut os);
+        run(&mut os, INSTEAD);
+        os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, None);
+        os.machine_clsids = known.iter().map(|id| (*id).to_owned()).collect();
+        // The same with a repair in between, which writes our list anew.
+        let mut repaired = os.clone();
+        run(&mut repaired, INSTEAD);
+        assert!(capture_endpoint_listed(&repaired.capture_endpoints[0]));
+        remove(&mut repaired, true);
+        assert_eq!(
+            strings(&mut repaired, SettingKey::ModeList).is_empty(),
+            !back,
+            "repaired, {known:?}"
+        );
+        remove(&mut os, true);
+        assert_eq!(os.settings_record, None);
+        if back {
+            assert_clean(&mut os, &before, "still registered");
+        } else {
+            assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+        }
+    }
+    // Our own list, untouched: what was there before goes back whatever became of its classes.
+    let mut os = realtek();
+    let before = values(&mut os);
+    run(&mut os, INSTEAD);
+    os.machine_clsids.clear();
+    remove(&mut os, true);
+    assert_clean(&mut os, &before, "nothing changed in between");
+}
+
+/// The driver left the microphone without `FxProperties`: the uninstallation goes through, and what
+/// was changed in `Properties` goes back.
+#[test]
+fn a_microphone_without_its_effects_key_does_not_stop_the_removal() {
+    for request in [BESIDE, INSTEAD] {
+        let mut os = realtek();
+        os.put_setting(
+            Flow::Capture,
+            MIC,
+            SettingKey::ExclusiveAllowed,
+            Some(RawValue::dword(1)),
+        );
+        run(
+            &mut os,
+            Request {
+                exclusive_blocked: Some(true),
+                ..request
+            },
+        );
+        run_output(&mut os, PLAIN);
+        assert!(endpoint_composite_has_clsid(&os.endpoints[0]));
+        for key in SettingKey::ALL {
+            if key.in_fx_properties() {
+                os.put_setting(Flow::Capture, MIC, key, None);
+            }
+        }
+        os.capture_endpoints[0].has_fx_properties = false;
+        let report = engine::unhook(
+            &mut os,
+            &Deadline::starting_now(Duration::from_secs(60)),
+            &Options::default(),
+        );
+        assert!(
+            matches!(report.exit, Exit::Changed | Exit::PendingRemoval),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            os.setting(Flow::Capture, MIC, SettingKey::ExclusiveAllowed),
+            Some(RawValue::dword(1))
+        );
+        assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+        assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+        assert_eq!(os.settings_record, None);
+        assert!(!com_present(&os.capture_com));
+    }
+}
+
 #[test]
 fn a_refused_wish_leaves_a_working_microphone_alone() {
     let mut os = realtek();
