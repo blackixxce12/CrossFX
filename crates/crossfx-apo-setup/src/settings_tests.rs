@@ -944,6 +944,57 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         assert_eq!(run(&mut os, port).exit, Exit::Failed);
         assert_eq!(values(&mut os), held);
     }
+
+    // Picked by hand, or by an app of 1.2.x: no list spares the former port. It stays all the same
+    // until its choices are taken over, whatever runs first.
+    let task = |os: &mut FakeOs| {
+        let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
+    };
+    let listed = |os: &FakeOs| -> Vec<bool> {
+        os.capture_endpoints
+            .iter()
+            .map(capture_endpoint_listed)
+            .collect()
+    };
+    for keep in [None, Some(String::new())] {
+        let mut os = moved();
+        os.mic_apo_keep = keep;
+        let held = values(&mut os);
+        task(&mut os);
+        assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing);
+        assert_eq!(values(&mut os), held);
+        assert!(com_present(&os.capture_com) && os.engine_repair_task_present);
+        // A set-up of the new port that fails leaves the former one as it was.
+        let mut failing = os.clone();
+        failing.fail_install_repair_task = true;
+        assert_eq!(run(&mut failing, port).exit, Exit::Failed);
+        assert_eq!(values(&mut failing), held);
+        assert!(com_present(&failing.capture_com));
+
+        assert_eq!(
+            offers(&mut os).previous_port.map(|port| port.guid),
+            Some(MIC.to_owned())
+        );
+        let report = run(&mut os, port);
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert_eq!(listed(&os), [true, true]);
+        assert_eq!(
+            os.setting(Flow::Capture, OTHER_MIC, SettingKey::ExclusiveAllowed),
+            Some(RawValue::dword(0))
+        );
+        // Now the former port is given up, and what its maker had there is back.
+        task(&mut os);
+        assert_eq!(listed(&os), [false, true]);
+        assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
+        assert!(com_present(&os.capture_com));
+        // A removal spares neither.
+        let mut os = moved();
+        os.mic_apo_keep = None;
+        assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+        assert_eq!(listed(&os), [false, false]);
+        assert_eq!(os.settings_record, None);
+        assert!(!com_present(&os.capture_com));
+    }
 }
 
 fn silent_output() -> FakeOs {
