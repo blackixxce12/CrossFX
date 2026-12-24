@@ -190,7 +190,7 @@ pub struct Side {
     /// What the sides of one cable share: the parent devnode's instance id, or the adapter's name
     /// where that cannot be read.
     pub cable: String,
-    /// VB-CABLE itself, whose names are known ([`FACTORY`]).
+    /// VB-CABLE itself, whose names are known (`FACTORY`).
     pub standard: bool,
     /// When the devnode's driver was installed (a FILETIME), 0 where it cannot be read.
     pub installed: u64,
