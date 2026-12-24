@@ -46,6 +46,19 @@ pub const SLOWED_RANGE: RangeInclusive<f64> = 0.50..=0.95;
 /// The slider range of Speed.
 pub const SPEED_RANGE: RangeInclusive<f64> = 1.05..=1.50;
 
+/// The slider range of Slowed and Slowed + Reverb with the wide range on
+/// ([`crate::Settings::speed_wide_range`]): down to two octaves below.
+pub const SLOWED_WIDE_RANGE: RangeInclusive<f64> = 0.25..=0.95;
+/// The slider range of Speed with the wide range on.
+pub const SPEED_WIDE_RANGE: RangeInclusive<f64> = 1.05..=4.0;
+/// The slowest and the fastest speed there is, whatever sets it. Firefox plays no sound outside
+/// them (MDN, `playbackRate`); the ends themselves sound.
+pub const WIDE_RATE_LIMITS: (f64, f64) = (0.25, 4.0);
+/// The quick values of Slowed and Slowed + Reverb with the wide range on, in order.
+pub const SLOWED_WIDE_QUICK: [f64; 4] = [0.25, 0.50, 0.75, 0.85];
+/// The quick values of Speed with the wide range on, in order.
+pub const SPEED_WIDE_QUICK: [f64; 5] = [1.25, 1.50, 2.0, 3.0, 4.0];
+
 /// The step of the reverb strength slider, per cent.
 pub const STRENGTH_STEP: u8 = 5;
 
@@ -120,20 +133,36 @@ impl SpeedMode {
     /// The mode's quick values in order, empty for Normal.
     #[must_use]
     pub const fn quick_values(self) -> &'static [f64] {
-        match self {
-            Self::Original => &[],
-            Self::Slowed | Self::SlowedReverb => &SLOWED_QUICK,
-            Self::Speed => &SPEED_QUICK,
+        self.quick_values_in(false)
+    }
+
+    /// [`SpeedMode::quick_values`], or those of the wide range.
+    #[must_use]
+    pub const fn quick_values_in(self, wide: bool) -> &'static [f64] {
+        match (self, wide) {
+            (Self::Original, _) => &[],
+            (Self::Slowed | Self::SlowedReverb, false) => &SLOWED_QUICK,
+            (Self::Slowed | Self::SlowedReverb, true) => &SLOWED_WIDE_QUICK,
+            (Self::Speed, false) => &SPEED_QUICK,
+            (Self::Speed, true) => &SPEED_WIDE_QUICK,
         }
     }
 
     /// The mode's slider range, `None` for Normal.
     #[must_use]
     pub const fn rate_range(self) -> Option<RangeInclusive<f64>> {
-        match self {
-            Self::Original => None,
-            Self::Slowed | Self::SlowedReverb => Some(SLOWED_RANGE),
-            Self::Speed => Some(SPEED_RANGE),
+        self.rate_range_in(false)
+    }
+
+    /// [`SpeedMode::rate_range`], or the wide one ([`crate::Settings::speed_wide_range`]).
+    #[must_use]
+    pub const fn rate_range_in(self, wide: bool) -> Option<RangeInclusive<f64>> {
+        match (self, wide) {
+            (Self::Original, _) => None,
+            (Self::Slowed | Self::SlowedReverb, false) => Some(SLOWED_RANGE),
+            (Self::Slowed | Self::SlowedReverb, true) => Some(SLOWED_WIDE_RANGE),
+            (Self::Speed, false) => Some(SPEED_RANGE),
+            (Self::Speed, true) => Some(SPEED_WIDE_RANGE),
         }
     }
 
@@ -152,7 +181,13 @@ impl SpeedMode {
     /// range. `None` for Normal, and for a rate that is not a finite number.
     #[must_use]
     pub fn snap_rate(self, rate: f64) -> Option<f64> {
-        let range = self.rate_range()?;
+        self.snap_rate_in(rate, false)
+    }
+
+    /// [`SpeedMode::snap_rate`], or into the wide range.
+    #[must_use]
+    pub fn snap_rate_in(self, rate: f64, wide: bool) -> Option<f64> {
+        let range = self.rate_range_in(wide)?;
         if !rate.is_finite() {
             return None;
         }
@@ -218,7 +253,7 @@ const STEPS_PER_UNIT: f64 = 100.0;
 /// `rate` rounded to [`RATE_STEP`], so that the file shows `0.8`, not an artefact of arithmetic:
 /// a whole number of hundredths divided by 100 is the double nearest that decimal, the one its
 /// literal parses to and its shortest form prints.
-fn round_to_step(rate: f64) -> f64 {
+pub(crate) fn round_to_step(rate: f64) -> f64 {
     (rate * STEPS_PER_UNIT).round() / STEPS_PER_UNIT
 }
 
@@ -265,7 +300,12 @@ impl SpeedRates {
     /// Set `mode`'s rate, snapped as [`SpeedMode::snap_rate`] does. Whether anything changed:
     /// never for Normal or a rate that is not a finite number.
     pub fn set_rate(&mut self, mode: SpeedMode, rate: f64) -> bool {
-        let Some(rate) = mode.snap_rate(rate) else {
+        self.set_rate_in(mode, rate, false)
+    }
+
+    /// [`SpeedRates::set_rate`], or into the wide range.
+    pub fn set_rate_in(&mut self, mode: SpeedMode, rate: f64, wide: bool) -> bool {
+        let Some(rate) = mode.snap_rate_in(rate, wide) else {
             return false;
         };
         let slot = match mode {
@@ -285,8 +325,14 @@ impl SpeedRates {
     /// back to its default.
     #[must_use]
     pub fn sanitised(self) -> Self {
+        self.sanitised_in(false)
+    }
+
+    /// [`SpeedRates::sanitised`], or into the wide range.
+    #[must_use]
+    pub fn sanitised_in(self, wide: bool) -> Self {
         let snap = |mode: SpeedMode, rate: f64| {
-            mode.snap_rate(rate)
+            mode.snap_rate_in(rate, wide)
                 .or_else(|| mode.default_rate())
                 .unwrap_or(rate)
         };
@@ -358,22 +404,30 @@ impl ReverbStrength {
     }
 }
 
-/// A rate as `settings.toml` holds it for `mode`: an integer or a float, rounded to the step and
-/// clamped to the mode's range. Anything else — a string, a table, a boolean, `nan` — is the
-/// mode's default, with a warning, and costs this key only.
-#[must_use]
-pub fn rate_from_toml(value: &toml::Value, mode: SpeedMode, key: &str) -> f64 {
-    let number = match value {
+/// The number `value` is, an integer or a float.
+pub(crate) const fn number_from_toml(value: &toml::Value) -> Option<f64> {
+    match value {
         toml::Value::Float(number) => Some(*number),
         #[allow(clippy::cast_precision_loss)] // any integer this large is clamped anyway
         toml::Value::Integer(number) => Some(*number as f64),
         _ => None,
-    };
+    }
+}
+
+/// A rate as `settings.toml` holds it for `mode`: an integer or a float, rounded to the step and
+/// clamped to the mode's wide range; [`crate::Settings::sanitise`], which knows whether the wide
+/// range is on, narrows it. Anything else — a string, a table, a boolean, `nan` — is the mode's
+/// default, with a warning, and costs this key only.
+#[must_use]
+pub fn rate_from_toml(value: &toml::Value, mode: SpeedMode, key: &str) -> f64 {
+    let number = number_from_toml(value);
     let default = mode.default_rate().unwrap_or(1.0);
-    number.and_then(|n| mode.snap_rate(n)).unwrap_or_else(|| {
-        log::warn!("settings.toml: {key} = {value} is not a rate; using {default}");
-        default
-    })
+    number
+        .and_then(|n| mode.snap_rate_in(n, true))
+        .unwrap_or_else(|| {
+            log::warn!("settings.toml: {key} = {value} is not a rate; using {default}");
+            default
+        })
 }
 
 /// The strength as `settings.toml` holds it: an integer or a float, rounded to the step and
@@ -438,6 +492,22 @@ pub(crate) mod serde_fields {
 
     pub(crate) fn speed_mode_remember<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         Ok(switch_from_toml(&value(d)?, "speed_mode_remember"))
+    }
+
+    pub(crate) fn keep_pitch<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(switch_from_toml(&value(d)?, "speed_keep_pitch"))
+    }
+
+    pub(crate) fn wide_range<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(switch_from_toml(&value(d)?, "speed_wide_range"))
+    }
+
+    pub(crate) fn reverb_in_normal<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(switch_from_toml(&value(d)?, "speed_reverb_in_normal"))
+    }
+
+    pub(crate) fn reverb_in_speed<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(switch_from_toml(&value(d)?, "speed_reverb_in_speed"))
     }
 
     pub(crate) fn rate_slowed<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -589,7 +659,7 @@ mod tests {
                 assert_eq!(mode.snap_rate(quick), Some(quick), "{mode:?} on the step");
                 last = quick;
             }
-            // Inside the server's 0.5–2.0 clamp.
+            // Inside what every script takes, the seventh revision and older ones too.
             assert!(*range.start() >= 0.5 && *range.end() <= 2.0, "{mode:?}");
         }
         assert_eq!(SpeedMode::Slowed.quick_values(), &[0.75, 0.80, 0.85, 0.90]);
@@ -603,6 +673,35 @@ mod tests {
         );
         assert_eq!(SpeedMode::Slowed.rate_range(), Some(0.50..=0.95));
         assert_eq!(SpeedMode::Speed.rate_range(), Some(1.05..=1.50));
+    }
+
+    #[test]
+    fn the_wide_range_holds_the_defaults_and_its_own_quick_values() {
+        for mode in SpeedMode::ALL {
+            assert_eq!(mode.rate_range_in(false), mode.rate_range());
+            assert_eq!(mode.quick_values_in(false), mode.quick_values());
+            let Some(range) = mode.rate_range_in(true) else {
+                assert!(mode.quick_values_in(true).is_empty());
+                continue;
+            };
+            assert!(*range.start() >= WIDE_RATE_LIMITS.0 && *range.end() <= WIDE_RATE_LIMITS.1);
+            let narrow = mode.rate_range().expect("a rate mode");
+            assert!(range.contains(narrow.start()) && range.contains(narrow.end()));
+            let default = mode.default_rate().expect("a rate mode has a default");
+            assert!(mode.quick_values_in(true).contains(&default), "{mode:?}");
+            assert!(mode.quick_values_in(true).is_sorted());
+            for &quick in mode.quick_values_in(true) {
+                assert_eq!(mode.snap_rate_in(quick, true), Some(quick), "{mode:?}");
+            }
+        }
+        assert_eq!(SpeedMode::Slowed.snap_rate_in(0.1, true), Some(0.25));
+        assert_eq!(SpeedMode::Speed.snap_rate_in(3.004, true), Some(3.0));
+        assert_eq!(SpeedMode::Speed.snap_rate_in(9.0, true), Some(4.0));
+        assert_eq!(SpeedMode::Original.snap_rate_in(1.0, true), None);
+        let mut rates = SpeedRates::default();
+        assert!(rates.set_rate_in(SpeedMode::Speed, 3.0, true));
+        assert_eq!(rates.sanitised_in(true).speed, 3.0);
+        assert_eq!(rates.sanitised().speed, 1.5);
     }
 
     #[test]
@@ -718,7 +817,7 @@ mod tests {
         let slowed = |value: Value| rate_from_toml(&value, SpeedMode::Slowed, "speed_rate_slowed");
         assert_eq!(slowed(Value::Float(0.8)), 0.8);
         assert_eq!(slowed(Value::Integer(1)), 0.95, "an integer, clamped");
-        assert_eq!(slowed(Value::Float(0.1)), 0.5, "clamped");
+        assert_eq!(slowed(Value::Float(0.1)), 0.25, "clamped to the wide range");
         assert_eq!(slowed(Value::Float(0.8333)), 0.83, "rounded");
         assert_eq!(slowed(Value::Float(f64::NAN)), 0.85);
         assert_eq!(slowed(Value::String("0.8".into())), 0.85);
@@ -726,7 +825,7 @@ mod tests {
         assert_eq!(slowed(Value::Table(toml::Table::new())), 0.85);
         let speed = |value: Value| rate_from_toml(&value, SpeedMode::Speed, "speed_rate_speed");
         assert_eq!(speed(Value::Integer(1)), 1.05);
-        assert_eq!(speed(Value::Integer(i64::MAX)), 1.5);
+        assert_eq!(speed(Value::Integer(i64::MAX)), 4.0);
         assert_eq!(speed(Value::String("fast".into())), 1.25);
 
         assert_eq!(strength_from_toml(&Value::Integer(70)), 70);

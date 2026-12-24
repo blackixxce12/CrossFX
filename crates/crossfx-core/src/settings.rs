@@ -709,19 +709,21 @@ pub struct Settings {
     /// unknown value is Normal ([`crate::SpeedMode::from_toml`]).
     #[serde(skip_serializing_if = "crate::SpeedMode::is_normal")]
     pub speed_mode: crate::SpeedMode,
-    /// Slowed's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    /// Slowed's rate, 0.50–0.95 in steps of 0.01 (from 0.25 with [`Settings::speed_wide_range`]).
+    /// Written only when not 0.85.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_slowed",
         skip_serializing_if = "crate::speed::serde_fields::is_slowed_default"
     )]
     pub speed_rate_slowed: f64,
-    /// Speed's rate, 1.05–1.50 in steps of 0.01. Written only when not 1.25.
+    /// Speed's rate, 1.05–1.50 in steps of 0.01 (to 4.00 with [`Settings::speed_wide_range`]).
+    /// Written only when not 1.25.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_speed",
         skip_serializing_if = "crate::speed::serde_fields::is_speed_default"
     )]
     pub speed_rate_speed: f64,
-    /// Slowed + Reverb's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    /// Slowed + Reverb's rate, in Slowed's range. Written only when not 0.85.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_slowed_reverb",
         skip_serializing_if = "crate::speed::serde_fields::is_slowed_reverb_default"
@@ -744,6 +746,42 @@ pub struct Settings {
         skip_serializing_if = "crate::ReverbConfig::is_default"
     )]
     pub speed_reverb_config: crate::ReverbConfig,
+    /// «Keep the original pitch» (R-5): the modes change the speed and leave voices and music
+    /// where they are. Off by default. Written only when set, as the three switches after it;
+    /// 1.2 and older keep all of them, and the two tables below, as keys they do not know.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::keep_pitch",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_keep_pitch: bool,
+    /// «Wider speed range (0.25×–4×)» (R-10): [`crate::SpeedMode::rate_range_in`]. With it off a
+    /// load and a save bring the rates back to the ordinary range. (1.2 and older do so whatever
+    /// this says, since they do not know it.)
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::wide_range",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_wide_range: bool,
+    /// «Also add the reverb in: Normal» (R-11, [`Settings::mode_has_reverb`]).
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::reverb_in_normal",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_reverb_in_normal: bool,
+    /// «Also add the reverb in: Speed».
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::reverb_in_speed",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_reverb_in_speed: bool,
+    /// The sites with a speed mode of their own, `[[speed_site_rules]]` ([`crate::site_rules`]).
+    /// Read without ever failing, and written only when there are any.
+    #[serde(skip_serializing_if = "crate::SiteRules::is_empty")]
+    pub speed_site_rules: crate::SiteRules,
+    /// The keys and the badge on pages with a player, `[page_tools]` ([`crate::page_tools`]).
+    /// Nothing is on by default; read without ever failing, and written only when something is.
+    #[serde(skip_serializing_if = "crate::PageTools::is_empty")]
+    pub page_tools: crate::PageTools,
 
     /// The global keyboard shortcuts, `[hotkeys]` ([`crate::hotkeys`]). Nothing is set by default,
     /// and the table is written only when something is. Read without ever failing; 1.1.0 and 1.0
@@ -900,6 +938,12 @@ impl Default for Settings {
             speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             speed_reverb_config: crate::ReverbConfig::default(),
+            speed_keep_pitch: false,
+            speed_wide_range: false,
+            speed_reverb_in_normal: false,
+            speed_reverb_in_speed: false,
+            speed_site_rules: crate::SiteRules::default(),
+            page_tools: crate::PageTools::default(),
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
             seen_external_fxsound: false,
@@ -1334,7 +1378,7 @@ impl Settings {
         // The speed modes: the rates and the strength on their steps and in their ranges, and the
         // mode only while it is remembered. A load therefore starts with Normal unless
         // remembering is on (the owner's answer 9.5), and a save writes no mode then.
-        let rates = self.speed_rates().sanitised();
+        let rates = self.speed_rates().sanitised_in(self.speed_wide_range);
         self.speed_rate_slowed = rates.slowed;
         self.speed_rate_speed = rates.speed;
         self.speed_rate_slowed_reverb = rates.slowed_reverb;
@@ -1515,11 +1559,68 @@ impl Settings {
         }
     }
 
-    /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate`]).
+    /// Switch the wide speed range. Off, the rates outside the ordinary one come back into it at
+    /// once. Whether anything changed.
+    pub fn set_speed_wide_range(&mut self, on: bool) -> bool {
+        let changed = std::mem::replace(&mut self.speed_wide_range, on) != on;
+        let rates = self.speed_rates().sanitised_in(on);
+        self.speed_rate_slowed = rates.slowed;
+        self.speed_rate_speed = rates.speed;
+        self.speed_rate_slowed_reverb = rates.slowed_reverb;
+        changed
+    }
+
+    /// Whether `mode` gives the browser's players the reverb: Slowed + Reverb always
+    /// ([`crate::SpeedMode::has_reverb`]), Normal and Speed when the user asks for it.
+    #[must_use]
+    pub const fn mode_has_reverb(&self, mode: crate::SpeedMode) -> bool {
+        match mode {
+            crate::SpeedMode::Original => self.speed_reverb_in_normal,
+            crate::SpeedMode::Speed => self.speed_reverb_in_speed,
+            crate::SpeedMode::Slowed | crate::SpeedMode::SlowedReverb => mode.has_reverb(),
+        }
+    }
+
+    /// The rules for sites that act, with their speeds and the reverb worked out. None with the
+    /// power off or the speed modes hidden.
+    #[must_use]
+    pub fn resolved_site_rules(&self) -> Vec<crate::ResolvedRule> {
+        if !self.power || self.speed_modes_hidden() {
+            return Vec::new();
+        }
+        let rates = self.speed_rates();
+        self.speed_site_rules
+            .active()
+            .map(|(host, mode, rule)| crate::ResolvedRule {
+                host,
+                mode,
+                rate: rule
+                    .rate
+                    .and_then(|rate| mode.snap_rate_in(rate, self.speed_wide_range))
+                    .or_else(|| rates.rate(mode)),
+                reverb_on: self.mode_has_reverb(mode),
+            })
+            .collect()
+    }
+
+    /// Whether the browser's players get the reverb anywhere: in the mode in effect, or by a rule
+    /// for some site. Never with the power off or the speed modes hidden.
+    #[must_use]
+    pub fn speed_reverb_wanted(&self) -> bool {
+        self.power
+            && !self.speed_modes_hidden()
+            && (self.mode_has_reverb(self.speed_mode)
+                || self
+                    .speed_site_rules
+                    .active()
+                    .any(|(_, mode, _)| self.mode_has_reverb(mode)))
+    }
+
+    /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate_in`]).
     /// Whether anything changed: never for Normal or a rate that is not a finite number.
     pub fn set_speed_rate(&mut self, mode: crate::SpeedMode, rate: f64) -> bool {
         let mut rates = self.speed_rates();
-        if !rates.set_rate(mode, rate) {
+        if !rates.set_rate_in(mode, rate, self.speed_wide_range) {
             return false;
         }
         self.speed_rate_slowed = rates.slowed;

@@ -517,3 +517,160 @@ fn the_effective_mode_is_normal_with_the_power_off_or_the_modes_hidden() {
         }
     }
 }
+
+/// Everything 1.3.0 adds, set.
+fn with_the_additions() -> Settings {
+    let mut s = Settings {
+        speed_keep_pitch: true,
+        speed_reverb_in_normal: true,
+        speed_reverb_in_speed: true,
+        ..Settings::default()
+    };
+    assert!(s.set_speed_wide_range(true));
+    assert!(!s.set_speed_wide_range(true));
+    assert!(s.set_speed_rate(SpeedMode::Speed, 3.0));
+    let site = crate::site_rules::normalise_site("youtube.com").expect("a site");
+    s.speed_site_rules
+        .add(crate::SiteRule::new(&site, SpeedMode::Speed, None))
+        .expect("added");
+    s.page_tools.use_suggested_keys();
+    // As a load leaves it (the platform's own settings settle with it).
+    s.sanitise();
+    s
+}
+
+#[test]
+fn the_additions_of_1_3_are_off_by_default_and_written_only_when_set() {
+    const KEYS: [&str; 6] = [
+        "speed_keep_pitch",
+        "speed_wide_range",
+        "speed_reverb_in_normal",
+        "speed_reverb_in_speed",
+        "speed_site_rules",
+        "page_tools",
+    ];
+    let text = written(&Settings::default());
+    let table: toml::Table = text.parse().expect("toml");
+    for key in KEYS {
+        assert!(!table.contains_key(key), "{key}: {text}");
+    }
+    let s = with_the_additions();
+    let text = written(&s);
+    let table: toml::Table = text.parse().expect("toml");
+    for key in KEYS {
+        assert!(table.contains_key(key), "{key}: {text}");
+    }
+    let (back, moved) = load_text(&text);
+    assert!(!moved);
+    assert_eq!(back, s);
+    assert!(back.extra.is_empty(), "{:?}", back.extra);
+
+    // A value that is none costs its key only.
+    let (odd, moved) = load_text(
+        "speed_keep_pitch = 1\nspeed_wide_range = \"yes\"\nspeed_reverb_in_normal = []\n\
+         speed_reverb_in_speed = {}\nspeed_rate_slowed = 0.8\n",
+    );
+    assert!(!moved);
+    let mut expected = Settings {
+        speed_rate_slowed: 0.8,
+        ..Settings::default()
+    };
+    expected.sanitise();
+    assert_eq!(odd, expected);
+}
+
+#[test]
+fn the_wide_range_decides_what_a_rate_in_the_file_comes_to() {
+    let file = "speed_rate_speed = 3.0\nspeed_rate_slowed = 0.3\n";
+    let (narrow, _) = load_text(file);
+    assert_eq!(narrow.speed_rate_speed, 1.5);
+    assert_eq!(narrow.speed_rate_slowed, 0.5);
+    let (mut wide, _) = load_text(&format!("speed_wide_range = true\n{file}"));
+    assert_eq!(wide.speed_rate_speed, 3.0);
+    assert_eq!(wide.speed_rate_slowed, 0.3);
+    assert!(wide.set_speed_wide_range(false), "off: at once");
+    assert_eq!(wide.speed_rate_speed, 1.5);
+    assert_eq!(wide.speed_rate_slowed, 0.5);
+}
+
+#[test]
+fn the_reverb_joins_normal_and_speed_only_when_asked() {
+    let mut s = Settings::default();
+    let has = |s: &Settings| SpeedMode::ALL.map(|mode| s.mode_has_reverb(mode));
+    assert_eq!(has(&s), [false, false, false, true]);
+    assert!(!s.speed_reverb_wanted());
+    s.speed_reverb_in_normal = true;
+    assert_eq!(has(&s), [true, false, false, true]);
+    assert!(s.speed_reverb_wanted());
+    s.speed_reverb_in_normal = false;
+    s.speed_reverb_in_speed = true;
+    assert_eq!(has(&s), [false, false, true, true]);
+    assert!(!s.speed_reverb_wanted(), "the mode in effect is Normal");
+    let site = crate::site_rules::normalise_site("a.example").expect("a site");
+    s.speed_site_rules
+        .add(crate::SiteRule::new(&site, SpeedMode::Speed, None))
+        .expect("added");
+    assert!(s.speed_reverb_wanted(), "a rule asks for it");
+    s.power = false;
+    assert!(!s.speed_reverb_wanted());
+}
+
+#[test]
+fn the_rules_resolve_to_the_modes_own_speed_or_theirs_and_rest_with_the_modes() {
+    let mut s = with_the_additions();
+    let site = |text| crate::site_rules::normalise_site(text).expect("a site");
+    for (name, mode, rate) in [
+        ("a.example", SpeedMode::Slowed, Some(0.3)),
+        ("b.example", SpeedMode::Original, None),
+    ] {
+        s.speed_site_rules
+            .add(crate::SiteRule::new(&site(name), mode, rate))
+            .expect("added");
+    }
+    let resolved = |s: &Settings| {
+        s.resolved_site_rules()
+            .into_iter()
+            .map(|rule| (rule.host, rule.rate, rule.reverb_on))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        resolved(&s),
+        [
+            ("youtube.com".to_owned(), Some(3.0), true),
+            ("a.example".to_owned(), Some(0.3), false),
+            ("b.example".to_owned(), None, true),
+        ]
+    );
+    s.set_speed_wide_range(false);
+    assert_eq!(resolved(&s)[1].1, Some(0.5));
+    assert_eq!(resolved(&s)[0].1, Some(1.5));
+    s.set_speed_wide_range(true);
+    assert_eq!(resolved(&s)[1].1, Some(0.3), "the rule keeps its own");
+    s.speed_modes_off = true;
+    assert!(resolved(&s).is_empty());
+    s.speed_modes_off = false;
+    s.power = false;
+    assert!(resolved(&s).is_empty());
+}
+
+#[test]
+fn a_1_2_program_keeps_the_additions_but_not_the_wide_speeds() {
+    // 1.2 knows the rate and clamps it to its own range, and none of the new keys.
+    #[derive(Serialize, Deserialize)]
+    struct OneTwo {
+        speed_rate_speed: f64,
+        #[serde(flatten)]
+        extra: toml::Table,
+    }
+    let s = with_the_additions();
+    let mut old: OneTwo = toml::from_str(&written(&s)).expect("1.2 reads it");
+    old.speed_rate_speed = old.speed_rate_speed.min(1.5);
+    let (back, _) = load_text(&toml::to_string_pretty(&old).expect("1.2 writes it"));
+    assert_eq!(
+        back,
+        Settings {
+            speed_rate_speed: 1.5,
+            ..s
+        }
+    );
+}
