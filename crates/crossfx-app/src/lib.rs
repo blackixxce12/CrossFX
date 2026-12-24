@@ -25,6 +25,7 @@ pub mod app;
 pub mod audio_link;
 pub mod browser;
 pub mod calibration;
+pub mod catalogue;
 pub mod cli;
 pub mod commands;
 pub mod crash_test;

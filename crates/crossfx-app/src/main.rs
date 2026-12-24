@@ -5548,9 +5548,7 @@ mod confirmation_tests {
         impl crossfx_app::updates::Transport for Nobody {
             fn get(
                 &self,
-                _: &str,
-                _: Option<&str>,
-                _: Duration,
+                _: &crossfx_app::updates::Request<'_>,
             ) -> Result<crossfx_app::updates::Answer, crossfx_app::updates::Failure> {
                 panic!("nothing is asked of GitHub here")
             }

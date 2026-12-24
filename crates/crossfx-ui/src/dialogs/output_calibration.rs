@@ -25,7 +25,7 @@ pub mod hearing;
 pub mod mic_file;
 pub mod subwoofer;
 
-pub use catalogue::{CatalogueAction, CatalogueView};
+pub use catalogue::{CatalogueAction, CatalogueView, Query};
 pub use hearing::{HearingAction, HearingView};
 pub use mic_file::{MicFileAction, MicFileView};
 pub use subwoofer::{SubwooferAction, SubwooferView};
@@ -536,6 +536,10 @@ pub struct ProfileView {
     /// The profile shown: its name (empty for one without) and its curve, `(Hz, dB)` from low to
     /// high. An empty curve: no profile yet, the page shows the three steps.
     pub name: String,
+    /// "By …", translated, for a profile whose author is known.
+    pub by: Option<String>,
+    /// It is from OPRA's list, which is named and linked beside its author.
+    pub from_opra: bool,
     pub curve: Vec<(f32, f32)>,
     /// How much louder the sound gets without it, dB (positive).
     pub louder_db: f32,
@@ -1449,21 +1453,21 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     let shown = view.profile_page.clone().unwrap_or_default();
     page.heading(&tr(HEADPHONE_PROFILE));
     let (open, choose) = (tr(OPEN_AUTOEQ), tr(CHOOSE_FILE));
+    let find = tr(OPEN_CATALOGUE);
+    let to_catalogue = OcAction::Catalogue(CatalogueAction::Open);
     if shown.curve.is_empty() {
         page.words(&tr(PROFILE_INTRO), 2.0);
+        // The short way first, on a row of its own; the steps to a file are the other one.
+        if view.offers.catalogue {
+            page.button_row(&[(find.as_str(), to_catalogue, true)]);
+        }
         page.words(&tr(PROFILE_STEP_1), 3.0);
         page.words(&tr(PROFILE_STEP_2), 3.0);
         page.words(&tr(PROFILE_STEP_3), 1.0);
-        let find = tr(OPEN_CATALOGUE);
-        let mut ways = vec![
+        page.button_row(&[
             (open.as_str(), OcAction::OpenAutoEq, true),
             (choose.as_str(), OcAction::ChooseFile, true),
-        ];
-        if view.offers.catalogue {
-            let action = OcAction::Catalogue(CatalogueAction::Open);
-            ways.insert(0, (find.as_str(), action, true));
-        }
-        page.button_row(&ways);
+        ]);
         page.words(&tr(DROP_OR_PASTE), 2.0);
         page.words(&tr(NOT_EVERY_MODEL), 2.0);
         let back = tr(BACK);
@@ -1476,11 +1480,28 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
         shown.name.clone()
     };
     page.small_line(&name, FxColor::HighlightedText, 20.0);
-    let rect = page.row(120.0);
+    if shown.by.is_some() || shown.from_opra {
+        made_by(page, &shown);
+    }
+    // The curve has what the rows around it leave, up to its usual height.
+    let louder = shown.louder_db >= 0.5;
+    let below = [
+        (true, 36.0),
+        (louder, 18.0),
+        (shown.speakers_too, 36.0),
+        (shown.note.is_some(), 36.0),
+        (view.offers.catalogue, layout::BUTTON_HEIGHT),
+        (true, layout::BUTTON_HEIGHT),
+    ];
+    let below: f32 = (below.iter().filter(|(drawn, _)| *drawn))
+        .map(|(_, height)| height + layout::GAP)
+        .sum();
+    let room = page.buttons_top() - layout::MESSAGE_HEIGHT - page.y - below - layout::GAP;
+    let rect = page.row(room.clamp(40.0, 120.0));
     curve(page, rect, &shown.curve);
     page.words(&tr(PROFILE_QUIETER), 2.0);
     // "About" a whole decibel: no decimal sign to get wrong in any language.
-    if shown.louder_db >= 0.5 {
+    if louder {
         let louder = format!("{:.0}", shown.louder_db.round());
         page.words(&tr_args(LOUDER_WITHOUT, &[&louder]), 1.0);
     }
@@ -1489,6 +1510,12 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     }
     if let Some(note) = &shown.note {
         page.words(note, 2.0);
+    }
+    if view.offers.catalogue {
+        page.button_row(&[
+            (find.as_str(), to_catalogue, true),
+            (choose.as_str(), OcAction::ChooseFile, true),
+        ]);
     }
     // "Hold to compare": the profile rests, level-matched, for as long as it is held — by the
     // pointer, or by Space or Enter while it has the focus.
@@ -1507,10 +1534,15 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
         page.response.push(OcAction::Compare(held));
     }
     let mut x = rect.right() + layout::GAP;
-    for (label, action) in [
-        (&choose, OcAction::ChooseFile),
-        (&open, OcAction::OpenAutoEq),
-    ] {
+    let beside: &[(&String, OcAction)] = if view.offers.catalogue {
+        &[(&open, OcAction::OpenAutoEq)]
+    } else {
+        &[
+            (&choose, OcAction::ChooseFile),
+            (&open, OcAction::OpenAutoEq),
+        ]
+    };
+    for (label, action) in beside.iter().copied() {
         let width = page.label_width(label).min(row.right() - x);
         if width < layout::BUTTON_MIN / 2.0 {
             break;
@@ -1531,6 +1563,26 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
             (cancel.as_str(), OcAction::Back, true),
             (save.as_str(), OcAction::SaveProfile, shown.changed),
         ],
+    );
+}
+
+/// Who made the profile, in the larger font, and at the row's end the collection it is from: OPRA's
+/// terms ask for both, the author the more prominent.
+fn made_by(page: &mut Page<'_, '_>, shown: &ProfileView) {
+    let row = page.row(22.0);
+    let mut words = row;
+    if shown.from_opra {
+        let link = Rect::from_min_max(pos2(row.right() - 48.0, row.top()), row.max);
+        catalogue::project_link(page, link, catalogue::OPRA, Align2::RIGHT_CENTER);
+        words.max.x = link.left() - layout::GAP;
+    }
+    draw_truncated(
+        page.ui.painter(),
+        shown.by.as_deref().unwrap_or(""),
+        normal_font(),
+        page.palette.color(FxColor::HighlightedText),
+        words,
+        Align2::LEFT_CENTER,
     );
 }
 
@@ -2168,6 +2220,8 @@ mod tests {
             }),
             profile_page: (page == OcPage::Profile).then(|| ProfileView {
                 name: "Made-up Headphones".to_owned(),
+                by: Some("By Somebody".to_owned()),
+                from_opra: true,
                 curve: (0..200)
                     .map(|point| {
                         let hz = 20.0 * 1000.0_f32.powf(point as f32 / 199.0);

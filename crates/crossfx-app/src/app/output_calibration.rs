@@ -40,6 +40,7 @@ impl App {
             .layout;
         let context = self.output_calibration_context(&device);
         self.output_calibration = Some(Wizard::open(&device, &port, layout, context, now));
+        self.show_headphone_list();
         self.calibration_sound_state = self.sound_state();
         true
     }
@@ -166,6 +167,7 @@ impl App {
         report: crossfx_core::calibration::ProbeReport,
         now: Instant,
     ) {
+        self.tend_headphone_list();
         if self.output_calibration.is_none() {
             return;
         }
@@ -430,7 +432,28 @@ impl App {
                 Command::OpenLink(url) => {
                     self.open_link(url);
                 }
+                Command::Headphones(ask) => {
+                    if let Some(shelf) = &mut self.headphone_list {
+                        shelf.ask(ask);
+                    }
+                    self.show_headphone_list();
+                }
             }
+        }
+    }
+
+    /// Take in what became of the list of headphone profiles, and let it go with the window.
+    fn tend_headphone_list(&mut self) {
+        let open = self.output_calibration.is_some();
+        if (self.headphone_list.as_mut()).is_some_and(|shelf| shelf.poll(open)) {
+            self.show_headphone_list();
+        }
+    }
+
+    /// Hand the open window the list as it is now.
+    fn show_headphone_list(&mut self) {
+        if let (Some(shelf), Some(wizard)) = (&self.headphone_list, &mut self.output_calibration) {
+            wizard.set_catalogue(shelf.state());
         }
     }
 

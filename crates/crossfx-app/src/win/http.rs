@@ -1,4 +1,5 @@
-//! One HTTPS GET through WinHTTP, for the update check ([`crate::updates`]).
+//! One HTTPS GET through WinHTTP, for the update check ([`crate::updates`]) and the list of headphone
+//! profiles ([`crate::catalogue`]).
 //!
 //! The system's own client: its certificates and its proxy settings, and nothing of a browser's.
 //! Cookies, authentication and redirects are switched off for the request, so nothing is sent but
@@ -10,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION,
-    WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_ETAG,
+    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_ETAG,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -20,35 +22,31 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::updates::{ACCEPT, Answer, Failure, ORIGIN, SIZE_LIMIT, Transport, USER_AGENT};
+use crate::updates::{Answer, Failure, Request, Transport, USER_AGENT};
 
 /// [`Transport`] through WinHTTP.
 pub struct WinHttp;
 
 impl Transport for WinHttp {
-    fn get(&self, url: &str, etag: Option<&str>, within: Duration) -> Result<Answer, Failure> {
-        let path = url
-            .strip_prefix(ORIGIN)
-            .ok_or_else(|| Failure::other("not an address of api.github.com"))?;
-        get(&GITHUB, &format!("/{path}"), etag, within)
+    fn get(&self, request: &Request<'_>) -> Result<Answer, Failure> {
+        // Over TLS alone, through the system's proxy where it has one.
+        let place = Place {
+            host: request.server.host(),
+            port: 443,
+            flags: WINHTTP_FLAG_SECURE,
+            proxy: WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        };
+        get(&place, request)
     }
 }
 
-/// Who is asked, and how.
-struct Server {
+/// Where the request goes, and how.
+struct Place {
     host: &'static str,
     port: u16,
     flags: WINHTTP_OPEN_REQUEST_FLAGS,
     proxy: WINHTTP_ACCESS_TYPE,
 }
-
-/// GitHub's API: over TLS alone, through the system's proxy where it has one.
-const GITHUB: Server = Server {
-    host: "api.github.com",
-    port: 443,
-    flags: WINHTTP_FLAG_SECURE,
-    proxy: WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-};
 
 /// A WinHTTP handle, closed once: by whoever takes it out first.
 #[derive(Clone)]
@@ -85,13 +83,9 @@ fn failed(error: &windows::core::Error) -> Failure {
     Failure::other(format!("WinHTTP: {:#010x}", error.code().0))
 }
 
-/// GET `path` from `server`; the body is read for a 200 alone.
-fn get(
-    server: &Server,
-    path: &str,
-    etag: Option<&str>,
-    within: Duration,
-) -> Result<Answer, Failure> {
+/// Make `asked` at `server`; the body is read for a 200 alone.
+fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
+    let within = asked.within;
     // SAFETY, all of it: every handle is one WinHTTP returned and is closed once (`Handle`). The
     // limit's thread may close the request between two calls: WinHTTP then refuses the next one,
     // as it ends one under way. Strings and buffers outlive the calls they are passed to, with
@@ -117,7 +111,7 @@ fn get(
         let (request, raw) = Handle::new(WinHttpOpenRequest(
             raw_connection,
             w!("GET"),
-            &HSTRING::from(path),
+            &HSTRING::from(format!("/{}", asked.path)),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
@@ -133,6 +127,17 @@ fn get(
         )
         .map_err(|e| failed(&e))?;
 
+        if asked.gzip {
+            // It adds its own `Accept-Encoding` and unpacks what is read below, so that the limit
+            // there is on the unpacked size. A Windows without it is asked for the body unpacked.
+            let ways = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            let _ = WinHttpSetOption(
+                Some(raw.cast_const()),
+                WINHTTP_OPTION_DECOMPRESSION,
+                Some(&ways.to_ne_bytes()),
+            );
+        }
+
         // Ends when `_done` goes with this scope, or closes the request at the limit.
         let (_done, waits) = crossbeam_channel::bounded::<()>(0);
         std::thread::Builder::new()
@@ -144,8 +149,8 @@ fn get(
             })
             .map_err(|e| Failure::other(format!("no thread for the limit: {e}")))?;
 
-        let mut headers = format!("{ACCEPT}\r\n");
-        if let Some(etag) = etag {
+        let mut headers = format!("{}\r\n", asked.accept);
+        if let Some(etag) = asked.etag {
             headers.push_str(&format!("If-None-Match: {etag}\r\n"));
         }
         let headers: Vec<u16> = headers.encode_utf16().collect();
@@ -186,7 +191,7 @@ fn get(
                 return Ok(answer);
             }
             answer.body.extend_from_slice(&chunk[..read as usize]);
-            if answer.body.len() > SIZE_LIMIT {
+            if answer.body.len() > asked.limit {
                 return Err(Failure::other("the answer is too large"));
             }
         }
@@ -222,6 +227,8 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::time::Instant;
+
+    use crate::updates::{ACCEPT, SIZE_LIMIT, Server};
     use windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY;
 
     /// Ask a server on this computer, without TLS, that answers one request with `answer` (or,
@@ -231,9 +238,27 @@ mod tests {
         etag: Option<&str>,
         within: Duration,
     ) -> (String, Result<Answer, Failure>) {
+        // The update check's own values.
+        let request = Request {
+            server: Server::GitHub,
+            path: "latest",
+            accept: ACCEPT,
+            etag,
+            within,
+            limit: SIZE_LIMIT,
+            gzip: false,
+        };
+        ask_for(answer, &request)
+    }
+
+    /// [`ask`], with every part of the request the caller's.
+    fn ask_for(
+        answer: Option<Vec<u8>>,
+        request: &Request<'_>,
+    ) -> (String, Result<Answer, Failure>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = Server {
+        let server = Place {
             host: "127.0.0.1",
             port: address.port(),
             flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
@@ -257,7 +282,7 @@ mod tests {
             }
             String::from_utf8(request).unwrap()
         });
-        let got = get(&server, "/latest", etag, within);
+        let got = get(&server, request);
         // On a busy computer the limit may pass before the client has connected: the server is not
         // left waiting for it.
         drop(std::net::TcpStream::connect(address));
@@ -323,5 +348,91 @@ mod tests {
         let (_, got) = ask(None, None, Duration::from_millis(300));
         assert!(got.is_err());
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// `body` in gzip's wrapping, stored as it is: what a packed answer is, without a packer.
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        let mut crc = u32::MAX;
+        for byte in body {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        let mut packed = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF];
+        let mut blocks = body.chunks(0xFFFF).peekable();
+        while let Some(block) = blocks.next() {
+            packed.push(u8::from(blocks.peek().is_none()));
+            let length = block.len() as u16;
+            packed.extend_from_slice(&length.to_le_bytes());
+            packed.extend_from_slice(&(!length).to_le_bytes());
+            packed.extend_from_slice(block);
+        }
+        packed.extend_from_slice(&(!crc).to_le_bytes());
+        packed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        packed
+    }
+
+    fn list(limit: usize) -> Request<'static> {
+        Request {
+            server: Server::Opra,
+            path: "database_v1.jsonl",
+            accept: "Accept: */*",
+            etag: None,
+            within: LONG,
+            limit,
+            gzip: true,
+        }
+    }
+
+    fn packed_answer(body: &[u8]) -> Vec<u8> {
+        let packed = gzip(body);
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nETag: \"p\"\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            packed.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(&packed);
+        answer
+    }
+
+    #[test]
+    fn a_packed_answer_is_asked_for_and_comes_back_unpacked() {
+        let body: Vec<u8> = (0..200_000_u32).map(|n| (n * 7 % 251) as u8).collect();
+        let (request, got) = ask_for(Some(packed_answer(&body)), &list(body.len()));
+        let got = got.unwrap();
+        assert!(got.body == body, "the body is not what was packed");
+        assert_eq!(got.etag.as_deref(), Some("\"p\""));
+        let mut lines: Vec<&str> = request.trim_end().split("\r\n").collect();
+        assert_eq!(lines.remove(0), "GET /database_v1.jsonl HTTP/1.1");
+        lines.retain(|line| !line.starts_with("Host: 127.0.0.1"));
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "Accept-Encoding: gzip, deflate",
+                "Accept: */*",
+                "Connection: Keep-Alive",
+                "User-Agent: CrossFX",
+            ]
+        );
+        // One byte over the limit, after it is unpacked.
+        let (_, got) = ask_for(Some(packed_answer(&body)), &list(body.len() - 1));
+        assert_eq!(got, Err(Failure::other("the answer is too large")));
+        // A server that packs nothing is as good.
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (_, got) = ask_for(Some(plain.to_vec()), &list(10));
+        assert_eq!(got.unwrap().body, b"ok");
+    }
+
+    #[test]
+    fn an_answer_that_breaks_off_is_a_failure() {
+        let whole = packed_answer(&[b'x'; 100_000]);
+        let (_, got) = ask_for(Some(whole[..whole.len() / 2].to_vec()), &list(1_000_000));
+        assert!(got.is_err(), "{:?}", got.map(|answer| answer.body.len()));
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\nConnection: close\r\n\r\nok";
+        let (_, got) = ask_for(Some(plain.to_vec()), &list(1000));
+        assert!(got.is_err(), "{got:?}");
     }
 }

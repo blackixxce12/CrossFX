@@ -13,6 +13,7 @@ use crossfx_ui::dialogs::settings::{DiagnosticsPane, SAVE_DIAGNOSTICS, UpdatesPa
 use crossfx_ui::state::{CROSSFX_RELEASES_LINK, NoticeLink};
 
 use super::{App, Words, shown_name};
+use crate::catalogue;
 use crate::diagnostics::{Redaction, Sources};
 use crate::notify::Message;
 use crate::updates::{self, Due, Failure, Kept, Release, Transport};
@@ -198,13 +199,22 @@ fn up_to_date(checked: i64, now: i64, zone: &jiff::tz::TimeZone) -> Option<Strin
 }
 
 impl App {
-    /// Begin the update check, as far as the user lets it, and make "Save diagnostics…" work.
+    /// Begin the update check, as far as the user lets it, and make "Save diagnostics…" and the list
+    /// of headphone profiles work.
     pub fn serve_updates(&mut self, waker: &Waker) {
         #[cfg(windows)]
         let transport = crate::win::http::WinHttp;
         #[cfg(target_os = "linux")]
         let transport = updates::Curl::default();
-        self.serve_updates_with(Arc::new(transport), updates::file(), cfg!(windows), waker);
+        let transport: Arc<dyn Transport> = Arc::new(transport);
+        // The calibration window's list of headphone profiles asks through the same client, and only
+        // at the press of its own button.
+        self.headphone_list = Some(catalogue::Shelf::new(
+            Arc::clone(&transport),
+            catalogue::folder(),
+            waker,
+        ));
+        self.serve_updates_with(transport, updates::file(), cfg!(windows), waker);
     }
 
     /// [`App::serve_updates`] through `transport`, with what is kept in `file`; `asks`: the
