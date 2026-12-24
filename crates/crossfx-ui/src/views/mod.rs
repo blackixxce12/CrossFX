@@ -29,7 +29,7 @@ pub mod titlebar;
 
 use crate::assets::{AssetCache, FxImage};
 use crate::layout;
-use crate::state::{MICROPHONE_NEEDS_CABLE, PresetEntry, UiAction, UiResponse, UiState};
+use crate::state::{PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
 use crate::widgets::{
@@ -348,7 +348,7 @@ pub fn is_bluetooth_microphone(device: &AudioDevice) -> bool {
 pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String> {
     // Why the list is greyed is said whatever the tips are set to.
     if direction == DeviceDirection::Input && state.microphone_needs_cable {
-        return Some(tr(MICROPHONE_NEEDS_CABLE));
+        return Some(needs_cable_words(state));
     }
     if state.hide_tooltips {
         return None;
@@ -357,6 +357,11 @@ pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String>
         .device_for(direction)
         .filter(|device| is_bluetooth_microphone(device))
         .map(|_| tr(BLUETOOTH_MICROPHONE_TIP))
+}
+
+/// Why the microphones are grey, as a click on one says it.
+fn needs_cable_words(state: &UiState) -> String {
+    crate::dialogs::settings::microphone_needs_cable_notice(state.microphone_could_use_apo)
 }
 
 /// What follows the name of a microphone the APO cannot be used on
@@ -536,7 +541,7 @@ impl DeviceMenu {
             .map(|((row, _), title)| SectionHeader::new(*row, title))
             .collect();
         let placeholder = tr("Off");
-        let needs_cable = tr(MICROPHONE_NEEDS_CABLE);
+        let needs_cable = needs_cable_words(state);
         let mark = no_apo_suffix();
         let (box_response, picked) = FxComboBox::new(&self.labels, self.selected)
             .placeholder(&placeholder)
@@ -1264,6 +1269,24 @@ mod tests {
                 assert_eq!(switched, !missing, "{view:?}: {actions:?}");
             }
         }
+    }
+
+    #[test]
+    fn grey_microphones_name_the_apo_too_where_it_could_be_used() {
+        let mut state = UiState {
+            microphone_needs_cable: true,
+            ..lanes()
+        };
+        let tip = |state: &UiState| device_tip(state, DeviceDirection::Input);
+        assert_eq!(
+            tip(&state).as_deref(),
+            Some(crate::state::MICROPHONE_NEEDS_CABLE)
+        );
+        state.microphone_could_use_apo = true;
+        assert_eq!(
+            tip(&state).as_deref(),
+            Some(crate::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO)
+        );
     }
 
     #[test]

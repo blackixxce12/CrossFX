@@ -2125,6 +2125,10 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
         Some("{11111111-1111-4111-8111-111111111111}".to_owned())
     );
     assert!(fresh.capture_apo_supported());
+    assert!(
+        fresh.state.microphone_could_use_apo,
+        "the main window's list says the same"
+    );
     assert_eq!(
         crossfx_ui::dialogs::settings::microphone_needs_cable_notice(fresh.capture_apo_supported()),
         crossfx_ui::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO

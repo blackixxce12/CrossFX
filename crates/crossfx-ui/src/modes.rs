@@ -419,6 +419,10 @@ const APO_DETAILS_SCOPE: &str = "It processes 16-192 kHz and 2-8 channels. RAW a
                                  content may play unprocessed. The effect is unsigned.";
 const APO_DETAILS_MICROPHONE: &str = "The microphone is chosen separately in Settings > \
                                       Experimental > Audio input.";
+/// What of CrossFX there is nothing for in this mode, and what does it instead.
+const APO_DETAILS_WITHOUT: &str = "Not used in this mode: “Level” (Windows' slider sets the whole \
+                                   volume) and the order of the output devices (Windows' default \
+                                   device decides). Everything else works as in the other modes.";
 const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effect. Windows asks for \
                                      administrator permission and may restart the audio service.";
 const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
@@ -2008,6 +2012,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
             blocks.push(plain(tr(APO_DETAILS)));
             blocks.push(plain(tr(APO_DETAILS_SWITCHING)));
             blocks.push(plain(tr(APO_DETAILS_SCOPE)));
+            blocks.push(plain(tr(APO_DETAILS_WITHOUT)));
             blocks.push(plain(tr(APO_DETAILS_CALLS)));
             blocks.push(plain(tr(APO_DETAILS_MICROPHONE)));
             ModeDetails {
@@ -2599,9 +2604,10 @@ mod tests {
         let apo = details(Entry::Apo, &pane_);
         assert_eq!(apo.title, "Audio mode details");
         assert_eq!(apo.heading.as_deref(), Some("APO"));
-        // With the capture APO the dialog carries its microphone paragraph as the fifth block:
-        // what the effect is, its switching, scope, calls para and the microphone path.
-        assert_eq!(apo.blocks.len(), 5);
+        // With the capture APO the dialog carries its microphone paragraph as the last block:
+        // what the effect is, its switching, scope, what this mode has no use for, calls and
+        // the microphone path.
+        assert_eq!(apo.blocks.len(), 6);
         for block in &apo.blocks {
             assert_eq!(block.caption, None);
         }
@@ -2634,8 +2640,9 @@ mod tests {
         );
         assert_eq!(apo.blocks[2].text, APO_DETAILS_SCOPE);
         assert!(apo.blocks[2].text.contains("RAW") && apo.blocks[2].text.contains("unknown"));
-        assert_eq!(apo.blocks[3].text, tr(APO_DETAILS_CALLS));
-        assert_eq!(apo.blocks[4].text, tr(APO_DETAILS_MICROPHONE));
+        assert_eq!(apo.blocks[3].text, tr(APO_DETAILS_WITHOUT));
+        assert_eq!(apo.blocks[4].text, tr(APO_DETAILS_CALLS));
+        assert_eq!(apo.blocks[5].text, tr(APO_DETAILS_MICROPHONE));
         assert!(!apo.remove_apo, "nothing is registered yet");
         // Entry 2: the six long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);

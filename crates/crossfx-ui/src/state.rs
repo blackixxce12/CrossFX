@@ -570,6 +570,10 @@ pub const PC_SOUND_MIC: &str = "Your PC's sound along with the microphone";
 /// The honest explanation and privacy warning under that setting.
 pub const PC_SOUND_MIC_HINT: &str = "Adds to the processed microphone only what programs play through CrossFX's output device (or the default playback device). A recording program, with its windows, child processes and every process of the same executable, is left out completely; Windows system sounds are not added. Requires per-process loopback (Windows 11, or Windows 10 build 20348 and newer) and works only while a recording program is running; on older Windows, or whenever recording programs or processes cannot be identified, nothing is added. A program that captures only playback (loopback) cannot be detected.";
 
+/// What is added to that while the microphone goes through the APO, which has nowhere to mix in.
+pub const PC_SOUND_IN_APO_MODE: &str = "APO cannot add the PC's sound: with this on the \
+                                        microphone needs a virtual cable.";
+
 impl PcSoundTrouble {
     /// The short line shown under the setting, translated.
     #[must_use]
@@ -800,6 +804,9 @@ pub struct UiState {
     /// microphones are greyed, and a click on one brings the notice that says so. Set by the
     /// application; never on Linux.
     pub microphone_needs_cable: bool,
+    /// Whether the APO could process the microphone instead: the words of why the list is grey
+    /// name both ways then.
+    pub microphone_could_use_apo: bool,
     /// The ids of the microphones the list marks "no APO": the APO processes the microphone, or
     /// would, and cannot be used on these ([`crate::modes::ModesPane::microphone_mark`]).
     pub microphones_without_apo: Vec<String>,
@@ -905,6 +912,7 @@ impl Default for UiState {
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
             microphone_needs_cable: false,
+            microphone_could_use_apo: false,
             microphones_without_apo: Vec::new(),
             routed_apps: Vec::new(),
             rule_app: None,

@@ -1798,7 +1798,8 @@ impl App {
     /// `setOutput` and so becomes the device the lane is saved on.
     ///
     /// Nothing for a lane that is switched off, for one already on it, or while the system's
-    /// default decides: none of those is the list's to move. Never a virtual cable either, which
+    /// default decides, as it always does for an output that runs the APO: none of those is the
+    /// list's to move. Never a virtual cable either, which
     /// [`priority::learn`] neither puts first nor names here: one just installed is no device
     /// anybody plugged in to listen to, and a cable the app picked would be the user's pick to
     /// the engine, and saved as their device. Quietly, as the engine's own moves are, and without
@@ -1812,6 +1813,7 @@ impl App {
             || self.settings.follow_system_default
             || self.attached(lane) == Some(newcomer)
             || cable
+            || (lane == DeviceDirection::Output && self.output_runs_the_apo())
             || (lane == DeviceDirection::Input && self.cable_missing)
         {
             return None;
@@ -1884,6 +1886,7 @@ impl App {
     /// changed: APO mode with the capture APO lets the microphone be picked without a cable.
     pub(super) fn refresh_microphone_cable(&mut self) {
         self.mark_microphones();
+        self.state.microphone_could_use_apo = self.capture_apo_supported();
         let needs = self.cable_missing && !self.capture_microphone_pickable();
         if self.state.microphone_needs_cable != needs {
             self.state.microphone_needs_cable = needs;
@@ -17627,6 +17630,33 @@ mod tests {
                 ["alsa_input.webcam", MIC]
             );
         }
+    }
+
+    /// In APO mode the engine takes no output the effect is not set up on: a newcomer saved as the
+    /// lane's would be its device in the next mode, though it never played.
+    #[test]
+    fn a_prioritised_newcomer_takes_no_output_in_apo_mode() {
+        let mut settings = saved_settings(OUT);
+        settings.prioritize_new_output = true;
+        let (mut app, engine, _dir) = listed_with(settings, HEADPHONES);
+        app.audio_mode = apo_in_force();
+        let saved = app.settings.device_name(OUT).to_owned();
+        let _ = engine.take_sent();
+        let mut more = two_lane_devices();
+        more.push(device("alsa_output.usb-dac", OUT, false));
+        more.push(device("alsa_input.webcam", IN, false));
+        engine.feed(AudioToUi::Devices(more));
+        app.poll_audio();
+        assert_eq!(app.settings.device_name(OUT), saved);
+        let sent = engine.take_sent();
+        assert_eq!(
+            select_devices(&sent),
+            [&UiToAudio::SelectDevice {
+                node_name: "alsa_input.webcam".to_owned(),
+                direction: IN,
+            }],
+            "a microphone is prioritised all the same: {sent:?}"
+        );
     }
 
     #[test]
