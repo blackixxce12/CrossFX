@@ -2151,7 +2151,7 @@ const LOCAL_REMOVED: [(&str, &str); 9] = [
 /// uninstallers' `crossfx.exe --uninstalling` since 1.1.5, and by the next start where that could
 /// not (another account's files, a device unplugged then) — and the user's choice of levelling.
 /// Deleted, a reinstall would find no record of such a device and leave it up for good.
-const LOCAL_KEPT: [(&str, &str); 4] = [
+const LOCAL_KEPT: [(&str, &str); 5] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
     (
         "claimed-defaults.toml",
@@ -2161,6 +2161,8 @@ const LOCAL_KEPT: [(&str, &str); 4] = [
         "fxvad-defaults-done.toml",
         "crates/crossfx-audio/src/wasapi/first_defaults.rs",
     ),
+    // Gone by itself once every name is put back; kept while one is not.
+    ("cable-names.toml", "crates/crossfx-core/src/cable_names.rs"),
     (
         "fxsound-level.toml",
         "crates/crossfx-audio/src/wasapi/level.rs",
