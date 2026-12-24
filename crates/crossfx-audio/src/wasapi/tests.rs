@@ -222,6 +222,8 @@ struct Fake {
     /// The live meters of the ordinary capture object, and of the RAW one.
     capture_meters: Option<crossfx_core::apo::ApoCaptureMeters>,
     capture_raw_meters: Option<crossfx_core::apo::ApoCaptureMeters>,
+    /// How often either was read.
+    capture_meters_reads: u32,
     /// The microphones opened for the live meters, in order, and where each stands.
     capture_listened: Vec<String>,
     capture_listening: Arc<std::sync::Mutex<super::capture_meters::Listening>>,
@@ -981,6 +983,7 @@ impl System for Fake {
         _: &str,
         raw: bool,
     ) -> Option<crossfx_core::apo::ApoCaptureMeters> {
+        self.capture_meters_reads += 1;
         if raw {
             self.capture_raw_meters
         } else {
@@ -1210,6 +1213,7 @@ fn harness_kept(
         capture_raw_heartbeats: HashMap::new(),
         capture_meters: None,
         capture_raw_meters: None,
+        capture_meters_reads: 0,
         capture_listened: Vec::new(),
         capture_listening: Arc::new(std::sync::Mutex::new(
             super::capture_meters::Listening::Open,

@@ -2553,6 +2553,44 @@ fn a_meters_stream_reads_the_meters_and_never_opens_the_microphone() {
     assert_eq!(meters_state(&h), CaptureMetersState::Off);
 }
 
+/// N17-3: a `--watch --meters` stream may stay open for days. It has the meters read at its own
+/// pace, never late enough for a reading to grow old, and not at all while nobody records.
+#[test]
+fn a_meters_stream_alone_reads_the_meters_seldom_and_not_while_nobody_records() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.send(UiToAudio::WatchInputMeters(true));
+    // Nobody records: the last heartbeat grows old (5 s), then nothing is read any more.
+    beats(&mut h, 200, 1, nobody);
+    h.fake().capture_meters_reads = 0;
+    beats(&mut h, 300, 1, nobody);
+    assert_eq!(h.fake().capture_meters_reads, 0, "nobody records");
+    assert_eq!(meters_state(&h), CaptureMetersState::Waiting);
+
+    // Somebody does: ten seconds of readings, one at most every 200 ms, and no silence between.
+    beats(&mut h, 20, 1, somebody);
+    h.fake().capture_meters_reads = 0;
+    for _ in 0..300 {
+        beats(&mut h, 1, 1, somebody);
+        assert_eq!(meters_state(&h), CaptureMetersState::Live);
+        assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.5);
+    }
+    let reads = h.fake().capture_meters_reads;
+    assert!((30..=50).contains(&reads), "{reads} in 9.9 s");
+
+    // The page draws them, at every beat.
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.fake().capture_meters_reads = 0;
+    beats(&mut h, 30, 1, somebody);
+    let reads = h.fake().capture_meters_reads;
+    assert!(reads >= 30, "{reads} in 30 beats");
+    // And asks at every beat with nobody recording too: both objects.
+    beats(&mut h, 200, 1, nobody);
+    h.fake().capture_meters_reads = 0;
+    beats(&mut h, 30, 1, nobody);
+    assert_eq!(h.fake().capture_meters_reads, 60);
+}
+
 /// The page and a stream need the meters each for itself: the microphone is open for the page
 /// alone, the request stays until both are gone.
 #[test]

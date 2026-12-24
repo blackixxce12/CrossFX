@@ -43,6 +43,10 @@ use super::{Engine, System, com};
 /// How often the meters are read: every beat of the control loop's 33 ms, whose wakes may come a
 /// little early.
 const METERS_POLL: Duration = Duration::from_millis(30);
+/// How often they are read for a `--watch --meters` stream alone, which is told of them four times
+/// a second and may stay open for days. Well within the age at which a reading is no longer true
+/// (`ApoCaptureMeters::fresh_at`, 0.5 s): the effect has written them anew by each read.
+const METERS_POLL_WATCHED: Duration = Duration::from_millis(200);
 /// How long the page stays without meters before CrossFX opens the microphone itself: longer than
 /// an effect that runs already needs to hear the request and answer.
 const LISTEN_AFTER: Duration = Duration::from_millis(700);
@@ -291,10 +295,16 @@ impl<S: System> Engine<S> {
             self.leave_capture_meters("nobody looks at them, or the effect does not process");
             return;
         };
+        let page = self.recorders.awake;
+        let poll = if page {
+            METERS_POLL
+        } else {
+            METERS_POLL_WATCHED
+        };
         let view = &self.capture_meters;
         if view
             .last_read
-            .is_some_and(|at| now.saturating_duration_since(at) < METERS_POLL)
+            .is_some_and(|at| now.saturating_duration_since(at) < poll)
         {
             return;
         }
@@ -304,8 +314,12 @@ impl<S: System> Engine<S> {
             self.capture_meters.refused = None;
         }
         let now_ft = self.system.now_filetime();
+        // An effect at work writes its heartbeat before any meters, and the heartbeats are read
+        // anyway: with none fresh nobody records, and a stream spares the audio service the
+        // question. The page asks all the same, so as not to be a heartbeat's poll late.
+        let asks = page || self.capture_heartbeats.fresh(now_ft).next().is_some();
         // The ordinary object's first: what a RAW stream gets is another program's own choice.
-        let meters = [false, true].into_iter().find_map(|raw| {
+        let meters = [false, true].into_iter().filter(|_| asks).find_map(|raw| {
             self.system
                 .read_capture_meters(&target, raw)
                 .filter(|meters| meters.fresh_at(now_ft))
@@ -347,7 +361,7 @@ impl<S: System> Engine<S> {
         // Only the page in sight is a reason to open the microphone, and its moment without
         // meters starts when it comes. Of the reasons there are none, a stream is told the one
         // that is learnt from another program's recording.
-        if !self.recorders.awake {
+        if !page {
             let view = &mut self.capture_meters;
             view.quiet_since = None;
             view.state = if view.believes_the_effect_old(now) {
