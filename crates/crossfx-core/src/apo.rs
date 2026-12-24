@@ -401,7 +401,7 @@ pub const APO_BLOB_MINOR_V1_1: u16 = 1;
 pub const APO_BLOB_MINOR_V1_2: u16 = 2;
 /// Highest minor version this build knows and may write. Every encoded blob carries the minimal
 /// minor its body needs ([`ApoControlBlob::required_minor`]): v1.0 (372 bytes) for Off and Hall,
-/// v1.1 (404 bytes) for a [`ModeReverb::Custom`] snapshot, v1.2 (952 bytes) only with something in
+/// v1.1 (404 bytes) for a [`ModeReverb::Custom`] snapshot, v1.2 (1160 bytes) only with something in
 /// its [`ApoStages`].
 pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_2;
 /// Header bytes: magic (4) + major (2) + minor (2) + length (4) + reserved (4).
@@ -604,7 +604,7 @@ pub const fn required_blob_minor(params: &DspParams) -> u16 {
 /// Encode a control blob with the minimal minor its body needs
 /// ([`ApoControlBlob::required_minor`]): v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`], 372 bytes) for
 /// Off and Hall, v1.1 (header + [`APO_BLOB_BODY_LEN_V1_1`], 404 bytes) for a `Custom` reverb, v1.2
-/// (header + [`APO_BLOB_BODY_LEN_V1_2`], 952 bytes) with [`ApoStages`] to carry. The blob's `minor` field is
+/// (header + [`APO_BLOB_BODY_LEN_V1_2`], 1160 bytes) with [`ApoStages`] to carry. The blob's `minor` field is
 /// ignored on encode: a writer cannot accidentally require v1.1 (and an APO build with only the
 /// v1.0 reader) for a snapshot the v1.0 layout already carries. The v1.0 layout stays the frozen
 /// wire table of rev 4 R4-D37 and the v1.1 extension is the explicit reverb slot.

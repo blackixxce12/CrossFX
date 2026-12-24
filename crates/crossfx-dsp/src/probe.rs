@@ -21,6 +21,13 @@
 //! * **The music is never moved up for it**: it fades out over 20 ms, 40 ms of silence follow, then
 //!   the probe, then the music comes back over 300 ms. The chain and the volume run on underneath.
 //!
+//! **A tone of the hearing check** ([`ProbeKind::Tone`], 1.3.0) is a test sound with rules of its own:
+//! three pulses of a warbled sine, worked out from the frame's number alone ([`tone_sample`]). Its
+//! ceiling is the headphones' highest cap ([`TONE_CAP_DB`]), on loudspeakers too: [`TONE_DBFS`]
+//! RMS, from which it is only ever turned down. [`Probe::arm`] itself holds every tone to it,
+//! whatever gains, listener, step or bytes a caller comes with. Its gain is the same on both sides,
+//! without Balance: it asks about the ear, and what one side is turned down by is not the ear's.
+//!
 //! The channel check's sounds join the output lane after the volume and before the speakers
 //! stage, so a swap, a polarity and a level previewed in the window apply to them as they will to
 //! music. A microphone measurement's signal is the exception (K5, design §3.4): the lane calls
@@ -33,7 +40,10 @@
 //! Real-time rules: fixed arrays, no allocation; [`Probe::set_rate`] computes the generator's
 //! normalisation, a bounded loop, when the format changes.
 
-use crossfx_core::calibration::{MEASURE_LONGEST, MeasureKind, Position, ProbeSound, TIMING_GROUP};
+use crossfx_core::calibration::{
+    Ear, HEARING_HZ, MEASURE_LONGEST, MeasureKind, Position, ProbeSound, TIMING_GROUP, TONE_SILENT,
+    tone_fits, tone_is_known,
+};
 
 use crate::biquad::MAX_CHANNELS;
 use crate::measure;
@@ -58,6 +68,67 @@ pub const SILENCE_SECONDS: f64 = 0.040;
 pub const MUSIC_BACK_SECONDS: f64 = 0.300;
 /// The longest a request can last, from its arming to the end of its sound.
 pub const LONGEST_SECONDS: f64 = 3.6;
+
+/// The cap of the hearing check's tones, dB: the headphones' highest, whoever listens.
+pub const TONE_CAP_DB: f32 = Listening::Headphones.highest_cap_db();
+/// What the loudest tone is, dBFS RMS while a pulse holds: [`LEVEL_DBFS`] under [`TONE_CAP_DB`].
+pub const TONE_DBFS: f64 = LEVEL_DBFS + TONE_CAP_DB as f64;
+/// The pulses of a tone; each is followed by a silence as long as itself.
+pub const TONE_PULSES: u64 = 3;
+/// A pulse, its rise and fall included.
+pub const TONE_PULSE_SECONDS: f64 = 0.300;
+/// The rise and the fall of a pulse, half a cosine each: a step would be heard as a click, which is
+/// broadband and would be answered to in place of the tone.
+pub const TONE_EDGE_SECONDS: f64 = 0.050;
+/// How far the tone's frequency swings either way, as a share of it, and how often a second: a
+/// room's standing waves then cannot swallow it at one place.
+pub const TONE_WARBLE: f64 = 0.05;
+pub const TONE_WARBLE_HZ: f64 = 5.0;
+
+/// The pulses' envelope `frame` frames into a tone at `rate`, 0..=1.
+fn tone_envelope(frame: u64, rate: f64) -> f64 {
+    let frames = |seconds: f64| ((seconds * rate).round() as u64).max(1);
+    let pulse = frames(TONE_PULSE_SECONDS);
+    let edge = frames(TONE_EDGE_SECONDS);
+    if frame / (2 * pulse) >= TONE_PULSES {
+        return 0.0;
+    }
+    let at = frame % (2 * pulse);
+    let near = at.min(pulse.saturating_sub(at));
+    if near >= edge {
+        return 1.0;
+    }
+    0.5 - 0.5 * (std::f64::consts::PI * near as f64 / edge as f64).cos()
+}
+
+/// The tone at [`HEARING_HZ`]`[hz]` without its envelope: a sine of [`LEVEL_DBFS`] RMS turned down by
+/// `down` dB. Exactly zero for [`TONE_SILENT`], for a frequency there is none of, and for one a
+/// stream at `rate` cannot carry.
+fn tone_carrier(hz: u8, down: u8, frame: u64, rate: f64) -> f64 {
+    use std::f64::consts::{SQRT_2, TAU};
+    if down == TONE_SILENT || !tone_fits(hz, rate) {
+        return 0.0;
+    }
+    let Some(&hz) = HEARING_HZ.get(usize::from(hz)) else {
+        return 0.0;
+    };
+    let t = frame as f64 / rate;
+    // The integral of a frequency that swings by the warble around `hz`.
+    let warble = TONE_WARBLE / (TAU * TONE_WARBLE_HZ) * (1.0 - (TAU * TONE_WARBLE_HZ * t).cos());
+    let level = SQRT_2 * 10_f64.powf((LEVEL_DBFS - f64::from(down)) / 20.0);
+    level * (TAU * f64::from(hz) * (t + warble)).sin()
+}
+
+/// One sample of a tone, `frame` frames after its start, in front of the gain it plays at (at most
+/// [`TONE_CAP_DB`]). Worked out from the frame's number alone: no state to set up, carry or lose.
+#[must_use]
+pub fn tone_sample(hz: u8, down: u8, frame: u64, rate: f64) -> f64 {
+    let envelope = tone_envelope(frame, rate);
+    if envelope == 0.0 {
+        return 0.0;
+    }
+    envelope * tone_carrier(hz, down, frame, rate)
+}
 
 /// Who listens, by the user's answer (design §4.1). The device's type never decides it: a headset
 /// can call itself speakers.
@@ -196,6 +267,8 @@ pub enum ProbeKind {
     /// A microphone measurement's signal (K5, design §5.2): the timing bursts or the bass sweep.
     /// Never offered to the channel check's pages.
     Measure(MeasureKind),
+    /// The hearing check's tone ([`ProbeSound::Tone`]), on the front channel of `ear`.
+    Tone { ear: Ear, hz: u8, down: u8 },
 }
 
 impl ProbeKind {
@@ -205,8 +278,53 @@ impl ProbeKind {
         matches!(self, Self::Measure(_))
     }
 
+    /// Whether this is a tone of the hearing check.
+    #[must_use]
+    pub const fn is_tone(self) -> bool {
+        matches!(self, Self::Tone { .. })
+    }
+
+    /// Whether every channel plays it at the same gain, whatever Balance and the ratio of the
+    /// channels' volumes: a measurement, and a tone.
+    #[must_use]
+    pub const fn is_level(self) -> bool {
+        self.is_measure() || self.is_tone()
+    }
+
+    /// The cap it plays under for who listens and how often "Louder" was pressed: [`cap_db`], and
+    /// [`TONE_CAP_DB`] for a tone.
+    #[must_use]
+    pub fn cap_db(self, listening: Listening, step: u8) -> f32 {
+        if self.is_tone() {
+            TONE_CAP_DB
+        } else {
+            cap_db(listening, step)
+        }
+    }
+
+    /// [`effect_gain_db`] of it: for a tone always [`TONE_CAP_DB`], which leaves nothing to make up
+    /// for a low volume with.
+    #[must_use]
+    pub fn effect_gain_db(self, listening: Listening, step: u8, volume_db: f32) -> (f32, bool) {
+        if self.is_tone() {
+            (TONE_CAP_DB, true)
+        } else {
+            effect_gain_db(listening, step, volume_db)
+        }
+    }
+
+    /// Whether a stream at `rate` can carry it: a tone too high for the rate is dropped, not played
+    /// as silence, which would be answered with "not heard".
+    #[must_use]
+    pub fn fits(self, rate: f64) -> bool {
+        match self {
+            Self::Tone { hz, .. } => tone_fits(hz, rate),
+            _ => true,
+        }
+    }
+
     /// What `sound` plays on the channels at `positions`; `None` for a channel, a front pair or a
-    /// position they do not have. Real-time safe.
+    /// position they do not have, and for a tone or a signal there is none of. Real-time safe.
     #[must_use]
     pub fn of(sound: ProbeSound, positions: &[Option<Position>]) -> Option<Self> {
         let index = |wanted: Position| positions.iter().position(|&at| at == Some(wanted));
@@ -229,6 +347,9 @@ impl ProbeKind {
                         inverted_first,
                     })
             }
+            ProbeSound::Tone { ear, hz, down } => front
+                .filter(|_| tone_is_known(hz, down))
+                .map(|_| Self::Tone { ear, hz, down }),
             ProbeSound::Measure(kind) => match kind {
                 MeasureKind::Timing { channels } => {
                     channels.iter().any(Option::is_some)
@@ -236,6 +357,14 @@ impl ProbeKind {
                 }
                 MeasureKind::Bass => (positions.iter().flatten())
                     .any(|&position| measure::is_bass_position(position)),
+                MeasureKind::Full { channels } => {
+                    measure::plays(kind)
+                        && channels.iter().any(Option::is_some)
+                        && (channels.iter().flatten()).all(|&named| index(named).is_some())
+                }
+                MeasureKind::Sub => {
+                    measure::plays(kind) && front.is_some() && index(Position::Lfe).is_some()
+                }
             }
             .then_some(Self::Measure(kind)),
         }
@@ -446,6 +575,8 @@ pub struct Probe {
 struct Outgoing {
     noise: Noise,
     kind: ProbeKind,
+    /// The frame of its sound it was replaced at, counted on: a tone is worked out from it.
+    frame: u32,
     gains: [f64; MAX_CHANNELS],
     which: u8,
     /// Its envelope when it was replaced, and the frames of its fade left.
@@ -477,6 +608,16 @@ impl Frames {
             gap: frames(PHASE_GAP_SECONDS),
             music_back: frames(MUSIC_BACK_SECONDS),
         }
+    }
+}
+
+/// The next sample of a sound `kind`, `frame` frames into it, without its envelope: the tone at that
+/// frame, or the noise's next.
+#[inline]
+fn source(kind: ProbeKind, noise: &mut Noise, frame: u32, rate: f64) -> f64 {
+    match kind {
+        ProbeKind::Tone { hz, down, .. } => tone_carrier(hz, down, u64::from(frame), rate),
+        _ => noise.next(),
     }
 }
 
@@ -551,6 +692,7 @@ impl Probe {
             self.sounding().map(|(envelope, which)| Outgoing {
                 noise: self.noise,
                 kind: self.kind,
+                frame: self.elapsed.saturating_sub(self.lead()),
                 gains: self.playing_at,
                 which,
                 envelope,
@@ -561,12 +703,19 @@ impl Probe {
             ProbeKind::Channel(channel) if Some(channel) == self.lfe => Band::Subwoofer,
             ProbeKind::Channel(_) | ProbeKind::Front => Band::Speaker,
             ProbeKind::Phase { .. } => Band::Phase,
-            ProbeKind::Measure(_) => Band::Speaker,
+            // Neither takes a sample of the noise.
+            ProbeKind::Measure(_) | ProbeKind::Tone { .. } => Band::Speaker,
         };
         self.kind = kind;
+        // The last word on how loud a tone is: no caller's gain lifts it over its cap.
+        let most = if kind.is_tone() {
+            10_f32.powf(TONE_CAP_DB / 20.0)
+        } else {
+            1.0
+        };
         self.gains = gains.map(|gain| {
             if gain.is_finite() {
-                gain.clamp(0.0, 1.0)
+                gain.clamp(0.0, most)
             } else {
                 0.0
             }
@@ -636,10 +785,15 @@ impl Probe {
         self.stage == Stage::Idle
     }
 
+    /// The frames before a request's sound: the music's fade out and the silence behind it.
+    const fn lead(&self) -> u32 {
+        self.frames.music_out + self.frames.silence
+    }
+
     /// The frames the request plays in all, at most [`LONGEST_SECONDS`] (or [`MEASURE_LONGEST`]
     /// for a measurement signal).
     fn planned(&self) -> u32 {
-        let lead = self.frames.music_out + self.frames.silence;
+        let lead = self.lead();
         match self.kind {
             ProbeKind::Measure(MeasureKind::Timing { channels }) => {
                 let count = measure::plan_len(&channels).clamp(1, TIMING_GROUP);
@@ -650,6 +804,10 @@ impl Probe {
             ProbeKind::Measure(MeasureKind::Bass) => {
                 let sound = (measure::BASS_LENGTH_SECONDS * self.rate).round() as u32;
                 lead.saturating_add(sound.max(1)).min(self.measure_longest)
+            }
+            // A signal still to come (`measure::plays`) is never armed.
+            ProbeKind::Measure(MeasureKind::Full { .. } | MeasureKind::Sub) => {
+                lead.min(self.measure_longest)
             }
             ProbeKind::Phase { .. } => {
                 (lead + 2 * self.frames.sound + self.frames.gap).min(self.longest)
@@ -664,8 +822,10 @@ impl Probe {
         if self.kind.is_measure() {
             return None;
         }
-        let lead = self.frames.music_out + self.frames.silence;
-        let mut at = elapsed.checked_sub(lead)?;
+        let mut at = elapsed.checked_sub(self.lead())?;
+        if self.kind.is_tone() {
+            return (at < self.frames.sound).then(|| (tone_envelope(u64::from(at), self.rate), 0));
+        }
         let mut which = 0;
         if at >= self.frames.sound {
             if !matches!(self.kind, ProbeKind::Phase { .. }) {
@@ -696,6 +856,11 @@ impl Probe {
             ProbeKind::Front | ProbeKind::Phase { .. } => self
                 .front
                 .is_some_and(|(left, right)| channel == left || channel == right),
+            ProbeKind::Tone { ear, .. } => self.front.is_some_and(|(left, right)| match ear {
+                Ear::Left => channel == left,
+                Ear::Right => channel == right,
+                Ear::Both => channel == left || channel == right,
+            }),
             ProbeKind::Measure(_) => false,
         };
         if !on {
@@ -764,7 +929,7 @@ impl Probe {
     fn advance_measure_frame(&mut self, channels: usize, planned: u32) -> (Option<u64>, f64) {
         let out_step = 1.0 / f64::from(self.frames.music_out);
         let back_step = 1.0 / f64::from(self.frames.music_back);
-        let lead = self.frames.music_out + self.frames.silence;
+        let lead = self.lead();
         for channel in 0..channels {
             let (now, ceiling) = (self.playing_at[channel], f64::from(self.ceiling[channel]));
             if now != ceiling {
@@ -874,6 +1039,7 @@ impl Probe {
         let planned = self.planned();
         let out_step = 1.0 / f64::from(self.frames.music_out);
         let back_step = 1.0 / f64::from(self.frames.music_back);
+        let (lead, rate) = (self.lead(), self.rate);
         for frame in buffer.chunks_exact_mut(channels) {
             let mut probe = None;
             for channel in 0..channels {
@@ -890,7 +1056,9 @@ impl Probe {
             let outgoing = self.outgoing.as_mut().map(|outgoing| {
                 outgoing.left = outgoing.left.saturating_sub(1);
                 let fade = f64::from(outgoing.left) / f64::from(self.frames.music_out);
-                (outgoing.noise.next() * outgoing.envelope * fade, *outgoing)
+                let sample = source(outgoing.kind, &mut outgoing.noise, outgoing.frame, rate);
+                outgoing.frame = outgoing.frame.saturating_add(1);
+                (sample * outgoing.envelope * fade, *outgoing)
             });
             if self.outgoing.is_some_and(|outgoing| outgoing.left == 0) {
                 self.outgoing = None;
@@ -905,9 +1073,11 @@ impl Probe {
                         }
                         None => 1.0,
                     };
-                    probe = self
-                        .envelope(self.elapsed)
-                        .map(|(envelope, which)| (self.noise.next() * envelope * stop, which));
+                    probe = self.envelope(self.elapsed).map(|(envelope, which)| {
+                        let at = self.elapsed.saturating_sub(lead);
+                        let sample = source(self.kind, &mut self.noise, at, rate);
+                        (sample * envelope * stop, which)
+                    });
                     self.elapsed += 1;
                     if self.elapsed >= planned || self.stopping == Some(0) {
                         self.stage = Stage::Returning;
@@ -1304,6 +1474,191 @@ mod tests {
             b[0] != 0.0 && (b[0] - b[1]).abs() < 1e-7,
             "second: in phase"
         );
+    }
+
+    /// A tone of `probe`'s armed at `gains`, over silence, to its end.
+    fn tone(probe: &mut Probe, kind: ProbeKind, gains: &[f32; MAX_CHANNELS]) -> Vec<f32> {
+        probe.arm(kind, gains);
+        let frames = (LONGEST_SECONDS * probe.rate) as usize;
+        run(probe, frames, 2, 480, 0.0)
+    }
+
+    fn channel(samples: &[f32], channel: usize) -> impl Iterator<Item = f32> + '_ {
+        samples.iter().skip(channel).step_by(2).copied()
+    }
+
+    /// The hearing check's promise: whatever the bytes of a blob, the listener, the step or the
+    /// gains of a caller, no tone is louder than −42 dBFS RMS, at any rate.
+    #[test]
+    fn no_tone_is_louder_than_its_ceiling_whatever_it_is_armed_with() {
+        assert_eq!(TONE_DBFS, -42.0);
+        let most_rms = 10_f64.powf(TONE_DBFS / 20.0);
+        for rate in [16_000.0, 44_100.0, 48_000.0, 192_000.0] {
+            // Every byte there is for the frequency and for the attenuation.
+            for byte in 0..=255_u8 {
+                for (hz, down) in [(byte, 0), (byte % 7, 0), (6, byte), (byte, byte)] {
+                    let pulse = (TONE_PULSE_SECONDS * rate) as u64;
+                    for frame in (0..5 * pulse).step_by(997) {
+                        let sample = tone_sample(hz, down, frame, rate);
+                        assert!(sample.is_finite());
+                        assert!(
+                            sample.abs() <= std::f64::consts::SQRT_2 * 0.199_53,
+                            "{hz} {down} {rate}"
+                        );
+                    }
+                }
+            }
+        }
+        for (gain, volume) in [(1.0, 0.0), (f32::MAX, -100.0), (f32::INFINITY, f32::NAN)] {
+            for hz in 0..7 {
+                let kind = ProbeKind::Tone {
+                    ear: Ear::Both,
+                    hz,
+                    down: 0,
+                };
+                for listening in [Listening::Headphones, Listening::Speakers] {
+                    assert_eq!(kind.cap_db(listening, u8::MAX), TONE_CAP_DB);
+                    assert_eq!(
+                        kind.effect_gain_db(listening, u8::MAX, volume).0,
+                        TONE_CAP_DB
+                    );
+                }
+                let mut probe = Probe::new(48_000.0);
+                let heard = tone(&mut probe, kind, &[gain; MAX_CHANNELS]);
+                // The middle of the first pulse, where it holds.
+                let held = (0.06 + TONE_EDGE_SECONDS) * 48_000.0;
+                let held = held as usize..held as usize + (0.2 * 48_000.0) as usize;
+                for side in 0..2 {
+                    let samples: Vec<f32> = channel(&heard, side).collect();
+                    let power: f64 = (samples[held.clone()].iter())
+                        .map(|sample| f64::from(*sample).powi(2))
+                        .sum();
+                    let rms = (power / held.len() as f64).sqrt();
+                    assert!(rms <= most_rms * 1.001, "{hz}: {rms}");
+                    if gain.is_finite() {
+                        assert!(rms > most_rms * 0.99, "{hz}: {rms}, and it is heard");
+                    }
+                    let loudest = peak(samples.into_iter());
+                    assert!(f64::from(loudest) <= most_rms * 1.4143, "{hz}: {loudest}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tone_goes_to_its_ear_alone_and_is_turned_down_by_what_it_says() {
+        let loudest = |ear, down| {
+            let kind = ProbeKind::Tone { ear, hz: 1, down };
+            let mut probe = Probe::new(48_000.0);
+            let heard = tone(&mut probe, kind, &[1.0; MAX_CHANNELS]);
+            [0, 1].map(|side| peak(channel(&heard, side)))
+        };
+        let [left, right] = loudest(Ear::Left, 0);
+        assert!(left > 0.0 && right == 0.0);
+        assert_eq!(loudest(Ear::Right, 0), [0.0, left]);
+        assert_eq!(loudest(Ear::Both, 0), [left, left]);
+        for down in [5, 30, 70] {
+            let [quieter, _] = loudest(Ear::Left, down);
+            let db = 20.0 * (quieter / left).log10();
+            assert!((db + f32::from(down)).abs() < 0.01, "{down}: {db}");
+        }
+    }
+
+    #[test]
+    fn a_silent_tone_is_exact_silence_and_takes_as_long_as_any() {
+        let run_out = |down| {
+            let kind = ProbeKind::Tone {
+                ear: Ear::Both,
+                hz: 2,
+                down,
+            };
+            let mut probe = Probe::new(48_000.0);
+            probe.arm(kind, &[1.0; MAX_CHANNELS]);
+            let (mut frames, mut heard) = (0, 0.0_f32);
+            while probe.is_playing() {
+                heard = heard.max(peak(run(&mut probe, 1, 2, 1, 0.0).into_iter()));
+                frames += 1;
+            }
+            (frames, heard)
+        };
+        let (silent, heard) = run_out(TONE_SILENT);
+        assert_eq!(heard.to_bits(), 0.0_f32.to_bits());
+        let (sounding, heard) = run_out(0);
+        assert!(heard > 0.0);
+        assert_eq!(silent, sounding);
+        assert_eq!(silent, (1.56 * 48_000.0_f64).round() as usize);
+    }
+
+    /// The edges are no steps: nothing in the tone, nor in what stops or replaces it, moves faster
+    /// than its own sine does, and the pulses begin and end at nothing.
+    #[test]
+    fn a_tone_begins_and_ends_without_a_click() {
+        let rate = 48_000.0;
+        let pulse = (TONE_PULSE_SECONDS * rate) as u64;
+        for frame in [
+            0,
+            pulse,
+            2 * pulse,
+            3 * pulse,
+            4 * pulse,
+            5 * pulse,
+            9 * pulse,
+        ] {
+            assert_eq!(tone_sample(0, 0, frame, rate), 0.0, "{frame}");
+        }
+        assert!(tone_sample(0, 0, pulse - 1, rate).abs() < 1e-5);
+        assert_eq!(tone_envelope(pulse / 2, rate), 1.0);
+        let kind = |hz, ear| ProbeKind::Tone { ear, hz, down: 0 };
+        for hz in 0..7_u8 {
+            let amplitude = 10_f64.powf(TONE_DBFS / 20.0) * std::f64::consts::SQRT_2;
+            let own = std::f64::consts::TAU * f64::from(HEARING_HZ[usize::from(hz)]) * 1.05 / rate;
+            // The slope of the sine and of the 20 ms fades on top of it.
+            let steepest = amplitude * (own + 1.0 / (MUSIC_OUT_SECONDS * rate)) * 1.01;
+            for action in 0..4 {
+                let mut probe = Probe::new(rate);
+                probe.arm(kind(hz, Ear::Both), &[1.0; MAX_CHANNELS]);
+                let mut heard = run(&mut probe, 9_000, 2, 480, 0.0);
+                match action {
+                    0 => {}
+                    1 => probe.stop(),
+                    2 => probe.arm(kind(6 - hz, Ear::Both), &[1.0; MAX_CHANNELS]),
+                    _ => probe.limit(&[0.0; MAX_CHANNELS]),
+                }
+                heard.extend(run(&mut probe, 90_000, 2, 480, 0.0));
+                let mut last = 0.0_f64;
+                // Past the replacement plays the other frequency, with a slope of its own.
+                let until = if action == 2 { 11_000 } else { usize::MAX };
+                for sample in channel(&heard, 0).take(until).map(f64::from) {
+                    assert!((sample - last).abs() <= steepest, "{hz} {action}");
+                    last = sample;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tone_plays_where_there_is_a_front_pair_and_the_rate_carries_it() {
+        use Position as P;
+        let stereo = [Some(P::FrontLeft), Some(P::FrontRight)];
+        let of = |hz, down, positions: &[Option<P>]| {
+            let ear = Ear::Left;
+            ProbeKind::of(ProbeSound::Tone { ear, hz, down }, positions)
+        };
+        let kind = of(6, 0, &stereo).expect("a tone");
+        assert!(kind.is_tone() && kind.is_level() && !kind.is_measure());
+        assert!(kind.fits(44_100.0) && !kind.fits(16_000.0));
+        assert_eq!(of(7, 0, &stereo), None);
+        assert_eq!(of(0, 71, &stereo), None);
+        assert!(of(0, TONE_SILENT, &stereo).is_some());
+        assert_eq!(of(0, 0, &[Some(P::Mono)]), None);
+        // The signals still to come are refused, not played as something else.
+        for measure in [MeasureKind::Full { channels: stereo }, MeasureKind::Sub] {
+            let all = [Some(P::FrontLeft), Some(P::FrontRight), Some(P::Lfe)];
+            assert_eq!(
+                ProbeKind::of(ProbeSound::Measure(measure), &all).is_some(),
+                measure::plays(measure)
+            );
+        }
     }
 
     #[test]

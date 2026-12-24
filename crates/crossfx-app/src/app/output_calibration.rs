@@ -14,7 +14,7 @@ use std::time::Instant;
 use super::App;
 use crate::output_calibration::{Command, Context, MicOption, Wizard, tooltip};
 use crossfx_core::DeviceDirection;
-use crossfx_core::calibration::{OutputCalibration, ProbeRefusal};
+use crossfx_core::calibration::{Compare, OutputCalibration, ProbeRefusal};
 use crossfx_core::enhancers::{OutputFacts, ShownKind};
 use crossfx_core::messages::{DspCompat, UiToAudio};
 use crossfx_ui::dialogs::output_calibration::{OcAction, OutputCalibrationView};
@@ -411,7 +411,7 @@ impl App {
                 }
                 Command::Preview(entry) => self.send(UiToAudio::PreviewOutputCalibration {
                     entry: entry.map(Box::new),
-                    compare: false,
+                    compare: Compare::default(),
                 }),
                 Command::Save(entry) => self.keep_output_calibration(entry),
                 Command::Remove(device, port) => {
@@ -421,10 +421,12 @@ impl App {
                     self.output_calibrations_changed();
                 }
                 Command::Close => self.output_calibration = None,
-                Command::Compared(entry) => self.send(UiToAudio::PreviewOutputCalibration {
-                    entry: Some(Box::new(entry)),
-                    compare: true,
-                }),
+                Command::Compared(entry, compare) => {
+                    self.send(UiToAudio::PreviewOutputCalibration {
+                        entry: Some(Box::new(entry)),
+                        compare,
+                    })
+                }
                 Command::OpenLink(url) => {
                     self.open_link(url);
                 }

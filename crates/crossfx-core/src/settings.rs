@@ -967,6 +967,21 @@ impl Default for Settings {
 /// earlier version left is read into them.
 pub const APP_DIR_NAME: &str = crate::identity::DIR_NAME;
 
+/// Why `text`, a settings file, does not parse, for a log or a terminal: the line's number and what
+/// is wrong with it.
+///
+/// Not the error's own `Display`, which quotes the whole line. The line may be one of the hearing
+/// check's, whose numbers are never logged, and the log goes into "Save diagnostics…".
+#[must_use]
+pub fn parse_error(text: &str, err: &toml::de::Error) -> String {
+    let Some(span) = err.span() else {
+        return err.message().to_owned();
+    };
+    let before = &text.as_bytes()[..span.start.min(text.len())];
+    let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+    format!("line {line}: {}", err.message())
+}
+
 impl Settings {
     /// `~/.config/crossfx` (or `$XDG_CONFIG_HOME/crossfx`); on Windows `%APPDATA%\CrossFX`
     /// ([`APP_DIR_NAME`]).
@@ -1121,7 +1136,7 @@ impl Settings {
                 settings
             }
             Err(err) => {
-                aside(&err);
+                aside(&parse_error(&text, &err));
                 Self::unread()
             }
         }
@@ -2574,6 +2589,65 @@ num_bands = 4000000
             std::fs::read_to_string(&aside).expect("still there"),
             broken
         );
+    }
+
+    /// What this thread logged while `run` ran.
+    fn logged(run: impl FnOnce()) -> String {
+        thread_local! {
+            static LINES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        struct Kept;
+        impl log::Log for Kept {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                LINES.with_borrow_mut(|lines| *lines += &format!("{}\n", record.args()));
+            }
+            fn flush(&self) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::set_logger(&Kept).expect("the only logger of these tests");
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        LINES.take();
+        run();
+        LINES.take()
+    }
+
+    /// N10-2: the log goes into the diagnostics, and the hearing check's numbers go into neither.
+    #[test]
+    fn a_file_that_does_not_parse_is_logged_by_its_line_number_and_never_quoted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        for (line, number) in [
+            ("hearing_left_at = [-52.0, -55.0,, ]", 2),
+            ("hearing_left_at = [-52.0, -55.0.1]", 2),
+            ("hearing_left_at = [-52.0 -55.0]", 2),
+            ("hearing_left_at = -52.0, -55.0", 2),
+            ("hearing_left_at = [-52.0x]", 2),
+            // Wrong from its first column on: still this line, not the one before.
+            ("= [-52.0, -55.0]", 2),
+            // As the program writes it, a number to a line.
+            ("hearing_left_at = [\n    -48.0,\n    -52.0.0,\n]", 4),
+        ] {
+            let text = format!("[[output_calibrations]]\n{line}\n");
+            let err = toml::from_str::<Settings>(&text).expect_err(line);
+            assert!(err.to_string().contains("-52"), "the premise: {err}");
+            for load in [Settings::load_from, Settings::load_from_unmoved] {
+                std::fs::write(&path, &text).expect("write");
+                let log = logged(|| {
+                    load(&path);
+                });
+                assert!(log.contains(&format!(": line {number}: ")), "{line}: {log}");
+                assert!(!log.contains("-52") && !log.contains("-55"), "{log}");
+            }
+        }
+        // The first line and the first column.
+        let text = "= 1\n";
+        let err = toml::from_str::<Settings>(text).expect_err("no key");
+        assert!(parse_error(text, &err).starts_with("line 1: "));
     }
 
     #[test]

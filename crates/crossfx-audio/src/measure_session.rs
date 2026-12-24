@@ -324,6 +324,11 @@ pub(crate) fn planned_capture(kind: MeasureKind) -> Duration {
             2.0 * crossfx_dsp::measure::timing_burst_seconds(count)
         }
         MeasureKind::Bass => crossfx_dsp::measure::BASS_LENGTH_SECONDS,
+        // Signals still to come (`crossfx_dsp::measure::plays`): the lane drops the request long
+        // before, and none may last longer.
+        MeasureKind::Full { .. } | MeasureKind::Sub => {
+            crossfx_core::calibration::MEASURE_LONGEST.as_secs_f64()
+        }
     };
     Duration::from_secs_f64(
         START_WAIT.as_secs_f64() + PROBE_LEAD_SECONDS + sound + POST_ROLL.as_secs_f64() + 0.05,
@@ -348,6 +353,8 @@ pub(crate) fn analyse(
         MeasureKind::Bass => {
             crossfx_dsp::measure::decode_bass(capture, rate).map(MeasureOutcome::Bass)
         }
+        // No decoder yet, and nothing was played.
+        MeasureKind::Full { .. } | MeasureKind::Sub => Err(MeasureFault::Interrupted),
     }
 }
 

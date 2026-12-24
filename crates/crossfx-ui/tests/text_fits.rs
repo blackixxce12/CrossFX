@@ -2461,8 +2461,8 @@ fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
 fn every_language_fits_the_output_calibration_window_pages_including_delays_and_measurement() {
     use crossfx_ui::dialogs::output_calibration::{
         CAPPED_TRIM, ChannelRow, DelayRow, DelayView, Listener, MeasureStage, MeasureView, MicRow,
-        ONLY_PEAKS, OcPage, OutputCalibrationDialog, OutputCalibrationView, PlaceRow, SWITCH_DELAY,
-        SWITCH_ROOM, TimingRow,
+        ONLY_PEAKS, OcPage, Offers, OutputCalibrationDialog, OutputCalibrationView, PlaceRow,
+        SWITCH_DELAY, SWITCH_ROOM, TimingRow,
     };
     let palette = Palette::new(ThemeMode::Dark);
     let audit =
@@ -2530,6 +2530,19 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
             room_switch: Some(true),
             delays_page: None,
             measure_page: None,
+            // Every way there may be: a row with all of them has to fit too.
+            offers: Offers {
+                hearing: true,
+                mic_file: true,
+                catalogue: true,
+                subwoofer: true,
+            },
+            hearing_switch: None,
+            response_switch: None,
+            hearing_page: None,
+            mic_file_page: None,
+            catalogue_page: None,
+            subwoofer_page: None,
         }
     };
     let measure_base = || -> OutputCalibrationView {

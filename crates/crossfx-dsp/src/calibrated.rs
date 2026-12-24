@@ -1,5 +1,5 @@
 //! An output calibration made ready for one stream: what the control side designs for the stages
-//! that play it ([`crate::correction`], [`crate::speakers`], [`crate::room`]), so that the audio
+//! that play it ([`crate::correction`], [`crate::speakers`], [`crate::side_eq`], [`crate::room`]), so that the audio
 //! thread only swaps banks (design §3.2).
 //!
 //! The output lane's control side and the render APO's watcher thread both make it here, so a
@@ -9,6 +9,7 @@ use crossfx_core::calibration::{CalibrationSpec, Layout, POSITIONS, Position, Ti
 
 use crate::correction::Designed;
 use crate::room::RoomDesigned;
+use crate::side_eq::{SideDesigned, Sides};
 
 /// The spec, and its parts designed for the stream's rate and layout. `generation` counts the
 /// changes: the audio thread compares it alone.
@@ -21,6 +22,10 @@ pub struct StageDesign {
     pub delays: Option<[u32; POSITIONS]>,
     /// The room cuts (design §3.3). `None` when there are none.
     pub room: Option<RoomDesigned>,
+    /// The hearing check's gains. `None` too for a layout they do nothing on (a mono device).
+    pub hearing: Option<SideDesigned>,
+    /// The full-range response, likewise for a layout without the front pair.
+    pub response: Option<SideDesigned>,
     pub generation: u64,
 }
 
@@ -52,15 +57,38 @@ impl StageDesign {
             }
             _ => None,
         };
+        let plays_on = |sides: Sides| layout.is_empty() || sides.are_in(layout.positions());
+        // The same part at the same rate: designed already. One that was refused is tried again.
+        let kept = |before: Option<SideDesigned>, same: bool, rate: f64| {
+            before.filter(|designed| same && designed.rate == rate)
+        };
+        let hearing = match (spec.hearing, rate) {
+            (Some(hearing), Some(rate)) if plays_on(Sides::Listener) => {
+                kept(self.hearing, self.spec.hearing == spec.hearing, rate)
+                    .or_else(|| SideDesigned::hearing(&hearing, rate))
+            }
+            _ => None,
+        };
+        let response = match (spec.response, rate) {
+            (Some(response), Some(rate)) if plays_on(Sides::FrontPair) => {
+                kept(self.response, self.spec.response == spec.response, rate)
+                    .or_else(|| SideDesigned::response(&response, rate))
+            }
+            _ => None,
+        };
         (spec != self.spec
             || designed != self.designed
             || delays != self.delays
-            || room != self.room)
+            || room != self.room
+            || hearing != self.hearing
+            || response != self.response)
             .then_some(Self {
                 spec,
                 designed,
                 delays,
                 room,
+                hearing,
+                response,
                 generation: self.generation + 1,
             })
     }
@@ -94,7 +122,10 @@ pub fn delay_frames(timing: &TimingSpec, rate: f64, layout: Layout) -> Option<[u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec, RoomCut, RoomSpec};
+    use crossfx_core::calibration::{
+        FilterKind, HearingSpec, ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut,
+        RoomSpec,
+    };
 
     #[test]
     fn a_design_changes_only_when_what_is_heard_does() {
@@ -118,6 +149,14 @@ mod tests {
                 gain_db: -4.0,
                 q: 4.0,
             }]),
+            hearing: HearingSpec::new([1.0; 7], [2.0; 7]),
+            response: ResponseSpec::new(
+                &[ResponseFilter::NONE; 2],
+                &[ResponseFilter {
+                    gain_db: 2.0,
+                    ..ResponseFilter::NONE
+                }],
+            ),
             ..CalibrationSpec::default()
         };
         let empty = StageDesign::default();
@@ -134,6 +173,16 @@ mod tests {
         assert_eq!(first.generation, 2);
         assert!(first.designed.is_some_and(|made| made.design.is_some()));
         assert!(first.room.is_some());
+        assert!(
+            first
+                .hearing
+                .is_some_and(|made| made.rate == 48e3 && made.len_l > 0)
+        );
+        assert!(
+            first
+                .response
+                .is_some_and(|made| (made.len_l, made.len_r) == (0, 1))
+        );
         let delays = first.delays.expect("the right is delayed");
         assert_eq!(delays[Position::FrontLeft.index()], 0);
         assert_eq!(delays[Position::FrontRight.index()], 96);
@@ -143,5 +192,17 @@ mod tests {
             faster.delays.expect("delayed")[Position::FrontRight.index()],
             192
         );
+        assert!(faster.hearing.is_some_and(|made| made.rate == 96e3));
+        // A comparison is news, with the same design; a mono device plays neither side.
+        let compared = CalibrationSpec {
+            compare_hearing: true,
+            ..spec
+        };
+        let resting = first.next(compared, Some(48e3), stereo).expect("news");
+        assert_eq!((resting.hearing, resting.generation), (first.hearing, 3));
+        let mono = first
+            .next(spec, Some(48e3), Layout::of_mask(0x4, 1))
+            .expect("another layout");
+        assert_eq!((mono.hearing, mono.response), (None, None));
     }
 }

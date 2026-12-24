@@ -1118,7 +1118,11 @@ pub fn forget_in_the_settings_file(commands: &[Command], path: &Path) -> Outcome
                 settings
             }
             Err(err) => {
-                return Outcome::refused(format!("{} does not load: {err}", path.display()));
+                return Outcome::refused(format!(
+                    "{} does not load: {}",
+                    path.display(),
+                    crossfx_core::settings::parse_error(&text, &err)
+                ));
             }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => crossfx_core::Settings::default(),
@@ -2802,14 +2806,19 @@ pub struct CalibrationStatus {
     pub room_cuts: usize,
     /// Whether the room bass stage lowers anything.
     pub room_active: bool,
+    /// Whether the hearing check's gains play. That they do, and nothing of what they are: the
+    /// result says something of the user's health, and a status is pasted into bug reports.
+    pub hearing_active: bool,
+    /// Whether the full-range response plays.
+    pub response_active: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
-    /// `low_rate`, `compare` or `refused`; `power_off` too when the other parts are what the power
-    /// rests (Windows, where it ends the lane); `effect_outdated` when nothing of a saved calibration
-    /// plays, because Windows still runs an older version of the APO mode's effect (known
-    /// while sound plays: `null` once that effect has been silent for a few seconds); `null`
-    /// otherwise.
+    /// `low_rate`, `compare` or `refused`; `power_off` too when the hearing check is what
+    /// the power rests, or another part is (Windows, where it ends the lane); `effect_outdated`
+    /// when nothing of a saved calibration plays, because Windows still runs an older version of
+    /// the APO mode's effect (known while sound plays: `null` once that effect has been silent for
+    /// a few seconds); `null` otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
     /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
@@ -2874,11 +2883,12 @@ impl CalibrationStatus {
         let design = spec
             .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
         let reason = if !profile_playing {
-            let rests = lane_off
-                && !original
+            // The hearing check rests with the power on both systems, as the profile does.
+            let desk = playing.speakers || playing.timing || playing.room || playing.response;
+            let rests = !original
                 && !preview
                 && entry.is_some()
-                && (playing.speakers || playing.timing || playing.room);
+                && ((playing.hearing && !power) || (desk && lane_off));
             rests.then_some("power_off")
         } else if original {
             Some("original_sound")
@@ -2923,6 +2933,9 @@ impl CalibrationStatus {
             timing_active,
             room_cuts,
             room_active: room_cuts > 0,
+            // The power rests the person's part and not the speakers', as in the lane.
+            hearing_active: playing.hearing && parts_heard && power && entry.is_some(),
+            response_active: playing.response && parts_heard && entry.is_some(),
             added_latency_ms: if timing_active {
                 playing.added_latency_ms
             } else {
@@ -2977,6 +2990,12 @@ impl CalibrationStatus {
         }
         if self.room_active {
             parts.push(format!("room {} cuts", self.room_cuts));
+        }
+        if self.hearing_active {
+            parts.push("hearing check".to_owned());
+        }
+        if self.response_active {
+            parts.push("full range corrected".to_owned());
         }
         if parts.is_empty() {
             "none".to_owned()
@@ -6287,6 +6306,44 @@ mod tests {
             48_000,
         );
         assert!(!preview.saved);
+        // The hearing check and the response: that they play, and none of their numbers.
+        let both = Playing {
+            entry: Some(0),
+            hearing: true,
+            response: true,
+            ..Playing::default()
+        };
+        let status_of =
+            |playing, power| CalibrationStatus::of(playing, &table, power, false, 48_000);
+        let sides = status_of(both, true);
+        assert!(sides.hearing_active && sides.response_active);
+        assert_eq!(sides.line(), "hearing check, full range corrected");
+        let json = serde_json::to_value(&sides).expect("JSON");
+        assert_eq!(json["hearing_active"], true);
+        let rests = status_of(both, false);
+        assert!(!rests.hearing_active);
+        assert_eq!(rests.response_active, !POWER_ENDS_THE_LANE);
+        // The hearing check alone: the power rests it on both systems, and the reason says so
+        // (N10-3).
+        let hearing = Playing {
+            response: false,
+            ..both
+        };
+        assert_eq!(status_of(hearing, false).reason, Some("power_off"));
+        assert_eq!(status_of(hearing, true).reason, None);
+        let original = CalibrationStatus::of(hearing, &table, false, true, 48_000);
+        assert_eq!(original.reason, None);
+        let previewed = Playing {
+            preview: true,
+            ..hearing
+        };
+        assert_eq!(status_of(previewed, false).reason, None);
+        let unsaved = Playing {
+            entry: None,
+            preview: true,
+            ..both
+        };
+        assert!(!status_of(unsaved, true).hearing_active);
         assert!(!preview.timing_active && !preview.room_active && !preview.speakers_active);
         assert!(!preview.profile_active);
         assert!(preview.delays.is_empty() && preview.room_cuts == 0);
@@ -7616,6 +7673,24 @@ mod tests {
             !crossfx_core::Settings::bad_path(&path).exists(),
             "not moved aside"
         );
+    }
+
+    /// N10-2: what is printed ends in scripts' logs, and the hearing check's numbers in none.
+    #[test]
+    fn forget_device_names_the_line_that_does_not_load_and_does_not_quote_it() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let path = dir.path().join("settings.toml");
+        let text = "[[output_calibrations]]\nhearing_left_at = [-52.0, -55.0,, ]\n";
+        std::fs::write(&path, text).expect("write");
+        let answer = forget_without_an_instance(&["--forget-device=USB Dock"], &path)
+            .expect("answered, nothing started");
+        assert!(answer.failed);
+        assert!(
+            answer.stderr.contains("does not load: line 2: "),
+            "{}",
+            answer.stderr
+        );
+        assert!(!answer.stderr.contains("-52"), "{}", answer.stderr);
     }
 
     #[test]

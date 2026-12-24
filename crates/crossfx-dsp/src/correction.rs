@@ -170,7 +170,7 @@ impl Design {
     }
 }
 
-fn filters_db(sections: &[Coeffs], frequency: f64, rate: f64) -> f64 {
+pub(crate) fn filters_db(sections: &[Coeffs], frequency: f64, rate: f64) -> f64 {
     sections
         .iter()
         .map(|section| 10.0 * section.power_at(frequency, rate).max(1e-30).log10())
@@ -233,7 +233,11 @@ pub fn design(spec: &ProfileSpec, rate: f64) -> Result<Design, Refused> {
         sections[len] = section;
         len += 1;
     }
-    let peak = peak_db(&sections[..len], spec, rate);
+    let peak = peak_db(
+        &sections[..len],
+        spec.filters().iter().map(|filter| f64::from(filter.fc)),
+        rate,
+    );
     if -peak < f64::from(LOWEST_NEEDED_PREAMP_DB) {
         return Err(Refused::TooMuchBoost { needed_db: -peak });
     }
@@ -251,21 +255,17 @@ pub fn design(spec: &ProfileSpec, rate: f64) -> Result<Design, Refused> {
 /// The two ends of the band at `rate`: just above DC and just below half the rate. A low shelf
 /// reaches its full gain at DC and a high shelf at half the rate, and both are monotonic beyond
 /// their corner, so their maxima outside the grid lie here.
-fn band_ends(rate: f64) -> [f64; 2] {
+pub(crate) fn band_ends(rate: f64) -> [f64; 2] {
     [0.01, SEARCH_TOP_SHARE * rate]
 }
 
 /// The highest gain of `sections` on the grid (1 Hz to [`SEARCH_TOP_SHARE`] of the rate), at every
-/// filter's frequency and at the ends of the band (`band_ends`), dB.
-fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
+/// filter's frequency (`corners`) and at the ends of the band (`band_ends`), dB.
+pub(crate) fn peak_db(sections: &[Coeffs], corners: impl Iterator<Item = f64>, rate: f64) -> f64 {
     let (low, high) = (1.0_f64, SEARCH_TOP_SHARE * rate);
     let step = (high / low).ln() / (PEAK_GRID_POINTS - 1) as f64;
     let grid = (0..PEAK_GRID_POINTS).map(|point| low * (step * point as f64).exp());
-    let corners = spec
-        .filters()
-        .iter()
-        .map(|filter| f64::from(filter.fc))
-        .filter(|fc| *fc <= HIGHEST_FC_SHARE * rate);
+    let corners = corners.filter(|fc| *fc <= HIGHEST_FC_SHARE * rate);
     let at = |frequency: f64| filters_db(sections, frequency, rate);
     let on_grid = |point: usize| at(low * (step * point as f64).exp());
     // Each maximum of the grid is refined between its neighbours (a golden-section search on the
@@ -364,6 +364,11 @@ fn k_weight(frequency: f64) -> f64 {
 /// logarithmic grid needs no other weight.
 #[must_use]
 pub fn loudness_db(design: &Design, rate: f64) -> f64 {
+    loudness_of(|frequency| design.response_db(frequency, rate), rate)
+}
+
+/// [`loudness_db`] of any response, dB at a frequency.
+pub(crate) fn loudness_of(response_db: impl Fn(f64) -> f64, rate: f64) -> f64 {
     const POINTS: usize = 256;
     let (low, high) = (20.0_f64, (HIGHEST_FC_SHARE * rate).min(20_000.0));
     let step = (high / low).ln() / (POINTS - 1) as f64;
@@ -371,7 +376,7 @@ pub fn loudness_db(design: &Design, rate: f64) -> f64 {
     for point in 0..POINTS {
         let frequency = low * (step * point as f64).exp();
         let weight = k_weight(frequency);
-        with += weight * 10_f64.powf(design.response_db(frequency, rate) / 10.0);
+        with += weight * 10_f64.powf(response_db(frequency) / 10.0);
         without += weight;
     }
     (10.0 * (with / without).log10()).min(0.0)
@@ -487,7 +492,7 @@ pub(crate) fn flush_decayed(states: &mut [f64]) {
     }
 }
 
-fn db_to_gain(db: f64) -> f64 {
+pub(crate) fn db_to_gain(db: f64) -> f64 {
     10_f64.powf(db / 20.0)
 }
 
@@ -789,7 +794,7 @@ impl Correction {
     }
 }
 
-fn frames(seconds: f64, rate: f64) -> u32 {
+pub(crate) fn frames(seconds: f64, rate: f64) -> u32 {
     ((seconds * rate).round() as u32).max(1)
 }
 
