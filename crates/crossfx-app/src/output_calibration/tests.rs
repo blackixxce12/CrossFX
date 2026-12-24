@@ -971,6 +971,59 @@ fn a_saved_hearing_check_and_response_are_named_switched_and_kept() {
     assert!(wizard.view().saved_off);
 }
 
+/// Saved and switched on is not yet playing: the window names a part only when the lane plays it
+/// (N10-1).
+#[test]
+fn a_hearing_check_or_response_that_plays_nothing_is_not_named() {
+    let shown = |entry: OutputCalibration| {
+        let tip = tooltip(std::slice::from_ref(&entry), "card", "");
+        let known = Context {
+            table: vec![entry],
+            ..context()
+        };
+        let view = Wizard::open("card", "", stereo(), known, Instant::now()).view();
+        (view, tip)
+    };
+    let gains = |gains: &[f32]| OutputCalibration {
+        hearing_on: true,
+        hearing_left_db: gains.to_vec(),
+        ..OutputCalibration::new("card", "")
+    };
+    let filters = |filters: &[&str]| OutputCalibration {
+        response_on: true,
+        response_left: filters.iter().map(|&text| text.to_owned()).collect(),
+        ..OutputCalibration::new("card", "")
+    };
+    // Nothing to raise, a gain out of range, a side that is not whole.
+    for silent in [
+        gains(&[0.0; 7]),
+        gains(&[6.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        gains(&[1.0, 2.0, 3.0]),
+    ] {
+        let (view, tip) = shown(silent);
+        assert_eq!(view.saved, None);
+        assert!(view.saved_off);
+        assert_eq!(tip, SAVED_OFF);
+        assert_eq!(view.hearing_switch, Some(true), "the switch stays");
+    }
+    for silent in [filters(&["PK 1000 0 1"]), filters(&["not a filter"])] {
+        let (view, tip) = shown(silent);
+        assert_eq!(view.saved, None);
+        assert!(view.saved_off);
+        assert_eq!(tip, SAVED_OFF);
+        assert_eq!(view.response_switch, Some(true), "the switch stays");
+    }
+    // One that plays is named, beside one that does not.
+    let (view, tip) = shown(OutputCalibration {
+        response_on: true,
+        response_left: vec!["not a filter".to_owned()],
+        ..gains(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0])
+    });
+    assert_eq!(view.saved.as_deref(), Some("Hearing check"));
+    assert_eq!(tip, "Hearing check");
+    assert!(!view.saved_off);
+}
+
 fn assert_saves(commands: &[Command], wanted: &OutputCalibration) {
     let [Command::Save(saved)] = commands else {
         panic!("{commands:?}");

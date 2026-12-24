@@ -14,10 +14,13 @@
 //! frequency from DC to half the rate comes out louder than it went in. The last decibel is for the
 //! sample peaks, which grow through the filters' phase: no limiter follows these stages.
 //!
-//! **What the hearing check asks for is what plays.** Its frequencies lie as close as 0.4 of an
-//! octave, where peaks with [`HEARING_Q`] add up: 6 dB asked for from 2 to 8 kHz would come out as
-//! 14 dB. The filters' gains are therefore fitted so that the sum of the peaks meets the gains asked
-//! for ([`fitted`]).
+//! **The hearing check's gains are fitted, not played as they are.** Its frequencies lie as close as
+//! 0.4 of an octave, where peaks with [`HEARING_Q`] add up: 6 dB asked for from 2 to 8 kHz would come
+//! out as 14 dB. The filters' gains are therefore chosen so that the sum of the peaks comes closest
+//! to the gains asked for ([`fitted`]). Closest is not equal: gains that change slowly from one
+//! frequency to the next are met within about a decibel, but peaks this wide cannot make a narrow
+//! one, and 6 dB asked for at 6 kHz alone come out as 4 dB there and 2 dB at 4 and 8 kHz. What a
+//! window draws is therefore [`SideDesigned::response_db`] less the preamp, not the gains asked for.
 //!
 //! **Nothing gets suddenly louder**, by the profile's rules (`crate::correction`): a change
 //! crossfades over [`CROSSFADE_SECONDS`]; the stage plays nothing, the filters, or — while they are
@@ -216,7 +219,7 @@ impl SideDesigned {
     }
 
     /// The response of the left and of the right at `frequency`, dB, the preamp included: never
-    /// above 0.
+    /// above 0. Less [`Self::preamp_db`] it is what the filters alone do, for a graph.
     #[must_use]
     pub fn response_db(&self, frequency: f64) -> [f64; 2] {
         [self.left(), self.right()]
@@ -811,6 +814,17 @@ mod tests {
                 assert!((at - f64::from(wanted)).abs() < within, "{hz}: {at}");
             }
             assert!(designed.preamp_db > -8.0, "{}", designed.preamp_db);
+        }
+    }
+
+    /// A peak on its own is not met: a graph of the gains asked for would show what does not play.
+    #[test]
+    fn a_narrow_gain_comes_out_lower_and_wider_than_asked_for() {
+        let alone = hearing([0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0], [0.0; 7]);
+        let designed = SideDesigned::hearing(&alone, 48_000.0).expect("plays");
+        for (hz, comes_to) in [(4000.0, 1.6), (6000.0, 4.1), (8000.0, 2.2)] {
+            let at = designed.response_db(hz)[0] - designed.preamp_db;
+            assert!((at - comes_to).abs() < 0.1, "{hz}: {at}");
         }
     }
 

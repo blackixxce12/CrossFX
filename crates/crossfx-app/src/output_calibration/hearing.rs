@@ -79,6 +79,10 @@ fn is_saved(entry: &OutputCalibration) -> bool {
 }
 
 /// What plays of it, in the window's words. Never a number: what somebody hears is their own.
+///
+/// Asked of the spec the lane plays, not of the switch: gains that are all 0, or damaged ones, are
+/// saved and switched on and still play nothing.
 pub(super) fn summary(entry: &OutputCalibration) -> Option<String> {
-    (entry.hearing_on && is_saved(entry)).then(|| tr(HEARING_CHECK))
+    let spec = entry.hearing_spec().ok().flatten();
+    spec.map(|_| tr(HEARING_CHECK))
 }
