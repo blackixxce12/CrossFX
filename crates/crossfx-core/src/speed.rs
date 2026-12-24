@@ -3,8 +3,8 @@
 //!
 //! CrossFX cannot slow or speed a live stream on its output: the buffer would grow or run dry.
 //! Only the source can change its tempo, so a browser userscript sets each player's
-//! `playbackRate` (with `preservesPitch = false`), and CrossFX adds the reverb of Slowed + Reverb
-//! where the page does not play its own (design `speed-modes/design.md` §2, §4).
+//! `playbackRate` (with `preservesPitch = false`, unless the user keeps the pitch), and CrossFX
+//! adds the reverb where the page does not play its own (design `speed-modes/design.md` §2, §4).
 //!
 //! This module holds what the settings, the loopback server, the command line and the interface
 //! share: the modes and their keys, each rate mode's quick values, slider range and default, and

@@ -417,6 +417,9 @@ pub enum SpeedReverbTrouble {
     ApoCannotApplyReverb,
 }
 
+/// The first browser script revision with the additions of 1.3.0.
+pub const ADDITIONS_SCRIPT_REV: u32 = 8;
+
 /// What the window knows of the browser script (the application's `BrowserStatus`, design
 /// §5.4), for the status lines of §3.3.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -471,6 +474,15 @@ pub struct BrowserSummary {
 }
 
 impl BrowserSummary {
+    /// Whether some page still runs a script without the additions of 1.3.0: the speeds outside
+    /// 0.5×–2×, the reverb in Normal, the rules for sites, the keys and the badge need
+    /// [`ADDITIONS_SCRIPT_REV`]. False while nothing polls.
+    #[must_use]
+    pub fn script_lacks_additions(&self) -> bool {
+        self.oldest_script
+            .is_some_and(|revision| revision < ADDITIONS_SCRIPT_REV)
+    }
+
     /// No browser script has ever connected, and none polls now, or the one that did does not
     /// answer: the modes that need one are greyed ([`UiState::speed_mode_greyed`]). Not while that
     /// cannot be known.

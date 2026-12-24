@@ -279,12 +279,17 @@ impl SiteRule {
     /// Whether this version can follow the rule: «Not supported by this version» otherwise.
     #[must_use]
     pub fn is_supported(&self) -> bool {
-        self.odd.is_none()
+        self.acts().is_some()
+    }
+
+    /// The site as the browser spells it and the mode, of a rule this version can follow.
+    fn acts(&self) -> Option<(String, SpeedMode)> {
+        let read = self.odd.is_none()
             && [SITE_KEY, MODE_KEY, RATE_KEY]
                 .iter()
-                .all(|key| !self.extra.contains_key(*key))
-            && self.speed_mode().is_some()
-            && self.host().is_some()
+                .all(|key| !self.extra.contains_key(*key));
+        let mode = self.speed_mode().filter(|_| read)?;
+        Some((self.host()?, mode))
     }
 
     /// Set the mode; Normal has no speed of its own, so the rule's goes with it. The mode's own
@@ -401,12 +406,8 @@ impl SiteRules {
             .iter()
             .take(MAX_SITE_RULES)
             .filter_map(move |rule| {
-                if !rule.is_supported() {
-                    return None;
-                }
-                let host = rule.host()?;
-                seen.insert(host.clone())
-                    .then_some((host, rule.speed_mode()?, rule))
+                let (host, mode) = rule.acts()?;
+                seen.insert(host.clone()).then_some((host, mode, rule))
             })
     }
 
@@ -415,11 +416,7 @@ impl SiteRules {
     /// # Errors
     /// There is one for the site already, the list is full, or the rule would not act.
     pub fn add(&mut self, rule: SiteRule) -> Result<(), SiteRuleError> {
-        let host = rule
-            .is_supported()
-            .then(|| rule.host())
-            .flatten()
-            .ok_or(SiteRuleError::Unsupported)?;
+        let (host, _) = rule.acts().ok_or(SiteRuleError::Unsupported)?;
         if self
             .rules
             .iter()

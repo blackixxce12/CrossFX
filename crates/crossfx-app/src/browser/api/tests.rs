@@ -1452,6 +1452,16 @@ fn the_pitch_is_kept_in_every_mode_when_asked_and_is_no_new_mode() {
 
 #[test]
 fn a_script_before_the_eighth_revision_gets_the_nearest_speed_it_takes() {
+    // The window asks for an update by the same number.
+    let window = crossfx_ui::state::ADDITIONS_SCRIPT_REV;
+    assert_eq!(u32::from(FIRST_WIDE_REV), window);
+    let summary = |oldest_script| crossfx_ui::state::BrowserSummary {
+        oldest_script,
+        ..Default::default()
+    };
+    assert!(summary(Some(window - 1)).script_lacks_additions());
+    assert!(!summary(Some(window)).script_lacks_additions());
+    assert!(!summary(None).script_lacks_additions());
     let mut rig = rig();
     for (mode, rate, old) in [
         (SpeedMode::Speed, 3.0, 2.0),
