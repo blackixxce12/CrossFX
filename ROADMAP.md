@@ -179,6 +179,20 @@ and run the driver checks in CI again.
 Left for later: a hearing test (K4), a calibrated-microphone-file importer for full-range
 correction, the AutoEq database download, and subwoofer alignment.
 
+### Settings and dialogs in windows of their own
+
+Planned for after 1.3.0. As in the original FxSound, Settings, preset import and export and the
+questions CrossFX asks would open as separate windows, and so would CrossFX's own calibration
+wizards and changelog. Today they are all drawn inside the main window, which grows to fit them.
+
+- **Windows** comes first.
+- **Linux** waits for a check on real hardware. On Hyprland with the NVIDIA driver a second window
+  opened at the right size and stayed empty, and we have found no fix for that in egui, the toolkit
+  CrossFX is drawn with, up to version 0.38.1. Two more faults of second windows on Wayland are open
+  there: [#5145](https://github.com/emilk/egui/issues/5145), a freeze when the main window covers
+  the second one, and [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after
+  closing. Until this works, the dialogs stay inside the main window there.
+
 ### A microphone without VB-CABLE: the virtual USB microphone (Windows)
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
