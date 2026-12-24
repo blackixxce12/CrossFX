@@ -2487,3 +2487,163 @@ fn a_measurement_is_unavailable_while_the_effect_does_not_play() {
     app.audio_mode = None;
     assert!(!busy(&app), "another sound mode");
 }
+
+// ------------------------------------------------------------------- the additions of 1.3.0
+
+/// The state's `field` comes to `value`.
+fn served(addr: SocketAddr, key: &str, field: &str, value: &Value) {
+    let body = state_until(addr, key, |body| body[field] == *value);
+    assert_eq!(body[field], *value, "{field}");
+}
+
+#[test]
+fn the_browser_panes_additions_reach_the_settings_the_pane_and_the_browser() {
+    use crossfx_core::{PageAction, PageKey};
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir, key) = serving();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
+    let addr = app.browser_address().unwrap();
+    let mut pane = app.settings_state();
+    assert_eq!(state(addr, &key)["preserves_pitch"], false);
+
+    app.handle_settings(&A::SetSpeedKeepPitch(true), &mut pane);
+    assert!(app.settings.speed_keep_pitch && pane.settings.speed_keep_pitch);
+    served(addr, &key, "preserves_pitch", &true.into());
+
+    app.handle_settings(&A::SetSpeedWideRange(true), &mut pane);
+    app.handle_settings(
+        &A::SetSpeedRate {
+            mode: SpeedMode::Speed,
+            hundredths: 300,
+        },
+        &mut pane,
+    );
+    assert_eq!(pane.settings.speed_rate_speed, 3.0);
+    assert!(app.state.speed_wide_range);
+    // The tests' poll is an old script's.
+    served(addr, &key, "rate", &2.0.into());
+    app.handle_settings(&A::SetSpeedWideRange(false), &mut pane);
+    assert_eq!(pane.settings.speed_rate_speed, 1.5);
+    served(addr, &key, "rate", &1.5.into());
+
+    for (mode, on) in [(SpeedMode::Original, true), (SpeedMode::Speed, true)] {
+        app.handle_settings(&A::SetModeReverb { mode, on }, &mut pane);
+        assert!(app.settings.mode_has_reverb(mode) && pane.settings.mode_has_reverb(mode));
+        assert!(app.state.mode_has_reverb(mode));
+    }
+    let slowed = SpeedMode::Slowed;
+    app.handle_settings(
+        &A::SetModeReverb {
+            mode: slowed,
+            on: true,
+        },
+        &mut pane,
+    );
+    assert!(!app.settings.mode_has_reverb(slowed), "Slowed has none");
+    served(addr, &key, "reverb_on", &true.into());
+
+    let add = |site: &str, hundredths| A::AddSiteRule {
+        site: site.to_owned(),
+        mode: SpeedMode::Slowed,
+        hundredths,
+    };
+    app.handle_settings(&add("https://www.youtube.com/watch", Some(70)), &mut pane);
+    app.handle_settings(&add("youtube.com", None), &mut pane);
+    app.handle_settings(&add("not a site", None), &mut pane);
+    let rules = pane.settings.speed_site_rules.as_slice();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        (rules[0].site.as_str(), rules[0].rate),
+        ("youtube.com", Some(0.7))
+    );
+    served(addr, &key, "rules", &true.into());
+    app.handle_settings(&A::SetSiteRuleRate(0, Some(80)), &mut pane);
+    assert_eq!(pane.settings.speed_site_rules.as_slice()[0].rate, Some(0.8));
+    app.handle_settings(&A::SetSiteRuleMode(0, SpeedMode::Original), &mut pane);
+    app.handle_settings(&A::SetSiteRuleMode(5, SpeedMode::Original), &mut pane);
+    let rule = &pane.settings.speed_site_rules.as_slice()[0];
+    assert_eq!(
+        (rule.speed_mode(), rule.rate),
+        (Some(SpeedMode::Original), None)
+    );
+
+    app.handle_settings(&A::UseSuggestedPageKeys, &mut pane);
+    app.handle_settings(&A::SetPageKey(PageAction::Loop, None), &mut pane);
+    app.handle_settings(
+        &A::SetPageKey(PageAction::Hold, PageKey::parse("Period")),
+        &mut pane,
+    );
+    app.handle_settings(&A::SetPageHoldRate(300), &mut pane);
+    app.handle_settings(&A::SetPageBadge(true), &mut pane);
+    let tools = &pane.settings.page_tools;
+    assert_eq!(tools.keys().count(), 4);
+    assert_eq!(tools.hold_rate(), 3.0);
+    assert!(tools.badge());
+    assert_eq!(pane.settings.page_tools, app.settings.page_tools);
+
+    app.handle_settings(&A::RemoveSiteRule(0), &mut pane);
+    app.handle_settings(&A::ClearPageKeys, &mut pane);
+    assert!(pane.settings.speed_site_rules.is_empty());
+    assert_eq!(pane.settings.page_tools.keys().count(), 0);
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn with_the_power_off_or_the_modes_hidden_no_rule_tool_or_reverb_is_served() {
+    let mut settings = Settings {
+        speed_keep_pitch: true,
+        speed_reverb_in_normal: true,
+        ..Settings::default()
+    };
+    settings.page_tools.set_badge(true);
+    let site = crossfx_core::site_rules::normalise_site("a.example").unwrap();
+    settings
+        .speed_site_rules
+        .add(crossfx_core::SiteRule::new(
+            &site,
+            SpeedMode::SlowedReverb,
+            None,
+        ))
+        .unwrap();
+    let (mut app, _engine, _dir, _key) = serving_with(settings);
+    let on = app.browser_snapshot();
+    assert_eq!(on.mode, SpeedMode::Original);
+    assert!(on.reverb_on && on.keep_pitch && on.page.is_some());
+    assert_eq!(on.rules.len(), 1);
+    app.handle(&[UiAction::TogglePower]);
+    let off = |app: &App| Snapshot {
+        crossfx_available: app.browser_snapshot().crossfx_available,
+        ..Snapshot::normal()
+    };
+    assert_eq!(app.browser_snapshot(), off(&app));
+    assert_eq!(
+        app.reverb_state(),
+        (ReverbState::Unavailable, Some(ReverbReason::PowerOff))
+    );
+    app.handle(&[UiAction::TogglePower]);
+    assert_eq!(app.browser_snapshot(), on);
+    app.set_speed_modes_off(true);
+    assert_eq!(app.browser_snapshot(), off(&app));
+    assert_eq!(app.reverb_state(), (ReverbState::Off, None));
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn the_reverb_in_speed_reaches_the_speakers_when_the_page_cannot_play_it() {
+    let (mut app, engine, _dir, key) = serving_with(Settings {
+        speed_reverb_in_speed: true,
+        ..Settings::default()
+    });
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
+    let (_, since) = app.browser_versions().unwrap();
+    poll(&app, &key, "f1", since, 1);
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::DEFAULT_HALL);
+    assert_eq!(app.reverb_state(), (ReverbState::On, None));
+    // Slowed has none.
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::Off);
+    assert_eq!(app.reverb_state(), (ReverbState::Off, None));
+    app.stop_the_browser_server();
+}

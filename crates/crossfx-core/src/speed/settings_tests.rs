@@ -598,25 +598,15 @@ fn the_reverb_joins_normal_and_speed_only_when_asked() {
     let mut s = Settings::default();
     let has = |s: &Settings| SpeedMode::ALL.map(|mode| s.mode_has_reverb(mode));
     assert_eq!(has(&s), [false, false, false, true]);
-    assert!(!s.speed_reverb_wanted());
     s.speed_reverb_in_normal = true;
     assert_eq!(has(&s), [true, false, false, true]);
-    assert!(s.speed_reverb_wanted());
     s.speed_reverb_in_normal = false;
     s.speed_reverb_in_speed = true;
     assert_eq!(has(&s), [false, false, true, true]);
-    assert!(!s.speed_reverb_wanted(), "the mode in effect is Normal");
-    let site = crate::site_rules::normalise_site("a.example").expect("a site");
-    s.speed_site_rules
-        .add(crate::SiteRule::new(&site, SpeedMode::Speed, None))
-        .expect("added");
-    assert!(s.speed_reverb_wanted(), "a rule asks for it");
-    s.power = false;
-    assert!(!s.speed_reverb_wanted());
 }
 
 #[test]
-fn the_rules_resolve_to_the_modes_own_speed_or_theirs_and_rest_with_the_modes() {
+fn the_rules_resolve_to_the_modes_own_speed_or_theirs() {
     let mut s = with_the_additions();
     let site = |text| crate::site_rules::normalise_site(text).expect("a site");
     for (name, mode, rate) in [
@@ -646,11 +636,6 @@ fn the_rules_resolve_to_the_modes_own_speed_or_theirs_and_rest_with_the_modes() 
     assert_eq!(resolved(&s)[0].1, Some(1.5));
     s.set_speed_wide_range(true);
     assert_eq!(resolved(&s)[1].1, Some(0.3), "the rule keeps its own");
-    s.speed_modes_off = true;
-    assert!(resolved(&s).is_empty());
-    s.speed_modes_off = false;
-    s.power = false;
-    assert!(resolved(&s).is_empty());
 }
 
 #[test]

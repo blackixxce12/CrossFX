@@ -160,6 +160,11 @@ const KEYS: [(&str, &str); 65] = [
     ("NumpadDecimal", "Num."),
 ];
 
+/// The `KeyboardEvent.code` of every key a page tool can have; the script has the same list.
+pub fn page_codes() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().map(|(code, _)| *code)
+}
+
 /// The one modifier a page key may have, as the settings file spells it.
 const SHIFT: &str = "Shift";
 

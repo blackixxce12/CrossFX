@@ -30,18 +30,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use crossfx_core::{DeviceDirection, ModeReverb, SpeedMode};
+use crossfx_core::site_rules::normalise_site;
+use crossfx_core::{DeviceDirection, ModeReverb, SiteRule, SpeedMode};
 
 use super::App;
 use super::words::Words;
 use crate::browser::secrets::{BrowserFile, Origin};
 use crate::browser::{
-    self, BrowserEvent, BrowserStatus, NonceKind, ReverbParams, Server, ServerConfig, Snapshot,
-    StartError, managers,
+    self, BrowserEvent, BrowserStatus, NonceKind, ReverbParams, ServedPage, Server, ServerConfig,
+    Snapshot, StartError, managers,
 };
 use crate::events::AppEvent;
 use crossfx_core::messages::{DspEvent, UiToAudio};
-use crossfx_ui::dialogs::settings::SettingsState;
+use crossfx_ui::dialogs::settings::{SettingsAction, SettingsState};
 use crossfx_ui::state::{
     BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_SILENT_NOTICE,
     SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
@@ -480,11 +481,29 @@ impl App {
     /// hidden.
     #[must_use]
     pub fn effective_speed_mode(&self) -> SpeedMode {
-        if self.state.power && !self.speed_modes_hidden() {
+        if self.speed_modes_run() {
             self.settings.speed_mode
         } else {
             SpeedMode::Original
         }
+    }
+
+    /// Whether the speed modes act at all: the power is on and they are not hidden. Without that
+    /// no mode, rule, page tool or reverb reaches the browser.
+    #[must_use]
+    fn speed_modes_run(&self) -> bool {
+        self.state.power && !self.speed_modes_hidden()
+    }
+
+    /// Whether the settings give the browser's players the reverb anywhere: in the selected mode,
+    /// or by a rule for some site. The power and the hidden modes are not asked.
+    fn reverb_asked(&self) -> bool {
+        self.settings.mode_has_reverb(self.settings.speed_mode)
+            || self
+                .settings
+                .resolved_site_rules()
+                .iter()
+                .any(|rule| rule.reverb_on)
     }
 
     /// Whether the speed modes are hidden: by the user's opt-out, or at Everything.
@@ -597,12 +616,11 @@ impl App {
     /// The reverb's state and reason, as `--status` reports them (design §5.4).
     #[must_use]
     pub fn reverb_state(&self) -> (ReverbState, Option<ReverbReason>) {
-        let selected = self.settings.speed_mode;
-        if selected == SpeedMode::SlowedReverb && !self.state.power && !self.speed_modes_hidden() {
-            return (ReverbState::Unavailable, Some(ReverbReason::PowerOff));
-        }
-        if self.effective_speed_mode() != SpeedMode::SlowedReverb {
+        if self.speed_modes_hidden() || !self.reverb_asked() {
             return (ReverbState::Off, None);
+        }
+        if !self.state.power {
+            return (ReverbState::Unavailable, Some(ReverbReason::PowerOff));
         }
         let reason = self.crossfx_reverb_unavailable();
         // Sending the selected Custom blob to an APO that has not yet proved minor 1 is
@@ -625,7 +643,7 @@ impl App {
 
     /// What the speakers' chain runs for the speed modes: the configured reverb (the legacy
     /// Hall by default, or the chosen type and its sliders) at the current strength while the
-    /// gate is up, the effective mode is Slowed + Reverb, CrossFX's reverb can sound and the
+    /// gate is up, the mode or a site's rule has the reverb, CrossFX's reverb can sound and the
     /// power is on; off otherwise (design §4.5, answer 9.4).
     ///
     /// `ApoCannotApplyReverb` does not withhold the snapshot: a Custom type needs a v1.1 blob
@@ -640,11 +658,7 @@ impl App {
             None | Some(ReverbReason::ApoCannotApplyReverb) => true,
             Some(_) => false,
         };
-        if self.browser.engaged
-            && self.state.power
-            && self.effective_speed_mode() == SpeedMode::SlowedReverb
-            && send_ok
-        {
+        if self.browser.engaged && self.speed_modes_run() && self.reverb_asked() && send_ok {
             self.settings.mode_reverb()
         } else {
             ModeReverb::Off
@@ -653,14 +667,32 @@ impl App {
 
     /// The snapshot the server serves (design §2.3).
     fn browser_snapshot(&self) -> Snapshot {
-        let mode = self.effective_speed_mode();
-        let strength = self.settings.reverb_strength().percent();
-        let resolved = self.settings.reverb_config().resolve(strength);
+        let crossfx_available = self.crossfx_reverb_unavailable().is_none();
+        // The rules, the page tools and the reverb rest with the modes.
+        if !self.speed_modes_run() {
+            return Snapshot {
+                crossfx_available,
+                ..Snapshot::normal()
+            };
+        }
+        let settings = &self.settings;
+        let mode = settings.speed_mode;
+        let strength = settings.reverb_strength().percent();
+        let resolved = settings.reverb_config().resolve(strength);
         Snapshot {
             mode,
-            rate: self.settings.speed_rates().rate(mode),
+            rate: settings.speed_rates().rate(mode),
             reverb: Some(ReverbParams::from_resolved(&resolved)),
-            crossfx_available: self.crossfx_reverb_unavailable().is_none(),
+            crossfx_available,
+            keep_pitch: settings.speed_keep_pitch,
+            reverb_on: settings.mode_has_reverb(mode),
+            rules: settings.resolved_site_rules().into(),
+            page: ServedPage::new(
+                &settings.page_tools,
+                settings.speed_keep_pitch,
+                &crossfx_core::i18n::tr,
+            )
+            .map(Arc::new),
         }
     }
 
@@ -869,6 +901,71 @@ impl App {
         }
     }
 
+    /// What Settings ▸ Browser asks of the additions of 1.3.0: the pitch, the wide range, the
+    /// reverb in Normal and Speed, the rules for sites and the page tools. Anything else changes
+    /// nothing.
+    pub(super) fn change_speed_extras(&mut self, action: &SettingsAction) {
+        use SettingsAction as A;
+        use crossfx_ui::speed::from_hundredths;
+        let settings = &mut self.settings;
+        let changed = match action {
+            A::SetSpeedKeepPitch(on) => {
+                std::mem::replace(&mut settings.speed_keep_pitch, *on) != *on
+            }
+            A::SetSpeedWideRange(on) => settings.set_speed_wide_range(*on),
+            A::SetModeReverb { mode, on } => match mode {
+                SpeedMode::Original => {
+                    std::mem::replace(&mut settings.speed_reverb_in_normal, *on) != *on
+                }
+                SpeedMode::Speed => {
+                    std::mem::replace(&mut settings.speed_reverb_in_speed, *on) != *on
+                }
+                SpeedMode::Slowed | SpeedMode::SlowedReverb => false,
+            },
+            A::AddSiteRule {
+                site,
+                mode,
+                hundredths,
+            } => normalise_site(site).is_some_and(|site| {
+                settings
+                    .speed_site_rules
+                    .add(SiteRule::new(&site, *mode, hundredths.map(from_hundredths)))
+                    // Never the site: the log goes into bug reports.
+                    .inspect_err(|err| log::info!("the rule for a site not added: {err:?}"))
+                    .is_ok()
+            }),
+            A::SetSiteRuleMode(index, mode) => settings
+                .speed_site_rules
+                .get_mut(*index)
+                .is_some_and(|rule| {
+                    let old = rule.clone();
+                    rule.set_mode(*mode);
+                    *rule != old
+                }),
+            A::SetSiteRuleRate(index, hundredths) => settings
+                .speed_site_rules
+                .get_mut(*index)
+                .is_some_and(|rule| {
+                    let old = rule.clone();
+                    rule.set_rate(hundredths.map(from_hundredths));
+                    *rule != old
+                }),
+            A::RemoveSiteRule(index) => settings.speed_site_rules.remove(*index),
+            A::SetPageBadge(on) => settings.page_tools.set_badge(*on),
+            A::SetPageHoldRate(hundredths) => settings
+                .page_tools
+                .set_hold_rate(from_hundredths(*hundredths)),
+            A::SetPageKey(action, key) => settings.page_tools.set_key(*action, *key),
+            A::UseSuggestedPageKeys => settings.page_tools.use_suggested_keys(),
+            A::ClearPageKeys => settings.page_tools.clear_keys(),
+            _ => false,
+        };
+        if changed {
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
     /// Hide the speed modes, or show them again (9.15 b): hidden stops the server, after it has
     /// served Normal for its grace.
     pub fn set_speed_modes_off(&mut self, off: bool) {
@@ -990,6 +1087,12 @@ impl App {
         pane.speed_rate_slowed_reverb = live.speed_rate_slowed_reverb;
         pane.speed_reverb_strength = live.speed_reverb_strength;
         pane.speed_reverb_config = live.speed_reverb_config;
+        pane.speed_keep_pitch = live.speed_keep_pitch;
+        pane.speed_wide_range = live.speed_wide_range;
+        pane.speed_reverb_in_normal = live.speed_reverb_in_normal;
+        pane.speed_reverb_in_speed = live.speed_reverb_in_speed;
+        pane.speed_site_rules.clone_from(&live.speed_site_rules);
+        pane.page_tools.clone_from(&live.page_tools);
     }
 
     // ------------------------------------------------------------------------------ the window
@@ -1057,6 +1160,9 @@ impl App {
         state.reverb_strength = self.settings.reverb_strength();
         state.speed_mode_remember = self.settings.speed_mode_remember;
         state.speed_modes_hidden = hidden;
+        state.speed_wide_range = self.settings.speed_wide_range;
+        state.speed_reverb_in_normal = self.settings.speed_reverb_in_normal;
+        state.speed_reverb_in_speed = self.settings.speed_reverb_in_speed;
         state.speed_effective = effective;
         state.browser = browser;
     }

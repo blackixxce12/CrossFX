@@ -125,6 +125,23 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("level.label()", &[]),
     // The speed modes (`SpeedMode::label`, item 3.10).
     ("mode.label()", &[]),
+    // The words of the CFX badge's panel (`PAGE_TEXT` in `crossfx-app/src/browser/api.rs`).
+    (
+        "page_word",
+        &[
+            "Speed mode of CrossFX",
+            "Rule for this site",
+            "This tab only",
+            "Slower",
+            "Faster",
+            "Normal speed",
+            "Set A",
+            "Set B",
+            "Stop repeat",
+            "Hide until reload",
+            "Live stream: the speed stays normal",
+        ],
+    ),
     // The reverb types (`ReverbAlgorithm::label`, Slowed + Reverb).
     ("algorithm.label()", &[]),
     // The six acoustic reverb sliders (`ReverbField::caption` in `dialogs/settings.rs`).

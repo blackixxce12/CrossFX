@@ -1581,13 +1581,10 @@ impl Settings {
         }
     }
 
-    /// The rules for sites that act, with their speeds and the reverb worked out. None with the
-    /// power off or the speed modes hidden.
+    /// The rules for sites that act, with their speeds and the reverb worked out. Whether the
+    /// power is on and the speed modes shown is the caller's to ask: no rule applies otherwise.
     #[must_use]
     pub fn resolved_site_rules(&self) -> Vec<crate::ResolvedRule> {
-        if !self.power || self.speed_modes_hidden() {
-            return Vec::new();
-        }
         let rates = self.speed_rates();
         self.speed_site_rules
             .active()
@@ -1601,19 +1598,6 @@ impl Settings {
                 reverb_on: self.mode_has_reverb(mode),
             })
             .collect()
-    }
-
-    /// Whether the browser's players get the reverb anywhere: in the mode in effect, or by a rule
-    /// for some site. Never with the power off or the speed modes hidden.
-    #[must_use]
-    pub fn speed_reverb_wanted(&self) -> bool {
-        self.power
-            && !self.speed_modes_hidden()
-            && (self.mode_has_reverb(self.speed_mode)
-                || self
-                    .speed_site_rules
-                    .active()
-                    .any(|(_, mode, _)| self.mode_has_reverb(mode)))
     }
 
     /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate_in`]).

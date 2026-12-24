@@ -87,8 +87,9 @@ use crossfx_core::reverb::{
 };
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
-    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, ReverbAlgorithm, ReverbConfig,
-    Settings, SpeedMode, ThemeMode, ThemePreset, VisualizerStyle, WindowsLook, WindowsParity,
+    InterfaceFont, NoiseSuppressionOverride, PageAction, PageKey, ParityClass, Platform,
+    ReverbAlgorithm, ReverbConfig, Settings, SpeedMode, ThemeMode, ThemePreset, VisualizerStyle,
+    WindowsLook, WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -1940,6 +1941,40 @@ pub enum SettingsAction {
     SetReverbConfig(ReverbConfig),
     /// «Запоминать режим скорости после перезапуска».
     SetSpeedRemember(bool),
+    /// «Keep the original pitch».
+    SetSpeedKeepPitch(bool),
+    /// «Wider speed range (0.25×–4×)»: off, the speeds outside the ordinary range come back into
+    /// it.
+    SetSpeedWideRange(bool),
+    /// «Also add the reverb in: Normal» and «… Speed». The other two modes have no such switch,
+    /// and asking for one changes nothing.
+    SetModeReverb { mode: SpeedMode, on: bool },
+    /// «Add a site…»: what the user typed, a link or a name, with the mode and the site's own
+    /// speed in hundredths (`None`: the mode's). The pane checks it first
+    /// ([`crossfx_core::site_rules::normalise_site`], the list for a second rule and for
+    /// [`crossfx_core::site_rules::MAX_SITE_RULES`]); one that cannot be added changes nothing.
+    AddSiteRule {
+        site: String,
+        mode: SpeedMode,
+        hundredths: Option<u32>,
+    },
+    /// The mode of the rule at this place in `Settings::speed_site_rules`; its own speed goes
+    /// with the old mode.
+    SetSiteRuleMode(usize, SpeedMode),
+    /// Its own speed in hundredths, or the mode's.
+    SetSiteRuleRate(usize, Option<u32>),
+    /// «Remove».
+    RemoveSiteRule(usize),
+    /// «Show the CFX badge on pages with a player».
+    SetPageBadge(bool),
+    /// «Speed while held», in hundredths.
+    SetPageHoldRate(u32),
+    /// A key on the page, or none.
+    SetPageKey(PageAction, Option<PageKey>),
+    /// «Use suggested keys».
+    UseSuggestedPageKeys,
+    /// «Clear all».
+    ClearPageKeys,
     /// «Установить скрипт для браузера…», «Обновить скрипт для браузера…» or «Установить
     /// заново…»: an `install` link opened in the browser, the script following in its own tab.
     InstallBrowserScript,

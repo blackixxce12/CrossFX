@@ -808,6 +808,12 @@ pub struct UiState {
     /// The speed modes are hidden: by «Показывать режимы скорости» or at «Like the original
     /// FxSound LLC» = Everything. No selector, no menu rows.
     pub speed_modes_hidden: bool,
+    /// «Wider speed range (0.25×–4×)»: what [`SpeedMode::rate_range_in`] and
+    /// [`SpeedMode::quick_values_in`] are asked with.
+    pub speed_wide_range: bool,
+    /// «Also add the reverb in: Normal» and «… Speed» ([`UiState::mode_has_reverb`]).
+    pub speed_reverb_in_normal: bool,
+    pub speed_reverb_in_speed: bool,
     /// What the window knows of the browser script.
     pub browser: BrowserSummary,
 }
@@ -887,6 +893,9 @@ impl Default for UiState {
             reverb_strength: ReverbStrength::DEFAULT,
             speed_mode_remember: false,
             speed_modes_hidden: false,
+            speed_wide_range: false,
+            speed_reverb_in_normal: false,
+            speed_reverb_in_speed: false,
             browser: BrowserSummary::default(),
         }
     }
@@ -967,6 +976,17 @@ impl UiState {
     #[must_use]
     pub fn speed_mode_greyed(&self, mode: SpeedMode) -> bool {
         mode.is_rate_mode() && mode != self.speed_mode && self.browser.script_missing()
+    }
+
+    /// Whether `mode` gives the browser's players the reverb, as
+    /// [`crossfx_core::Settings::mode_has_reverb`] says.
+    #[must_use]
+    pub const fn mode_has_reverb(&self, mode: SpeedMode) -> bool {
+        match mode {
+            SpeedMode::Original => self.speed_reverb_in_normal,
+            SpeedMode::Speed => self.speed_reverb_in_speed,
+            SpeedMode::Slowed | SpeedMode::SlowedReverb => mode.has_reverb(),
+        }
     }
 
     /// [`Self::crossfx_tips_shown`] for a control of the lane on screen: the level sliders, the
