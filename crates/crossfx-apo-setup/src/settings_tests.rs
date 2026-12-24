@@ -1307,6 +1307,69 @@ fn an_output_setting_that_cannot_be_put_back_is_a_failure() {
     }
 }
 
+/// The record of what was changed cannot be read: the removal must not end as if nothing had been.
+#[test]
+fn a_record_that_cannot_be_read_is_a_failed_removal() {
+    let deadline = || Deadline::starting_now(Duration::from_secs(60));
+    let render_only = Options {
+        render_only: true,
+        ..Options::default()
+    };
+    let mut os = silent_output();
+    let before = values(&mut os);
+    run_output(&mut os, OUTPUT_ON);
+    let record = os.settings_record.clone();
+    assert!(record.is_some());
+    os.fail_read_settings_record = true;
+    let report = engine::remove(&mut os, &deadline(), &render_only);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("read_settings_record")),
+        "{:?}",
+        report.lines
+    );
+    assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+    assert_eq!(os.settings_record, record);
+    // The finalizer does not end the removal either while it cannot read it.
+    os.host.boot_marker += 10_000_000_000;
+    let mut again = os.clone();
+    assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Failed);
+    assert!(os.state.as_ref().is_some_and(|state| state.pending_removal));
+    os.clear_faults();
+    assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Changed);
+    assert_eq!(values(&mut os), before);
+    assert_eq!(os.settings_record, None);
+    // Or the next removal.
+    again.clear_faults();
+    let report = engine::remove(&mut again, &deadline(), &render_only);
+    assert_ne!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(values(&mut again), before);
+    assert_eq!(again.settings_record, None);
+
+    // Damaged or of a newer version: no later run can do more, so the removal goes through and
+    // says what stays, once.
+    for whole in [false, true] {
+        let mut os = silent_output();
+        run_output(&mut os, OUTPUT_ON);
+        os.settings_record_unreadable = true;
+        let report = if whole {
+            engine::unhook(&mut os, &deadline(), &Options::default())
+        } else {
+            engine::remove(&mut os, &deadline(), &render_only)
+        };
+        assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+        let said = report
+            .lines
+            .iter()
+            .filter(|line| *line == crate::settings::UNREADABLE);
+        assert_eq!(said.count(), 1, "{:?}", report.lines);
+        assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+    }
+}
+
 #[test]
 fn an_output_that_cannot_be_set_up_keeps_its_switches() {
     // Unknown, gone, or not a device of its own.

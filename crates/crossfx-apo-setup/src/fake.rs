@@ -188,6 +188,8 @@ pub struct FakeOs {
     pub settings_record: Option<Record>,
     /// The record is there but not one of ours.
     pub settings_record_unreadable: bool,
+    /// Fail `read_settings_record`.
+    pub fail_read_settings_record: bool,
     /// How many changing calls were made.
     pub mutations: u32,
     /// Fail the changing call of this 1-based number, once.
@@ -298,6 +300,7 @@ impl Default for FakeOs {
             raw_settings: BTreeMap::new(),
             settings_record: None,
             settings_record_unreadable: false,
+            fail_read_settings_record: false,
             mutations: 0,
             fail_mutation_at: None,
             fail_next_too: false,
@@ -477,6 +480,7 @@ impl FakeOs {
         self.fail_next_too = false;
         self.dead_after = None;
         self.fail_write_setting = false;
+        self.fail_read_settings_record = false;
     }
 
     /// Whether every logged call is read-only (no mutating or precondition method).
@@ -1040,6 +1044,9 @@ impl Os for FakeOs {
 
     fn read_settings_record(&mut self) -> Result<RecordRead, OsError> {
         self.log("read_settings_record");
+        if self.fail_read_settings_record {
+            return Err(OsError::new("read_settings_record", 5));
+        }
         if self.settings_record_unreadable {
             return Ok(RecordRead::Unreadable);
         }

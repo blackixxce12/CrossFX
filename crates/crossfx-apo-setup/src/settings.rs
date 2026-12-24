@@ -1178,6 +1178,15 @@ pub fn unreadable<O: Os>(os: &mut O) -> bool {
     load(os).is_err()
 }
 
+/// Whether the record is there and readable, but damaged or of a newer version.
+pub fn damaged<O: Os>(os: &mut O) -> bool {
+    match os.read_settings_record() {
+        Ok(RecordRead::Present(record)) => !record.is_valid(),
+        Ok(RecordRead::Unreadable) => true,
+        Ok(RecordRead::Absent) | Err(_) => false,
+    }
+}
+
 /// The endpoints of `flow` the record names; none when it cannot be read.
 pub fn recorded<O: Os>(os: &mut O, flow: Flow) -> Vec<String> {
     load(os)
@@ -1193,10 +1202,18 @@ pub fn recorded<O: Os>(os: &mut O, flow: Flow) -> Vec<String> {
 }
 
 /// Give back the settings of every output (`remove`, `unhook`, `finalize`). Returns whether
-/// anything changed and what went wrong.
+/// anything changed and what went wrong. A record Windows does not let us read now is a failure:
+/// it may name switches, and it stays for the next run. One that is damaged or of a newer version
+/// is not: no later run could do more with it ([`damaged`]).
 pub fn restore_outputs<O: Os>(os: &mut O) -> (bool, Vec<String>) {
     let mut changed = false;
     let mut lines = Vec::new();
+    if let Err(error) = os.read_settings_record() {
+        lines.push(format!(
+            "settings: the record of changed endpoint values could not be read: {error}"
+        ));
+        return (changed, lines);
+    }
     for guid in recorded(os, Flow::Render) {
         let result = os
             .read_endpoint(&guid)
