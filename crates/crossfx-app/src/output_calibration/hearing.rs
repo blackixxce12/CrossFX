@@ -501,6 +501,9 @@ impl Wizard {
     /// Off the page: what is not saved is dropped, and what is saved plays again.
     fn leave_hearing(&mut self, commands: &mut Vec<Command>) {
         self.go(OcPage::Start, commands);
+        // "Louder" on the channel check's pages plays the last sound again: never a tone.
+        self.sent = None;
+        self.slider_limits = false;
         self.hearing = State {
             rests: self.hearing.rests,
             ..State::default()

@@ -755,6 +755,25 @@ fn a_check_that_rests_is_not_spoken_of_once_everything_is_removed() {
     assert_eq!(wizard.view().message, None);
 }
 
+/// "Louder" on the channel check's pages plays the last sound of theirs again, never a tone.
+#[test]
+fn a_tone_is_not_played_again_by_the_channel_check() {
+    let (mut wizard, mut now) = open_with(context());
+    let first = start(&mut wizard, Listener::Headphones, now);
+    go_through(&mut wizard, first, &mut now, hears(EVEN));
+    act(&mut wizard, HearingAction::Back, now);
+    wizard.act(OcAction::Begin, now);
+    wizard.act(OcAction::Listen(Listener::Headphones), now);
+    assert_eq!(wizard.page(), OcPage::Sides);
+    assert!(!wizard.view().can_louder, "nothing was played here");
+    assert!(wizard.act(OcAction::Louder, now).is_empty());
+    // One of its own is.
+    let played = only(&wizard.act(OcAction::Play(0), now));
+    ended(&mut wizard, played.generation, now);
+    let louder = only(&wizard.act(OcAction::Louder, now));
+    assert_eq!(louder.sound, ProbeSound::Channel(0));
+}
+
 #[test]
 fn a_saved_check_is_removed_alone_and_the_entry_with_it_when_nothing_else_is_in_it() {
     let mut both = saved_profile();
