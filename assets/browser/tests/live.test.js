@@ -306,6 +306,9 @@ test('stall guard: only smooth playing counts: a wait, a pause or an empty buffe
   f.el.fire('playing');
   f.t.clock.advance(29000);
   assert.equal(f.el.playbackRate, 1, 'after a wait');
+  f.el.fire('waiting');            // and no `playing` yet
+  f.t.clock.advance(20000);
+  assert.equal(f.el.playbackRate, 1, 'in one');
   f.el.pause();
   f.t.clock.advance(300000);
   assert.equal(f.el.playbackRate, 1, 'a pause is no playing');
