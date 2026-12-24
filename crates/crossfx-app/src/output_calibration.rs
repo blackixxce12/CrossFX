@@ -1269,6 +1269,15 @@ impl Wizard {
     /// waited too long (design §4.4); and the measurement's own safety deadline and per-generation
     /// `slider_limits`.
     pub(crate) fn tick(&mut self, report: ProbeReport, now: Instant) -> Vec<Command> {
+        let mut commands = self.follow_sounds(report, now);
+        if self.page == OcPage::Hearing {
+            commands.extend(self.hearing_tick(report, now));
+        }
+        commands
+    }
+
+    /// The measurement and the sound asked for last, by the probe's `report`.
+    fn follow_sounds(&mut self, report: ProbeReport, now: Instant) -> Vec<Command> {
         let mut commands = Vec::new();
         // A measurement pending past its safety deadline is stopped and reported as interrupted,
         // so a hung engine can never leave the page saying "Measuring…" forever.

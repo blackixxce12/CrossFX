@@ -2138,7 +2138,7 @@ response_right = ["PK 900 1.1 0.5"]
             assert_eq!(spec.response, None, "{to}");
             assert_eq!(spec.hearing, whole.hearing);
         }
-        let seven = vec!["\"PK 900 1 1\""; 7].join(", ");
+        let seven = ["\"PK 900 1 1\""; 7].join(", ");
         let many = SIDES.replace("\"PK 900 1.1 0.5\"", &seven);
         assert!(entry(&format!("{FULL}{many}")).response_spec().is_err());
     }

@@ -1040,6 +1040,21 @@ impl Page<'_, '_> {
 
 fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     page.heading(&tr(TITLE));
+    // With every part saved the switches are more rows than the page was made for: they then stand
+    // closer, so that the notes under them keep above the message.
+    let switches = [
+        view.channel_check,
+        view.profile,
+        view.hearing_switch,
+        view.delay_switch,
+        view.room_switch,
+        view.response_switch,
+    ];
+    let closer = if switches.iter().flatten().count() > 4 {
+        layout::GAP / 2.0
+    } else {
+        0.0
+    };
     match &view.saved {
         Some(saved) => page.words(saved, 1.0),
         None if view.saved_off => page.words(&tr(SAVED_OFF), 2.0),
@@ -1047,14 +1062,17 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     }
     if let Some(on) = view.channel_check {
         page.tick(&tr(CHANNEL_CHECK), on, OcAction::ChannelCheck);
+        page.y -= closer;
     }
     if let Some(on) = view.profile {
         page.tick(&tr(HEADPHONE_PROFILE), on, OcAction::Profile);
+        page.y -= closer;
     }
     if let Some(on) = view.hearing_switch {
         page.tick(&tr(HEARING_CHECK), on, |on| {
             OcAction::Hearing(HearingAction::On(on))
         });
+        page.y -= closer;
     }
     let (open_profile, open_hearing) = (tr(OPEN_PROFILE), tr(OPEN_HEARING));
     let mut opens = vec![(open_profile.as_str(), OcAction::OpenProfile, true)];
@@ -1098,6 +1116,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                     OcAction::TimingOn,
                     view.timing_editable,
                 );
+                page.y -= closer;
             }
             if let Some(on) = view.room_switch {
                 let rect = page.row(22.0);
@@ -1108,6 +1127,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                     OcAction::RoomOn,
                     view.timing_editable,
                 );
+                page.y -= closer;
             }
             if let Some(on) = view.response_switch {
                 let rect = page.row(22.0);
@@ -1118,6 +1138,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                     |on| OcAction::MicFile(MicFileAction::ResponseOn(on)),
                     view.timing_editable,
                 );
+                page.y -= closer;
             }
         }
     }

@@ -866,8 +866,9 @@ impl OutputDsp {
         (!muted, slider_limits)
     }
 
-    /// The equal gains of a measurement and of the hearing check's tone ([`crossfx_dsp::probe::measure_channel_gains`]): no
-    /// Balance and no per-channel ratio, only the common safe slider/cap level.
+    /// The equal gains of a measurement and of the hearing check's tone
+    /// ([`crossfx_dsp::probe::measure_channel_gains`]): no Balance and no per-channel ratio, only the
+    /// common safe slider/cap level.
     fn measure_probe_gains(&self, cap_db: f32) -> ([f32; CHANNELS], bool) {
         let muted = self.muted || self.system_muted;
         let channels = self.engine.channels();
@@ -908,9 +909,9 @@ impl OutputDsp {
         let armed = &self.probe_armed;
         let cap_db = armed.cap_db;
         if armed.level {
-            // A measurement, and a tone, keeps one equal gain across all channels: a slider change lowers or
-            // keeps the common level, never skewing one channel against another (Balance and
-            // per-channel ratios stay out). Never above what the probe was armed with.
+            // A measurement, and a tone, keeps one equal gain across all channels: a slider change
+            // lowers or keeps the common level, never skewing one channel against another (Balance
+            // and per-channel ratios stay out). Never above what the probe was armed with.
             let (now, _) = self.measure_probe_gains(cap_db);
             let mut gains = [0.0_f32; CHANNELS];
             for (channel, gain) in gains.iter_mut().enumerate() {
