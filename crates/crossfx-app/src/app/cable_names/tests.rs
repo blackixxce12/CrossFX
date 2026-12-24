@@ -47,8 +47,8 @@ fn the_new_names_are_told_once_with_the_old_one_and_the_way_back() {
     let said = app.state.notification.clone().expect("a notice");
     assert_eq!(
         said,
-        "The virtual cable has new names: CABLE Output (VB-Audio Virtual Cable) is now CrossFX \
-         Input (VB-Audio Virtual Cable). To have the old names back, open Settings > Audio > \
+        "The virtual cable has a new name: CABLE Output (VB-Audio Virtual Cable) is now CrossFX \
+         Input (VB-Audio Virtual Cable). To have the old name back, open Settings > Audio > \
          Cable names…"
     );
     assert_eq!(app.state.notice_link, Some(NoticeLink::CableNames));
