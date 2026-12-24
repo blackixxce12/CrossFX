@@ -914,6 +914,11 @@ impl Runtime {
             identity::PRODUCT,
             options,
             Box::new(move |cc| {
+                // Still hidden here: eframe shows the window with its first frame.
+                #[cfg(windows)]
+                if let Some(window) = cc.winit_window() {
+                    crossfx_app::win::frame::plain_edges(window);
+                }
                 let palette = runtime.app.palette();
                 theme::apply(&cc.egui_ctx, palette);
                 // The zoom factor is ours (see `fit_zoom`); Ctrl+/- must not fight it.

@@ -41,6 +41,7 @@ pub mod autostart;
 #[cfg(test)]
 mod crash_report;
 pub mod display;
+pub mod frame;
 pub mod guard;
 pub mod hotkeys;
 pub mod http;
