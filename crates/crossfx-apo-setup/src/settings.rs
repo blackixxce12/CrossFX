@@ -25,9 +25,16 @@
 //! # Giving a value back ([`given_back`])
 //! Exactly what we wrote goes back to what was there before. A list somebody changed since then
 //! keeps the change and loses only CrossFX's class. A value without a trace of ours is left alone —
-//! with one exception: if the mode-effect list is gone although we know the maker's, the maker's
-//! goes back (an older helper, or the engine's own emergency unhook, deletes a list that held only
-//! CrossFX's class and knows nothing of this record).
+//! with one exception: the mode-effect list is exactly ours without CrossFX's class. That is what
+//! an older helper, or the engine's own emergency unhook, leaves: they know nothing of this record,
+//! take our class out, and delete a list that held nothing else. So what was there before goes
+//! back, but only while Windows still knows its classes; and a copy of the maker's single effect
+//! that we had put into the list goes only while the single value is still there to take over.
+//! A list that also held the maker's effects is never deleted by those: then somebody else did, as
+//! an update of the driver does, and the maker's old list must not come back over the new effects.
+//!
+//! Values in `FxProperties` go back only while the endpoint has that key at all. Without it there
+//! is no list of ours either, and what is changed in `Properties` still goes back.
 
 use crossfx_core::apo::{
     CLSID_CAPTURE_APO, MODE_DEFAULT, MODE_RAW, MicApo, PKEY_CAPTURE_MFX_MODES, capture_mode_list,
@@ -256,6 +263,30 @@ impl Change {
             *value == self.written || self.replaced.as_ref().is_some_and(|old| old == value)
         })
     }
+
+    /// Our own mode-effect list of which `current` is what a removal without this record leaves:
+    /// the same list without CrossFX's class, or no list where it held that class alone.
+    fn remains_of(&self, current: Option<&RawValue>) -> Option<&RawValue> {
+        if self.key != SettingKey::ModeList {
+            return None;
+        }
+        let left = match current {
+            None => Vec::new(),
+            // An empty list is not something a removal leaves.
+            Some(value) => value.strings().filter(|list| !list.is_empty())?,
+        };
+        [Some(&self.written), self.replaced.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|ours| {
+                ours.strings().is_some_and(|list| {
+                    list.iter()
+                        .filter(|id| !is_our_clsid(id))
+                        .map(|id| id.trim().to_ascii_lowercase())
+                        .eq(left.iter().map(|id| id.trim().to_ascii_lowercase()))
+                })
+            })
+    }
 }
 
 /// The user's lasting choices for one endpoint: a plain `repair` or an update keeps them. The two
@@ -477,24 +508,67 @@ pub enum RecordRead {
 ///
 /// # Errors
 /// The list there now cannot be read as one, so whether it names CrossFX's class is unknown.
-fn given_back(change: &Change, current: Option<&RawValue>) -> Result<Option<RawValue>, OsError> {
+fn given_back<O: Os>(
+    os: &mut O,
+    guid: &str,
+    change: &Change,
+    current: Option<&RawValue>,
+) -> Result<Option<RawValue>, OsError> {
     if change.is_ours(current) {
         return Ok(change.prior.clone());
     }
     if change.key != SettingKey::ModeList {
         return Ok(current.cloned());
     }
-    without_our_clsid(current, change.prior.as_ref())
+    let back = if change.remains_of(current).is_some() {
+        if current.is_some()
+            && names_nothing(change.prior.as_ref())
+            && !has_single_mode_effect(os, guid)?
+        {
+            // Our copy is the only place left that names the maker's effect.
+            return Ok(current.cloned());
+        }
+        change.prior.clone()
+    } else {
+        without_our_clsid(current, change.prior.as_ref())?
+    };
+    // The list there is not the one we wrote, so time has passed since: effects Windows does not
+    // know any more would only be in the way of those the microphone has now.
+    if back.as_ref() != current && !every_class_registered(os, back.as_ref()) {
+        return without_our_clsid(current, None);
+    }
+    Ok(back)
+}
+
+fn names_nothing(list: Option<&RawValue>) -> bool {
+    list.and_then(RawValue::strings)
+        .is_none_or(|list| list.is_empty())
+}
+
+/// Whether the maker's single mode-effect value (`{d04e05a6-…},6`) names an effect.
+fn has_single_mode_effect<O: Os>(os: &mut O, guid: &str) -> Result<bool, OsError> {
+    Ok(os
+        .read_capture_endpoint(guid)?
+        .and_then(|ep| normalized_list(ep.clsid_lists.get(&6)?).ok().flatten())
+        .is_some_and(|list| !list.is_empty()))
+}
+
+/// Whether Windows can create every effect a list names.
+fn every_class_registered<O: Os>(os: &mut O, list: Option<&RawValue>) -> bool {
+    list.and_then(RawValue::strings)
+        .unwrap_or_default()
+        .iter()
+        .all(|id| os.machine_clsid_registered(id.trim()))
 }
 
 /// A mode-effect list without CrossFX's class: untouched when it does not name it, `prior` when
-/// nothing is left or there is no list.
+/// nothing is left. No list stays no list.
 fn without_our_clsid(
     current: Option<&RawValue>,
     prior: Option<&RawValue>,
 ) -> Result<Option<RawValue>, OsError> {
     let Some(value) = current else {
-        return Ok(prior.cloned());
+        return Ok(None);
     };
     let list = value
         .strings()
@@ -662,7 +736,7 @@ fn baseline<O: Os>(
     }
     let change = entry.and_then(|entry| entry.changes.iter().find(|change| change.key == key));
     let base = match (change, key) {
-        (Some(change), _) => given_back(change, current.as_ref())?,
+        (Some(change), _) => given_back(os, guid, change, current.as_ref())?,
         // Registered the ordinary way so far: the journal knows what was there before.
         (None, SettingKey::ModeList) => without_our_clsid(current.as_ref(), None)?,
         (None, SettingKey::ModeEffectModes) => {
@@ -696,9 +770,12 @@ fn plan_of(record: &Record, flow: Flow, guid: &str, choices: Choices, values: Ve
         let old_change = old.and_then(|entry| entry.changes.iter().find(|c| c.key == key));
         // What is there now differs from the way back, so it is ours: by this record, or, for a
         // microphone registered the ordinary way, by the journal, which is about to let go of it.
+        // What an older removal left of our list is explained by that list: the record names it
+        // until the new one is there, or a run cut short in between would lose the way back.
         let ours_now = found
             .clone()
-            .filter(|value| found != base && written_is_ours(key, value));
+            .filter(|value| found != base && written_is_ours(key, value))
+            .or_else(|| old_change?.remains_of(found.as_ref()).cloned());
         if target == base {
             // Ours no longer: the way back stays on record until the value is back.
             if found != target {
@@ -1005,7 +1082,7 @@ pub fn vendor_effects_of<O: Os>(
     for change in entry.into_iter().flat_map(|entry| &entry.changes) {
         let current = os.read_setting(Flow::Capture, &ep.guid, change.key);
         let base = current
-            .and_then(|current| given_back(change, current.as_ref()))
+            .and_then(|current| given_back(os, &ep.guid, change, current.as_ref()))
             .ok()
             .flatten()
             .and_then(|value| value.strings());
@@ -1063,14 +1140,21 @@ pub fn restore<O: Os>(os: &mut O, flow: Flow, guid: &str, gone: bool) -> Result<
     };
     let mut changed = false;
     if !gone {
+        // A driver can leave a microphone without the whole key: there is nothing in it to take
+        // out or to give back to, and a write would fail now and every time after.
+        let no_fx_properties = flow == Flow::Capture
+            && os
+                .read_capture_endpoint(guid)?
+                .is_some_and(|ep| !ep.has_fx_properties);
         // Our own list first: the maker's copies and modes are of no use to it any more.
         for change in SettingKey::ALL
             .iter()
             .rev()
             .filter_map(|key| entry.changes.iter().find(|change| change.key == *key))
+            .filter(|change| !(no_fx_properties && change.key.in_fx_properties()))
         {
             let current = os.read_setting(flow, guid, change.key)?;
-            let target = given_back(change, current.as_ref())?;
+            let target = given_back(os, guid, change, current.as_ref())?;
             if target == current {
                 continue;
             }
@@ -1094,6 +1178,15 @@ pub fn unreadable<O: Os>(os: &mut O) -> bool {
     load(os).is_err()
 }
 
+/// Whether the record is there and readable, but damaged or of a newer version.
+pub fn damaged<O: Os>(os: &mut O) -> bool {
+    match os.read_settings_record() {
+        Ok(RecordRead::Present(record)) => !record.is_valid(),
+        Ok(RecordRead::Unreadable) => true,
+        Ok(RecordRead::Absent) | Err(_) => false,
+    }
+}
+
 /// The endpoints of `flow` the record names; none when it cannot be read.
 pub fn recorded<O: Os>(os: &mut O, flow: Flow) -> Vec<String> {
     load(os)
@@ -1109,10 +1202,18 @@ pub fn recorded<O: Os>(os: &mut O, flow: Flow) -> Vec<String> {
 }
 
 /// Give back the settings of every output (`remove`, `unhook`, `finalize`). Returns whether
-/// anything changed and what went wrong.
+/// anything changed and what went wrong. A record Windows does not let us read now is a failure:
+/// it may name switches, and it stays for the next run. One that is damaged or of a newer version
+/// is not: no later run could do more with it ([`damaged`]).
 pub fn restore_outputs<O: Os>(os: &mut O) -> (bool, Vec<String>) {
     let mut changed = false;
     let mut lines = Vec::new();
+    if let Err(error) = os.read_settings_record() {
+        lines.push(format!(
+            "settings: the record of changed endpoint values could not be read: {error}"
+        ));
+        return (changed, lines);
+    }
     for guid in recorded(os, Flow::Render) {
         let result = os
             .read_endpoint(&guid)

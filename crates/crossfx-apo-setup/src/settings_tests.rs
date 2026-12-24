@@ -573,11 +573,199 @@ fn an_older_removal_in_between_does_not_lose_the_makers_list() {
         run(&mut os, request);
         os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, left);
         remove(&mut os, true);
-        let back = strings(&mut os, SettingKey::ModeList);
-        assert_eq!(back, [V1, V2], "{request:?}");
-        if request == INSTEAD {
-            assert_clean(&mut os, &before, "deleted in between");
+        assert_clean(&mut os, &before, "taken out in between");
+    }
+}
+
+/// Beside a maker that uses only the single values our list holds a copy of its mode effect. What
+/// an older removal leaves of that list is still the copy: it would hide the maker's own value for
+/// good once an update of the driver changes that one.
+#[test]
+fn a_copy_an_older_removal_left_goes_too() {
+    let left_behind = || {
+        let mut os = singles();
+        run(&mut os, BESIDE);
+        os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, Some(list(&[V2])));
+        os
+    };
+    let before = values(&mut singles());
+    let mut os = left_behind();
+    let mut repaired = os.clone();
+    assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+    assert_clean(&mut os, &before, "the copy");
+    assert_eq!(run(&mut repaired, PLAIN).exit, Exit::Changed);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V2]
+    );
+    remove(&mut repaired, true);
+    assert_clean(&mut repaired, &before, "the copy, after a repair");
+
+    // The maker's own value is gone: the copy is all that is left of its effect, and stays.
+    let mut os = left_behind();
+    os.capture_endpoints[0].clsid_lists.remove(&6);
+    let mut repaired = os.clone();
+    remove(&mut os, true);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V2]);
+    assert_eq!(os.settings_record, None);
+    run(&mut repaired, PLAIN);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V2]
+    );
+    remove(&mut repaired, true);
+    assert_eq!(strings(&mut repaired, SettingKey::ModeList), [V2]);
+}
+
+/// The next run after such a removal may change the choice, and may be cut short in the middle: the
+/// record still explains the missing list.
+#[test]
+fn a_run_cut_short_after_an_older_removal_loses_nothing() {
+    for (name, system, first, left, then) in [
+        (
+            "a list of ours alone",
+            realtek as fn() -> FakeOs,
+            INSTEAD,
+            None,
+            BESIDE,
+        ),
+        (
+            "beside the maker's list",
+            realtek,
+            BESIDE,
+            Some(list(&[V1, V2])),
+            INSTEAD,
+        ),
+        ("beside a copy", singles, BESIDE, Some(list(&[V2])), INSTEAD),
+    ] {
+        for cut in 0.. {
+            let mut os = system();
+            let before = values(&mut os);
+            run(&mut os, first);
+            os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, left.clone());
+            let start = os.mutations;
+            os.dead_after = Some(start + cut);
+            run(&mut os, then);
+            let finished = os.mutations <= start + cut;
+            os.clear_faults();
+            let what = format!("{name}, cut after {cut}");
+            assert_loadable(&mut os, &what);
+            remove(&mut os, true);
+            assert_clean(&mut os, &before, &what);
+            if finished {
+                break;
+            }
         }
+    }
+}
+
+/// An update of the driver takes the maker's list away, and ours with it: the old one does not come
+/// back over the effects the microphone has now.
+#[test]
+fn a_list_the_driver_took_away_does_not_come_back() {
+    // Ours held the maker's effects too, so no removal of CrossFX's leaves nothing.
+    let mut os = realtek();
+    run(&mut os, BESIDE);
+    os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, None);
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(6, crate::os::FxValue::Present(vec![V3.to_owned()]));
+    let mut repaired = os.clone();
+    assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+    assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+    assert_eq!(os.settings_record, None);
+    // A repair joins the new effect, and a removal after it leaves that one alone.
+    let report = run(&mut repaired, PLAIN);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V3]
+    );
+    remove(&mut repaired, true);
+    assert_eq!(
+        repaired.setting(Flow::Capture, MIC, SettingKey::ModeList),
+        None
+    );
+
+    // Ours stood alone, so an older removal may have deleted it; but the maker's classes are gone.
+    for (known, back) in [(&[V1, V2] as &[&str], true), (&[V1], false), (&[], false)] {
+        let mut os = realtek();
+        let before = values(&mut os);
+        run(&mut os, INSTEAD);
+        os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, None);
+        os.machine_clsids = known.iter().map(|id| (*id).to_owned()).collect();
+        // The same with a repair in between, which writes our list anew.
+        let mut repaired = os.clone();
+        run(&mut repaired, INSTEAD);
+        assert!(capture_endpoint_listed(&repaired.capture_endpoints[0]));
+        remove(&mut repaired, true);
+        assert_eq!(
+            strings(&mut repaired, SettingKey::ModeList).is_empty(),
+            !back,
+            "repaired, {known:?}"
+        );
+        remove(&mut os, true);
+        assert_eq!(os.settings_record, None);
+        if back {
+            assert_clean(&mut os, &before, "still registered");
+        } else {
+            assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+        }
+    }
+    // Our own list, untouched: what was there before goes back whatever became of its classes.
+    let mut os = realtek();
+    let before = values(&mut os);
+    run(&mut os, INSTEAD);
+    os.machine_clsids.clear();
+    remove(&mut os, true);
+    assert_clean(&mut os, &before, "nothing changed in between");
+}
+
+/// The driver left the microphone without `FxProperties`: the uninstallation goes through, and what
+/// was changed in `Properties` goes back.
+#[test]
+fn a_microphone_without_its_effects_key_does_not_stop_the_removal() {
+    for request in [BESIDE, INSTEAD] {
+        let mut os = realtek();
+        os.put_setting(
+            Flow::Capture,
+            MIC,
+            SettingKey::ExclusiveAllowed,
+            Some(RawValue::dword(1)),
+        );
+        run(
+            &mut os,
+            Request {
+                exclusive_blocked: Some(true),
+                ..request
+            },
+        );
+        run_output(&mut os, PLAIN);
+        assert!(endpoint_composite_has_clsid(&os.endpoints[0]));
+        for key in SettingKey::ALL {
+            if key.in_fx_properties() {
+                os.put_setting(Flow::Capture, MIC, key, None);
+            }
+        }
+        os.capture_endpoints[0].has_fx_properties = false;
+        let report = engine::unhook(
+            &mut os,
+            &Deadline::starting_now(Duration::from_secs(60)),
+            &Options::default(),
+        );
+        assert!(
+            matches!(report.exit, Exit::Changed | Exit::PendingRemoval),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            os.setting(Flow::Capture, MIC, SettingKey::ExclusiveAllowed),
+            Some(RawValue::dword(1))
+        );
+        assert_eq!(os.setting(Flow::Capture, MIC, SettingKey::ModeList), None);
+        assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+        assert_eq!(os.settings_record, None);
+        assert!(!com_present(&os.capture_com));
     }
 }
 
@@ -944,6 +1132,57 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         assert_eq!(run(&mut os, port).exit, Exit::Failed);
         assert_eq!(values(&mut os), held);
     }
+
+    // Picked by hand, or by an app of 1.2.x: no list spares the former port. It stays all the same
+    // until its choices are taken over, whatever runs first.
+    let task = |os: &mut FakeOs| {
+        let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
+    };
+    let listed = |os: &FakeOs| -> Vec<bool> {
+        os.capture_endpoints
+            .iter()
+            .map(capture_endpoint_listed)
+            .collect()
+    };
+    for keep in [None, Some(String::new())] {
+        let mut os = moved();
+        os.mic_apo_keep = keep;
+        let held = values(&mut os);
+        task(&mut os);
+        assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing);
+        assert_eq!(values(&mut os), held);
+        assert!(com_present(&os.capture_com) && os.engine_repair_task_present);
+        // A set-up of the new port that fails leaves the former one as it was.
+        let mut failing = os.clone();
+        failing.fail_install_repair_task = true;
+        assert_eq!(run(&mut failing, port).exit, Exit::Failed);
+        assert_eq!(values(&mut failing), held);
+        assert!(com_present(&failing.capture_com));
+
+        assert_eq!(
+            offers(&mut os).previous_port.map(|port| port.guid),
+            Some(MIC.to_owned())
+        );
+        let report = run(&mut os, port);
+        assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+        assert_eq!(listed(&os), [true, true]);
+        assert_eq!(
+            os.setting(Flow::Capture, OTHER_MIC, SettingKey::ExclusiveAllowed),
+            Some(RawValue::dword(0))
+        );
+        // Now the former port is given up, and what its maker had there is back.
+        task(&mut os);
+        assert_eq!(listed(&os), [false, true]);
+        assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
+        assert!(com_present(&os.capture_com));
+        // A removal spares neither.
+        let mut os = moved();
+        os.mic_apo_keep = None;
+        assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+        assert_eq!(listed(&os), [false, false]);
+        assert_eq!(os.settings_record, None);
+        assert!(!com_present(&os.capture_com));
+    }
 }
 
 fn silent_output() -> FakeOs {
@@ -1065,6 +1304,69 @@ fn an_output_setting_that_cannot_be_put_back_is_a_failure() {
         assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Changed);
         assert_eq!(values(&mut os), before);
         assert_eq!(os.settings_record, None);
+    }
+}
+
+/// The record of what was changed cannot be read: the removal must not end as if nothing had been.
+#[test]
+fn a_record_that_cannot_be_read_is_a_failed_removal() {
+    let deadline = || Deadline::starting_now(Duration::from_secs(60));
+    let render_only = Options {
+        render_only: true,
+        ..Options::default()
+    };
+    let mut os = silent_output();
+    let before = values(&mut os);
+    run_output(&mut os, OUTPUT_ON);
+    let record = os.settings_record.clone();
+    assert!(record.is_some());
+    os.fail_read_settings_record = true;
+    let report = engine::remove(&mut os, &deadline(), &render_only);
+    assert_eq!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("read_settings_record")),
+        "{:?}",
+        report.lines
+    );
+    assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
+    assert_eq!(os.settings_record, record);
+    // The finalizer does not end the removal either while it cannot read it.
+    os.host.boot_marker += 10_000_000_000;
+    let mut again = os.clone();
+    assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Failed);
+    assert!(os.state.as_ref().is_some_and(|state| state.pending_removal));
+    os.clear_faults();
+    assert_eq!(engine::finalize(&mut os, &deadline()).exit, Exit::Changed);
+    assert_eq!(values(&mut os), before);
+    assert_eq!(os.settings_record, None);
+    // Or the next removal.
+    again.clear_faults();
+    let report = engine::remove(&mut again, &deadline(), &render_only);
+    assert_ne!(report.exit, Exit::Failed, "{:?}", report.lines);
+    assert_eq!(values(&mut again), before);
+    assert_eq!(again.settings_record, None);
+
+    // Damaged or of a newer version: no later run can do more, so the removal goes through and
+    // says what stays, once.
+    for whole in [false, true] {
+        let mut os = silent_output();
+        run_output(&mut os, OUTPUT_ON);
+        os.settings_record_unreadable = true;
+        let report = if whole {
+            engine::unhook(&mut os, &deadline(), &Options::default())
+        } else {
+            engine::remove(&mut os, &deadline(), &render_only)
+        };
+        assert_eq!(report.exit, Exit::PendingRemoval, "{:?}", report.lines);
+        let said = report
+            .lines
+            .iter()
+            .filter(|line| *line == crate::settings::UNREADABLE);
+        assert_eq!(said.count(), 1, "{:?}", report.lines);
+        assert!(!endpoint_composite_has_clsid(&os.endpoints[0]));
     }
 }
 
@@ -1247,6 +1549,36 @@ fn plan_offers_exactly_what_repair_carries_out() {
             assert!(!offer.enhancements.can_turn_on, "{name}");
         }
     }
+}
+
+/// The maker's program adds an effect without a mode list of its own after an ordinary
+/// registration: the modes there are CrossFX's, which only the journal knows.
+#[test]
+fn plan_does_not_take_our_own_modes_for_the_makers() {
+    let mut os = system(&[], &[]);
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    assert_eq!(os.settings_record, None);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT]
+    );
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(6, crate::os::FxValue::Present(vec![V1.to_owned()]));
+    let offer = offers(&mut os);
+    assert!(offer.vendor_effects.present && !offer.vendor_effects.beside);
+    assert_eq!(run(&mut os.clone(), BESIDE).exit, Exit::Failed);
+    assert!(offer.vendor_effects.instead);
+    assert_eq!(run(&mut os, INSTEAD).exit, Exit::Changed);
+
+    // An effect of another place needs no modes, so there is nothing to doubt.
+    let mut os = system(&[], &[]);
+    run(&mut os, PLAIN);
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(7, crate::os::FxValue::Present(vec![V1.to_owned()]));
+    assert!(offers(&mut os).vendor_effects.beside);
+    assert_eq!(run(&mut os, BESIDE).exit, Exit::Changed);
 }
 
 #[test]

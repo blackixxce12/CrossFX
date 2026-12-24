@@ -776,8 +776,15 @@ pub fn cas_remove_capture_endpoint<O: Os>(
     Ok(changed)
 }
 
-/// The microphones a run leaves registered: the due one and those the app says are only unplugged
-/// (`mic_apo_keep`, item «absent is not given up»). Nothing due: none, whatever the list says.
+/// The microphones a run leaves registered: the due one, those the app says are only unplugged
+/// (`mic_apo_keep`, item «absent is not given up»), and the due one's own former port while the
+/// new port is not registered. The app cannot be relied on for the last: it lists nothing for a
+/// microphone the user picked by hand, and an app of 1.2.x writes no list at all. Taking the former
+/// port out would lose the choices that `--microphone-previous-port` is there to take over, before
+/// anything is set up in the new one. Once the new port is registered there is no former port any
+/// more, and the next task C takes the old registration out.
+///
+/// Nothing due: none, whatever the list says.
 fn kept_microphones<O: Os>(os: &mut O, due: Option<&str>) -> Vec<String> {
     let Some(due) = due else {
         return Vec::new();
@@ -788,6 +795,14 @@ fn kept_microphones<O: Os>(os: &mut O, due: Option<&str>) -> Vec<String> {
             .map(|text| parse_keep(&text))
             .unwrap_or_default(),
     );
+    if let Ok(endpoints) = os.list_capture_endpoints() {
+        let facts: Vec<PortFacts<'_>> = endpoints.iter().map(port_facts).collect();
+        if let Some(former) = former_port(due, &facts)
+            && !keep.iter().any(|known| known.eq_ignore_ascii_case(former))
+        {
+            keep.push(former.to_owned());
+        }
+    }
     keep
 }
 

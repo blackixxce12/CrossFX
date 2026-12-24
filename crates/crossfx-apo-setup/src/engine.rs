@@ -49,7 +49,7 @@ use crate::os::{
     com_equals_prior, com_matches, com_present, desired_com_state,
 };
 
-use crate::settings::{self, Flow};
+use crate::settings;
 
 /// The helper's crate version written into `EngineState.Version` and the journal.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -918,9 +918,10 @@ fn entry_from_plan(
                 }
                 entry.composite_written = plan.composite_planned.clone();
             } else {
+                // The list has other entries than when we registered (a driver update wrote its
+                // own): removal goes back to those. Whose registration it is was settled above.
                 entry.composite_prior = plan.composite_prior.clone();
                 entry.composite_written = plan.composite_planned.clone();
-                entry.added_by = run_id.to_owned();
             }
         }
         if plan.needs_modes_write {
@@ -3676,9 +3677,14 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
     }
     if options.render_only {
         // 1.2.1: the Audio output tab removes only the render registration; capture stays.
-        return with_outputs_restored(os, |os| {
+        let mut report = with_outputs_restored(os, |os| {
             removal(os, deadline, options, RemovalVerb::Remove, true, true)
         });
+        // The capture cleanup says it in the runs that have one.
+        if settings::damaged(os) {
+            report.lines.push(settings::UNREADABLE.to_owned());
+        }
+        return report;
     }
     let cap = crate::capture::cleanup_for_removal(os, None, true);
     if cap.failed {
@@ -4614,8 +4620,7 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
     }
     let capture_remains = crate::capture::capture_registration_present(os);
     // Outputs whose switches the removal itself could not give back.
-    let output_failures = if !settings::recorded(os, Flow::Render).is_empty()
-        && matches!(os.read_state(), Ok(Some(ref state)) if state.pending_removal)
+    let output_failures = if matches!(os.read_state(), Ok(Some(ref state)) if state.pending_removal)
     {
         settings::restore_outputs(os).1
     } else {
