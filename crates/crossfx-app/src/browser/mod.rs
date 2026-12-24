@@ -26,7 +26,7 @@ pub mod page;
 pub mod peer;
 pub mod script;
 pub mod secrets;
-mod site_print;
+pub(crate) mod site_print;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
