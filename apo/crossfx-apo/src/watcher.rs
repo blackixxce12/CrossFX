@@ -41,6 +41,12 @@ pub(crate) const IDLE_WATCH_MS: u32 = 100;
 pub(crate) const TICK_MS: u32 = 1_000;
 /// Bounded wait for a stopping watcher thread before it is detached.
 const JOIN_WAIT_MS: u32 = 2_000;
+/// The most watcher threads at once in one `audiodg`, detached ones that are still inside a hung
+/// system call included. Every locked object that processes has one: an output's, and up to two
+/// of a microphone, whose RAW streams have an object of their own. An object that gets none stops
+/// processing when its frame budget runs out, so the cap is far above what a computer plays and
+/// records through; it only bounds what hung calls can pile up.
+const MAX_WATCHERS: u32 = 16;
 
 const MMDEVICES_AUDIO: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
 
@@ -107,10 +113,7 @@ impl Watcher {
     where
         F: FnMut(Wake) -> WakeMode + Send + 'static,
     {
-        // At most four watcher threads may exist at once (one locked object plus detached threads
-        // still inside a hung system call). Beyond that no new watcher starts; the frame budget
-        // remains the stop mechanism.
-        if crate::THREADS_ALIVE.load(core::sync::atomic::Ordering::Acquire) >= 4 {
+        if crate::THREADS_ALIVE.load(core::sync::atomic::Ordering::Acquire) >= MAX_WATCHERS {
             return None;
         }
         // SAFETY: plain manual-reset unnamed events owned by this struct.
@@ -485,19 +488,21 @@ mod tests {
     }
 
     #[test]
-    fn watcher_cap_is_four_and_drop_joins_every_thread() {
+    fn watchers_are_capped_and_drop_joins_every_thread() {
         use std::sync::atomic::Ordering;
         let _serial = WATCHER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let baseline = crate::THREADS_ALIVE.load(Ordering::Acquire);
         let mut spawned = Vec::new();
-        for index in 0..4 {
+        // Two outputs and two microphones with a default and a RAW stream each are six (N3-3).
+        const { assert!(MAX_WATCHERS >= 6) };
+        for index in 0..MAX_WATCHERS {
             let watcher = Watcher::spawn(None, |_| WakeMode::Idle)
                 .unwrap_or_else(|| panic!("watcher {index} should start under the cap"));
             spawned.push(watcher);
         }
         assert!(
             Watcher::spawn(None, |_| WakeMode::Idle).is_none(),
-            "the fifth concurrent watcher must be refused (cap 4)"
+            "a watcher over the cap must be refused"
         );
         for watcher in spawned {
             drop(watcher);
