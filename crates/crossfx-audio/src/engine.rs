@@ -3018,6 +3018,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SystemSleeping(true) => go_to_sleep(shared, Instant::now()),
         UiToAudio::SystemSleeping(false) => wake_up(shared, Instant::now()),
         UiToAudio::KeepInputAwake(awake) => keep_input_awake(shared, awake),
+        // The input pair measures whatever runs through it, asked or not.
+        UiToAudio::WatchInputMeters(_) => {}
         UiToAudio::SetAppRoutes(routes) => route_pairs::set_rules(shared, routes),
         // Linux has no sound modes: the keys are kept in the settings and ignored here.
         UiToAudio::SetAudioMode(_) | UiToAudio::SetAudioInputMode(_) => {}

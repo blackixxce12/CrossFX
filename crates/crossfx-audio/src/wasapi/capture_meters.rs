@@ -4,7 +4,8 @@
 //! ([`crossfx_core::apo::ApoCaptureMeters`]).
 //!
 //! They are asked for only while somebody looks at them — the app's
-//! [`UiToAudio::KeepInputAwake`], which is the microphone's page in sight — and go to the input
+//! [`UiToAudio::KeepInputAwake`], which is the microphone's page in sight, or its
+//! [`UiToAudio::WatchInputMeters`], a `crossfx --watch --meters` stream — and go to the input
 //! lane's own meters, so that the window draws them as it draws a lane's.
 //!
 //! # The microphone nobody records
@@ -15,7 +16,8 @@
 //! sound comes out of it, none is kept, and Windows shows its microphone icon meanwhile, which the
 //! page says. It is open only while the page is in sight, the session is the console's and not
 //! locked, and the computer is awake, and it is closed before anything that needs the microphone's
-//! graph to itself: the calibration's hold and its measurement.
+//! graph to itself: the calibration's hold and its measurement. A stream that only reads the
+//! meters never opens it: with nobody recording, that stream is told of silence.
 //!
 //! A refusal (Windows' microphone privacy setting, another program's exclusive hold) is said as it
 //! is and tried again every [`LISTEN_RETRY`]. A microphone that is open and brings no meters is
@@ -24,6 +26,7 @@
 //! so.
 //!
 //! [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
+//! [`UiToAudio::WatchInputMeters`]: crossfx_core::messages::UiToAudio::WatchInputMeters
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -262,10 +265,11 @@ impl CaptureMetersView {
 }
 
 impl<S: System> Engine<S> {
-    /// Whether the effect is asked for its live meters, and CrossFX may open the microphone for
-    /// them: somebody looks at them, and the effect is what processes the microphone.
+    /// Whether the effect is asked for its live meters: somebody looks at them, in the window or
+    /// on a `--watch --meters` stream, and the effect is what processes the microphone. CrossFX may
+    /// open the microphone for them only for the window ([`Self::tend_capture_meters`]).
     pub(super) fn capture_meters_wanted(&self) -> bool {
-        self.recorders.awake
+        (self.recorders.awake || self.capture_meters_watched)
             && !self.locked
             && !self.capture_measurement
             && self.lanes.input.stream.is_none()
@@ -327,6 +331,13 @@ impl<S: System> Engine<S> {
             return;
         }
         self.silence_capture_meters();
+        // Only the page in sight is a reason to open the microphone, and only it says why there
+        // are no meters: its moment without them starts when it comes.
+        if !self.recorders.awake {
+            self.capture_meters.quiet_since = None;
+            self.capture_meters.state = CaptureMetersState::Waiting;
+            return;
+        }
         // An effect that has read a blob says which version of it it knows.
         let mut fresh = self
             .capture_heartbeats
@@ -362,6 +373,16 @@ impl<S: System> Engine<S> {
             refused: self.capture_meters.refused,
             ..CaptureMetersView::default()
         };
+    }
+
+    /// A `--watch --meters` stream came, or the last one went
+    /// (`UiToAudio::WatchInputMeters`). The blob that asks the effect, or no longer does, is
+    /// written by the control loop as for the page.
+    pub(super) fn watch_capture_meters(&mut self, watched: bool) {
+        self.capture_meters_watched = watched;
+        if !self.recorders.awake && !watched {
+            self.leave_capture_meters("nobody reads them any more");
+        }
     }
 
     /// Forget what was learnt of the effect that Windows has loaded: it may be another now.
