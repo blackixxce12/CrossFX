@@ -1075,6 +1075,123 @@ fn the_due_microphone_stays_set_up_while_it_is_unplugged() {
     }
 }
 
+/// What the microphone [`MIC`] holds.
+fn microphone_values(os: &mut FakeOs) -> Vec<(SettingKey, Option<RawValue>)> {
+    values(os)
+        .into_iter()
+        .filter(|(flow, guid, ..)| *flow == Flow::Capture && guid == MIC)
+        .map(|(_, _, key, value)| (key, value))
+        .collect()
+}
+
+/// A run about the output passes the microphone too. That its enhancements were switched off, or
+/// that a driver update gave it effects, is no request to take its set-up away; every way of
+/// really giving it up still does.
+#[test]
+fn a_run_about_the_output_leaves_a_microphone_the_user_decides_about() {
+    type System = fn() -> FakeOs;
+    let cases: [(&str, System, Request, SettingKey, RawValue); 5] = [
+        (
+            "instead, enhancements off",
+            realtek,
+            INSTEAD,
+            SettingKey::EnhancementsOffFx,
+            RawValue::dword(1),
+        ),
+        (
+            "beside, enhancements off",
+            realtek,
+            BESIDE,
+            SettingKey::EnhancementsOffFx,
+            RawValue::dword(1),
+        ),
+        (
+            "ordinary, enhancements off",
+            tidy,
+            PLAIN,
+            SettingKey::EnhancementsOffFx,
+            RawValue::dword(1),
+        ),
+        (
+            "ordinary, new effects",
+            tidy,
+            PLAIN,
+            SettingKey::EndpointList,
+            list(&[V1]),
+        ),
+        (
+            "raw, new effects",
+            plain,
+            RAW,
+            SettingKey::EndpointList,
+            list(&[V1]),
+        ),
+    ];
+    for (what, system, request, key, value) in cases {
+        let spoiled = || {
+            let mut os = system();
+            assert_eq!(run(&mut os, request).exit, Exit::Changed, "{what}");
+            os.put_setting(Flow::Capture, MIC, key, Some(value.clone()));
+            os
+        };
+        // What it must hold once the effect is given up: its own values, and the later change.
+        let mut untouched = system();
+        untouched.put_setting(Flow::Capture, MIC, key, Some(value.clone()));
+        let given_back = microphone_values(&mut untouched);
+
+        let mut os = spoiled();
+        let held = microphone_values(&mut os);
+        for output in [OUTPUT_ON, PLAIN] {
+            let report = run_output(&mut os, output);
+            assert!(
+                matches!(report.exit, Exit::Changed | Exit::Nothing),
+                "{what}: {:?}",
+                report.lines
+            );
+            assert_eq!(microphone_values(&mut os), held, "{what}");
+            assert!(capture_endpoint_listed(&os.capture_endpoints[0]), "{what}");
+            assert_loadable(&mut os, what);
+        }
+        assert!(os.engine_repair_task_present, "{what}");
+
+        type GiveUp = fn(&mut FakeOs);
+        let ways: [(&str, GiveUp); 6] = [
+            ("another one is due", |os| {
+                os.capture_endpoints.push(capture_mic(OTHER_MIC));
+                os.mic_apo_due = Some(OTHER_MIC.to_owned());
+                run_output(os, PLAIN);
+            }),
+            ("none is due", |os| {
+                os.mic_apo_due = Some(String::new());
+                run_output(os, PLAIN);
+            }),
+            ("none is due, by the task", |os| {
+                os.mic_apo_due = Some(String::new());
+                let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
+            }),
+            ("remove --capture-only", |os| {
+                remove(os, true);
+            }),
+            ("remove", |os| {
+                remove(os, false);
+            }),
+            ("remove after a run about the output", |os| {
+                run_output(os, PLAIN);
+                remove(os, true);
+            }),
+        ];
+        for (way, give_up) in ways {
+            let mut os = spoiled();
+            give_up(&mut os);
+            assert!(
+                !capture_endpoint_listed(&os.capture_endpoints[0]),
+                "{what}: {way}"
+            );
+            assert_eq!(microphone_values(&mut os), given_back, "{what}: {way}");
+        }
+    }
+}
+
 #[test]
 fn a_microphone_in_another_port_takes_its_choices_along() {
     let container = "{54009C57-1234-5678-8001-010203040506}";
