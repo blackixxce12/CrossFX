@@ -107,11 +107,8 @@ pub fn show(
         state.audio_active && state.power,
     );
 
-    ui.painter().rect_filled(
-        window_rect(origin, ViewMode::Lite),
-        CornerRadius::same(layout::WINDOW_CORNER_RADIUS as u8),
-        palette.window_background(),
-    );
+    let window = window_rect(origin, ViewMode::Lite);
+    views::paint_body(ui, window, scratch.framed, palette);
     ui.painter().rect_filled(
         panel(origin),
         CornerRadius::same(PANEL_CORNER_RADIUS as u8),
@@ -156,7 +153,6 @@ pub fn show(
     }
 
     if state.snow_active() || state.garland_active() {
-        let window = window_rect(origin, ViewMode::Lite);
         if state.snow_active() {
             festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
         }

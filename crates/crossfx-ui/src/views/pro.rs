@@ -220,13 +220,8 @@ pub fn show(
         state.audio_active && state.power,
     );
 
-    // `setOpaque(false)` plus a rounded fill is what makes the corners round instead of black
-    // (`FxWindow.cpp:131-139`); the backend clear colour must be transparent for it to show.
-    ui.painter().rect_filled(
-        window_rect(origin, ViewMode::Pro),
-        CornerRadius::same(layout::WINDOW_CORNER_RADIUS as u8),
-        palette.window_background(),
-    );
+    let window = window_rect(origin, ViewMode::Pro);
+    views::paint_body(ui, window, scratch.framed, palette);
     // `fillRoundedRectangle(20, 16, 1000, 347 + 140, 8)` (`FxProView.cpp:110-114`).
     ui.painter().rect_filled(
         at(origin, layout::pro::panel()),
@@ -294,7 +289,6 @@ pub fn show(
     // frame only then: in silence nothing requests repaints for them, unless the user has them
     // move without sound.
     if state.snow_active() || state.garland_active() {
-        let window = window_rect(origin, ViewMode::Pro);
         if state.snow_active() {
             festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
         }

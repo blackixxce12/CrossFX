@@ -148,7 +148,7 @@ use crossfx_ui::{
     state::{NoticeLink, PresetEntry},
     theme,
     views::ViewScratch,
-    widgets::combo,
+    widgets::{combo, window_frame},
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -1254,6 +1254,25 @@ fn wait_for_any(channels: &[&dyn Watched], waker: &Waker, deadline: Instant) -> 
     }
 }
 
+/// Whether CrossFX draws its window's edge and shadow itself, and so makes the window larger than
+/// what shows of it by a transparent band on every side ([`window_frame`]).
+///
+/// On Windows, where the compositor's own frame does not fit the window's corners and is switched
+/// off (`win::frame`). On Linux framing a window is the compositor's and the user's to decide, and
+/// a compositor that draws round a window draws round its transparent part too
+/// ([`Shell::popup_bounds`]).
+const OWN_FRAME: bool = cfg!(windows);
+
+/// The size a window is made at to show `window` points of itself. The display's scale is not
+/// known yet: the first frame asks for the size that is exact at it ([`Shell::surface_size`]).
+fn first_surface(window: egui::Vec2) -> egui::Vec2 {
+    if OWN_FRAME {
+        window + egui::Vec2::splat(2.0 * window_frame::gutter(1.0))
+    } else {
+        window
+    }
+}
+
 /// The window eframe is asked for, sized for the current view.
 fn native_options(view: ViewMode) -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
@@ -1263,8 +1282,8 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
         // Must match the desktop file's name, io.github.blackixxce12.CrossFX.desktop, or the
         // compositor cannot associate the window with its icon and rules.
         .with_app_id(identity::APP_ID)
-        .with_inner_size(crossfx_ui::window_size(view))
-        .with_min_inner_size(layout::lite::WINDOW_SIZE)
+        .with_inner_size(first_surface(crossfx_ui::window_size(view)))
+        .with_min_inner_size(first_surface(layout::lite::WINDOW_SIZE))
         .with_resizable(false)
         // CrossFX draws its own title bar, so no server-side decorations.
         .with_decorations(false)
@@ -1398,14 +1417,18 @@ struct Shell<'a> {
     /// The calibration of speakers and headphones over Settings ▸ Audio, while it is open
     /// (AGENTS.md 3.13): a copy of what the controller's state machine draws.
     output_calibration: Option<crossfx_ui::dialogs::output_calibration::OutputCalibrationView>,
-    /// Where the design-size content starts this frame: the viewport's origin, or the centred
-    /// offset when the surface is larger than the design (see [`fit_zoom`]).
+    /// Where the design-size content starts this frame: the visible window's origin
+    /// ([`visible_window`]), or the centred offset when the surface is larger than the design (see
+    /// [`fit_zoom`]).
     content_origin: egui::Pos2,
     /// When the window last asked the compositor for a size of its own.
     resized_at: Option<Instant>,
     /// The compositor keeps the window at a size of its own — fullscreen, maximised, tiled — and
     /// not at the one asked for ([`fit_zoom`]).
     compositor_sized: bool,
+    /// Whether the window's edge and shadow are CrossFX's to draw: [`OWN_FRAME`], and both ways in
+    /// the tests.
+    own_frame: bool,
     /// A question the window is asking before it does something that cannot be taken back from
     /// inside CrossFX: deleting a preset, discarding every unsaved change.
     confirm: Option<Confirm>,
@@ -1659,6 +1682,7 @@ impl<'a> Shell<'a> {
             content_origin: egui::Pos2::ZERO,
             resized_at: None,
             compositor_sized: false,
+            own_frame: OWN_FRAME,
             confirm: None,
             pending_confirms,
             minimised: false,
@@ -1796,8 +1820,11 @@ impl<'a> Shell<'a> {
     /// resizable, and winit gives the compositor the size it was *created* at as both. Hyprland
     /// holds a floating window to those, so flipping to Pro left it at 550 × 189 with the Pro
     /// view cut, and opening Settings from Lite did the same (E6b).
+    ///
+    /// What goes out is the surface's size, the band of the window's shadow included
+    /// ([`Shell::surface_size`]), so another display's scale may ask for another one.
     fn sync_view_size(&mut self, ctx: &egui::Context) {
-        let wanted = self.window_size();
+        let wanted = self.surface_size(ctx.native_pixels_per_point().unwrap_or(1.0));
         if self.applied_size == Some(wanted) {
             return;
         }
@@ -1868,6 +1895,52 @@ impl<'a> Shell<'a> {
             size = grown(size, dialogs::message::WINDOW_SIZE);
         }
         size
+    }
+
+    /// The width of the transparent band the window's shadow is drawn in, in points at the
+    /// display's scale: none where CrossFX draws no shadow.
+    fn gutter(&self, native_ppp: f32) -> f32 {
+        if self.own_frame {
+            window_frame::gutter(native_ppp)
+        } else {
+            0.0
+        }
+    }
+
+    /// The size the surface is asked for: [`Shell::window_size`] and the band round it. The band is
+    /// in it whatever size the surface has right now, or a surface of the compositor's size, which
+    /// has no band, would have the window ask for another one.
+    fn surface_size(&self, native_ppp: f32) -> egui::Vec2 {
+        self.window_size() + egui::Vec2::splat(2.0 * self.gutter(native_ppp))
+    }
+
+    /// Tell egui which part of the coming pass's surface is the window: all but the band of its
+    /// shadow, as the "safe area" a phone keeps clear of its notch.
+    ///
+    /// This is the one place the band comes from. `Context::content_rect` leaves it out from here
+    /// on, and with it everything egui places or clips by that rectangle — menus, lists, tooltips —
+    /// and [`visible_window`], where the views, the panes and the backdrops start.
+    ///
+    /// A surface of the compositor's own size is filled to its edges and has no band.
+    fn reserve_gutter(&self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !self.own_frame {
+            return;
+        }
+        let zoom = ctx.zoom_factor();
+        // No size: the window is minimised, and keeps what it had.
+        let filled = input.screen_rect.map_or(self.compositor_sized, |surface| {
+            compositor_sized(
+                surface.size() * zoom,
+                self.applied_size,
+                self.resize_in_flight(),
+            )
+        });
+        let band = if filled {
+            0.0
+        } else {
+            self.gutter(input.viewport().native_pixels_per_point.unwrap_or(1.0)) / zoom
+        };
+        input.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32::same(band)));
     }
 
     /// The whole window, for the panes' backdrop.
@@ -2978,7 +3051,18 @@ impl eframe::App for Shell<'_> {
         ctx.request_repaint_after(interval);
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.reserve_gutter(ctx, raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl Shell<'_> {
+    /// One frame of the window, on a surface `ui` spans.
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.rt.app.state.view == ViewMode::Pro {
             self.pace_visualizer(&ctx);
@@ -3003,7 +3087,12 @@ impl eframe::App for Shell<'_> {
         self.compositor_sized =
             compositor_sized(surface, self.applied_size, self.resize_in_flight());
         let design = self.window_size();
-        let zoom = fit_zoom(surface_px, design, native_ppp, self.compositor_sized);
+        let fitted = if self.compositor_sized {
+            design
+        } else {
+            self.surface_size(native_ppp)
+        };
+        let zoom = fit_zoom(surface_px, fitted, native_ppp, self.compositor_sized);
         if (zoom - ctx.zoom_factor()).abs() > ZOOM_TOLERANCE {
             // Applies at the start of the next pass; ask for it now rather than at the tick.
             ctx.set_zoom_factor(zoom);
@@ -3012,7 +3101,7 @@ impl eframe::App for Shell<'_> {
         // After the zoom is settled: the size goes out scaled by the zoom in effect at the end of
         // the pass ([`inner_size_request`]).
         self.sync_view_size(&ctx);
-        let screen = ui.max_rect();
+        let screen = visible_window(ui);
         // A surface still the size of a pane that has just closed, or of the Pro view flipped to
         // Lite, whose smaller size is on its way: drawn where the view is about to be, not centred
         // in the old size for a frame.
@@ -3032,12 +3121,17 @@ impl eframe::App for Shell<'_> {
             screen
         };
         self.content_origin = content.min;
+        let band = screen.left() - ui.max_rect().left();
+        self.scratch.framed = band > 0.0;
+        window_frame::paint_shadow(ui.painter(), self.window_rect(), band);
         combo::set_popup_bounds(&ctx, self.popup_bounds(screen));
         let mut content_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(content)
                 .id_salt("fx_window_content"),
         );
+        // The band is the shadow's alone.
+        content_ui.shrink_clip_rect(screen);
         let ui = &mut content_ui;
 
         self.close_overlays_under_panes();
@@ -3229,6 +3323,12 @@ fn compositor_sized(surface: egui::Vec2, asked: Option<egui::Vec2>, in_flight: b
         && asked.is_some_and(|asked| {
             (surface.x - asked.x).abs() > 1.0 || (surface.y - asked.y).abs() > 1.0
         })
+}
+
+/// The part of the surface `ui` spans that is the window: all of it, but for the band of the
+/// window's shadow ([`Shell::reserve_gutter`]).
+fn visible_window(ui: &egui::Ui) -> egui::Rect {
+    ui.max_rect() - ui.input(|i| i.safe_area_insets())
 }
 
 /// Dim what is behind a pane, so it reads as modal the way the original's dialogs did — inside
@@ -5979,24 +6079,35 @@ mod popup_tests {
         all
     }
 
-    /// One frame on a surface of `size` points, as the window's own frame goes about it: take
-    /// in the surface, ask for a size, draw the menu. What the menu covered, if it was open, and
-    /// what the frame asked the viewport to do.
+    /// The input of a frame whose window shows `size` points of itself, on a display at 100 %, as
+    /// the window's own frame has it by the time egui does.
+    fn input_showing(shell: &Shell<'_>, ctx: &egui::Context, size: egui::Vec2) -> RawInput {
+        let surface = size + egui::Vec2::splat(2.0 * shell.gutter(1.0));
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, surface)),
+            ..RawInput::default()
+        };
+        shell.reserve_gutter(ctx, &mut input);
+        input
+    }
+
+    /// One frame of a window showing `size` points of itself, as the window's own frame goes about
+    /// it: take in the surface, ask for a size, draw the menu. What the menu covered of the window,
+    /// if it was open, and what the frame asked the viewport to do.
     fn sized_frame(
         shell: &mut Shell<'_>,
         ctx: &egui::Context,
         size: egui::Vec2,
     ) -> (Option<Rect>, Vec<egui::ViewportCommand>) {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            ..RawInput::default()
-        };
+        let input = input_showing(shell, ctx, size);
         let palette = shell.rt.app.palette();
         let mut menu = None;
         let mut output = ctx.run_ui(input, |ui| {
+            let surface = ui.max_rect().size();
             shell.compositor_sized =
-                compositor_sized(size, shell.applied_size, shell.resize_in_flight());
+                compositor_sized(surface, shell.applied_size, shell.resize_in_flight());
             shell.sync_view_size(ui.ctx());
+            shell.content_origin = visible_window(ui).min;
             menu = shell.show_menu(ui.ctx(), palette);
         });
         let commands = output
@@ -6039,7 +6150,7 @@ mod popup_tests {
 
         let (shut, commands) = sized_frame(&mut shell, &ctx, lite);
         assert_eq!(shut, None);
-        assert_eq!(inner_sizes(&commands), vec![lite]);
+        assert_eq!(inner_sizes(&commands), vec![shell.surface_size(1.0)]);
         settle(&mut shell);
 
         shell.menu.toggle();
@@ -6109,10 +6220,7 @@ mod popup_tests {
         let painted = |shell: &mut Shell<'_>| -> Vec<String> {
             let mut texts = Vec::new();
             for frame in 0..3 {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, pro)),
-                    ..RawInput::default()
-                };
+                let input = input_showing(shell, &ctx, pro);
                 let palette = shell.rt.app.palette();
                 let mut output = ctx.run_ui(input, |ui| {
                     shell.sync_view_size(ui.ctx());
@@ -6170,10 +6278,7 @@ mod popup_tests {
         let mut shapes = Vec::new();
         let mut menu = None;
         for _ in 0..3 {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, lite)),
-                ..RawInput::default()
-            };
+            let input = input_showing(&shell, &ctx, lite);
             let palette = shell.rt.app.palette();
             let mut output = ctx.run_ui(input, |ui| {
                 shell.sync_view_size(ui.ctx());
@@ -6182,7 +6287,9 @@ mod popup_tests {
             shapes = std::mem::take(&mut output.shapes);
             output.drop_without_applying_deltas();
         }
-        let menu = menu.expect("the menu is open");
+        let menu = menu
+            .expect("the menu is open")
+            .translate(shell.content_origin.to_vec2());
         let texts = visible_texts(&shapes);
         for label in ["Settings", "Speed mode", "Normal"] {
             let (_, rect, clip) = texts
@@ -6362,22 +6469,24 @@ mod popup_tests {
         let ctx = context();
         let lite = layout::lite::WINDOW_SIZE;
         let (_, commands) = sized_frame(&mut shell, &ctx, lite);
-        assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(lite)));
-        assert!(commands.contains(&egui::ViewportCommand::MaxInnerSize(lite)));
+        let surface = lite + egui::Vec2::splat(2.0 * shell.gutter(1.0));
+        assert!(commands.contains(&egui::ViewportCommand::MinInnerSize(surface)));
+        assert!(commands.contains(&egui::ViewportCommand::MaxInnerSize(surface)));
         settle(&mut shell);
 
         shell.rt.app.state.view = ViewMode::Pro;
         let pro = layout::pro::WINDOW_SIZE;
+        let surface = pro + egui::Vec2::splat(2.0 * shell.gutter(1.0));
         let (_, commands) = sized_frame(&mut shell, &ctx, lite);
         assert!(
-            commands.contains(&egui::ViewportCommand::MinInnerSize(pro)),
+            commands.contains(&egui::ViewportCommand::MinInnerSize(surface)),
             "{commands:?}"
         );
         assert!(
-            commands.contains(&egui::ViewportCommand::MaxInnerSize(pro)),
+            commands.contains(&egui::ViewportCommand::MaxInnerSize(surface)),
             "{commands:?}"
         );
-        assert_eq!(inner_sizes(&commands), vec![pro]);
+        assert_eq!(inner_sizes(&commands), vec![surface]);
         settle(&mut shell);
         let (_, commands) = sized_frame(&mut shell, &ctx, pro);
         assert!(commands.is_empty(), "{commands:?}");
@@ -6809,5 +6918,322 @@ mod windows_icon_tests {
             icon.rgba[3], 0,
             "the tile's rounded corner leaves the corner clear"
         );
+    }
+}
+
+/// The window's edge and shadow (I-11): the band round the window, and everything else in its place.
+#[cfg(test)]
+mod own_frame_tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, pos2, vec2};
+
+    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+    /// What is open over the view.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Open {
+        Nothing,
+        Menu,
+        Settings,
+        Question,
+    }
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::font_definitions());
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    /// One whole frame of `shell` on a surface of `pixels`, as eframe runs it.
+    fn frame(
+        shell: &mut Shell<'_>,
+        ctx: &egui::Context,
+        pixels: Vec2,
+        scale: f32,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                pixels / (scale * ctx.zoom_factor()),
+            )),
+            events,
+            ..RawInput::default()
+        };
+        if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.native_pixels_per_point = Some(scale);
+        }
+        shell.reserve_gutter(ctx, &mut input);
+        ctx.run_ui(input, |ui| shell.draw(ui))
+    }
+
+    fn commands(mut output: egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        let commands = output
+            .viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default();
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    fn settle(shell: &mut Shell<'_>) {
+        shell.resized_at = Instant::now().checked_sub(RESIZE_SETTLE + Duration::from_millis(10));
+    }
+
+    /// The surface `shell` asks for, in the display's pixels.
+    fn asked(shell: &Shell<'_>, scale: f32) -> Vec2 {
+        (shell.surface_size(scale) * scale).round()
+    }
+
+    /// A shell with `open` over `view`, drawn until it has settled at its own size.
+    fn settled<'a>(
+        rt: &'a mut Runtime,
+        ctx: &egui::Context,
+        (view, open): (ViewMode, Open),
+        own_frame: bool,
+        scale: f32,
+    ) -> (Shell<'a>, egui::FullOutput) {
+        rt.app.state.view = view;
+        let mut shell = Shell::new(rt, Palette::new(ThemeMode::Dark));
+        shell.own_frame = own_frame;
+        match open {
+            Open::Nothing => {}
+            Open::Menu => shell.menu.toggle(),
+            Open::Settings => shell.open_settings(),
+            Open::Question => shell.confirm = Some(Confirm::ResetPresets),
+        }
+        for _ in 0..3 {
+            let pixels = asked(&shell, scale);
+            frame(&mut shell, ctx, pixels, scale, Vec::new()).drop_without_applying_deltas();
+            settle(&mut shell);
+        }
+        let pixels = asked(&shell, scale);
+        let output = frame(&mut shell, ctx, pixels, scale, Vec::new());
+        assert!(!shell.compositor_sized);
+        (shell, output)
+    }
+
+    /// The texts and rectangles of a frame with where they are and where they are clipped, but for
+    /// the window's own edge and the title bar's divider, which ends short of it.
+    fn painted(output: &egui::FullOutput, edge: egui::Color32) -> Vec<(String, Rect, Rect)> {
+        fn walk(
+            shape: &Shape,
+            clip: Rect,
+            edge: egui::Color32,
+            out: &mut Vec<(String, Rect, Rect)>,
+        ) {
+            match shape {
+                Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect(),
+                    clip,
+                )),
+                Shape::Rect(rect)
+                    if rect.stroke.color != edge
+                        && rect.rect.height() != layout::TITLE_BAR_DIVIDER_HEIGHT =>
+                {
+                    out.push((format!("{:?}", rect.fill), rect.rect, clip));
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, edge, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, clipped.clip_rect, edge, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn with_the_band_round_it_everything_in_the_window_is_drawn_where_it_was_without_it() {
+        // Whatever is placed from the surface's corner instead of the window's stays behind here.
+        for scale in SCALES {
+            for view in [ViewMode::Pro, ViewMode::Lite] {
+                for open in [Open::Nothing, Open::Menu, Open::Settings, Open::Question] {
+                    let what = format!("{view:?}, {open:?}, {scale}");
+                    let mut drawn = Vec::new();
+                    for own_frame in [false, true] {
+                        let dir = tempfile::tempdir().expect("temp dir");
+                        let mut rt = calibration_tests::runtime(dir.path(), false);
+                        let ctx = context();
+                        let (shell, output) =
+                            settled(&mut rt, &ctx, (view, open), own_frame, scale);
+                        let edge = shell.applied_palette.window_edge();
+                        drawn.push(painted(&output, edge));
+                        let band = shell.gutter(scale);
+                        let window = Rect::from_min_size(pos2(band, band), shell.window_size());
+                        assert!(
+                            (shell.window_rect().min - window.min).length() < 1e-3,
+                            "{what}"
+                        );
+                        let surface = ctx.viewport_rect();
+                        assert!(
+                            (surface.size() - window.expand(band).size()).length() < 1.0,
+                            "{what}: {surface:?}"
+                        );
+                        for clipped in &output.shapes {
+                            let shadow = clipped.clip_rect == surface;
+                            assert!(
+                                shadow || window.expand(0.6).contains_rect(clipped.clip_rect),
+                                "{what}: {:?} may be painted in the band",
+                                clipped.clip_rect
+                            );
+                        }
+                        output.drop_without_applying_deltas();
+                    }
+                    let (plain, framed) = (&drawn[0], &drawn[1]);
+                    assert!(plain.len() > 5, "{what}");
+                    assert_eq!(plain.len(), framed.len(), "{what}");
+                    let band = Vec2::splat(window_frame::gutter(scale));
+                    for ((was, before, _), (is, after, _)) in plain.iter().zip(framed) {
+                        assert_eq!(was, is, "{what}");
+                        // Within a point: some lines of text are put on whole ones.
+                        let off = (after.min - before.min - band)
+                            .abs()
+                            .max((after.max - before.max - band).abs())
+                            .max_elem();
+                        assert!(off < 1.01, "{what}: {was:?} {before:?} {after:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_shows_of_the_window_is_the_size_it_was_and_the_band_is_whole_pixels() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        for (view, size) in [
+            (ViewMode::Pro, layout::pro::WINDOW_SIZE),
+            (ViewMode::Lite, layout::lite::WINDOW_SIZE),
+        ] {
+            shell.rt.app.state.view = view;
+            for scale in SCALES {
+                shell.own_frame = false;
+                assert_eq!(shell.surface_size(scale), size);
+                shell.own_frame = true;
+                let band = (shell.surface_size(scale) - size) * scale / 2.0;
+                assert!((band - band.round()).length() < 1e-2, "{scale}: {band:?}");
+                assert!((band - Vec2::splat(5.0 * scale)).abs().max_elem() < 0.51);
+            }
+        }
+        let first = native_options(ViewMode::Pro).viewport.inner_size;
+        let band = if cfg!(windows) { 10.0 } else { 0.0 };
+        assert_eq!(first, Some(layout::pro::WINDOW_SIZE + Vec2::splat(band)));
+    }
+
+    #[test]
+    fn on_a_surface_of_the_compositors_size_there_is_no_band_and_no_fight_over_the_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let ctx = context();
+        let (mut shell, output) =
+            settled(&mut rt, &ctx, (ViewMode::Lite, Open::Nothing), true, 1.25);
+        output.drop_without_applying_deltas();
+        for _ in 0..4 {
+            let output = frame(&mut shell, &ctx, vec2(1920.0, 1080.0), 1.25, Vec::new());
+            assert!(!output.shapes.is_empty());
+            assert_eq!(commands(output), Vec::new(), "it asked for a size");
+            assert!(shell.compositor_sized);
+            assert!(!shell.scratch.framed);
+            assert_eq!(ctx.content_rect(), ctx.viewport_rect());
+        }
+        assert!(ctx.zoom_factor() > 1.5, "scaled up to fill it");
+        // Back at its own size it has its band again, and nothing is left of the zoom.
+        for _ in 0..3 {
+            let pixels = asked(&shell, 1.25);
+            frame(&mut shell, &ctx, pixels, 1.25, Vec::new()).drop_without_applying_deltas();
+        }
+        assert!(!shell.compositor_sized && shell.scratch.framed);
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_display_of_another_scale_gets_the_size_that_is_exact_on_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let ctx = context();
+        let (mut shell, output) = settled(&mut rt, &ctx, (ViewMode::Pro, Open::Nothing), true, 1.0);
+        assert_eq!(commands(output), Vec::new());
+        // Windows hands over the old size scaled up.
+        let output = frame(&mut shell, &ctx, vec2(1575.0, 897.0), 1.5, Vec::new());
+        assert!(!shell.compositor_sized);
+        let wanted = shell.surface_size(1.5);
+        assert!(commands(output).contains(&egui::ViewportCommand::InnerSize(wanted)));
+        assert_eq!((wanted * 1.5).round(), vec2(1576.0, 898.0));
+    }
+
+    /// Move to `at`, press and release: what the frames asked of the window.
+    fn click(shell: &mut Shell<'_>, ctx: &egui::Context, at: Pos2) -> Vec<egui::ViewportCommand> {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut asked_for = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![Event::PointerMoved(at + vec2(0.0, 0.5))],
+            vec![button(false)],
+            Vec::new(),
+        ] {
+            let pixels = asked(shell, 1.0);
+            asked_for.extend(commands(frame(shell, ctx, pixels, 1.0, events)));
+        }
+        asked_for
+    }
+
+    #[test]
+    fn a_click_lands_on_what_is_under_it_and_one_on_the_shadow_does_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let ctx = context();
+        let (mut shell, output) =
+            settled(&mut rt, &ctx, (ViewMode::Lite, Open::Nothing), true, 1.0);
+        output.drop_without_applying_deltas();
+        let band = Vec2::splat(5.0);
+        let surface = asked(&shell, 1.0);
+        for at in [
+            pos2(300.0, 1.0),
+            pos2(300.0, 4.5),
+            pos2(1.0, 30.0),
+            pos2(4.5, 30.0),
+            pos2(surface.x - 1.0, 30.0),
+            pos2(300.0, surface.y - 1.0),
+        ] {
+            assert_eq!(click(&mut shell, &ctx, at), Vec::new(), "{at:?}");
+            assert!(!shell.menu.open && !shell.scratch.window_drag, "{at:?}");
+        }
+        let chrome = layout::Chrome::LITE;
+        let menu = chrome.menu.rect().center() + band;
+        assert_eq!(click(&mut shell, &ctx, menu), Vec::new());
+        assert!(shell.menu.open, "the hamburger is where it is drawn");
+        shell.menu.close();
+        let close = chrome.close.rect().center() + band;
+        assert!(click(&mut shell, &ctx, close).contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn where_the_compositor_frames_the_window_nothing_is_reserved_and_nothing_added() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        assert_eq!(shell.own_frame, cfg!(windows));
+        shell.own_frame = false;
+        let mut input = RawInput::default();
+        shell.reserve_gutter(&context(), &mut input);
+        assert_eq!(input.safe_area_insets, None);
+        assert_eq!(shell.surface_size(1.6), layout::pro::WINDOW_SIZE);
     }
 }

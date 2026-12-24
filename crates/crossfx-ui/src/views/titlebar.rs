@@ -43,11 +43,12 @@ use crate::state::{UiAction, UiResponse, UiState};
 use crate::theme::{FxColor, Palette};
 use crate::views::{ViewScratch, at, window_origin, window_size};
 use crate::widgets::icon_button::{self, IconButton};
-use crate::widgets::{PowerButton, wordmark};
+use crate::widgets::{PowerButton, window_frame, wordmark};
 use crossfx_core::ViewMode;
 use crossfx_core::i18n::tr;
 use egui::{
     Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
+    vec2,
 };
 
 /// `FxWindow::CLOSE_BUTTON_WIDTH` (`FxWindow.h:45`) — the ✕ is a 15 point square.
@@ -193,8 +194,13 @@ pub fn show(
     let width = window_size(state.view).x;
     let chrome = chrome(state.view);
 
+    // Up to the line along the window's edge, where there is one, and not across it.
+    let mut divider = divider_rect(origin, width);
+    if scratch.framed {
+        divider = divider.shrink2(vec2(window_frame::edge_width(ui.pixels_per_point()), 0.0));
+    }
     ui.painter().rect_filled(
-        divider_rect(origin, width),
+        divider,
         CornerRadius::ZERO,
         palette.color(FxColor::ControlBackground),
     );
