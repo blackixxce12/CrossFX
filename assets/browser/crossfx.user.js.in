@@ -1971,6 +1971,11 @@ function createCrossfx(env) {
     }
     return out;
   }
+  // Appended as the array's own property: a plain write to a new index runs a setter that the page
+  // put on Array.prototype, which would read the names and the fingerprints, or change them.
+  function put(list, value) {
+    ObjectDefineProperty(list, list.length, { __proto__: null, value: value, enumerable: true });
+  }
   // The names a rule for this frame's site may stand under, the most exact first: the name itself,
   // then its last four, three and two parts (as crossfx_core::site_rules::site_tails). None for
   // what no rule can name: an address, a name of one part, a frame without a name.
@@ -1983,7 +1988,7 @@ function createCrossfx(env) {
       const c = charCodeAt(name, i);
       if (c === 46) {
         if (i === starts[starts.length - 1]) return names;
-        starts[starts.length] = i + 1;
+        put(starts, i + 1);
         numeric = true;
       } else if (c <= 32 || c >= 127 || c === 58 || c === 91) {
         return names;            // not ASCII, or an IPv6 address
@@ -1993,9 +1998,9 @@ function createCrossfx(env) {
     }
     const parts = starts.length;
     if (parts < 2 || numeric) return names;
-    names[0] = name;
+    put(names, name);
     for (let tail = SITE_TAIL_MAX; tail >= 2; tail--) {
-      if (tail < parts) names[names.length] = strSlice(name, starts[parts - tail]);
+      if (tail < parts) put(names, strSlice(name, starts[parts - tail]));
     }
     return names;
   }
@@ -2003,7 +2008,7 @@ function createCrossfx(env) {
     if (prints === null) {
       const names = siteNames(host);
       prints = [];
-      for (let i = 0; i < names.length; i++) prints[i] = sipHash(cfg.proof, names[i]);
+      for (let i = 0; i < names.length; i++) put(prints, sipHash(cfg.proof, names[i]));
     }
     return prints;
   }
@@ -3964,7 +3969,9 @@ function createCrossfx(env) {
     });
     return nodes;
   }
-  // The user's own events only: a page cannot press these buttons.
+  // The user's own events only. In the page's own world a page that put functions of its own in the
+  // DOM's place (createElement, addEventListener) can still press these buttons: they act on its
+  // own player alone, which it controls anyway.
   function onBadge(node, type, act) {
     node.addEventListener(type, guard(function (event) {
       if (safeRead(event, 'isTrusted') === true) act(event);
