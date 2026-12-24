@@ -7,9 +7,9 @@ use super::*;
 use crossfx_core::calibration::TimingResult;
 use crossfx_ui::dialogs::output_calibration::{SWAP_SIDES, USE_CORRECTION};
 
-const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
+pub(super) const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
 
-fn stereo() -> Layout {
+pub(super) fn stereo() -> Layout {
     Layout::new(&[Some(Position::FrontLeft), Some(Position::FrontRight)])
 }
 
@@ -24,7 +24,7 @@ fn surround() -> Layout {
     ])
 }
 
-fn context() -> Context {
+pub(super) fn context() -> Context {
     Context {
         name: "Speakers (Realtek)".to_owned(),
         // A headset can call itself speakers: it unlocks nothing.
@@ -38,7 +38,7 @@ fn open(layout: Layout) -> (Wizard, Instant) {
     (Wizard::open(DEVICE, "", layout, context(), now), now)
 }
 
-fn requests(commands: &[Command]) -> Vec<ProbeRequest> {
+pub(super) fn requests(commands: &[Command]) -> Vec<ProbeRequest> {
     commands
         .iter()
         .filter_map(|command| match command {
@@ -56,7 +56,7 @@ fn play_to_end(wizard: &mut Wizard, channel: usize, now: Instant) -> ProbeReques
     request
 }
 
-fn ended(wizard: &mut Wizard, generation: u32, now: Instant) {
+pub(super) fn ended(wizard: &mut Wizard, generation: u32, now: Instant) {
     wizard.tick(
         ProbeReport {
             generation,
@@ -782,7 +782,7 @@ fn previewed(commands: &[Command]) -> Option<&OutputCalibration> {
     })
 }
 
-fn saved_profile() -> OutputCalibration {
+pub(super) fn saved_profile() -> OutputCalibration {
     let mut entry = OutputCalibration::new(DEVICE, "");
     entry.profile = "Made-up One".to_owned();
     entry.profile_on = true;
@@ -923,12 +923,15 @@ fn a_file_that_cannot_be_used_is_refused_whole_with_its_sentence_and_changes_not
 #[test]
 fn the_pages_still_to_come_are_not_offered() {
     use crossfx_ui::dialogs::output_calibration::{
-        CatalogueAction, HearingAction, MicFileAction, SubwooferAction,
+        CatalogueAction, MicFileAction, SubwooferAction,
     };
     let (mut wizard, now) = open(stereo());
-    assert_eq!(wizard.view().offers, Offers::default());
+    let offers = Offers {
+        hearing: true,
+        ..Offers::default()
+    };
+    assert_eq!(wizard.view().offers, offers);
     for action in [
-        OcAction::Hearing(HearingAction::Open),
         OcAction::MicFile(MicFileAction::Open),
         OcAction::Catalogue(CatalogueAction::Open),
         OcAction::Subwoofer(SubwooferAction::Open),

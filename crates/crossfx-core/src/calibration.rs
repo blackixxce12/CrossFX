@@ -442,12 +442,19 @@ impl TimingSpec {
 
 /// What the hearing check found each ear needs, as the lane receives it: the gain of a peak at
 /// every frequency of [`HEARING_HZ`], with [`HEARING_Q`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct HearingSpec {
     /// The left side's gains, dB, within [`HEARING_GAIN_DB`].
     pub left_db: [f32; HEARING_BANDS],
     /// The right side's.
     pub right_db: [f32; HEARING_BANDS],
+}
+
+/// Without the gains: see [`OutputCalibration`]'s.
+impl std::fmt::Debug for HearingSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HearingSpec").finish_non_exhaustive()
+    }
 }
 
 impl HearingSpec {
@@ -665,7 +672,7 @@ pub struct Playing {
 ///
 /// Read without ever failing (see the module documentation); a key of the wrong type, and every
 /// key this version does not know, stays in [`Self::extra`] and is written back as it was read.
-#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+#[derive(Clone, PartialEq, Default, Serialize)]
 pub struct OutputCalibration {
     /// The real device: Windows' endpoint ID, PipeWire's `node.name`.
     pub device: String,
@@ -744,6 +751,37 @@ pub struct OutputCalibration {
     /// versions' distances, design §5.5, among them).
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// Everything but what the hearing check found: that says something of the person's health, and what
+/// is printed can end in a log. A key that could not be read may be one of its, so of those only the
+/// names are shown.
+impl std::fmt::Debug for OutputCalibration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputCalibration")
+            .field("device", &self.device)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("profile", &self.profile)
+            .field("profile_on", &self.profile_on)
+            .field("preamp_db", &self.preamp_db)
+            .field("filters", &self.filters)
+            .field("speakers_on", &self.speakers_on)
+            .field("swap_front", &self.swap_front)
+            .field("invert", &self.invert)
+            .field("levels_db", &self.levels_db)
+            .field("timing_on", &self.timing_on)
+            .field("delays_ms", &self.delays_ms)
+            .field("room_on", &self.room_on)
+            .field("room_cuts", &self.room_cuts)
+            .field("hearing_on", &self.hearing_on)
+            .field("hearing_both", &self.hearing_both)
+            .field("response_on", &self.response_on)
+            .field("response_left", &self.response_left)
+            .field("response_right", &self.response_right)
+            .field("extra", &self.extra.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1551,6 +1589,74 @@ pub struct ProbeReport {
     pub slider_limits: bool,
 }
 
+/// How far one of [`ProbeVolume::levels_db`] may move and still be the same volume, dB: less than a
+/// step of any slider that matters, and a tenth of the 5 dB the hearing check's levels go by.
+const SAME_VOLUME_DB: f32 = 0.5;
+
+/// The volumes a tone of the hearing check is heard through ([`crate::messages::AudioToUi::ToneVolume`]).
+/// Thresholds compare only at one volume, so the check starts again when it moves. Read, never
+/// written; what cannot be read is left out, and its changes go unseen. What could be read before
+/// and cannot now stands as it was read last ([`LastVolumes`]).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ProbeVolume {
+    /// Every channel's level, dB: of CrossFX's own output device, where there is one, and of the
+    /// real device behind it.
+    pub levels_db: Vec<f32>,
+    /// One of the two is muted.
+    pub muted: bool,
+}
+
+impl ProbeVolume {
+    /// A linear volume in dB, for a system that keeps it so; no volume is a very low level.
+    #[must_use]
+    pub fn db(linear: f32) -> f32 {
+        if linear > 0.0 {
+            (20.0 * linear.log10()).max(-120.0)
+        } else {
+            -120.0
+        }
+    }
+
+    /// Whether a tone is as loud through `other` as through this.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.muted == other.muted
+            && self.levels_db.len() == other.levels_db.len()
+            && (self.levels_db.iter().zip(&other.levels_db))
+                .all(|(a, b)| (a - b).abs() <= SAME_VOLUME_DB)
+    }
+}
+
+/// What was last read of each device a tone is heard through. The volumes are read five times a
+/// second for minutes, and one reading that fails is no other volume: without this it would leave
+/// the device out, and the check would start again with every answer lost.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LastVolumes(Vec<(String, ProbeVolume)>);
+
+impl LastVolumes {
+    /// The volume through `devices` one after another, each by its name with what was read of it
+    /// now, or `None`. A device that is not among them any more is forgotten.
+    pub fn through(
+        &mut self,
+        devices: impl IntoIterator<Item = (String, Option<ProbeVolume>)>,
+    ) -> ProbeVolume {
+        let mut before = std::mem::take(&mut self.0);
+        for (device, read) in devices {
+            let last = before.iter().position(|(known, _)| *known == device);
+            let last = last.map(|at| before.swap_remove(at).1);
+            if let Some(volume) = read.or(last) {
+                self.0.push((device, volume));
+            }
+        }
+        let mut whole = ProbeVolume::default();
+        for (_, volume) in &self.0 {
+            whole.muted |= volume.muted;
+            whole.levels_db.extend(&volume.levels_db);
+        }
+        whole
+    }
+}
+
 /// Why the engine would not play a request ([`crate::messages::AudioToUi::ProbeRefused`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeRefusal {
@@ -1992,6 +2098,81 @@ levels_db = { FL = -1.5 }
         assert_eq!(again, read);
         read.extra.clear();
         assert_eq!(read, entry(FULL));
+    }
+
+    #[test]
+    fn what_the_hearing_check_found_is_never_printed() {
+        let read = sides();
+        let printed = format!("{read:?} {:?}", read.spec());
+        assert!(printed.contains("hearing_on: true"), "{printed}");
+        for number in ["2.4", "-52", "-55", "-58", "-40"] {
+            assert!(!printed.contains(number), "{number} in {printed}");
+        }
+        let damaged = entry("device = \"d\"\nhearing_left_at = [true, -52.0]\n");
+        let printed = format!("{damaged:?}");
+        assert!(printed.contains("hearing_left_at") && !printed.contains("-52"));
+    }
+
+    #[test]
+    fn a_volume_is_the_same_until_a_channel_moves_or_it_is_muted() {
+        let volume = |levels: &[f32]| ProbeVolume {
+            levels_db: levels.to_vec(),
+            muted: false,
+        };
+        let there = volume(&[-10.0, -10.0]);
+        assert!(there.is_same(&volume(&[-10.2, -9.8])), "read a little off");
+        assert!(!there.is_same(&volume(&[-10.0, -8.0])), "one side alone");
+        assert!(!there.is_same(&volume(&[-10.0])));
+        assert!(!there.is_same(&volume(&[-10.0, f32::NAN])));
+        assert!(!there.is_same(&ProbeVolume {
+            muted: true,
+            ..there.clone()
+        }));
+        assert_eq!(ProbeVolume::db(1.0), 0.0);
+        assert_eq!(ProbeVolume::db(0.0), -120.0);
+        assert!((ProbeVolume::db(0.4) + 7.96).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_read_stands_as_it_was_read_last() {
+        let at = |db: f32| {
+            Some(ProbeVolume {
+                levels_db: vec![db; 2],
+                muted: false,
+            })
+        };
+        let device = |name: &str, read| (name.to_owned(), read);
+        let mut last = LastVolumes::default();
+        // Never read: left out, not made up.
+        let without = last.through([device("own", at(-4.0)), device("real", None)]);
+        assert_eq!(without.levels_db, [-4.0, -4.0]);
+        let both = last.through([device("own", at(-4.0)), device("real", at(-12.0))]);
+        assert_eq!(both.levels_db, [-4.0, -4.0, -12.0, -12.0]);
+        // Either fails, or both, and more than once: the same volume.
+        for failed in [
+            [device("own", None), device("real", at(-12.0))],
+            [device("own", at(-4.0)), device("real", None)],
+            [device("own", None), device("real", None)],
+            [device("own", None), device("real", None)],
+        ] {
+            assert_eq!(last.through(failed), both);
+        }
+        // Read again, and other: that is a change, a mute too.
+        let moved = last.through([device("own", None), device("real", at(-9.0))]);
+        assert!(!moved.is_same(&both));
+        let muted = ProbeVolume {
+            muted: true,
+            ..both.clone()
+        };
+        assert!(
+            last.through([device("own", Some(muted)), device("real", None)])
+                .muted
+        );
+        // Another device has nothing of the one before it, and that one nothing when it is back.
+        let elsewhere = last.through([device("own", at(-4.0)), device("other", None)]);
+        assert_eq!(elsewhere.levels_db, [-4.0, -4.0]);
+        let back = last.through([device("own", at(-4.0)), device("real", None)]);
+        assert_eq!(back.levels_db, [-4.0, -4.0]);
     }
 
     /// The hearing check's part and the full-range response, as later engineers' windows save them.

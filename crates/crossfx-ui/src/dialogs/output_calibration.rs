@@ -26,7 +26,7 @@ pub mod mic_file;
 pub mod subwoofer;
 
 pub use catalogue::{CatalogueAction, CatalogueView};
-pub use hearing::{HearingAction, HearingView};
+pub use hearing::{HearingAction, HearingEar, HearingHint, HearingStage, HearingView};
 pub use mic_file::{MicFileAction, MicFileView};
 pub use subwoofer::{SubwooferAction, SubwooferView};
 
@@ -2068,7 +2068,7 @@ mod tests {
         assert_eq!(channel_label(Some("FL"), 0), "Front left");
     }
 
-    fn sample(page: OcPage) -> OutputCalibrationView {
+    pub(super) fn sample(page: OcPage) -> OutputCalibrationView {
         let names = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
         OutputCalibrationView {
             device: "Speakers (Realtek(R) Audio)".to_owned(),
@@ -2643,6 +2643,11 @@ mod tests {
                     ),
                     (CAPPED_TRIM, say(CAPPED_TRIM), 2),
                 ];
+                for (key, lines) in hearing::WORDS {
+                    if rows(&say(key), small_font(), across) > lines {
+                        problems.push(format!("{code}: {key:?} needs more than {lines} lines"));
+                    }
+                }
                 for (key, text, lines) in &notes {
                     if rows(text, small_font(), across) > *lines {
                         problems.push(format!("{code}: {key:?} needs more than {lines} lines"));
@@ -2673,6 +2678,9 @@ mod tests {
                     TOO_MANY_FILTERS.to_owned(),
                     say(TOO_MANY_FILTERS).replace("%s", "20"),
                 ));
+                for key in hearing::MESSAGES {
+                    messages.push((key.to_owned(), say(key)));
+                }
                 for key in [
                     REFUSAL_SEPARATE,
                     REFUSAL_NO_CAPTURE,
@@ -2705,7 +2713,27 @@ mod tests {
                     (one_line(&say(key), font.clone()) + 2.0 * layout::BUTTON_PADDING)
                         .max(layout::BUTTON_MIN)
                 };
-                let button_rows: [(&str, Vec<&str>); 12] = [
+                let button_rows: [(&str, Vec<&str>); 17] = [
+                    (
+                        "the hearing check's first footer",
+                        vec![BACK, hearing::REMOVE_HEARING, NEXT],
+                    ),
+                    (
+                        "the hearing check's last footer",
+                        vec![hearing::REMOVE_HEARING, "Cancel", "Save"],
+                    ),
+                    (
+                        "the paused check's footer",
+                        vec![BACK, hearing::START_AGAIN, hearing::GO_ON],
+                    ),
+                    (
+                        "the unheard ear's footer",
+                        vec![BACK, hearing::SKIP_EAR, hearing::START_AGAIN],
+                    ),
+                    (
+                        "the hearing check's answers",
+                        vec![hearing::I_HEARD, hearing::I_DID_NOT],
+                    ),
                     (
                         "the sides' answers",
                         vec![ON_THE_LEFT, ON_THE_RIGHT, IN_THE_MIDDLE, HEAR_NOTHING],

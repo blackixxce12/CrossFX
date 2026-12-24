@@ -16,7 +16,8 @@
 //!   or port. With a volume leveller behind CrossFX, headphones stay at the first two steps.
 //! * A sound ends by itself (the lane counts it); it also ends on Stop, Escape, another page, the
 //!   window closed or hidden, the power or the sound mode changed. One that has not started three
-//!   seconds after it was asked for is given up, and the page says that it could not be played.
+//!   seconds after it was asked for is given up, and so is one that started and does not end
+//!   ([`SOUND_LONGEST`]); the page says that it could not be played.
 //! * No device's volume is written: the levels set here are the lane's own cuts.
 
 mod catalogue;
@@ -24,8 +25,10 @@ mod hearing;
 mod mic_file;
 mod subwoofer;
 
+pub(crate) use hearing::refit_hearing;
+
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossfx_core::calibration::{
     BassPosition, Compare, DELAY_MS, Layout, Listening, MEASURE_PENDING_LIMIT, MeasureAvailability,
@@ -56,6 +59,16 @@ pub(crate) const PHASE_ROUNDS: u8 = 5;
 
 /// How far the middle page's centre slider goes either way, dB: the front pair's cut.
 const CENTRE_RANGE_DB: f32 = 6.0;
+
+/// The longest a sound that started may take from its request to its end: its wait to start, the
+/// longest a sound lasts, and a second to hear of it. A net under the engine's own word: a lane
+/// that stops in the middle of a sound says nothing more, and the page would say "Playing…" for
+/// ever.
+const SOUND_LONGEST: Duration = Duration::from_millis(
+    PROBE_START_LIMIT.as_millis() as u64
+        + (crossfx_dsp::probe::LONGEST_SECONDS * 1000.0) as u64
+        + 1000,
+);
 
 /// What the window asks of the app.
 #[derive(Debug, Clone, PartialEq)]
@@ -291,6 +304,10 @@ pub(crate) struct Context {
     /// The output is not playing through CrossFX now, for another reason than these: no test sound
     /// plays either.
     pub output_busy: bool,
+    /// The output's sample rate, Hz; 0 while it is not known.
+    pub rate: u32,
+    /// What plays the sound on Windows; `None` on Linux.
+    pub mode: Option<crossfx_core::audio_mode::Entry>,
 }
 
 /// The test sound asked for last, and how it went.
@@ -497,7 +514,9 @@ impl Wizard {
 
     /// A test sound or a measurement is asked for or plays: the window redraws at the frame rate.
     pub(crate) fn is_live(&self) -> bool {
-        self.sent.is_some_and(|sent| !sent.over) || self.measure_pending.is_some()
+        self.sent.is_some_and(|sent| !sent.over)
+            || self.measure_pending.is_some()
+            || self.hearing_is_due()
     }
 
     // ---- K3 manual delays and K5 microphone measurement -------------------------------------
@@ -1348,8 +1367,12 @@ impl Wizard {
                 ProbePhase::Idle | ProbePhase::Waiting => {}
             }
         }
-        if !sent.started && !sent.over && now.saturating_duration_since(sent.at) > PROBE_START_LIMIT
-        {
+        let longest = if sent.started {
+            SOUND_LONGEST
+        } else {
+            PROBE_START_LIMIT
+        };
+        if !sent.over && now.saturating_duration_since(sent.at) > longest {
             sent.over = true;
             self.message = Some(Message::CouldNotPlay);
             commands.push(Command::Stop);
@@ -1444,6 +1467,7 @@ impl Wizard {
             .clone()
             .unwrap_or_else(|| fresh_draft(&self.device, &self.port, None, &self.context.name));
         draft.put_into(&mut entry);
+        self.fit_hearing(&mut entry);
         Some(entry)
     }
 
@@ -1528,7 +1552,7 @@ impl Wizard {
         match action {
             OcAction::Close => return self.close(),
             OcAction::Escape => {
-                if self.is_live() {
+                if self.is_live() || self.hearing_runs() {
                     let mut commands = self.stop_sound();
                     commands.extend(self.stop_measurement(true));
                     commands.extend(self.page_stopped());
@@ -1603,6 +1627,8 @@ impl Wizard {
                 }
             }
             OcAction::PlayFront => commands.extend(self.play(ProbeSound::Front, now)),
+            // Only "I did not hear it" makes a tone of the hearing check louder.
+            OcAction::Louder if self.page == OcPage::Hearing => {}
             OcAction::Louder => {
                 if self.page == OcPage::Measure {
                     let view = self.measure_view();
@@ -2131,7 +2157,8 @@ impl Wizard {
     }
 
     /// Keep `entry` for the device: saved at once (the start page's switches, the end's Save).
-    fn store(&mut self, entry: OutputCalibration) -> Vec<Command> {
+    fn store(&mut self, mut entry: OutputCalibration) -> Vec<Command> {
+        self.hearing_follows(&mut entry);
         self.saved = Some(entry.clone());
         vec![Command::Save(entry)]
     }
@@ -2376,6 +2403,8 @@ impl Wizard {
                 && suggested(&self.context.form_factor) == Some(Listener::Headphones));
         let message = if self.page == OcPage::Measure {
             self.measure_message()
+        } else if self.page == OcPage::Hearing {
+            self.hearing_message()
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.
@@ -2383,6 +2412,7 @@ impl Wizard {
                 (self.page == OcPage::Done)
                     .then(|| self.blocked_note())
                     .flatten()
+                    .or_else(|| self.hearing_rests())
             })
         };
         let mut notes = self.notes();

@@ -21,7 +21,8 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::calibration::{
-    PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest,
+    PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest, ProbeSound,
+    ProbeVolume,
 };
 
 use super::*;
@@ -219,11 +220,12 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
         listening: request.listening,
         step: request.step,
         asked: now,
-        measure: matches!(
-            request.sound,
-            crossfx_core::calibration::ProbeSound::Measure(_)
-        ),
+        measure: matches!(request.sound, ProbeSound::Measure(_)),
     };
+    shared.tone_volume = None;
+    if matches!(request.sound, ProbeSound::Tone { .. }) {
+        tell_tone_volume(shared);
+    }
     if let Some(events) = shared.lane_events.get(DeviceDirection::Output)
         && events.try_send(DspEvent::Probe(arm)).is_err()
     {
@@ -318,7 +320,47 @@ pub(super) fn stop(shared: &mut Shared, now: Instant) {
     }
 }
 
-/// On the supervisor's beat: the stream of silence goes once it is due.
+/// Tell the GUI the volumes a tone of the hearing check is heard through
+/// ([`AudioToUi::ToneVolume`]), when they are not what it was told: the output lane's own, which is
+/// CrossFX's sink's, and the real device's on its active port, where its card says it. Only read. A
+/// card sends its list of routes one by one, and the device's may not be in it yet: the device then
+/// stands at what it said last, since this must not cost the user every answer given so far.
+fn tell_tone_volume(shared: &mut Shared) {
+    let lane = shared.lanes.get(DeviceDirection::Output);
+    let own = lane.volume.snapshot();
+    let own = ProbeVolume {
+        levels_db: (own.effective(lane.volume.channels()).into_iter())
+            .map(ProbeVolume::db)
+            .collect(),
+        muted: own.mute,
+    };
+    let target = (lane.nodes.as_ref()).map(|nodes| (nodes.target.clone(), nodes.target_serial));
+    let real = target.map(|(target, serial)| {
+        let device = shared.devices.iter().find(|device| {
+            device.direction == DeviceDirection::Output && is_same_node(&target, serial, device)
+        });
+        let levels = device.and_then(|device| {
+            let card = shared.card_routes.get(&device.card_id?)?;
+            Some(card.levels_cdb(device.profile_device?))
+        });
+        let read = levels
+            .filter(|levels| !levels.is_empty())
+            .map(|levels| ProbeVolume {
+                levels_db: (levels.iter().map(|level| *level as f32 / 100.0)).collect(),
+                muted: false,
+            });
+        (format!("{target} {serial:?}"), read)
+    });
+    let volume = (shared.tone_volumes)
+        .through(std::iter::once((SINK_NODE_NAME.to_owned(), Some(own))).chain(real));
+    if shared.tone_volume.as_ref() != Some(&volume) {
+        shared.notify(AudioToUi::ToneVolume(volume.clone()));
+        shared.tone_volume = Some(volume);
+    }
+}
+
+/// On the supervisor's beat: the stream of silence goes once it is due, and a tone's volumes are
+/// looked at while it is there.
 pub(super) fn tend(shared: &mut Shared, now: Instant) {
     if shared
         .probe_silence
@@ -326,6 +368,11 @@ pub(super) fn tend(shared: &mut Shared, now: Instant) {
         .is_some_and(|silence| now >= silence.ends)
     {
         shared.probe_silence = None;
+    }
+    if shared.probe_silence.is_none() {
+        shared.tone_volume = None;
+    } else if shared.tone_volume.is_some() {
+        tell_tone_volume(shared);
     }
 }
 

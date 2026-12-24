@@ -1312,6 +1312,7 @@ impl App {
             AudioToUi::ProbeRefused { generation, reason } => {
                 self.output_calibration_refused(generation, reason);
             }
+            AudioToUi::ToneVolume(volume) => self.output_calibration_volume(&volume),
             AudioToUi::MeasureRefused { generation, reason } => {
                 self.output_calibration_measure_refused(generation, reason);
             }

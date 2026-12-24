@@ -2175,6 +2175,11 @@ pub(crate) struct Engine<S: System> {
     /// The stream of silence that runs the output lane for the calibration window's test sound
     /// (`test_sound`), and when it goes at the latest.
     probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
+    /// The volumes the hearing check's last tone is heard through, as the GUI was told, and when
+    /// they were read (`test_sound`); `None` for any other sound.
+    tone_volume: Option<(crossfx_core::calibration::ProbeVolume, Instant)>,
+    /// What was last read of the devices a tone is heard through, for a reading that fails.
+    tone_volumes: crossfx_core::calibration::LastVolumes,
     /// What the effect plays besides the presets, in APO mode.
     apo_stages: apo_stages::StagesLink,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
@@ -2531,6 +2536,8 @@ impl<S: System> Engine<S> {
             input_spec_pending: false,
             calibration,
             probe_silence: None,
+            tone_volume: None,
+            tone_volumes: crossfx_core::calibration::LastVolumes::default(),
             apo_stages: apo_stages::StagesLink::default(),
             measurement_hold: false,
             measure: None,
@@ -5040,6 +5047,8 @@ impl<S: System> Engine<S> {
 
     fn go_to_sleep(&mut self, now: Instant) {
         self.interrupt_measure(now);
+        // A test sound's stream of silence would hold the device while the system tries to rest.
+        self.forget_probe();
         if self.asleep_since.is_none() {
             log::info!("the system is going to sleep: both lanes fall silent until it wakes");
             self.asleep_since = Some(now);

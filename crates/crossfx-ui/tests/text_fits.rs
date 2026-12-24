@@ -2643,14 +2643,22 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
             measure.curve_after = vec![(20.0, -6.0), (60.0, -4.5), (300.0, -9.0)];
             measure.bass_can_next = true;
         }
-        vec![
+        let hearing = crossfx_ui::dialogs::output_calibration::hearing::every_stage();
+        let hearing = hearing.into_iter().map(|(stage, page)| {
+            let mut view = base(OcPage::Hearing);
+            view.hearing_page = Some(page);
+            (format!("hearing {stage}"), view)
+        });
+        let mut all = vec![
             ("start".to_owned(), start),
             ("delays".to_owned(), delays),
             ("measure setup".to_owned(), setup),
             ("measure timing".to_owned(), timing),
             ("measure bass".to_owned(), bass),
             ("measure bass result".to_owned(), result),
-        ]
+        ];
+        all.extend(hearing);
+        all
     };
     in_every_language(|code| {
         let mut found = Vec::new();
