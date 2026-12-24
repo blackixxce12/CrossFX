@@ -926,9 +926,10 @@ fn entry_from_plan(
                 }
                 entry.composite_written = plan.composite_planned.clone();
             } else {
+                // The list has other entries than when we registered (a driver update wrote its
+                // own): removal goes back to those. Whose registration it is was settled above.
                 entry.composite_prior = plan.composite_prior.clone();
                 entry.composite_written = plan.composite_planned.clone();
-                entry.added_by = run_id.to_owned();
             }
         }
         if plan.needs_modes_write {

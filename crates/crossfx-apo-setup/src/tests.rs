@@ -4748,6 +4748,47 @@ fn a_rollback_keeps_an_apo_its_run_only_put_back_after_the_list_was_cleared() {
 }
 
 #[test]
+fn a_rollback_keeps_an_apo_its_run_only_put_back_after_the_list_was_replaced() {
+    let mut fake = one_endpoint_fake();
+    let mut options = reg_opts();
+    options.record_id = Some(RUN_A.to_owned());
+    assert_eq!(register(&mut fake, &options).exit, Exit::Changed);
+    // An update of the device's driver writes a list of its own; the upgrade puts the APO back.
+    let vendor = FxValue::Present(vec![VENDOR.to_owned()]);
+    fake.endpoints[0].composite_efx = vendor.clone();
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    let registered = fake.endpoints[0].composite_efx.clone();
+    assert!(crate::decide::endpoint_composite_has_clsid(
+        &fake.endpoints[0]
+    ));
+
+    // The upgrade fails and is rolled back: the APO was set up long before it.
+    let report = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(fake.endpoints[0].composite_efx, registered, "{report:?}");
+    assert!(fake.state.as_ref().expect("state").registered);
+    assert_eq!(
+        fake.journal.as_ref().expect("journal").endpoints[0].added_by,
+        RUN_A
+    );
+    // The removal leaves the driver's new list.
+    let _ = remove(&mut fake, &opts_remove(false, false));
+    assert_eq!(fake.endpoints[0].composite_efx, vendor);
+
+    // Over a removal that waited for a restart it is a registration of the run's own, as ever.
+    let mut fake = reinstalled_over_a_pending_uninstall();
+    fake.endpoints[0].composite_efx = vendor.clone();
+    let mut options = from_installer_options(DriverOutcome::NotRun, true);
+    options.record_id = Some(RUN_B.to_owned());
+    let report = register(&mut fake, &options);
+    assert_eq!(report.exit, Exit::Changed, "{:?}", report.lines);
+    let _ = unhook(&mut fake, &opts_unhook(Some(RUN_B), false, false));
+    assert_eq!(fake.endpoints[0].composite_efx, vendor);
+}
+
+#[test]
 fn no_run_short_of_time_begins_an_audiosrv_restart() {
     let short = || Deadline::starting_now(Duration::from_secs(60));
     let restart = Options {
