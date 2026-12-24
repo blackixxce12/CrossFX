@@ -4,15 +4,18 @@
 //!
 //! Every "available" here is the answer of the very planner `repair` runs ([`judge_due`]), asked
 //! with the switches the button would pass, so a button never offers what the helper then
-//! refuses. Read-only, and without the journal: only administrators may read that, and all it
-//! could change is which list a removal puts back.
+//! refuses. Read-only, and without the journal: only administrators may read that. It could change
+//! which list a removal puts back, and whose the mode list is; where the latter decides, nothing
+//! is offered ([`modes_may_be_ours`]).
 
-use crossfx_core::apo::MicApo;
+use crossfx_core::apo::{CLSID_CAPTURE_APO, MicApo, capture_mode_list};
 use crossfx_core::apo_vendor::{VendorMode, former_port};
 use serde::Serialize;
 
-use crate::capture::{CaptureVerdict, evaluate_capture, judge_due, port_facts};
-use crate::decide::{Verdict, evaluate_endpoint, is_hardware_output};
+use crate::capture::{
+    CaptureVerdict, capture_endpoint_listed, evaluate_capture, judge_due, port_facts,
+};
+use crate::decide::{Verdict, evaluate_endpoint, is_hardware_output, normalized_list};
 use crate::os::{CaptureEndpointSnapshot, EndpointSnapshot, FxValue, HostFacts, Os};
 use crate::settings::{self, Entry, Flow, Record, Request, SettingKey};
 
@@ -170,6 +173,27 @@ fn switched_on_by_us(entry: Option<&Entry>) -> bool {
     })
 }
 
+/// Whether the mode list of a microphone registered the ordinary way (nothing on record) may be the
+/// one CrossFX wrote while the maker has a mode effect. Whose it is only the journal knows, and
+/// `repair` reads it there: without a mode list of the maker's own it refuses «beside», because
+/// the modes the maker's effect can take are unknown then. If the maker's list happens to say the
+/// same, «beside» is missing although it would work; «instead» is there either way.
+fn modes_may_be_ours(ep: &CaptureEndpointSnapshot, mic_apo: MicApo) -> bool {
+    let maker_has_mode_effect = [6, 14].iter().any(|pid| {
+        ep.clsid_lists
+            .get(pid)
+            .and_then(|list| normalized_list(list).ok().flatten())
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|id| !id.eq_ignore_ascii_case(CLSID_CAPTURE_APO))
+            })
+    });
+    capture_endpoint_listed(ep)
+        && maker_has_mode_effect
+        && normalized_list(&ep.capture_modes)
+            .is_ok_and(|modes| modes == Some(capture_mode_list(mic_apo)))
+}
+
 /// What can be agreed to about the microphone `ep`, one of `all`.
 pub fn microphone_offers<O: Os>(
     os: &mut O,
@@ -199,6 +223,7 @@ pub fn microphone_offers<O: Os>(
         ..needed
     };
     let beside = effects.beside
+        && !(entry.is_none() && modes_may_be_ours(ep, mic_apo))
         && refusal(Request {
             raw: choices.raw.then_some(false),
             ..with(VendorMode::Beside)

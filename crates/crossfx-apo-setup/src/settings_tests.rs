@@ -1488,6 +1488,36 @@ fn plan_offers_exactly_what_repair_carries_out() {
     }
 }
 
+/// The maker's program adds an effect without a mode list of its own after an ordinary
+/// registration: the modes there are CrossFX's, which only the journal knows.
+#[test]
+fn plan_does_not_take_our_own_modes_for_the_makers() {
+    let mut os = system(&[], &[]);
+    assert_eq!(run(&mut os, PLAIN).exit, Exit::Changed);
+    assert_eq!(os.settings_record, None);
+    assert_eq!(
+        strings(&mut os, SettingKey::ModeEffectModes),
+        [MODE_DEFAULT]
+    );
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(6, crate::os::FxValue::Present(vec![V1.to_owned()]));
+    let offer = offers(&mut os);
+    assert!(offer.vendor_effects.present && !offer.vendor_effects.beside);
+    assert_eq!(run(&mut os.clone(), BESIDE).exit, Exit::Failed);
+    assert!(offer.vendor_effects.instead);
+    assert_eq!(run(&mut os, INSTEAD).exit, Exit::Changed);
+
+    // An effect of another place needs no modes, so there is nothing to doubt.
+    let mut os = system(&[], &[]);
+    run(&mut os, PLAIN);
+    os.capture_endpoints[0]
+        .clsid_lists
+        .insert(7, crate::os::FxValue::Present(vec![V1.to_owned()]));
+    assert!(offers(&mut os).vendor_effects.beside);
+    assert_eq!(run(&mut os, BESIDE).exit, Exit::Changed);
+}
+
 #[test]
 fn plan_says_what_was_chosen() {
     // The maker's effects are named also while CrossFX's runs instead of them.
