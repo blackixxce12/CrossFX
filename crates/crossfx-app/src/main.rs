@@ -7140,7 +7140,7 @@ mod own_frame_tests {
         output.drop_without_applying_deltas();
         for _ in 0..4 {
             let output = frame(&mut shell, &ctx, vec2(1920.0, 1080.0), 1.25, Vec::new());
-            assert_eq!(output.shapes.is_empty(), false);
+            assert!(!output.shapes.is_empty());
             assert_eq!(commands(output), Vec::new(), "it asked for a size");
             assert!(shell.compositor_sized);
             assert!(!shell.scratch.framed);
