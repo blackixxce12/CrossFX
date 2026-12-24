@@ -12,9 +12,9 @@
 use std::time::Instant;
 
 use super::App;
-use crate::output_calibration::{Command, Context, MicOption, Wizard, tooltip};
+use crate::output_calibration::{Command, Context, MicOption, Wizard, refit_hearing, tooltip};
 use crossfx_core::DeviceDirection;
-use crossfx_core::calibration::{Compare, OutputCalibration, ProbeRefusal};
+use crossfx_core::calibration::{Compare, OutputCalibration, ProbeRefusal, ProbeVolume};
 use crossfx_core::enhancers::{OutputFacts, ShownKind};
 use crossfx_core::messages::{DspCompat, UiToAudio};
 use crossfx_ui::dialogs::output_calibration::{OcAction, OutputCalibrationView};
@@ -116,6 +116,14 @@ impl App {
     pub(crate) fn output_calibration_refused(&mut self, generation: u32, reason: ProbeRefusal) {
         if let Some(wizard) = self.output_calibration.as_mut() {
             wizard.refused(generation, reason);
+        }
+    }
+
+    /// The volumes a tone of the hearing check is heard through.
+    pub(crate) fn output_calibration_volume(&mut self, volume: &ProbeVolume) {
+        if let Some(wizard) = self.output_calibration.as_mut() {
+            let commands = wizard.tone_volume(volume);
+            self.carry_out_output_calibration(commands);
         }
     }
 
@@ -374,6 +382,8 @@ impl App {
             effect_outdated: self.apo_effect_outdated(),
             power_off: self.power_ends_the_lane(),
             output_busy: self.apo_plays_no_calibration(true),
+            rate: self.audio_status_for(DeviceDirection::Output).sample_rate,
+            mode: self.audio_mode.as_ref().and_then(|mode| mode.effective),
         }
     }
 
@@ -434,14 +444,18 @@ impl App {
         }
     }
 
-    /// `entry` in place of the table's for its device and port, or added.
-    fn keep_output_calibration(&mut self, entry: OutputCalibration) {
+    /// `entry` in place of the table's for its device and port, or added. A headphone profile other
+    /// than the table's has the hearing check's gains worked out again, whoever changed it.
+    fn keep_output_calibration(&mut self, mut entry: OutputCalibration) {
         let table = &mut self.settings.output_calibrations;
         match table
             .iter_mut()
             .find(|known| known.is_for(&entry.device, &entry.port))
         {
-            Some(known) => *known = entry,
+            Some(known) => {
+                refit_hearing(known, &mut entry);
+                *known = entry;
+            }
             None => table.push(entry),
         }
         self.output_calibrations_changed();

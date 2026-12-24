@@ -24,6 +24,8 @@ mod hearing;
 mod mic_file;
 mod subwoofer;
 
+pub(crate) use hearing::refit_hearing;
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -291,6 +293,10 @@ pub(crate) struct Context {
     /// The output is not playing through CrossFX now, for another reason than these: no test sound
     /// plays either.
     pub output_busy: bool,
+    /// The output's sample rate, Hz; 0 while it is not known.
+    pub rate: u32,
+    /// What plays the sound on Windows; `None` on Linux.
+    pub mode: Option<crossfx_core::audio_mode::Entry>,
 }
 
 /// The test sound asked for last, and how it went.
@@ -497,7 +503,9 @@ impl Wizard {
 
     /// A test sound or a measurement is asked for or plays: the window redraws at the frame rate.
     pub(crate) fn is_live(&self) -> bool {
-        self.sent.is_some_and(|sent| !sent.over) || self.measure_pending.is_some()
+        self.sent.is_some_and(|sent| !sent.over)
+            || self.measure_pending.is_some()
+            || self.hearing_is_due()
     }
 
     // ---- K3 manual delays and K5 microphone measurement -------------------------------------
@@ -1444,6 +1452,7 @@ impl Wizard {
             .clone()
             .unwrap_or_else(|| fresh_draft(&self.device, &self.port, None, &self.context.name));
         draft.put_into(&mut entry);
+        self.fit_hearing(&mut entry);
         Some(entry)
     }
 
@@ -1528,7 +1537,7 @@ impl Wizard {
         match action {
             OcAction::Close => return self.close(),
             OcAction::Escape => {
-                if self.is_live() {
+                if self.is_live() || self.hearing_runs() {
                     let mut commands = self.stop_sound();
                     commands.extend(self.stop_measurement(true));
                     commands.extend(self.page_stopped());
@@ -1603,6 +1612,8 @@ impl Wizard {
                 }
             }
             OcAction::PlayFront => commands.extend(self.play(ProbeSound::Front, now)),
+            // Only "I did not hear it" makes a tone of the hearing check louder.
+            OcAction::Louder if self.page == OcPage::Hearing => {}
             OcAction::Louder => {
                 if self.page == OcPage::Measure {
                     let view = self.measure_view();
@@ -2131,7 +2142,8 @@ impl Wizard {
     }
 
     /// Keep `entry` for the device: saved at once (the start page's switches, the end's Save).
-    fn store(&mut self, entry: OutputCalibration) -> Vec<Command> {
+    fn store(&mut self, mut entry: OutputCalibration) -> Vec<Command> {
+        self.hearing_follows(&mut entry);
         self.saved = Some(entry.clone());
         vec![Command::Save(entry)]
     }
@@ -2376,6 +2388,8 @@ impl Wizard {
                 && suggested(&self.context.form_factor) == Some(Listener::Headphones));
         let message = if self.page == OcPage::Measure {
             self.measure_message()
+        } else if self.page == OcPage::Hearing {
+            self.hearing_message()
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.
@@ -2383,6 +2397,7 @@ impl Wizard {
                 (self.page == OcPage::Done)
                     .then(|| self.blocked_note())
                     .flatten()
+                    .or_else(|| self.hearing_rests())
             })
         };
         let mut notes = self.notes();

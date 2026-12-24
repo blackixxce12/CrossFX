@@ -470,6 +470,15 @@ pub fn gains(at: &[[f32; HEARING_BANDS]; 2], profile_db: &[f32; HEARING_BANDS]) 
     HearingSpec { left_db, right_db }
 }
 
+/// What about the thresholds a hearing specialist should look at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// The ears are far apart.
+    SidesDiffer,
+    /// Something is heard only when it is much louder than the rest.
+    LargeLoss,
+}
+
 /// Whether the thresholds are such that a hearing specialist should look at them: no diagnosis, a
 /// hint. One check of both ears at once has the same thresholds on both sides.
 #[must_use]
@@ -477,7 +486,7 @@ pub fn worth_a_look(
     left: &Thresholds,
     right: &Thresholds,
     profile_db: &[f32; HEARING_BANDS],
-) -> bool {
+) -> Option<Look> {
     let levels = [left, right].map(|ear| ear.0.map(Found::level));
     let apart: Vec<bool> = (levels[0].iter().zip(&levels[1]))
         .map(|(left, right)| {
@@ -485,12 +494,12 @@ pub fn worth_a_look(
                 .is_some_and(|(left, right)| (left - right).abs() >= EARS_DIFFER_DB)
         })
         .collect();
-    apart.windows(2).any(|pair| pair[0] && pair[1])
-        || excess(levels, profile_db)
-            .iter()
-            .flatten()
-            .flatten()
-            .any(|excess| *excess >= LARGE_LOSS_DB)
+    if apart.windows(2).any(|pair| pair[0] && pair[1]) {
+        return Some(Look::SidesDiffer);
+    }
+    (excess(levels, profile_db).iter().flatten().flatten())
+        .any(|excess| *excess >= LARGE_LOSS_DB)
+        .then_some(Look::LargeLoss)
 }
 
 #[cfg(test)]
@@ -743,7 +752,10 @@ mod tests {
         let spec = gains(&[found.saved(); 2], &FLAT);
         assert_eq!(spec.left_db[6], 0.0);
         assert!(spec.left_db[5] > 0.0);
-        assert!(!worth_a_look(&found, &found, &FLAT), "not asked is no loss");
+        assert!(
+            worth_a_look(&found, &found, &FLAT).is_none(),
+            "not asked is no loss"
+        );
         fits[ONE_KHZ] = false;
         assert!(EarTest::new(fits, 1).is_none());
     }
@@ -835,15 +847,21 @@ mod tests {
     fn a_large_loss_or_a_difference_between_the_ears_is_worth_a_look() {
         let ear = |loss: [f32; HEARING_BANDS]| Thresholds(with_loss(loss).map(Found::At));
         let usual = ear([0.0; HEARING_BANDS]);
-        assert!(!worth_a_look(&usual, &usual, &FLAT));
+        assert!(worth_a_look(&usual, &usual, &FLAT).is_none());
         let one = ear([0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0]);
-        assert!(!worth_a_look(&usual, &one, &FLAT), "at one frequency alone");
+        assert!(
+            worth_a_look(&usual, &one, &FLAT).is_none(),
+            "at one frequency alone"
+        );
         let two = ear([0.0, 0.0, 0.0, 0.0, 15.0, 15.0, 0.0]);
-        assert!(worth_a_look(&two, &usual, &FLAT));
-        assert!(!worth_a_look(&two, &two, &FLAT));
+        assert_eq!(worth_a_look(&two, &usual, &FLAT), Some(Look::SidesDiffer));
+        assert!(worth_a_look(&two, &two, &FLAT).is_none());
         let large = ear([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 41.0]);
-        assert!(worth_a_look(&large, &large, &FLAT));
-        assert!(worth_a_look(&usual, &Thresholds::NOTHING, &FLAT));
+        assert_eq!(worth_a_look(&large, &large, &FLAT), Some(Look::LargeLoss));
+        assert_eq!(
+            worth_a_look(&usual, &Thresholds::NOTHING, &FLAT),
+            Some(Look::SidesDiffer)
+        );
     }
 
     /// Nothing that holds an answer prints it: what is printed can end in a log.
