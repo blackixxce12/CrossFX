@@ -90,6 +90,13 @@ module.exports = [
       // A rate change within the mode: the same mode_since, a new version.
       h.crossfx.serve({ rate: 0.9 });
       await topAt(h, page, 0.9, false, 'the new rate 0.9 within Slowed');
+      // "Keep the original pitch", on the fly and back: the engine takes the flag while it plays.
+      h.crossfx.serve({ preserves_pitch: true });
+      const kept = await topAt(h, page, 0.9, true, 'Slowed with the original pitch');
+      h.assert(every(kept, (s) => s.playing), 'still playing: ' + JSON.stringify(kept));
+      await ownAt(h, page, 0.9, true, 'the page-set element keeps its pitch too');
+      h.crossfx.serve({ preserves_pitch: false });
+      await topAt(h, page, 0.9, false, 'the pitch moves with the speed again');
       h.crossfx.serveMode('speed', 1.25);
       await topAt(h, page, 1.25, false, 'Speed (1.25)');
       h.crossfx.serveMode('original');

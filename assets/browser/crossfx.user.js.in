@@ -210,8 +210,8 @@ function createCrossfx(env) {
   const KICK_GAP_MS = 50;
   const BARE_RETRIES = 3;                // bare answers asked again in one round (b11): the first
   const BARE_GAP_MS = 150;               // at once, the others after this gap
-  const RATE_MIN = 0.5;
-  const RATE_MAX = 2.0;
+  const RATE_MIN = 0.25;                 // Firefox mutes anything outside 0.25-4
+  const RATE_MAX = 4.0;
   const WRITE_MIN = 0.0625;
   const WRITE_MAX = 16;
   const MIN_DURATION_S = 10;
@@ -238,6 +238,22 @@ function createCrossfx(env) {
   const HOOK_MISSES_TO_DROP = 2;
   const KNOWN_HANDLERS = ObjectFreeze(['tampermonkey', 'violentmonkey', 'scriptcat']);
   const PITCH_NAMES = ObjectFreeze(['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']);
+
+  // The page tools (revision 8): what a key may do, the physical keys it may be besides the
+  // letters, the digits and the numeric pad's digits (`KeyboardEvent.code`; CrossFX refuses the
+  // others too), the speed while Hold is down, and the words of the badge's panel.
+  const PAGE_ACTIONS = ObjectFreeze(['slower', 'faster', 'reset', 'hold', 'loop']);
+  const PAGE_SIGNS = ObjectFreeze([
+    'Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'IntlBackslash',
+    'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'IntlRo', 'IntlYen', 'NumpadAdd',
+    'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal',
+  ]);
+  const PAGE_WORDS = ObjectFreeze([
+    'mode', 'rule', 'tab', 'slower', 'faster', 'reset', 'set_a', 'set_b', 'stop', 'hide', 'live',
+  ]);
+  const PAGE_WORD_MAX = 60;
+  const HOLD_RATE_MIN = 1.05;
+  const HOLD_RATE = 2;
 
   // The site lists' constants (§2.1.2), used when neither the cache nor the configuration has a
   // valid list. [A: Apple Music's players] The served lists replace them without a reinstall.
@@ -502,6 +518,9 @@ function createCrossfx(env) {
   // answer of a later round, even a 204, brings the rate back (§2.1.6).
   let applied = null;
   let restored = false;          // the fail-safe put every element back
+  // What the user set on this very page with the page tools: a speed of its own, and Hold down.
+  // Only in this frame, and only until the page tools go or the mode changes (takeState).
+  const local = { rate: null, hold: false };
   // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
   const fx = {
     ctx: null,
@@ -1187,7 +1206,8 @@ function createCrossfx(env) {
   function newRecord(el) {
     return {
       el: el,
-      ours: false,
+      mine: false,               // under the mode: eligible while a rate or the reverb is in force
+      ours: false,               // its rate is the one we wrote; never without `mine`
       expected: 0,
       pageRate: undefined,
       pageDefaultRate: undefined,
@@ -1275,9 +1295,24 @@ function createCrossfx(env) {
   }
 
   // ---------------------------------------------------------------- apply and restore (§2.1.4)
+  // Whether the served state is in force: not before the first answer, nor after the fail-safe.
+  function stateInForce() {
+    return applied !== null && !restored && !quiet && !inert;
+  }
+  // Hold, then the speed set on this page, then the served one; null leaves the page's own.
   function effectiveRate() {
-    if (applied === null || restored || quiet || inert) return null;
-    return applied.rate;
+    if (!stateInForce()) return null;
+    if (local.hold && applied.page !== null) return applied.page.holdRate;
+    return local.rate !== null ? local.rate : applied.rate;
+  }
+  // In Normal the served flag is the page's (true): a speed set on the page goes by the setting.
+  function keepsPitch() {
+    if (applied === null) return false;
+    return applied.page !== null && (local.hold || local.rate !== null) ? applied.page.keepPitch : applied.preservesPitch;
+  }
+  // Whether there is anything to do to an eligible element.
+  function acting() {
+    return effectiveRate() !== null || reverbMode();
   }
 
   // ---------------------------------------------------------------- live detection (§2.1.3.1)
@@ -1448,7 +1483,7 @@ function createCrossfx(env) {
   }
   function takeAndWrite(rec, rate) {
     const el = rec.el;
-    const pitch = applied !== null && applied.preservesPitch === true;
+    const pitch = keepsPitch();
     if (!rec.ours) {
       rec.pageRate = readRateValue(el, 'playbackRate');
       rec.pageDefaultRate = readRateValue(el, 'defaultPlaybackRate');
@@ -1479,13 +1514,15 @@ function createCrossfx(env) {
   // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
   // 1.0, never an element we did not take.
   function restoreOne(rec) {
-    if (!rec.ours) {
-      syncRoute(rec);
-      return;
-    }
-    rec.ours = false;
+    rec.mine = false;
     // A routed element goes back to its direct path first (§4.6): no wet once it is not ours.
     syncRoute(rec);
+    giveRateBack(rec);
+  }
+  // The rate alone: in Normal with the reverb the element keeps the reverb and has its own rate.
+  function giveRateBack(rec) {
+    if (!rec.ours) return;
+    rec.ours = false;
     rec.pitchWritten = null;
     const el = rec.el;
     for (let i = 0; i < PITCH_NAMES.length; i++) {
@@ -1512,12 +1549,13 @@ function createCrossfx(env) {
     // Decided in Normal too: it keeps `uncontrolled` (x, §2.1.7) true to the current source,
     // say after a loadstart that replaced a MediaStream while no rate was in force.
     const verdict = eligibility(rec);
-    if (rate === null) {
+    if (!acting() || verdict === 'no') {
       restoreOne(rec);
       return;
     }
-    if (verdict === 'yes') takeAndWrite(rec, rate);
-    else if (verdict === 'no') restoreOne(rec);
+    if (verdict === 'yes') rec.mine = true;
+    if (rate === null) giveRateBack(rec);
+    else if (verdict === 'yes') takeAndWrite(rec, rate);
     syncRoute(rec);
   }
   function applyAll() {
@@ -1528,10 +1566,10 @@ function createCrossfx(env) {
     forEachRecord(restoreOne);
     updateSweep();
   }
-  // The 1 s sweep (§2.1.4): only while a rate is in force and an element is registered. It
+  // The 1 s sweep (§2.1.4): only while a rate or the reverb is in force and an element is registered. It
   // re-applies (a write only where a value drifted) and runs the growth rules.
   function updateSweep() {
-    const wanted = !dormant && effectiveRate() !== null && anyRegistered();
+    const wanted = !dormant && acting() && anyRegistered();
     if (wanted && sweepTimer === null) {
       sweepTimer = later(sweep, SWEEP_MS);
     } else if (!wanted && sweepTimer !== null) {
@@ -1541,7 +1579,7 @@ function createCrossfx(env) {
   }
   function sweep() {
     sweepTimer = null;
-    if (effectiveRate() === null) return;
+    if (!acting()) return;
     const at = now();
     let changed = false;
     forEachRecord(function (rec) {
@@ -1698,7 +1736,7 @@ function createCrossfx(env) {
     forEachRecord(function (rec) {
       c.m++;
       if (!isPlaying(rec.el)) return;
-      if (rec.ours) {
+      if (rec.mine) {
         if (!isAudible(rec)) return;
         refreshFlags(rec, at);
         c.p++;
@@ -1761,8 +1799,9 @@ function createCrossfx(env) {
   }
 
   // ------------------------------------------------------------ the in-page reverb (§4.6)
-  // Slowed + Reverb only, per element, where the page can reverb it, so that only the tab that
-  // really plays a slowed track gets a reverb (owner's answers 3 and 9). One context per frame,
+  // Slowed + Reverb, and Normal or Speed where the user asks for it (`reverb_on`), per element,
+  // where the page can reverb it, so that only the tab that really plays gets a reverb (owner's
+  // answers 3 and 9). In Normal the element's rate is its own: nothing writes it. One context per frame,
   // made on demand; one shared wet bus and one limiter after the dry + wet sum (fix r-1, r-3):
   //   per element:  source -> direct -> destination
   //                 source -> dry -> sum;   source -> send -> wet in
@@ -1773,7 +1812,7 @@ function createCrossfx(env) {
   // routed element that left the document is taken out of the graph and put back when it plays
   // again (fix sc5); the context is suspended while no routed element plays (fix sa8).
   function reverbMode() {
-    return effectiveRate() !== null && applied.mode === REVERB_MODE && applied.reverb !== null;
+    return stateInForce() && applied.reverbOn && applied.reverb !== null;
   }
   function contextState() {
     const state = fx.ctx !== null ? safeRead(fx.ctx, 'state') : '';
@@ -1785,10 +1824,10 @@ function createCrossfx(env) {
   function currentNeedKey() {
     return applied.instance + '.' + applied.modeSince;
   }
-  // The element wants the in-page reverb: Slowed + Reverb, ours (so not live and at least 10 s),
+  // The element wants the in-page reverb: it is on, the element ours (so not live and at least 10 s),
   // audible, and not refused for good.
   function wantsReverb(rec) {
-    return reverbMode() && rec.ours && !rec.reverbNever && isAudible(rec);
+    return reverbMode() && rec.mine && !rec.reverbNever && isAudible(rec);
   }
   // r and q (§2.1.7). The pending window opens when the element first wants the reverb while
   // playing, once per mode_since and source: a rate or strength change within one mode opens
@@ -2600,11 +2639,11 @@ function createCrossfx(env) {
       }
       return;
     }
-    if (!ended || !rec.ours || !reverbMode()) return;
+    if (!ended || !rec.mine || !reverbMode()) return;
     // CrossFX's reverb plays for it: told by the counter, unless another such element goes on.
     let others = false;
     forEachRecord(function (other) {
-      if (other !== rec && other.route === null && other.ours && other.sounding) others = true;
+      if (other !== rec && other.route === null && other.mine && other.sounding) others = true;
     });
     if (others) return;
     fx.ends = (fx.ends + 1) % 1000;
@@ -2937,7 +2976,7 @@ function createCrossfx(env) {
   // path (direct 1, dry 0, send 0); 20 ms between the paths, 100 ms for the send.
   function syncRoute(rec) {
     if (rec.route === null) return;
-    const reverb = reverbMode() && rec.ours && !held(rec);
+    const reverb = reverbMode() && rec.mine && !held(rec);
     const state = reverb ? 'reverb' : 'direct';
     if (state === rec.route.state) return;
     const leaving = state === 'direct' && rec.route.state === 'reverb';
@@ -3005,7 +3044,7 @@ function createCrossfx(env) {
     forEachRecord(function (rec) {
       const before = flagsOf(rec);
       const playing = isPlaying(rec.el);
-      if (playing && mode && rec.ours) hearSound(rec);
+      if (playing && mode && rec.mine) hearSound(rec);
       // An end its events did not tell; a routed element's is dealt with the same way.
       noteSound(rec, false);
       if (rec.route !== null) {
@@ -3401,9 +3440,53 @@ function createCrossfx(env) {
       crossfxEngaged: own(value, 'crossfx_engaged') === true,
     });
   }
+  // One physical key of the page tools, by its `KeyboardEvent.code`.
+  function isPageCode(value) {
+    if (!isToken(value, 1, 32)) return false;
+    const last = charCodeAt(value, value.length - 1);
+    const digit = last >= 48 && last <= 57;
+    if (value.length === 4 && startsWith(value, 'Key')) return last >= 65 && last <= 90;
+    if (value.length === 6 && startsWith(value, 'Digit')) return digit;
+    if (value.length === 7 && startsWith(value, 'Numpad')) return digit;
+    return indexIn(PAGE_SIGNS, value) >= 0;
+  }
+  // The page tools: the badge and the keys, what is broken in them left out; null when nothing
+  // is left to do.
+  function readPage(value) {
+    if (value === null || typeof value !== 'object') return null;
+    const list = own(value, 'keys');
+    const keys = [];
+    const taken = [];
+    if (ArrayIsArray(list)) {
+      for (let i = 0; i < list.length && i < PAGE_ACTIONS.length; i++) {
+        const action = own(list[i], 'a');
+        const code = own(list[i], 'c');
+        if (indexIn(PAGE_ACTIONS, action) < 0 || indexIn(taken, action) >= 0 || !isPageCode(code)) continue;
+        taken[taken.length] = action;
+        keys[keys.length] = ObjectFreeze({ action: action, code: code, shift: own(list[i], 's') === true });
+      }
+    }
+    const badge = own(value, 'badge') === true;
+    if (!badge && keys.length === 0) return null;
+    const served = own(value, 'text');
+    const text = { __proto__: null };
+    for (let i = 0; i < PAGE_WORDS.length; i++) {
+      const word = own(served, PAGE_WORDS[i]);
+      text[PAGE_WORDS[i]] = typeof word === 'string' && word.length <= PAGE_WORD_MAX ? word : '';
+    }
+    return ObjectFreeze({
+      badge: badge,
+      holdRate: clampedNumber(own(value, 'hold_rate'), HOLD_RATE_MIN, RATE_MAX, HOLD_RATE),
+      keepPitch: own(value, 'keep_pitch') === true,
+      keys: ObjectFreeze(keys),
+      text: ObjectFreeze(text),
+    });
+  }
+  // The same version may come with this site's rule after having come without it: the frame's
+  // answer to its fingerprints.
   function inForce(body) {
     return applied !== null && own(body, 'instance') === applied.instance
-      && own(body, 'version') === applied.version;
+      && own(body, 'version') === applied.version && (own(body, 'rule') === true) === applied.rule;
   }
   function takeSitesOf(body) {
     const served = own(body, 'sites');
@@ -3416,18 +3499,30 @@ function createCrossfx(env) {
     const modeSince = own(body, 'mode_since');
     const mode = own(body, 'mode');
     const poll = own(body, 'poll_ms');
+    const rate = readRate(own(body, 'rate'));
+    const reverbOn = own(body, 'reverb_on');
     const previous = applied !== null && applied.instance === instance ? applied : null;
     const next = ObjectFreeze({
       instance: instance,
       version: version,
       modeSince: isIntIn(modeSince, 0, VERSION_MAX) ? modeSince : 0,
       mode: isToken(mode, 1, 32) ? mode : 'original',
-      rate: readRate(own(body, 'rate')),
+      rate: rate,
       preservesPitch: own(body, 'preserves_pitch') === true,
       pollMs: isIntIn(poll, 0, 60000) ? clamp(poll, MIN_POLL_MS, MAX_POLL_MS) : DEFAULT_POLL_MS,
       reverb: readReverb(own(body, 'reverb')),
+      // Revision 8. A CrossFX before 1.3.0 sends none of these, and 1.3.0 leaves out what says
+      // nothing new: without `reverb_on` the reverb is Slowed + Reverb's, and never without a rate.
+      reverbOn: typeof reverbOn === 'boolean' ? reverbOn : mode === REVERB_MODE && rate !== null,
+      rules: own(body, 'rules') === true,
+      rule: own(body, 'rule') === true,
+      page: readPage(own(body, 'page')),
     });
     applied = next;
+    if (previous === null || previous.modeSince !== next.modeSince || next.page === null) {
+      local.rate = null;
+      local.hold = false;
+    }
     // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
     // every element's fight budget (§2.1.5).
     if (previous === null || previous.modeSince !== next.modeSince) rearmAll();
@@ -3575,6 +3670,7 @@ function createCrossfx(env) {
       applied: applied,
       restored: restored,
       rate: effectiveRate(),
+      local: local,
       failStreak: net.failStreak,
       rounds: net.rounds,
       lastGoodPort: net.lastGoodPort,

@@ -346,3 +346,35 @@ fn base64_matches_the_standard_alphabet() {
     assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
 }
+
+#[test]
+fn the_script_knows_the_actions_the_keys_and_the_words_of_the_page_tools() {
+    let list = |name: &str| {
+        let start = TEMPLATE
+            .find(&format!("const {name} = ObjectFreeze(["))
+            .unwrap_or_else(|| panic!("no {name}"));
+        let rest = &TEMPLATE[start..];
+        let rest = &rest[rest.find('[').expect("a list") + 1..rest.find(']').expect("its end")];
+        rest.split(',')
+            .map(|word| word.trim().trim_matches('\'').to_owned())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        list("PAGE_ACTIONS"),
+        crossfx_core::PageAction::ALL.map(crossfx_core::PageAction::key)
+    );
+    // The letters, the digits and the numeric pad's digits go by their pattern there.
+    let signs: Vec<_> = crossfx_core::page_tools::page_codes()
+        .filter(|code| {
+            !code.starts_with("Key")
+                && !code.starts_with("Digit")
+                && !(code.starts_with("Numpad") && code.ends_with(|c: char| c.is_ascii_digit()))
+        })
+        .collect();
+    assert_eq!(list("PAGE_SIGNS"), signs);
+    assert_eq!(
+        list("PAGE_WORDS"),
+        super::super::api::PAGE_TEXT.map(|(name, _)| name)
+    );
+}

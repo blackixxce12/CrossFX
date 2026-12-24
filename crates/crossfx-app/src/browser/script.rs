@@ -24,7 +24,7 @@ use super::secrets::Secrets;
 
 /// The script's revision: its `@version`, its `script_rev`, and what `hello` reports as
 /// `script`. Raised with every change to the template (the checksum test says when).
-pub const SCRIPT_REV: u32 = 7;
+pub const SCRIPT_REV: u32 = 8;
 
 /// The variable a release candidate built with the cargo feature `rc-test-knobs` reads: `1`
 /// serves the script one revision above [`SCRIPT_REV`] (`@version`, `script_rev`, `hello`'s
@@ -57,7 +57,7 @@ pub fn served_rev() -> u32 {
 }
 
 /// FNV-1a (64 bit) of the template with its line ends as LF, the revision it belongs to.
-pub const TEMPLATE_CHECKSUM: (u32, u64) = (7, 0x93c8_bac1_30be_0a04);
+pub const TEMPLATE_CHECKSUM: (u32, u64) = (8, 0x043c_a792_ed9c_990f);
 
 /// The template, as built into CrossFX.
 pub const TEMPLATE: &str = include_str!("../../../../assets/browser/crossfx.user.js.in");

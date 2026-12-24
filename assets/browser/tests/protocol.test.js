@@ -135,7 +135,7 @@ test('protocol: a rate change within one mode applies at the next poll, no resto
 });
 
 test('protocol: the slider ends and a quick value are applied as served', function () {
-  [0.5, 0.95, 1.05, 1.5, 0.8, 1.2, 2.0].forEach(function (rate) {
+  [0.25, 0.5, 0.95, 1.05, 1.5, 0.8, 1.2, 2.0, 4].forEach(function (rate) {
     var t = boot({ server: new FakeServer({ rate: rate }) });
     var el = playingMedia(t);
     t.clock.advance(20);
@@ -145,8 +145,8 @@ test('protocol: the slider ends and a quick value are applied as served', functi
   });
 });
 
-test('protocol: a served rate outside 0.5-2.0, or not a number, is null (hands off)', function () {
-  [0.49, 2.01, 0, -1, 16, '0.85', null, true, [0.85]].forEach(function (rate) {
+test('protocol: a served rate outside 0.25-4, or not a number, is null (hands off)', function () {
+  [0.24, 4.01, 0, -1, 16, '0.85', null, true, [0.85]].forEach(function (rate) {
     var t = boot({ server: new FakeServer({ rate: rate }) });
     var el = playingMedia(t, { rate: 1.1 });
     t.clock.advance(20);
