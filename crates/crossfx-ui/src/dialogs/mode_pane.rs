@@ -30,10 +30,10 @@ use super::settings::{AudioTab, SettingsAction, SettingsState, experimental, par
 use super::{DialogResponse, TextButton, draw_fitted, link_in, normal_font, small_font};
 use crate::modes::{
     self, APO_BUSY_TIP, APO_REMOVE, AUDIO_INPUT_HEADING, AUDIO_OUTPUT_HEADING, ApoPrimary,
-    CHOOSE_AUTOMATICALLY, DETAILS, InputLine, Line, ModesPane, REMOVE_DRIVER_BUTTON,
-    REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
+    CHOOSE_ANOTHER_MICROPHONE, CHOOSE_AUTOMATICALLY, DETAILS, InputLine, Line, ModesPane,
+    NO_OTHER_MICROPHONE, REMOVE_DRIVER_BUTTON, REMOVE_DRIVER_NOTE, RIGHT_CLICK_TIP,
 };
-use crate::state::NoticeLink;
+use crate::state::{GET_VB_CABLE, NoticeLink};
 use crate::theme::{FxColor, Palette};
 use crossfx_core::apo_offers::Side;
 use crossfx_core::audio_mode::{Entry, InputEntry, Reason};
@@ -1220,7 +1220,7 @@ pub(super) fn other_microphones_line(
         let mut room = line;
         let mut focused = false;
         if cable_missing {
-            let label = tr(crate::state::GET_VB_CABLE);
+            let label = tr(GET_VB_CABLE);
             let width = small_width(ui.ctx(), &label).min(line.width() / 2.0);
             let rect = Rect::from_min_max(pos2(line.right() - width, line.top()), line.max);
             room.max.x = rect.left() - geometry::BUTTON_GAP;
@@ -1240,7 +1240,7 @@ pub(super) fn other_microphones_line(
         }
         draw_fitted(
             ui.painter(),
-            &tr(modes::NO_OTHER_MICROPHONE),
+            &tr(NO_OTHER_MICROPHONE),
             small_font(),
             hint,
             room,
@@ -1248,7 +1248,7 @@ pub(super) fn other_microphones_line(
         );
         return focused;
     }
-    let caption = tr(modes::CHOOSE_ANOTHER_MICROPHONE);
+    let caption = tr(CHOOSE_ANOTHER_MICROPHONE);
     let width = small_width(ui.ctx(), &caption).min(line.width() / 2.0);
     let caption_rect = Rect::from_min_size(line.min, vec2(width, line.height()));
     draw_fitted(

@@ -29,6 +29,7 @@ pub mod titlebar;
 
 use crate::assets::{AssetCache, FxImage};
 use crate::layout;
+use crate::modes::NO_APO_MARK;
 use crate::state::{PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
@@ -367,7 +368,7 @@ fn needs_cable_words(state: &UiState) -> String {
 /// What follows the name of a microphone the APO cannot be used on
 /// ([`UiState::microphones_without_apo`]): short, for the Settings say why.
 fn no_apo_suffix() -> String {
-    format!(" · {}", tr(crate::modes::NO_APO_MARK))
+    format!(" · {}", tr(NO_APO_MARK))
 }
 
 /// One row of a device menu **(CrossFX addition)**.

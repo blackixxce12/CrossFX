@@ -2618,6 +2618,7 @@ mod tests {
     #[test]
     fn every_refused_microphone_has_the_obstacle_that_refuses_it() {
         use MicrophoneObstacle as Obstacle;
+        type Change<'a> = &'a dyn Fn(&mut CaptureRegData);
         let microphone = |bus: &str| {
             let mut ep = endpoint(
                 "{0.0.1.00000000}.{c1c1c1c1-1111-4222-8333-444444444444}",
@@ -2661,7 +2662,7 @@ mod tests {
                 FxValue::Present(vec!["{55555555-5555-4555-8555-555555555555}".to_owned()]),
             )];
         };
-        let changes: [(&dyn Fn(&mut CaptureRegData), Obstacle); 9] = [
+        let changes: [(Change<'_>, Obstacle); 9] = [
             (
                 &|d| d.combined_bluetooth = true,
                 Obstacle::CombinedBluetooth,
