@@ -2020,6 +2020,75 @@ fn a_test_sound_is_asked_of_the_effect_once_it_answers_and_leaves_the_blob_when_
 }
 
 #[test]
+fn a_test_sound_on_another_device_or_after_one_not_played_opens_its_own_silence() {
+    let mut h = apo_harness(
+        vec![speakers(), headphones(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones().id.as_str()],
+    );
+    h.start();
+    h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    let arm = take_writes(&mut h)
+        .pop()
+        .and_then(|(_, blob)| blob.stages.probe)
+        .expect("asked for");
+    effect_answers(&mut h, arm, ProbePhase::Ended);
+    h.tick(Duration::from_millis(33));
+    assert!(
+        h.engine.probe_silence.is_some(),
+        "the silence outlasts the sound"
+    );
+
+    // The default moves, and the next sound is for the other device, while that silence runs.
+    h.fake().defaults.output = all_roles(&headphones().id);
+    h.event(Event::DefaultChanged {
+        direction: OUT,
+        role: Role::Multimedia,
+        id: Some(headphones().id),
+    });
+    h.tick(Duration::from_millis(100));
+    h.send(UiToAudio::PlayProbe(sound(2, &headphones().id)));
+    assert_eq!(h.fake().silences, [speakers().id, headphones().id]);
+
+    // Nobody answers there: the silence goes with the sound, and the next one opens its own.
+    for _ in 0..31 {
+        h.tick(Duration::from_millis(100));
+    }
+    assert_eq!(h.engine.probe_status.load().phase, ProbePhase::Dropped);
+    assert!(h.engine.probe_silence.is_none());
+    h.send(UiToAudio::PlayProbe(sound(3, &headphones().id)));
+    assert_eq!(h.fake().silences.len(), 3);
+}
+
+#[test]
+fn a_test_sound_the_effect_dropped_takes_its_silence_with_it() {
+    // Windows set the device up anew under the sound (its format changed): the stream of silence
+    // may have died with it.
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(33));
+    h.tick(Duration::from_millis(33));
+    let arm = take_writes(&mut h)
+        .pop()
+        .and_then(|(_, blob)| blob.stages.probe)
+        .expect("asked for");
+    effect_answers(&mut h, arm, ProbePhase::Dropped);
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.probe_silence.is_none());
+    h.send(UiToAudio::PlayProbe(sound(2, &speakers().id)));
+    assert_eq!(h.fake().silences, [speakers().id, speakers().id]);
+}
+
+#[test]
 fn a_test_sound_nobody_plays_is_given_up_and_a_lost_target_drops_it() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();

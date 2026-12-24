@@ -57,8 +57,17 @@ pub(super) struct StagesLink {
     request: Option<Request>,
     /// [`ApoProbeArm::id`] of the last request written.
     last_id: u64,
-    /// The silent stream: when it was started (UTC `FILETIME`) and when it ends by itself.
-    silence: Option<(u64, Instant)>,
+    silence: Option<SilentStream>,
+}
+
+/// The silent stream that makes Windows run the effect.
+struct SilentStream {
+    /// The endpoint it runs into.
+    device: String,
+    /// Since when the effect there has had one (UTC `FILETIME`).
+    since: u64,
+    /// When the stream ends by itself.
+    ends: Instant,
 }
 
 /// A test sound asked for.
@@ -168,6 +177,9 @@ impl<S: System> Engine<S> {
     }
 
     fn end_apo_probe(&mut self, request: &Request, phase: ProbePhase) {
+        if phase == ProbePhase::Dropped {
+            self.drop_apo_silence();
+        }
         let last = self.probe_status.load();
         self.tell_probe(ProbeReport {
             generation: request.arm.generation,
@@ -176,13 +188,23 @@ impl<S: System> Engine<S> {
         });
     }
 
+    /// The sound was not played: whatever ran the effect may be what failed (a stream that never
+    /// opened, or died with a format change), so the next sound opens its own.
+    fn drop_apo_silence(&mut self) {
+        self.probe_silence = None;
+        self.apo_stages.silence = None;
+    }
+
     /// Keep the silent stream on `target` running until `ends`. One that would end by itself before
-    /// is replaced with the next already open, so the effect runs on.
+    /// is replaced with the next already open, so the effect runs on; one on another device runs
+    /// another effect, and goes.
     pub(super) fn run_apo_silence(&mut self, target: &str, now: Instant, ends: Instant) {
         let lasts = self
             .apo_stages
             .silence
-            .filter(|_| self.probe_silence.is_some());
+            .as_ref()
+            .filter(|silence| self.probe_silence.is_some() && silence.device == target)
+            .map(|silence| (silence.since, silence.ends));
         if lasts.is_some_and(|(_, own_end)| own_end >= ends) {
             if let Some((_, until)) = self.probe_silence.as_mut() {
                 *until = ends;
@@ -191,7 +213,11 @@ impl<S: System> Engine<S> {
         }
         let since = lasts.map_or_else(|| self.system.now_filetime(), |(since, _)| since);
         let next = self.system.play_silence(target, SILENCE_RUNS);
-        self.apo_stages.silence = Some((since, now + SILENCE_RUNS));
+        self.apo_stages.silence = Some(SilentStream {
+            device: target.to_owned(),
+            since,
+            ends: now + SILENCE_RUNS,
+        });
         // The one before goes only now.
         self.probe_silence = next.map(|silence| (silence, ends));
     }
@@ -351,7 +377,8 @@ impl<S: System> Engine<S> {
         match request.sent.as_mut() {
             None => {
                 let now_ft = self.system.now_filetime();
-                let since = self.apo_stages.silence.map_or(u64::MAX, |(since, _)| since);
+                let since =
+                    (self.apo_stages.silence.as_ref()).map_or(u64::MAX, |silence| silence.since);
                 let answer = self
                     .apo_stages
                     .heard_on(&request.target)
@@ -393,6 +420,9 @@ impl<S: System> Engine<S> {
                     .read_apo_probe(&request.target)
                     .filter(|status| status.id == arm.id);
                 if let Some(status) = status {
+                    if status.phase == ProbePhase::Dropped {
+                        self.drop_apo_silence();
+                    }
                     self.tell_probe(status.report());
                     if status.phase.is_over() {
                         return;
@@ -421,7 +451,6 @@ impl<S: System> Engine<S> {
     /// The loaded effect is older than the sound asked for.
     fn refuse_outdated(&mut self, request: &Request) {
         self.end_apo_probe(request, ProbePhase::Dropped);
-        self.probe_silence = None;
         let generation = request.arm.generation;
         log::info!(
             "calibration: test sound {generation} refused: Windows still runs an older version of \
