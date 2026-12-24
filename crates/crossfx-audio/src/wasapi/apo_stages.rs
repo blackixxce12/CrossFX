@@ -235,6 +235,11 @@ impl<S: System> Engine<S> {
     ) -> bool {
         // As a lane's, the place outlasts a sleep: the calibration window stays open.
         self.place_apo(target);
+        // And so does what the window lists: with the power off it opens too, and says why no
+        // sound can be asked for.
+        if let Some(target) = target {
+            self.follow_apo_format(target);
+        }
         let target = target.filter(|_| eligible);
         let mut stages = ApoStages::default();
         if let Some(target) = target {
@@ -243,7 +248,6 @@ impl<S: System> Engine<S> {
             if self.apo_stages.request.is_some() {
                 self.hear_apo(target);
             }
-            self.follow_apo_format(target);
         }
         self.tend_apo_request(target, now);
         stages.probe = self

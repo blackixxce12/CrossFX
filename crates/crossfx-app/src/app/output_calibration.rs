@@ -224,7 +224,9 @@ impl App {
             separate_speakers,
             sound_mode_supported: params.compat != DspCompat::Windows,
             effect_outdated: self.apo_effect_outdated(),
-            output_busy: self.calibration_place.is_none(),
+            output_busy: self.calibration_place.is_none()
+                || self.power_ends_the_lane()
+                || self.apo_plays_no_calibration(false),
             muted: params.mute,
             processed_by,
             leveller,
@@ -251,6 +253,29 @@ impl App {
                         heartbeat.known_minor < crossfx_core::apo::APO_BLOB_MINOR_V1_2
                     })
             })
+    }
+
+    /// The power is off where that ends the output lane: neither a calibration nor a test sound
+    /// plays.
+    fn power_ends_the_lane(&self) -> bool {
+        crate::commands::POWER_ENDS_THE_LANE && !self.played_params().power
+    }
+
+    /// Windows' APO mode with nothing playing through the effect: the original FxSound runs, or the
+    /// effect passes the sound through on this device (a format outside its scope, no memory). With
+    /// `now_only`, by what the effect says now: the window lets the first sound ask an effect that
+    /// is silent, since the format may have changed since its last word.
+    fn apo_plays_no_calibration(&self, now_only: bool) -> bool {
+        self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo)
+            && (self.original_fxsound_process_running()
+                || self.apo_status.as_ref().is_some_and(|snapshot| {
+                    (snapshot.fresh || !now_only)
+                        && snapshot
+                            .heartbeat
+                            .as_ref()
+                            .is_some_and(|heartbeat| heartbeat.state.is_terminal())
+                }))
     }
 
     /// What Settings ▸ Audio's "Calibrate…" says in its tooltip; `None` while the output lane
@@ -347,6 +372,8 @@ impl App {
             default_mic,
             muted: params.mute,
             effect_outdated: self.apo_effect_outdated(),
+            power_off: self.power_ends_the_lane(),
+            output_busy: self.apo_plays_no_calibration(true),
         }
     }
 

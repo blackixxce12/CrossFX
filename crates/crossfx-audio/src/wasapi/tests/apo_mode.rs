@@ -1845,6 +1845,71 @@ fn an_older_effect_is_told_apart_and_its_status_claims_no_calibration() {
 }
 
 #[test]
+fn an_effect_that_passes_the_sound_through_and_the_original_fxsound_claim_no_calibration() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    h.send(UiToAudio::SetOutputCalibrations(vec![calibrated()]));
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(250));
+    h.tick(Duration::from_millis(250));
+    assert!(h.engine.lanes.output.last_status.calibration.speakers);
+    let claims_nothing = |h: &Harness| {
+        let playing = h.engine.lanes.output.last_status.calibration;
+        assert_eq!(playing.entry, Some(0), "it is saved all the same");
+        assert_eq!(playing.layout.len(), 6, "and the window lists the channels");
+        !playing.speakers && !playing.profile && !playing.timing && !playing.room
+    };
+
+    // A format outside the effect's scope, long after its last word on it too.
+    let heartbeat = new_effect(&mut h, ApoAckState::UnsupportedFormat);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(1_000));
+    h.tick(Duration::from_millis(250));
+    assert!(claims_nothing(&h));
+    h.tick(Duration::from_secs(20));
+    assert!(claims_nothing(&h));
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
+    effect_says(&mut h, heartbeat);
+    h.tick(Duration::from_millis(1_000));
+    h.tick(Duration::from_millis(250));
+    assert!(!claims_nothing(&h), "set up anew in a format it plays");
+
+    h.fake().original = Some(r"C:\Program Files\FxSound LLC\FxSound\FxSound.exe".to_owned());
+    h.tick(ORIGINAL_EVERY);
+    h.tick(Duration::from_millis(250));
+    assert!(claims_nothing(&h));
+    h.fake().original = None;
+    h.tick(ORIGINAL_EVERY);
+    h.tick(Duration::from_millis(250));
+    assert!(!claims_nothing(&h));
+}
+
+#[test]
+fn started_with_the_power_off_the_channels_are_known_all_the_same() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.fake()
+        .shared_formats
+        .insert(speakers().id.clone(), (48_000, 6, 0x3F));
+    h.engine.lanes.output.want_default = false;
+    h.params.write(DspParams {
+        power: false,
+        ..DspParams::default()
+    });
+    h.start();
+    h.tick(Duration::from_millis(250));
+    assert!(!h.engine.apo_session.engaged);
+    assert!(h.messages().contains(&AudioToUi::CalibrationPlace(Some((
+        speakers().id.clone(),
+        String::new()
+    )))));
+    assert_eq!(
+        h.engine.lanes.output.last_status.calibration.layout,
+        crossfx_core::calibration::Layout::of_mask(0x3F, 6)
+    );
+}
+
+#[test]
 fn the_power_off_disengages_a_calibrated_device_too_and_the_power_on_brings_it_back() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();

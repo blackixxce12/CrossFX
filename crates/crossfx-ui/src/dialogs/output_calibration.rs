@@ -175,6 +175,8 @@ pub const REFUSAL_EFFECT: &str =
 /// audio service restarts.
 pub const EFFECT_OUTDATED: &str = "Windows is still running an older CrossFX effect. Restart \
                                    Windows to use the calibration.";
+/// The power is off, which hands the sound back to Windows: no test sound can play.
+pub const POWER_OFF: &str = "CrossFX is switched off. Switch it on to use the calibration.";
 pub const REFUSAL_OUTPUT_BUSY: &str =
     "The output is not playing through CrossFX on this device now.";
 pub const FAULT_TOO_NOISY: &str = "The recording is too noisy. Move closer or press Louder.";
@@ -2350,7 +2352,7 @@ mod tests {
                     say(SIDES_SWAPPED),
                     say("Front left")
                 );
-                let notes: [(&str, String, usize); 31] = [
+                let notes: [(&str, String, usize); 33] = [
                     (NOTHING_SAVED, say(NOTHING_SAVED), 1),
                     (SAVED_OFF, say(SAVED_OFF), 2),
                     (NO_SIDES, say(NO_SIDES), 2),
@@ -2366,6 +2368,8 @@ mod tests {
                         2,
                     ),
                     (ORIGINAL_SOUND, say(ORIGINAL_SOUND), 2),
+                    (POWER_OFF, say(POWER_OFF), 2),
+                    (REFUSAL_OUTPUT_BUSY, say(REFUSAL_OUTPUT_BUSY), 2),
                     (WRONG_WAY_ROUND, say(WRONG_WAY_ROUND), 2),
                     (ONE_SPEAKER, say(ONE_SPEAKER), 2),
                     (SAME_FOR_HEADPHONES, say(SAME_FOR_HEADPHONES), 2),
@@ -2432,6 +2436,7 @@ mod tests {
                     REFUSAL_NOT_RAW,
                     REFUSAL_EFFECT,
                     EFFECT_OUTDATED,
+                    POWER_OFF,
                     REFUSAL_OUTPUT_BUSY,
                     FAULT_TOO_NOISY,
                     FAULT_CLIPPED,

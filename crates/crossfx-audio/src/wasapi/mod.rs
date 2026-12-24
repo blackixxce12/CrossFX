@@ -4336,8 +4336,12 @@ impl<S: System> Engine<S> {
         let frames = heartbeat.map_or(0, |hb| hb.processed_frames);
         let processing = self.apo_session.engaged && self.apo_heartbeat_processing;
         let mut calibration = self.calibration.playing();
-        if self.apo_effect_was_outdated() {
-            // It plays the presets only: the device has its entry, and nothing of it is heard.
+        // By the last the effect said, however long ago: it says nothing while nothing plays.
+        let passes_through = heartbeat.as_ref().is_some_and(apo::heartbeat_terminal);
+        if self.apo_effect_was_outdated() || passes_through || self.original.is_some() {
+            // An older effect plays the presets only, one that cannot process this format plays
+            // nothing, and the original FxSound has the sound to itself: the device has its entry,
+            // and nothing of it is heard. The power off is the app's to tell (`power_off`).
             calibration = crossfx_core::calibration::Playing {
                 entry: calibration.entry,
                 layout: calibration.layout,

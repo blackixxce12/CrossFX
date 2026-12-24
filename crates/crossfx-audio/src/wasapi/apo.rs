@@ -1953,10 +1953,7 @@ pub(crate) fn heartbeat_processing(heartbeat: &ApoHeartbeat, now_ft: u64) -> boo
 /// classification passed the object through. The effect is loaded and deliberately not
 /// processing, so these are never negative load evidence (rev 4 R4-D39; SEC-1).
 pub(crate) fn heartbeat_terminal(heartbeat: &ApoHeartbeat) -> bool {
-    matches!(
-        heartbeat.state,
-        ApoAckState::UnsupportedFormat | ApoAckState::OutOfMemory | ApoAckState::FxSoundEndpoint
-    )
+    heartbeat.state.is_terminal()
 }
 
 /// Whether a heartbeat proves the effect left processing after the disengage blob of

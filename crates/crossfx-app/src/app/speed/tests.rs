@@ -2436,3 +2436,54 @@ fn apo_mode_calibrates_unless_the_running_effect_is_an_older_one() {
     app.audio_mode = None;
     assert!(!app.apo_effect_outdated(), "another sound mode");
 }
+
+/// The measurement is called unavailable while the sound does not go through CrossFX: the power
+/// off, the original FxSound running, or an effect that passes this format through.
+#[cfg(windows)]
+#[test]
+fn a_measurement_is_unavailable_while_the_effect_does_not_play() {
+    use crossfx_core::apo::{APO_BLOB_MINOR_V1_2, ApoAckState};
+    let (mut app, engine, _dir, _key) = serving();
+    app.set_fxsound_process_running_for_tests(false);
+    app.audio_mode = Some(apo_resolution());
+    engine.feed(AudioToUi::CalibrationPlace(Some((
+        "Speakers".to_owned(),
+        String::new(),
+    ))));
+    let says = |app: &mut App, state, fresh| {
+        engine.feed(apo_snapshot(
+            apo_heartbeat(APO_BLOB_MINOR_V1_2, state),
+            fresh,
+            false,
+        ));
+        app.poll_audio();
+    };
+    let busy = |app: &App| app.calibration_measurement_availability().output_busy;
+    says(&mut app, ApoAckState::Processing, true);
+    assert!(!busy(&app));
+    let can_begin = |app: &mut App| {
+        assert!(app.open_output_calibration());
+        app.poll_audio();
+        let view = app.output_calibration_view().expect("open");
+        app.cancel_output_calibration();
+        view.notes.is_empty()
+    };
+    assert!(can_begin(&mut app));
+
+    power(&mut app, false);
+    assert!(busy(&app) && !can_begin(&mut app));
+    power(&mut app, true);
+    assert!(!busy(&app) && can_begin(&mut app));
+
+    app.set_fxsound_process_running_for_tests(true);
+    assert!(busy(&app) && !can_begin(&mut app));
+    app.set_fxsound_process_running_for_tests(false);
+
+    says(&mut app, ApoAckState::UnsupportedFormat, true);
+    assert!(busy(&app) && !can_begin(&mut app));
+    // Silent since: the status keeps to its last word, and the window lets a sound ask it anew.
+    says(&mut app, ApoAckState::UnsupportedFormat, false);
+    assert!(busy(&app) && can_begin(&mut app));
+    app.audio_mode = None;
+    assert!(!busy(&app), "another sound mode");
+}

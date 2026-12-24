@@ -39,10 +39,10 @@ use crossfx_ui::dialogs::output_calibration::{
     HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, LINE_NOT_SUPPORTED, LOWERS_TOO_MUCH, Listener,
     MEASURING, MeasureStage, MeasureView, MicRow, NO_BOOM, NO_SUBWOOFER, NOT_A_PROFILE,
     NOTHING_SAVED, ONLY_PEAKS, ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PLACE_N,
-    POLARITY_CORRECTED, PROCESSED_BY, Pick, PlaceRow, ProfileView, SAVED_OFF, SEEMS_SILENT,
-    SIDES_SWAPPED, SOUND_MUTED, SWAPPED, SWITCH_DELAY, SWITCH_ROOM, TOO_MANY, TOO_MANY_FILTERS,
-    TURN_UP, TimingRow, channel_label, decibels, measure_fault_text, measure_refusal_text,
-    position_label,
+    POLARITY_CORRECTED, POWER_OFF, PROCESSED_BY, Pick, PlaceRow, ProfileView, REFUSAL_OUTPUT_BUSY,
+    SAVED_OFF, SEEMS_SILENT, SIDES_SWAPPED, SOUND_MUTED, SWAPPED, SWITCH_DELAY, SWITCH_ROOM,
+    TOO_MANY, TOO_MANY_FILTERS, TURN_UP, TimingRow, channel_label, decibels, measure_fault_text,
+    measure_refusal_text, position_label,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -279,6 +279,12 @@ pub(crate) struct Context {
     /// APO mode with an effect of an older CrossFX still loaded: calibration and measurement do not
     /// run until Windows loads the new one, shown and refused honestly.
     pub effect_outdated: bool,
+    /// The power is off and with it the output lane (Windows): no test sound plays. What is saved
+    /// can still be edited.
+    pub power_off: bool,
+    /// The output is not playing through CrossFX now, for another reason than these: no test sound
+    /// plays either.
+    pub output_busy: bool,
 }
 
 /// The test sound asked for last, and how it went.
@@ -512,7 +518,8 @@ impl Wizard {
     /// Why measurement cannot start now, from the window's own facts (design §2.3): the answer is
     /// not separate speakers, an outdated effect / the original's sound, a muted output, an active device
     /// effect, or a microphone the policy refuses (Bluetooth, virtual node, built-in for built-in
-    /// speakers, non-RAW). Engine-only refusals (`OutputBusy`, RAW open failures) come later.
+    /// speakers, non-RAW), or the output not playing through CrossFX as far as the app knows; the
+    /// engine's own refusals (another device, RAW open failures) come later.
     fn measure_availability(&self) -> MeasureAvailability {
         let mic = self
             .effective_mic()
@@ -521,7 +528,7 @@ impl Wizard {
             separate_speakers: self.listener == Some(Listener::SeparateSpeakers),
             sound_mode_supported: !self.context.original_sound,
             effect_outdated: self.context.effect_outdated,
-            output_busy: false,
+            output_busy: self.context.power_off || self.context.output_busy,
             muted: self.context.muted,
             processed_by: self.context.processed_by.clone(),
             leveller: self.context.leveller,
@@ -1034,6 +1041,9 @@ impl Wizard {
             if reason == MeasureRefusal::SoundModeUnsupported && self.context.original_sound {
                 return Some(tr(ORIGINAL_SOUND));
             }
+            if reason == MeasureRefusal::OutputBusy && self.context.power_off {
+                return Some(tr(POWER_OFF));
+            }
             return Some(measure_refusal_text(&reason));
         }
         if let Some(reason) = &self.measure_refusal {
@@ -1499,10 +1509,7 @@ impl Wizard {
                 }
             }
             OcAction::Begin => {
-                if !self.layout.is_empty()
-                    && !self.context.original_sound
-                    && !self.context.effect_outdated
-                {
+                if self.can_begin() {
                     self.pending_open_measure = false;
                     self.go(OcPage::Listening, &mut commands);
                 }
@@ -2273,11 +2280,7 @@ impl Wizard {
         let right = self.level(Position::FrontRight);
         let measure_view = (self.page == OcPage::Measure).then(|| self.measure_view());
         let can_next = match self.page {
-            OcPage::Start => {
-                !self.layout.is_empty()
-                    && !self.context.original_sound
-                    && !self.context.effect_outdated
-            }
+            OcPage::Start => self.can_begin(),
             OcPage::Sides => self.sides_settled(),
             OcPage::Done => {
                 self.timing_editable()
@@ -2434,8 +2437,27 @@ impl Wizard {
         }
     }
 
+    /// Whether the channel check can start: its sounds would be heard.
+    fn can_begin(&self) -> bool {
+        !self.layout.is_empty() && self.silent_note().is_none()
+    }
+
+    /// Why no test sound plays now: no calibration does ([`Self::blocked_note`]), or the output is
+    /// not CrossFX's for the moment, which leaves what is saved to be edited.
+    fn silent_note(&self) -> Option<String> {
+        self.blocked_note().or_else(|| {
+            if self.context.power_off {
+                Some(tr(POWER_OFF))
+            } else if self.context.output_busy {
+                Some(tr(REFUSAL_OUTPUT_BUSY))
+            } else {
+                None
+            }
+        })
+    }
+
     fn notes(&self) -> Vec<String> {
-        let mut notes: Vec<String> = self.blocked_note().into_iter().collect();
+        let mut notes: Vec<String> = self.silent_note().into_iter().collect();
         if let Some(product) = &self.context.processed_by
             && !product.is_empty()
         {

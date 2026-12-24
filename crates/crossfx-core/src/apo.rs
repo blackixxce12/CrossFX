@@ -930,6 +930,16 @@ impl ApoAckState {
             _ => Self::PassThrough,
         }
     }
+
+    /// Whether the render effect is loaded and passes the sound through on purpose, until Windows
+    /// sets it up anew: a format outside its scope, no memory, or an FxSound endpoint.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedFormat | Self::OutOfMemory | Self::FxSoundEndpoint
+        )
+    }
 }
 
 /// Heartbeat written non-RT into the endpoint's CAPX `Volatile` store and read by CrossFX.

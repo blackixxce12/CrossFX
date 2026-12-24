@@ -716,6 +716,47 @@ fn the_original_sound_mode_offers_no_check_and_says_why() {
     assert_eq!(wizard.page(), OcPage::Start);
 }
 
+#[test]
+fn with_the_power_off_or_the_output_elsewhere_no_sound_is_asked_for_and_the_window_says_why() {
+    for (silent, why) in [
+        (
+            Context {
+                power_off: true,
+                ..mic_context()
+            },
+            POWER_OFF,
+        ),
+        (
+            Context {
+                output_busy: true,
+                ..mic_context()
+            },
+            REFUSAL_OUTPUT_BUSY,
+        ),
+    ] {
+        let (mut wizard, now) = open_with(stereo(), silent.clone());
+        let view = wizard.view();
+        assert!(!view.can_next);
+        assert_eq!(view.notes, [why]);
+        wizard.act(OcAction::Begin, now);
+        assert_eq!(wizard.page(), OcPage::Start);
+        // What is saved can still be edited.
+        assert!(view.timing_editable && view.timing_blocked_note.is_none());
+        // Back again: the open window goes on.
+        wizard.set_context(mic_context());
+        assert!(wizard.view().can_next && wizard.view().notes.is_empty());
+        wizard.act(OcAction::Begin, now);
+        assert_eq!(wizard.page(), OcPage::Listening);
+
+        // The measurement page: refused, with the same reason.
+        let (mut wizard, now) = on_measure_page(mic_context());
+        wizard.set_context(silent);
+        assert_eq!(wizard.view().message.as_deref(), Some(why));
+        let commands = wizard.act(OcAction::MeasureStart, now);
+        assert!(measure_requests(&commands).is_empty());
+    }
+}
+
 // ---- the headphone profile (K2) ----------------------------------------------------------------
 
 /// A made-up curve: no measured data is in the repository (design §2).
