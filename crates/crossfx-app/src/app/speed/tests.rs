@@ -2589,6 +2589,21 @@ fn the_browser_panes_additions_reach_the_settings_the_pane_and_the_browser() {
 }
 
 #[test]
+fn the_trays_quick_values_follow_the_wide_range_at_once() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir) = started();
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    let _ = app.take_tray_refresh();
+    let mut pane = app.settings_state();
+    for wide in [true, false] {
+        // The rate stays as it was, so no event tells the tray.
+        app.handle_settings(&A::SetSpeedWideRange(wide), &mut pane);
+        assert_eq!(app.tray_speed().wide, wide);
+        assert!(app.take_tray_refresh(), "{wide}");
+    }
+}
+
+#[test]
 fn with_the_power_off_or_the_modes_hidden_no_rule_tool_or_reverb_is_served() {
     let mut settings = Settings {
         speed_keep_pitch: true,

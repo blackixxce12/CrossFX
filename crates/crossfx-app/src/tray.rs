@@ -474,6 +474,8 @@ pub struct TraySpeed {
     pub mode: SpeedMode,
     /// The selected mode's rate, `None` for Normal: the checked quick-value row.
     pub rate: Option<u32>,
+    /// «Wider speed range (0.25×–4×)»: the quick values are that range's.
+    pub wide: bool,
     /// The mode in effect: Normal with the power off. The tooltip's line and the badge follow it.
     pub effective: SpeedMode,
     /// «Запоминать режим скорости после перезапуска»: the badge is shown only while it is on.
@@ -532,7 +534,7 @@ pub enum SpeedRow {
 
 /// The «Режим скорости» submenu of both trays (design §5.2): the four modes, the selected one
 /// ticked; then, for a rate mode, a separator and its quick values, the current one ticked and a
-/// rate that is no quick value one extra ticked row in its place ([`crossfx_ui::speed::quick_rows`]).
+/// rate that is no quick value one extra ticked row in its place ([`crossfx_ui::speed::quick_rows_in`]).
 /// While no browser script is there (`script_missing`), the rate modes but the selected one are greyed, and
 /// the install row follows the modes. Empty while the speed modes are hidden.
 #[must_use]
@@ -563,9 +565,10 @@ pub fn speed_rows(speed: &TraySpeed) -> Vec<SpeedRow> {
             label: tr("Install the browser script…"),
         });
     }
-    let quick = crossfx_ui::speed::quick_rows(
+    let quick = crossfx_ui::speed::quick_rows_in(
         speed.mode,
         speed.rate.map(crossfx_ui::speed::from_hundredths),
+        speed.wide,
     );
     if !quick.is_empty() {
         rows.push(SpeedRow::Separator);
@@ -1768,6 +1771,7 @@ mod tests {
             hidden: false,
             mode: SpeedMode::Slowed,
             rate: Some(83),
+            wide: false,
             effective: SpeedMode::Slowed,
             remember: true,
             script_missing: false,
@@ -2876,6 +2880,7 @@ mod speed_tests {
             hidden: false,
             mode,
             rate: rate.map(crossfx_ui::speed::hundredths),
+            wide: false,
             effective: mode,
             remember: false,
             script_missing: false,
@@ -3003,6 +3008,26 @@ mod speed_tests {
     }
 
     #[test]
+    fn the_wide_range_has_quick_values_of_its_own() {
+        let wide = |mode, rate| {
+            let speed = TraySpeed {
+                wide: true,
+                ..speed(mode, rate)
+            };
+            shown(&speed_rows(&speed))
+        };
+        assert_eq!(
+            wide(SpeedMode::Speed, Some(3.0))[5..],
+            ["1.25×", "1.50×", "2.00×", "[x] 3.00×", "4.00×"]
+        );
+        assert_eq!(
+            wide(SpeedMode::Slowed, Some(0.3))[5..],
+            ["0.25×", "[x] 0.30×", "0.50×", "0.75×", "0.85×"]
+        );
+        assert_eq!(wide(SpeedMode::Original, None).len(), 4);
+    }
+
+    #[test]
     fn the_tooltip_names_the_mode_in_effect_and_its_rate_while_it_is_not_normal() {
         let mut state = TrayState {
             speed: speed(SpeedMode::Slowed, Some(0.85)),
@@ -3034,6 +3059,7 @@ mod speed_tests {
                         hidden,
                         mode: effective,
                         rate: None,
+                        wide: false,
                         effective,
                         remember,
                         script_missing: false,

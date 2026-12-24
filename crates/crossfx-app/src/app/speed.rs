@@ -1148,8 +1148,11 @@ impl App {
             managers: managers::recommended(managers::SCRIPTCAT_STATUS, &crossfx_core::i18n::tr),
             key_lost: self.browser.key_lost,
         };
-        // The trays grey the modes by it, and no event of theirs says it.
-        if browser.script_missing() != self.state.browser.script_missing() {
+        // The trays grey the modes by the one and pick the quick values by the other, and no event
+        // of theirs says either.
+        if browser.script_missing() != self.state.browser.script_missing()
+            || self.settings.speed_wide_range != self.state.speed_wide_range
+        {
             self.tray_stale = true;
         }
         let effective = self.effective_speed_mode();
@@ -1315,6 +1318,7 @@ impl App {
                 .speed_rates()
                 .rate(mode)
                 .map(crossfx_ui::speed::hundredths),
+            wide: self.settings.speed_wide_range,
             effective: self.effective_speed_mode(),
             remember: self.settings.speed_mode_remember,
             script_missing: self.state.browser.script_missing(),
