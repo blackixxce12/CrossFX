@@ -1283,6 +1283,16 @@ impl SettingsState {
         })
     }
 
+    /// Whether Settings > Audio offers VB-CABLE under the devices: on Windows, with no virtual
+    /// cable installed, while the output could use one ([`ModesPane::output_wants_cable`]). The
+    /// microphone's own offer is the Microphone tab's.
+    #[must_use]
+    pub fn output_offers_cable(&self) -> bool {
+        self.platform == Platform::WINDOWS
+            && self.cable_missing
+            && self.modes.output_wants_cable(&self.settings.audio_mode)
+    }
+
     /// Whether a microphone may be picked without a virtual cable: the host supports the capture
     /// APO, the input can use or set up the capture APO, and the engine has reported the capture
     /// snapshot.
@@ -2474,8 +2484,8 @@ pub fn reset_button_rect(pane: Rect, size: Vec2) -> Rect {
 }
 
 /// Where the Audio pane's device list ends on Windows, and what is under it: the row about the real
-/// output's volume ([`SettingsState::quiet_output`]) and, with no virtual cable installed
-/// ([`SettingsState::cable_missing`]), the offer of VB-CABLE. Nothing moves with what they say.
+/// output's volume ([`SettingsState::quiet_output`]) and, where the output could use a virtual cable
+/// and none is installed ([`SettingsState::output_offers_cable`]), the offer of VB-CABLE. Nothing moves with what they say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputLayout {
     /// The list, as tall as a whole number of rows.
@@ -2540,6 +2550,9 @@ pub struct QuietOutputRow {
     pub kept: bool,
     /// CrossFX cannot level it: Windows' settings are offered instead.
     pub by_hand: bool,
+    /// The output runs through the APO: "Level" stays grey, and without its tooltip, which tells
+    /// what CrossFX's own playback would do to the device.
+    pub apo: bool,
 }
 
 /// A button at the left of `row`, as wide as its `label` needs, and the words beside it.
@@ -2550,9 +2563,6 @@ pub fn button_and_words(ctx: &Context, row: Rect, label: &str) -> (Rect, Rect) {
             .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
             .size()
             .x
-    /// The output runs through the APO: "Level" stays grey, and without its tooltip, which tells
-    /// what CrossFX's own playback would do to the device.
-    pub apo: bool,
     });
     let height = general::FONT_BUTTON_HEIGHT;
     let button = Rect::from_min_size(
@@ -2705,7 +2715,7 @@ fn audio_pane(
     );
 
     let windows = state.platform == Platform::WINDOWS;
-    let layout = windows.then(|| output_layout(pane, state.cable_missing));
+    let layout = windows.then(|| output_layout(pane, state.output_offers_cable()));
     output_preference(
         ui,
         layout.map_or_else(|| output_list_rect(pane), |layout| layout.list),
@@ -13985,6 +13995,7 @@ mod tests {
                 level: Some("id".to_owned()),
                 kept: false,
                 by_hand: false,
+                apo: false,
             }),
             ..SettingsState::default()
         };
@@ -13995,7 +14006,6 @@ mod tests {
             let (_, shapes) = window.frame(&state, Vec::new());
             let found = crate::views::testing::texts(&shapes);
             let at = |label: &str| found.iter().find(|(text, ..)| text == label).map(|t| t.1);
-                apo: false,
             let (said, button) = (at(text).expect("said"), at(LEVEL_BUTTON).expect("offered"));
             assert!(layout.text.contains_rect(said) && layout.button.contains_rect(button));
             assert_eq!(
@@ -14184,6 +14194,54 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_pane_offers_no_cable_where_the_output_runs_without_one() {
+        use crossfx_core::audio_mode::{ApoFacts, DriverState, ModeFacts, resolve};
+        let apo = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let driver = ModeFacts {
+            other_driver: Some(DriverState::Working),
+            ..ModeFacts::default()
+        };
+        for (chosen, facts, offered) in [
+            (AudioMode::Apo, apo, false),
+            (AudioMode::Auto, apo, false),
+            // The user wants the cable, and CrossFX runs something else meanwhile.
+            (AudioMode::Cable, apo, true),
+            (AudioMode::Auto, driver, false),
+            // Nothing runs: a cable is one way out.
+            (AudioMode::Auto, ModeFacts::default(), true),
+        ] {
+            let mut state = SettingsState {
+                platform: Platform::WINDOWS,
+                cable_missing: true,
+                ..SettingsState::default()
+            };
+            state.settings.audio_mode = chosen.clone();
+            state.modes.resolution = Some(resolve(&chosen, &facts));
+            let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+            let drawn = painted(&shapes);
+            for text in [GET_VB_CABLE, NO_CABLE] {
+                assert_eq!(
+                    drawn.iter().any(|drawn| drawn == text),
+                    offered,
+                    "{chosen:?}: {drawn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_volume_row_and_the_vb_cable_offer_fit_in_every_language() {
         use crate::dialogs::tests::{every_translation, test_context};
         use crate::state::{
@@ -14216,6 +14274,7 @@ mod tests {
                 LEVEL_TOO_QUIET,
                 LEVEL_IN_USE,
                 LEVEL_FULL,
+                LEVEL_APO,
                 LEVEL_NOT_THROUGH,
                 LEVEL_OWN,
                 LEVEL_UNKNOWN,
@@ -14274,7 +14333,6 @@ mod tests {
         }
     }
 
-                LEVEL_APO,
     /// A script connected: three frames, two players.
     fn connected() -> BrowserSummary {
         BrowserSummary {

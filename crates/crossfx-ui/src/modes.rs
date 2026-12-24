@@ -1345,6 +1345,17 @@ impl ModesPane {
             .map_or(0, |resolution| resolution.facts.microphone_cables)
     }
 
+    /// Whether a virtual cable would be of use to the output now: nothing runs, the cable itself is
+    /// what runs, or the user chose it and something else runs in its place. The APO and the
+    /// FxSound driver need none. `true` until the engine has resolved: nothing speaks against it.
+    #[must_use]
+    pub fn output_wants_cable(&self, chosen: &AudioMode) -> bool {
+        self.resolution.as_ref().is_none_or(|resolution| {
+            matches!(resolution.effective, None | Some(Entry::Cable))
+                || chosen.chosen().entry() == Some(Entry::Cable)
+        })
+    }
+
     /// How this copy of CrossFX was installed, as the engine's facts have it ([`Edition::Zip`]
     /// until it has spoken): what decides how the driver is got (the driver design §4.1).
     #[must_use]
@@ -1429,17 +1440,6 @@ pub fn input_reason_of(reason: InputReason, microphone: Option<&str>) -> String 
     }
 }
 
-/// Notice N7 for an input choice that cannot run and the entry used instead.
-#[must_use]
-pub fn input_n7(unavailable: InputUnavailable, effective: InputEntry) -> String {
-    let chosen = input_entry_name(unavailable.entry);
-    let instead = input_entry_name(effective);
-    let reason = input_reason_label(unavailable.reason);
-    let reason = reason.trim_end_matches('.');
-    tr_args(N7, &[&chosen, &instead, reason])
-}
-
-/// One of the Audio input tab's seven captioned lines (1.2.1).
 /// The input entry `apo` outside the Audio input tab, where "APO" alone could be the output's.
 pub const APO_FOR_THE_MICROPHONE: &str = "APO for the microphone";
 /// The input entry `cable` there, for the same reason.
@@ -1454,6 +1454,17 @@ pub fn input_entry_name(entry: InputEntry) -> String {
     }
 }
 
+/// Notice N7 for an input choice that cannot run and the entry used instead.
+#[must_use]
+pub fn input_n7(unavailable: InputUnavailable, effective: InputEntry) -> String {
+    let chosen = input_entry_name(unavailable.entry);
+    let instead = input_entry_name(effective);
+    let reason = input_reason_label(unavailable.reason);
+    let reason = reason.trim_end_matches('.');
+    tr_args(N7, &[&chosen, &instead, reason])
+}
+
+/// One of the Audio input tab's seven captioned lines (1.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputLine {
     /// What must be installed.
@@ -2340,6 +2351,8 @@ mod tests {
                 assert!(!text.is_empty() && !text.contains("%s"), "{text:?}");
             }
         }
+        // The owner's rule: one name of the mode on both tabs.
+        assert_eq!(input_entry_label(InputEntry::Apo), "APO");
         assert_eq!(
             input_entry_label(InputEntry::Apo),
             entry_label(Entry::Apo),
@@ -2352,8 +2365,6 @@ mod tests {
         );
         assert_eq!(
             input_value(InputEntry::Cable, InputLine::EchoReference),
-        // The owner's rule: one name of the mode on both tabs.
-        assert_eq!(input_entry_label(InputEntry::Apo), "APO");
             "As set in Microphone settings"
         );
     }
