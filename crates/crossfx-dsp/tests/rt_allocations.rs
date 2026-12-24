@@ -754,7 +754,7 @@ fn a_headphone_profile_does_no_subnormal_arithmetic_on_a_silent_stream() {
                 _ => FilterKind::Peak,
             },
             fc: 60.0 * 1.8_f32.powi(i32::from(index)),
-            gain_db: if index % 2 == 0 { 3.0 } else { -3.0 },
+            gain_db: if index.is_multiple_of(2) { 3.0 } else { -3.0 },
             q: 1.0,
         })
         .collect();
