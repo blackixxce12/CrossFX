@@ -31,6 +31,8 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod identity;
 pub mod messages;
+#[cfg(any(feature = "opra", test))]
+pub mod opra;
 pub mod parity;
 pub mod platform;
 pub mod profile_file;

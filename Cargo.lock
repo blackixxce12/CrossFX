@@ -710,6 +710,7 @@ dependencies = [
  "dirs",
  "log",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
 ]

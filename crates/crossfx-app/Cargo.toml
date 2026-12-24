@@ -28,7 +28,7 @@ rc-test-knobs = []
 crash-test = []
 
 [dependencies]
-crossfx-core = { workspace = true }
+crossfx-core = { workspace = true, features = ["opra"] }
 crossfx-ui = { workspace = true }
 crossfx-dsp = { workspace = true }
 crossfx-preset = { workspace = true }
