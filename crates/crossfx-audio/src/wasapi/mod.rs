@@ -313,6 +313,7 @@ use crate::{
 };
 
 pub use apo::{disengage_apo_all_registered, disengage_capture_all_registered};
+pub use cable_names::restore as restore_cable_names;
 pub use endpoints::is_cable_name;
 pub use probe::{
     MicrophoneProbe, ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe,

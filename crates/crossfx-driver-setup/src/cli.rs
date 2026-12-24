@@ -1,6 +1,9 @@
 //! The command line (driver design rev 2 §3.2.1): a verb and a few switches, none of which steers
 //! what the helper acts on — no INF path, hardware id, instance id or key. The only value a caller
-//! passes is a `RecordId`, a GUID checked as one.
+//! passes is a `RecordId`, a GUID checked as one — and, to `cable-names`, the endpoints the lanes
+//! stand on, which only choose between cables the helper has found itself (`crate::cable_names`).
+
+use crossfx_core::cable_names::{Lanes, Wish};
 
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +39,14 @@ pub enum Command {
         /// The run to undo.
         record_id: String,
     },
+    /// `cable-names (--restore | --give [--output <ID>] [--input <ID>] [--bare])`: the names of
+    /// VB-Audio's cable, given or put back.
+    CableNames {
+        /// The cables' playback endpoints the lanes stand on.
+        lanes: Lanes,
+        /// What the user wants; nothing with `--restore`.
+        wish: Wish,
+    },
     /// `--version`.
     Version,
 }
@@ -46,7 +57,48 @@ pub const USAGE: &str = "usage: crossfx-driver-setup plan [--json] [--summary] [
        crossfx-driver-setup install [--owned-only] [--record-id <GUID>] [--msi-user <SID>]
        crossfx-driver-setup remove [--dry-run]
        crossfx-driver-setup forget
-       crossfx-driver-setup rollback --record-id <GUID>";
+       crossfx-driver-setup rollback --record-id <GUID>
+       crossfx-driver-setup cable-names --restore
+       crossfx-driver-setup cable-names --give [--output <ID>] [--input <ID>] [--bare]";
+
+/// `cable-names`' own arguments.
+fn cable_names(args: &[String]) -> Result<Command, String> {
+    if args == ["--restore"] {
+        return Ok(Command::CableNames {
+            lanes: Lanes::default(),
+            wish: Wish::default(),
+        });
+    }
+    let Some(("--give", args)) = args.split_first().map(|(verb, args)| (verb.as_str(), args))
+    else {
+        return Err("cable-names needs --restore or --give".into());
+    };
+    let mut lanes = Lanes::default();
+    let mut bare = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let lane = match arg.as_str() {
+            "--output" => &mut lanes.output,
+            "--input" => &mut lanes.input,
+            "--bare" if !bare => {
+                bare = true;
+                continue;
+            }
+            _ => return Err(format!("cable-names does not take {arg:?} there")),
+        };
+        let id = iter
+            .next()
+            .filter(|id| crate::cable_names::is_endpoint_id(id))
+            .ok_or_else(|| format!("{arg} needs an endpoint's ID"))?;
+        if lane.replace(id.clone()).is_some() {
+            return Err(format!("{arg} given twice"));
+        }
+    }
+    Ok(Command::CableNames {
+        lanes,
+        wish: Wish { names: true, bare },
+    })
+}
 
 /// Parse the arguments after the program's name.
 ///
@@ -54,6 +106,9 @@ pub const USAGE: &str = "usage: crossfx-driver-setup plan [--json] [--summary] [
 /// Why the line is not one of [`USAGE`]'s.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let (verb, rest) = args.split_first().ok_or("no verb")?;
+    if verb == "cable-names" {
+        return cable_names(rest);
+    }
     let mut flags: Vec<&str> = Vec::new();
     let mut record_id = None;
     let mut msi_user: Option<Option<String>> = None;
@@ -199,6 +254,47 @@ mod tests {
                 record_id: ID.into()
             })
         );
+    }
+
+    #[test]
+    fn the_cable_s_names_take_endpoints_and_nothing_else() {
+        const IN: &str = "{0.0.0.00000000}.{da28be9b-345d-4dd8-92be-ea1f9fcc7c74}";
+        let names = |output: Option<&str>, input: Option<&str>, names: bool, bare: bool| {
+            Ok(Command::CableNames {
+                lanes: Lanes {
+                    output: output.map(str::to_owned),
+                    input: input.map(str::to_owned),
+                },
+                wish: Wish { names, bare },
+            })
+        };
+        assert_eq!(
+            line("cable-names --restore"),
+            names(None, None, false, false)
+        );
+        assert_eq!(
+            line(&format!(
+                "cable-names --give --output {IN} --input {IN} --bare"
+            )),
+            names(Some(IN), Some(IN), true, true)
+        );
+        assert_eq!(
+            line(&format!("cable-names --give --input {IN}")),
+            names(None, Some(IN), true, false)
+        );
+        for bad in [
+            "cable-names".to_owned(),
+            "cable-names --bare".to_owned(),
+            "cable-names --restore --bare".to_owned(),
+            "cable-names --give --restore".to_owned(),
+            "cable-names --give --output".to_owned(),
+            "cable-names --give --output CrossFX".to_owned(),
+            format!("cable-names --give --output {IN} --output {IN}"),
+            format!("cable-names --give --output {IN} --name Mine"),
+            format!("cable-names {IN}"),
+        ] {
+            assert!(line(&bad).is_err(), "{bad}");
+        }
     }
 
     /// T-U32's helper rows (D28): the `.msi` passes Windows Installer's `UserSID`, which may be

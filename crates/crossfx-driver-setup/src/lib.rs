@@ -7,6 +7,7 @@
 //! - [`decide`]: the decision tables of `install` (rows 1–11) and `remove` (R1–R4), pure;
 //! - [`engine`]: the verbs — `plan`, `install` (one transaction E0–E6, its undo and the recovery of
 //!   an interrupted run), `remove`, `forget`, `rollback --record-id` — against the [`os::Os`] trait;
+//! - [`cable_names`]: `cable-names`, the names of VB-Audio's virtual cable, apart from the rest;
 //! - [`package`]: the compiled-in hashes from `manifest.toml` and the check of the files beside it;
 //! - [`win`]: the real system calls; the tests use a fake instead, so nothing in a test suite
 //!   touches the devices, the driver store or `HKLM`.
@@ -28,6 +29,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod cable_names;
 pub mod ci;
 pub mod cli;
 pub mod decide;
@@ -205,6 +207,17 @@ pub fn main_entry() -> ExitCode {
                 ..Options::default()
             };
             removal(&mut os, &mut store, &options, engine::rollback)
+        }
+        Command::CableNames { lanes, wish } => {
+            let watchdog = Watchdog::arm(cable_names::LIMIT + WATCHDOG_MARGIN, || {
+                win::emergency_line(WATCHDOG_LINE);
+                win::terminate_now(u32::from(Exit::TimeLimit.code()));
+            });
+            let (lines, code) =
+                cable_names::run(&mut os, crossfx_policy::cable::apply_elevated, &lanes, wish);
+            watchdog.disarm();
+            print(&lines);
+            exit(code)
         }
     }
 }

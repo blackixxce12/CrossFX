@@ -505,8 +505,41 @@ fn what_is_told_names_the_devices_as_windows_shows_them() {
             (INPUT, "CABLE Output (VB-Audio Virtual Cable)"),
         ]
     );
-    assert_eq!(told.microphone(), Some(INPUT));
-    assert!(told.given());
+    assert_eq!(told.microphone.as_deref(), Some(INPUT));
+    assert_eq!(told.given().map(|side| side.now.as_str()), Some(INPUT));
+    // With the speakers alone on the cable, no word of the microphone.
+    let told = CableNames::of(&pc.journal(), &pc.sides, &lanes(Some(IN), None));
+    assert_eq!(told.microphone, None);
+    assert_eq!(told.given().map(|side| side.now.as_str()), Some(OUTPUT));
+}
+
+#[test]
+fn the_switches_read_leniently_and_are_written_only_when_moved() {
+    let read = |text: &str| toml::from_str::<crate::Settings>(text).expect("settings");
+    let settings = read("");
+    assert!(settings.cable_names && !settings.cable_names_bare && !settings.cable_names_told);
+    let text = toml::to_string(&settings).expect("text");
+    assert!(!text.contains("cable_names"), "{text}");
+    let settings =
+        read("cable_names = \"no\"\ncable_names_bare = 1\ncable_names_told = []\npower = false\n");
+    assert!(settings.cable_names && !settings.cable_names_bare && !settings.cable_names_told);
+    assert!(!settings.power, "the rest of the file is read");
+    let moved = read("cable_names = false\ncable_names_bare = true\ncable_names_told = true\n");
+    assert_eq!(
+        moved.cable_names_wish(),
+        Wish {
+            names: false,
+            bare: true
+        }
+    );
+    let text = toml::to_string(&moved).expect("text");
+    for line in [
+        "cable_names = false",
+        "cable_names_bare = true",
+        "cable_names_told = true",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
 }
 
 #[test]

@@ -867,6 +867,11 @@ pub struct CableNames {
     pub sides: Vec<Named>,
     /// Why the names are not what the switches ask.
     pub refused: Option<Refusal>,
+    /// Where the lanes stood.
+    pub lanes: Lanes,
+    /// The device programs record the processed microphone from, as Windows shows it; `None` while
+    /// the microphone's lane is on no cable.
+    pub microphone: Option<String>,
 }
 
 impl CableNames {
@@ -917,25 +922,66 @@ impl CableNames {
                 side.before.clone(),
             )
         });
+        let recorded = lanes.input.as_deref().and_then(|id| {
+            let cable = &sides
+                .iter()
+                .find(|side| side.id.eq_ignore_ascii_case(id))?
+                .cable;
+            sides
+                .iter()
+                .find(|side| side.direction == DeviceDirection::Input && side.cable == *cable)
+        });
         Self {
             sides: shown,
             refused: None,
+            lanes: lanes.clone(),
+            microphone: recorded.map(|side| label(&side.name, &side.adapter)),
         }
     }
 
-    /// The device applications record the processed microphone from, as Windows shows it.
+    /// The endpoint to name in a word about the new names, if CrossFX gave any: the one programs
+    /// record from while they do, else the one they play into.
     #[must_use]
-    pub fn microphone(&self) -> Option<&str> {
-        self.sides
-            .iter()
-            .find(|side| side.direction == DeviceDirection::Input)
-            .map(|side| side.now.as_str())
+    pub fn given(&self) -> Option<&Named> {
+        let mut given = self.sides.iter().filter(|side| side.now != side.before);
+        let first = given.clone().next();
+        given
+            .find(|side| Some(&side.now) == self.microphone.as_ref())
+            .or(first)
+    }
+}
+
+/// The switches as `settings.toml` has them: a value that is no switch costs that key alone.
+pub(crate) mod serde_fields {
+    use serde::{Deserialize, Deserializer};
+
+    fn switch<'de, D: Deserializer<'de>>(d: D, key: &str, default: bool) -> Result<bool, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        Ok(value.as_bool().unwrap_or_else(|| {
+            log::warn!("settings.toml: {key} = {value} is not true or false");
+            default
+        }))
     }
 
-    /// Whether any endpoint carries a name of CrossFX's.
-    #[must_use]
-    pub fn given(&self) -> bool {
-        self.sides.iter().any(|side| side.now != side.before)
+    pub(crate) fn names<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        switch(d, "cable_names", true)
+    }
+
+    pub(crate) fn bare<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        switch(d, "cable_names_bare", false)
+    }
+
+    pub(crate) fn told<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        switch(d, "cable_names_told", false)
+    }
+
+    pub(crate) const fn on() -> bool {
+        true
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+    pub(crate) const fn is_on(on: &bool) -> bool {
+        *on
     }
 }
 

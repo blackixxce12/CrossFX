@@ -682,6 +682,30 @@ pub struct Settings {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub original_fxsound_toasted: bool,
+    /// The devices of VB-Audio's virtual cable are called "CrossFX Output" and "CrossFX Input"
+    /// while CrossFX stands on it ([`crate::cable_names`]; Windows). On by default; the three keys
+    /// read leniently and are written only when not their defaults. Linux keeps and ignores them.
+    #[serde(
+        default = "crate::cable_names::serde_fields::on",
+        deserialize_with = "crate::cable_names::serde_fields::names",
+        skip_serializing_if = "crate::cable_names::serde_fields::is_on"
+    )]
+    pub cable_names: bool,
+    /// And the adapter's name after them, "(VB-Audio Virtual Cable)", is taken away. Off by
+    /// default, and not recommended: programs that know the cable by it no longer find it.
+    #[serde(
+        default,
+        deserialize_with = "crate::cable_names::serde_fields::bare",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub cable_names_bare: bool,
+    /// The user has been told once of the new names and of the way back.
+    #[serde(
+        default,
+        deserialize_with = "crate::cable_names::serde_fields::told",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub cable_names_told: bool,
 
     // ---- speed modes -------------------------------------------------------------------------
     // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
@@ -938,6 +962,9 @@ impl Default for Settings {
             known_processors: Vec::new(),
             fxvad_restart_seen: None,
             original_fxsound_toasted: false,
+            cable_names: true,
+            cable_names_bare: false,
+            cable_names_told: false,
 
             speed_modes_off: false,
             speed_mode_remember: false,
@@ -1040,6 +1067,15 @@ impl Settings {
     #[must_use]
     pub fn local_dir() -> Option<std::path::PathBuf> {
         dirs::data_local_dir().map(|dir| dir.join(APP_DIR_NAME))
+    }
+
+    /// The two switches of the virtual cable's names.
+    #[must_use]
+    pub const fn cable_names_wish(&self) -> crate::cable_names::Wish {
+        crate::cable_names::Wish {
+            names: self.cable_names,
+            bare: self.cable_names_bare,
+        }
     }
 
     /// Load the settings file, falling back to defaults for anything missing or unreadable.

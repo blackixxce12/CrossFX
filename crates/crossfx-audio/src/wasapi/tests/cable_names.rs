@@ -33,7 +33,7 @@ fn nothing_is_named_before_the_app_s_word_and_then_once() {
             before: cable_in.friendly_name.clone(),
             users: false,
         }],
-        refused: None,
+        ..CableNames::default()
     };
     h.fake().cable_named = named.clone();
     h.start();

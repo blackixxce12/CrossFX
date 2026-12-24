@@ -99,6 +99,22 @@ impl<S: System> Engine<S> {
     }
 }
 
+/// Put back every name CrossFX gave the virtual cable, as this user and on this thread: the
+/// uninstall's (`crossfx.exe --uninstalling`). What it did and could not do is in the log.
+pub fn restore() {
+    let _apartment = match super::com::Apartment::join() {
+        Ok(apartment) => apartment,
+        Err(error) => {
+            log::warn!("the virtual cable's names: {error}");
+            return;
+        }
+    };
+    let outcome = crossfx_policy::cable::restore();
+    if outcome.changes.is_empty() && outcome.refused.is_none() {
+        log::info!("the virtual cable has no name of CrossFX's");
+    }
+}
+
 /// Give the endpoints whose adapter's name CrossFX took away the one they had
 /// ([`Endpoint::adapter_was`]), by the journals: what a cable is recognised, paired and put in
 /// order by. The journals are read only while some endpoint is no hardware's and no cable's by its
