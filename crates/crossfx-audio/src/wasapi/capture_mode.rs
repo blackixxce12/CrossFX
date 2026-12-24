@@ -1205,6 +1205,7 @@ impl<S: System> Engine<S> {
                         self.capture_retry_at = None;
                         self.reset_capture_heartbeat();
                         log::info!("capture APO: engaged on {}", self.friendly_name(&target));
+                        self.effects.devices_changed(now);
                         self.publish_capture_status(now, true);
                     }
                     Err(error) => {

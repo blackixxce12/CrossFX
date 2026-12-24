@@ -10,8 +10,8 @@
 //!
 //! # When
 //!
-//! [`READ_DELAY`] after a lane's stream started or the endpoints changed, a burst of them joined
-//! into one read, and when the application asks ([`UiToAudio::ReadDeviceEffects`]: the dialog, or a
+//! [`READ_DELAY`] after a lane's stream started, the APO was engaged or the endpoints changed, a
+//! burst of them joined into one read, and when the application asks ([`UiToAudio::ReadDeviceEffects`]: the dialog, or a
 //! notice that is due), then no sooner than [`READ_APART`] after the last read. No polling. A first read takes a third of a second and nothing
 //! bounds it, so each is made on a thread of its own, one at a time (`super::deadline`): once one is
 //! out for [`READ_TIMEOUT`] the facts of before are dropped, and no other starts until it is back.
@@ -21,6 +21,8 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
+use crossfx_core::apo::APO_CAPTURE_MODE_RAW;
+use crossfx_core::audio_mode::MicApoPath;
 use crossfx_core::enhancers::{
     DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Spatial,
     VoiceClarity, names,
@@ -191,7 +193,7 @@ impl Reads {
         )
     }
 
-    /// A lane's stream started, or the endpoints changed.
+    /// A lane's stream started, the APO was engaged on a device, or the endpoints changed.
     pub(super) fn devices_changed(&mut self, now: Instant) {
         self.due = Some(now + READ_DELAY);
     }
@@ -252,7 +254,50 @@ impl<S: System> Engine<S> {
         self.notify(AudioToUi::DeviceEffects(self.effects.told.clone()));
     }
 
+    /// The devices CrossFX's processing stands on, for the findings. In the APO modes that is the
+    /// one real device the effect is on: there is no second device beside it, so nothing is said of
+    /// a virtual one or of a cable, and the rules about those have nothing to compare.
     fn effect_lanes(&self) -> EffectLanes {
+        let mut lanes = self.stream_lanes();
+        if self.apo_effective() {
+            let output = &self.lanes.output;
+            let session = &self.apo_session;
+            let real = output.target.clone().filter(|_| output.enabled);
+            lanes.output_runs =
+                session.engaged && real.is_some() && session.active_endpoint == real;
+            lanes.real = real;
+            lanes.virtual_output = None;
+            lanes.virtual_channels = None;
+        }
+        if self
+            .capture_path
+            .as_ref()
+            .is_some_and(|decision| matches!(decision.path, MicApoPath::Apo))
+        {
+            let session = &self.capture_session;
+            let microphone = self.capture_probe.selected_id.clone();
+            lanes.input_runs =
+                session.engaged && microphone.is_some() && session.active_endpoint == microphone;
+            lanes.raw = self.the_effect_hears_raw().filter(|_| lanes.input_runs);
+            lanes.microphone = microphone;
+            lanes.cable = None;
+        }
+        lanes
+    }
+
+    /// Whether the microphone's effect works on a RAW stream, which no other effect of Windows' is
+    /// on: the program that records decides that, so nothing is known while nobody does — but for a
+    /// microphone that has no RAW streams at all.
+    fn the_effect_hears_raw(&self) -> Option<bool> {
+        self.capture_last_heartbeat
+            .as_ref()
+            .filter(|_| self.capture_hb_view.fresh)
+            .map(|heartbeat| heartbeat.mode == APO_CAPTURE_MODE_RAW)
+            .or_else(|| (self.capture_probe.raw_supported == Some(false)).then_some(false))
+    }
+
+    /// The devices the two lanes' streams stand on.
+    fn stream_lanes(&self) -> EffectLanes {
         let (output, input) = (&self.lanes.output, &self.lanes.input);
         let opened = |lane: &super::Lane| lane.stream.as_ref().map(|stream| stream.opened());
         // What an enabled lane stands on: one switched off stands on nothing.

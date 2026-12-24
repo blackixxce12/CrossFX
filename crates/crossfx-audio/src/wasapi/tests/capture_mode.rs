@@ -3025,3 +3025,96 @@ fn the_status_says_at_once_whether_the_effect_is_given_raw_too() {
     h.engine.publish_capture_status(h.now, false);
     assert!(latest_microphone(&h).is_some_and(|snapshot| !snapshot.raw_processed));
 }
+
+// ---- the devices' effects beside the APOs ------------------------------------------------------
+
+/// What the application was last told of the devices' effects.
+fn effects_told(h: &Harness) -> crossfx_core::enhancers::DeviceEffects {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::DeviceEffects(effects) => Some(effects),
+            _ => None,
+        })
+        .next_back()
+        .expect("told of the effects")
+}
+
+#[test]
+fn in_apo_mode_the_devices_the_effects_are_on_have_their_makers_effects_looked_at() {
+    use crossfx_core::enhancers::{
+        EffectFacts, FindingId, Kind, MicrophoneFacts, OutputFacts, Processing, Spatial,
+        VoiceClarity, findings,
+    };
+    let mut h = capture_harness();
+    // A microphone some programs may open RAW.
+    h.fake().capture_probe.raw_supported = Some(true);
+    start_capture(&mut h);
+    h.tick(Duration::from_secs(2));
+    assert_eq!(h.fake().effects_wanted.len(), 1, "read once it is engaged");
+    h.fake().effects_answer = Waited::Done(EffectFacts {
+        outputs: vec![OutputFacts {
+            id: speakers().id,
+            label: "Speakers".to_owned(),
+            // Spatial sound at the only device there is: nothing is twice.
+            spatial: Some(Spatial::On(None)),
+            kinds: Some(vec![Kind::Equalizer]),
+            ..OutputFacts::default()
+        }],
+        microphones: vec![MicrophoneFacts {
+            id: microphone().id,
+            label: "Microphone".to_owned(),
+            voice_clarity: Some(VoiceClarity::Enabled),
+            ..MicrophoneFacts::default()
+        }],
+    });
+    h.tick(Duration::from_millis(200));
+    let on = Processing {
+        power: true,
+        noise_reduction: true,
+    };
+    let found = |told: &crossfx_core::enhancers::DeviceEffects| {
+        findings(told, on)
+            .into_iter()
+            .map(|finding| (finding.id, finding.device))
+            .collect::<Vec<_>>()
+    };
+    let lanes = effects_told(&h).lanes;
+    assert!(lanes.output_runs && lanes.input_runs, "{lanes:?}");
+    assert_eq!(lanes.role(&speakers().id), "real");
+    assert_eq!(lanes.role(&microphone().id), "chosen");
+    assert_eq!((lanes.virtual_output.clone(), lanes.cable), (None, None));
+    // Nobody records: whether the effect gets the microphone with Windows' processing is not
+    // known, and nothing is said of it.
+    assert_eq!(lanes.raw, None);
+    let maker = (FindingId::DeviceEffects, speakers().id);
+    h.send(UiToAudio::ReadDeviceEffects(1));
+    // An ordinary recording has Voice Clarity on it, a RAW one has not.
+    for (mode, raw) in [(0, false), (crossfx_core::apo::APO_CAPTURE_MODE_RAW, true)] {
+        h.forget();
+        let mut hb = heartbeat(ApoAckState::Processing, 2, 1, h.fake().filetime);
+        hb.mode = mode;
+        h.fake().capture_heartbeats.insert(microphone().id, hb);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        // Told on the beat after the heartbeat was read.
+        h.tick(Duration::from_millis(200));
+        let told = effects_told(&h);
+        assert_eq!(told.lanes.raw, Some(raw));
+        let twice = (FindingId::VoiceTwice, microphone().id);
+        let expected = if raw {
+            vec![maker.clone()]
+        } else {
+            vec![twice, maker.clone()]
+        };
+        assert_eq!(found(&told), expected, "{mode}");
+    }
+    // The power off: the devices are named still, and nothing runs there.
+    h.forget();
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    let lanes = effects_told(&h).lanes;
+    assert!(!lanes.output_runs);
+    assert_eq!(lanes.real, Some(speakers().id));
+}
