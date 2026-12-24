@@ -25,10 +25,12 @@
 //! # Giving a value back ([`given_back`])
 //! Exactly what we wrote goes back to what was there before. A list somebody changed since then
 //! keeps the change and loses only CrossFX's class. A value without a trace of ours is left alone —
-//! with one exception: the mode-effect list is gone and ours held only CrossFX's class. An older
-//! helper, or the engine's own emergency unhook, deletes such a list and knows nothing of this
-//! record, so the maker's goes back; but only while Windows still knows the maker's classes. A
-//! list that also held the maker's effects is never deleted by those: then somebody else did, as
+//! with one exception: the mode-effect list is exactly ours without CrossFX's class. That is what
+//! an older helper, or the engine's own emergency unhook, leaves: they know nothing of this record,
+//! take our class out, and delete a list that held nothing else. So what was there before goes
+//! back, but only while Windows still knows its classes; and a copy of the maker's single effect
+//! that we had put into the list goes only while the single value is still there to take over.
+//! A list that also held the maker's effects is never deleted by those: then somebody else did, as
 //! an update of the driver does, and the maker's old list must not come back over the new effects.
 //!
 //! Values in `FxProperties` go back only while the endpoint has that key at all. Without it there
@@ -263,17 +265,26 @@ impl Change {
     }
 
     /// Our own mode-effect list of which `current` is what a removal without this record leaves:
-    /// no list at all where it held CrossFX's class alone.
+    /// the same list without CrossFX's class, or no list where it held that class alone.
     fn remains_of(&self, current: Option<&RawValue>) -> Option<&RawValue> {
-        if self.key != SettingKey::ModeList || current.is_some() {
+        if self.key != SettingKey::ModeList {
             return None;
         }
+        let left = match current {
+            None => Vec::new(),
+            // An empty list is not something a removal leaves.
+            Some(value) => value.strings().filter(|list| !list.is_empty())?,
+        };
         [Some(&self.written), self.replaced.as_ref()]
             .into_iter()
             .flatten()
             .find(|ours| {
-                ours.strings()
-                    .is_some_and(|list| list.iter().all(|id| is_our_clsid(id)))
+                ours.strings().is_some_and(|list| {
+                    list.iter()
+                        .filter(|id| !is_our_clsid(id))
+                        .map(|id| id.trim().to_ascii_lowercase())
+                        .eq(left.iter().map(|id| id.trim().to_ascii_lowercase()))
+                })
             })
     }
 }
@@ -499,6 +510,7 @@ pub enum RecordRead {
 /// The list there now cannot be read as one, so whether it names CrossFX's class is unknown.
 fn given_back<O: Os>(
     os: &mut O,
+    guid: &str,
     change: &Change,
     current: Option<&RawValue>,
 ) -> Result<Option<RawValue>, OsError> {
@@ -509,6 +521,13 @@ fn given_back<O: Os>(
         return Ok(current.cloned());
     }
     let back = if change.remains_of(current).is_some() {
+        if current.is_some()
+            && names_nothing(change.prior.as_ref())
+            && !has_single_mode_effect(os, guid)?
+        {
+            // Our copy is the only place left that names the maker's effect.
+            return Ok(current.cloned());
+        }
         change.prior.clone()
     } else {
         without_our_clsid(current, change.prior.as_ref())?
@@ -519,6 +538,19 @@ fn given_back<O: Os>(
         return without_our_clsid(current, None);
     }
     Ok(back)
+}
+
+fn names_nothing(list: Option<&RawValue>) -> bool {
+    list.and_then(RawValue::strings)
+        .is_none_or(|list| list.is_empty())
+}
+
+/// Whether the maker's single mode-effect value (`{d04e05a6-…},6`) names an effect.
+fn has_single_mode_effect<O: Os>(os: &mut O, guid: &str) -> Result<bool, OsError> {
+    Ok(os
+        .read_capture_endpoint(guid)?
+        .and_then(|ep| normalized_list(ep.clsid_lists.get(&6)?).ok().flatten())
+        .is_some_and(|list| !list.is_empty()))
 }
 
 /// Whether Windows can create every effect a list names.
@@ -704,7 +736,7 @@ fn baseline<O: Os>(
     }
     let change = entry.and_then(|entry| entry.changes.iter().find(|change| change.key == key));
     let base = match (change, key) {
-        (Some(change), _) => given_back(os, change, current.as_ref())?,
+        (Some(change), _) => given_back(os, guid, change, current.as_ref())?,
         // Registered the ordinary way so far: the journal knows what was there before.
         (None, SettingKey::ModeList) => without_our_clsid(current.as_ref(), None)?,
         (None, SettingKey::ModeEffectModes) => {
@@ -1050,7 +1082,7 @@ pub fn vendor_effects_of<O: Os>(
     for change in entry.into_iter().flat_map(|entry| &entry.changes) {
         let current = os.read_setting(Flow::Capture, &ep.guid, change.key);
         let base = current
-            .and_then(|current| given_back(os, change, current.as_ref()))
+            .and_then(|current| given_back(os, &ep.guid, change, current.as_ref()))
             .ok()
             .flatten()
             .and_then(|value| value.strings());
@@ -1122,7 +1154,7 @@ pub fn restore<O: Os>(os: &mut O, flow: Flow, guid: &str, gone: bool) -> Result<
             .filter(|change| !(no_fx_properties && change.key.in_fx_properties()))
         {
             let current = os.read_setting(flow, guid, change.key)?;
-            let target = given_back(os, change, current.as_ref())?;
+            let target = given_back(os, guid, change, current.as_ref())?;
             if target == current {
                 continue;
             }

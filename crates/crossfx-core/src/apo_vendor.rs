@@ -50,7 +50,9 @@ pub enum VendorMode {
     /// Both run: the list holds CrossFX's effect and the maker's.
     Beside,
     /// The mode-effect list holds CrossFX's effect alone; the maker's value waits in the
-    /// helper's record and goes back when CrossFX's effect is removed.
+    /// helper's record and goes back when CrossFX's effect is removed. If another program has put
+    /// itself into the list meanwhile, the list is that program's: it then only loses CrossFX's
+    /// effect, and the maker's value does not come back over it.
     Instead,
 }
 

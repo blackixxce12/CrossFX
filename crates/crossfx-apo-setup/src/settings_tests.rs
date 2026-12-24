@@ -573,25 +573,71 @@ fn an_older_removal_in_between_does_not_lose_the_makers_list() {
         run(&mut os, request);
         os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, left);
         remove(&mut os, true);
-        let back = strings(&mut os, SettingKey::ModeList);
-        assert_eq!(back, [V1, V2], "{request:?}");
-        if request == INSTEAD {
-            assert_clean(&mut os, &before, "deleted in between");
-        }
+        assert_clean(&mut os, &before, "taken out in between");
     }
+}
+
+/// Beside a maker that uses only the single values our list holds a copy of its mode effect. What
+/// an older removal leaves of that list is still the copy: it would hide the maker's own value for
+/// good once an update of the driver changes that one.
+#[test]
+fn a_copy_an_older_removal_left_goes_too() {
+    let left_behind = || {
+        let mut os = singles();
+        run(&mut os, BESIDE);
+        os.put_setting(Flow::Capture, MIC, SettingKey::ModeList, Some(list(&[V2])));
+        os
+    };
+    let before = values(&mut singles());
+    let mut os = left_behind();
+    let mut repaired = os.clone();
+    assert_eq!(remove(&mut os, true).exit, Exit::Changed);
+    assert_clean(&mut os, &before, "the copy");
+    assert_eq!(run(&mut repaired, PLAIN).exit, Exit::Changed);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V2]
+    );
+    remove(&mut repaired, true);
+    assert_clean(&mut repaired, &before, "the copy, after a repair");
+
+    // The maker's own value is gone: the copy is all that is left of its effect, and stays.
+    let mut os = left_behind();
+    os.capture_endpoints[0].clsid_lists.remove(&6);
+    let mut repaired = os.clone();
+    remove(&mut os, true);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V2]);
+    assert_eq!(os.settings_record, None);
+    run(&mut repaired, PLAIN);
+    assert_eq!(
+        strings(&mut repaired, SettingKey::ModeList),
+        [CLSID_CAPTURE_APO, V2]
+    );
+    remove(&mut repaired, true);
+    assert_eq!(strings(&mut repaired, SettingKey::ModeList), [V2]);
 }
 
 /// The next run after such a removal may change the choice, and may be cut short in the middle: the
 /// record still explains the missing list.
 #[test]
 fn a_run_cut_short_after_an_older_removal_loses_nothing() {
-    for (name, system, first, left, then) in [(
-        "a list of ours alone",
-        realtek as fn() -> FakeOs,
-        INSTEAD,
-        None,
-        BESIDE,
-    )] {
+    for (name, system, first, left, then) in [
+        (
+            "a list of ours alone",
+            realtek as fn() -> FakeOs,
+            INSTEAD,
+            None,
+            BESIDE,
+        ),
+        (
+            "beside the maker's list",
+            realtek,
+            BESIDE,
+            Some(list(&[V1, V2])),
+            INSTEAD,
+        ),
+        ("beside a copy", singles, BESIDE, Some(list(&[V2])), INSTEAD),
+    ] {
         for cut in 0.. {
             let mut os = system();
             let before = values(&mut os);
