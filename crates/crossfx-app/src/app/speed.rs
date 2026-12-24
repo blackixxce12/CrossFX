@@ -95,9 +95,9 @@ pub const REINSTALL_NOTICE: &str = "The browser script's key was lost: install t
 /// The reverb's state, as `--status` names it (design §5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReverbState {
-    /// The effective mode is not Slowed + Reverb.
+    /// Neither the mode nor a rule for a site has the reverb, or the speed modes are hidden.
     Off,
-    /// Slowed + Reverb, nothing audible needs CrossFX's reverb yet.
+    /// Asked for, and nothing audible needs CrossFX's reverb yet.
     Waiting,
     /// CrossFX's Hall is engaged by the gate.
     On,
@@ -493,6 +493,17 @@ impl App {
     #[must_use]
     fn speed_modes_run(&self) -> bool {
         self.state.power && !self.speed_modes_hidden()
+    }
+
+    /// Whether anything in effect does nothing without the browser script: a mode other than
+    /// Normal, and in Normal the reverb or a rule for a site. The page tools are not counted: a
+    /// key that does nothing is seen at once, where it is pressed.
+    fn speed_needs_the_script(&self) -> bool {
+        let settings = &self.settings;
+        self.speed_modes_run()
+            && (settings.speed_mode.is_rate_mode()
+                || settings.mode_has_reverb(settings.speed_mode)
+                || settings.speed_site_rules.active().next().is_some())
     }
 
     /// Whether the settings give the browser's players the reverb anywhere: in the selected mode,
@@ -961,6 +972,13 @@ impl App {
             _ => false,
         };
         if changed {
+            // As with a mode chosen: should the script not answer, that is to be said once more.
+            if matches!(
+                action,
+                A::SetModeReverb { on: true, .. } | A::AddSiteRule { .. }
+            ) {
+                self.browser.watch.mode_chosen();
+            }
             self.settings_dirty = true;
             self.sync_params_from_state();
         }
@@ -1148,8 +1166,11 @@ impl App {
             managers: managers::recommended(managers::SCRIPTCAT_STATUS, &crossfx_core::i18n::tr),
             key_lost: self.browser.key_lost,
         };
-        // The trays grey the modes by it, and no event of theirs says it.
-        if browser.script_missing() != self.state.browser.script_missing() {
+        // The trays grey the modes by the one and pick the quick values by the other, and no event
+        // of theirs says either.
+        if browser.script_missing() != self.state.browser.script_missing()
+            || self.settings.speed_wide_range != self.state.speed_wide_range
+        {
             self.tray_stale = true;
         }
         let effective = self.effective_speed_mode();
@@ -1231,7 +1252,7 @@ impl App {
             questions: questions.questions,
             last: Duration::from_millis(questions.last_ms),
             seen: questions.questions > 0 || self.script_seen() > 0,
-            rate_mode: self.effective_speed_mode().is_rate_mode(),
+            needs_script: self.speed_needs_the_script(),
         }
     }
 
@@ -1315,6 +1336,7 @@ impl App {
                 .speed_rates()
                 .rate(mode)
                 .map(crossfx_ui::speed::hundredths),
+            wide: self.settings.speed_wide_range,
             effective: self.effective_speed_mode(),
             remember: self.settings.speed_mode_remember,
             script_missing: self.state.browser.script_missing(),

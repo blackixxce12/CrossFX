@@ -10,6 +10,7 @@
 //! - [`http`]: the HTTP/1.1 subset, its limits and the rate limit;
 //! - [`api`]: the routes, the request checks of §7.2 in order, the served snapshot with its
 //!   `version` and `mode_since`, the clients table and the reverb gate, the install nonces;
+//! - `site_print`: the keyed fingerprints by which a frame's site is matched with the rules;
 //! - [`script`]: the served userscript, its template filled;
 //! - [`page`]: the landing page and the "Link expired" page;
 //! - [`managers`]: the managers CrossFX knows, and ScriptCat's release-time switch;
@@ -25,6 +26,7 @@ pub mod page;
 pub mod peer;
 pub mod script;
 pub mod secrets;
+pub(crate) mod site_print;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;

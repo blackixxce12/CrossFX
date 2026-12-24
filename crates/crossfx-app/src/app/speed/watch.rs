@@ -43,8 +43,8 @@ pub(super) struct Facts {
     pub(super) last: Duration,
     /// A script has connected before.
     pub(super) seen: bool,
-    /// A rate mode is in effect.
-    pub(super) rate_mode: bool,
+    /// Something in effect needs the script: a mode, or in Normal the reverb or a rule for a site.
+    pub(super) needs_script: bool,
 }
 
 /// What a step came to.
@@ -108,7 +108,7 @@ impl ScriptWatch {
         self.watching || self.silent
     }
 
-    /// The user chose a mode.
+    /// The user chose a mode, or added what else needs the script.
     pub(super) const fn mode_chosen(&mut self) {
         self.tell = true;
     }
@@ -195,7 +195,7 @@ impl ScriptWatch {
             self.forget_the_sound();
         }
         let quiet = self.quiet_from().is_some_and(|from| now >= from);
-        let watching = quiet && (facts.seen || facts.rate_mode);
+        let watching = quiet && (facts.seen || facts.needs_script);
         let watch = (watching != self.watching).then_some(watching);
         self.watching = watching;
         if !watching {
@@ -211,7 +211,7 @@ impl ScriptWatch {
         let sound = self.sound(now);
         // One that never connected has its own word for it.
         self.silent |= facts.seen && sound >= SILENT_AFTER;
-        let tell = self.tell && facts.rate_mode && sound >= TELL_AFTER;
+        let tell = self.tell && facts.needs_script && sound >= TELL_AFTER;
         self.tell &= !tell;
         Step { watch, tell, over }
     }
@@ -219,7 +219,7 @@ impl ScriptWatch {
     /// When the next step is due, with nothing new to judge: the script's next question missed, or
     /// enough of a browser's sound if it goes on.
     pub(super) fn deadline(&self, facts: Facts, now: Instant) -> Option<Instant> {
-        if !facts.listening || !(facts.seen || facts.rate_mode) {
+        if !facts.listening || !(facts.seen || facts.needs_script) {
             return None;
         }
         if !self.watching {
@@ -229,7 +229,7 @@ impl ScriptWatch {
         let now = self.latest.map_or(now, |latest| latest.max(now));
         let sound = self.sound(now);
         [
-            (self.tell && facts.rate_mode).then_some(TELL_AFTER),
+            (self.tell && facts.needs_script).then_some(TELL_AFTER),
             (facts.seen && !self.silent).then_some(SILENT_AFTER),
         ]
         .into_iter()
