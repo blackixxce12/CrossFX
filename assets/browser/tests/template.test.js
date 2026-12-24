@@ -137,7 +137,8 @@ test('template: none of the forbidden tokens (Trusted Types, no observers, no te
     /\binnerHTML\b/, /\bouterHTML\b/, /\binsertAdjacentHTML\b/, /\bdocument\.write/, /\beval\s*\(/,
     /\bnew\s+Function\b/, /\bFunction\s*\(/, /\bscript\.text\b/, /\.text\s*=/,
     /setTimeout\s*\(\s*['"`]/, /setInterval\s*\(\s*['"`]/, /\btoString\b/, /\bMutationObserver\b/,
-    /\bimportScripts\b/, /\bAudioWorklet\b/, /@require/,
+    /\bimportScripts\b/, /\bAudioWorklet\b/, /@require/, /\bcssText\b/, /setAttribute\(\s*['"]style/,
+    /createElement\(\s*['"](style|script|img|link|iframe)/, /\.style\.(?!setProperty)/,
   ];
   for (var i = 0; i < forbidden.length; i++) {
     assert(!forbidden[i].test(source), 'forbidden token ' + forbidden[i]);

@@ -3,7 +3,8 @@
 // without a gesture after audible playback runs (the engines at their default autoplay policy);
 // a blob: element and an MSE element routed into Web Audio are heard there; a cross-origin
 // element without CORS is left alone, one in CORS mode is routed and heard; `crossfx_engaged`
-// holds the in-page wet; a context suspended from outside is resumed.
+// holds the in-page wet; a context suspended from outside is resumed; the reverb in Normal and in
+// Speed (`reverb_on`, 1.3.0).
 'use strict';
 
 // Below this RMS an element's sound in the graph counts as silence. The tones play at about
@@ -230,6 +231,52 @@ module.exports = [
       h.assert(corsLevel > HEARD_DBFS, 'the routed CORS-mode element is heard in the graph');
       const audio = await debugAudio(page);
       h.assert(audio.routed === 2, 'exactly the MSE and the CORS-mode element routed: ' + JSON.stringify(audio));
+    },
+  },
+  {
+    // R-11: `reverb_on` in Normal. The rate and the pitch flag stay the page's, to the end.
+    name: 'reverb: in Normal an MSE element is reverbed and heard, at the rate the page gave it',
+    timeoutMs: 90000,
+    async run(h) {
+      const page = await h.page();
+      await page.goto(h.url('player', 'reverb.html'));
+      await page.click('#prepare-mse');
+      const prepared = await h.waitFor('the MSE element\'s recording', () => page.evaluate(() => (window.e2e.mseReady
+        ? 'ready' : window.e2e.mseError || false)), 30000);
+      h.assert(prepared === 'ready', 'the MSE source: ' + prepared);
+      // The page's own rate, and a count of the changes to it from here on.
+      await page.evaluate(() => {
+        const el = document.getElementById('mse');
+        el.playbackRate = 0.75;
+        el.preservesPitch = false;
+        window.e2e.rateChanges = 0;
+        setTimeout(() => el.addEventListener('ratechange', () => window.e2e.rateChanges++), 100);
+      });
+      h.crossfx.serve({ mode: 'original', rate: null, preserves_pitch: true, reverb_on: true, reverb: {} });
+      await page.click('#play-rest');
+      const own = (r) => r.rate === 0.75 && r.pitch === false;
+      const rec = await routedInReverb(h, page, 'mse');
+      h.assert(own(rec), 'the page\'s own rate and pitch flag: ' + JSON.stringify(rec));
+      const output = await level(page, 'mse', 'output');
+      h.note('in Normal: ' + output.toFixed(1) + ' dBFS to the destination');
+      h.assert(output > HEARD_DBFS, 'the reverbed element is heard: ' + output.toFixed(1) + ' dBFS');
+      const queries = h.crossfx.stateQueries('player.crossfx.test');
+      h.assert(queries.some((q) => q.r !== '0'), 'reported as reverbed: ' + JSON.stringify(queries.slice(-1)));
+      const changes = await page.evaluate(() => window.e2e.rateChanges);
+      h.assert(changes === 0, 'no rate was written in Normal: ' + changes + ' ratechange events');
+
+      // Speed with the reverb, then plain Normal: the direct path, and the page's own values.
+      h.crossfx.serve({ mode: 'speed', rate: 1.25, preserves_pitch: false, reverb_on: true });
+      await h.waitFor('Speed with the reverb', async () => {
+        const r = await recordOf(page, 'mse');
+        return r.rate === 1.25 && r.route === 'reverb' ? r : false;
+      }, 5000);
+      h.crossfx.serve({ mode: 'original', rate: null, preserves_pitch: true, reverb_on: false, reverb: null });
+      const normal = await h.waitFor('Normal without the reverb', async () => {
+        const r = await recordOf(page, 'mse');
+        return r.route === 'direct' && own(r) ? r : false;
+      }, 5000);
+      h.note('back in Normal: ' + JSON.stringify(normal));
     },
   },
 ];

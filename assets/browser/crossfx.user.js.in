@@ -152,6 +152,7 @@ function createCrossfx(env) {
   const MathCeil = Math.ceil;
   const MathAbs = Math.abs;
   const MathMax = Math.max;
+  const MathMin = Math.min;
   const MathPI = Math.PI;
   const MathLN10 = Math.LN10;
   const NativeFloat32Array = Float32Array;
@@ -178,6 +179,8 @@ function createCrossfx(env) {
   const winAddListener = win.addEventListener;
   const winRemoveListener = win.removeEventListener;
   const winDispatch = win.dispatchEvent;
+  // The badge's shadow root is made with the native, past the script's own hook and any later patch.
+  const nativeAttachShadow = safeRead(safeRead(safeRead(win, 'Element'), 'prototype'), 'attachShadow');
   const winReceiver = crossfxPickReceiver(ReflectApply, winRemoveListener, win, ['crossfx-probe', function () {}, true]);
   const EventCtor = win.Event;
   // The in-page reverb's context (§4.6), taken now like the other natives; null where the
@@ -235,6 +238,7 @@ function createCrossfx(env) {
   const VERSION_MAX = 999999999999;
   const SITES_REV_MAX = 999999999;
   const LIST_MAX = 32;
+  const SITE_TAIL_MAX = 4;               // parts of the longest tail of a site's name (R-6)
   const HOOK_MISSES_TO_DROP = 2;
   const KNOWN_HANDLERS = ObjectFreeze(['tampermonkey', 'violentmonkey', 'scriptcat']);
   const PITCH_NAMES = ObjectFreeze(['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']);
@@ -254,6 +258,38 @@ function createCrossfx(env) {
   const PAGE_WORD_MAX = 60;
   const HOLD_RATE_MIN = 1.05;
   const HOLD_RATE = 2;
+  // The badge (R-8): the smallest frame that gets one (most advertisements are smaller), how often a
+  // page that takes it out gets it back, its first place from the left and the bottom (above the
+  // controls of a player that fills the frame), and how far a press moves before it is a drag.
+  const BADGE_MIN_WIDTH = 300;
+  const BADGE_MIN_HEIGHT = 150;
+  const BADGE_RETURNS = 3;
+  const BADGE_X = 12;
+  const BADGE_Y = 64;
+  const DRAG_FROM = 4;
+  // What happens on the badge is not also a click or a key on the player behind it.
+  const BADGE_KEEPS = ObjectFreeze([
+    'click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend',
+    'keydown', 'keypress', 'keyup',
+  ]);
+  const STEP = 0.05;                     // one press of Slower or Faster
+  const HOLD_MAX_MS = 600000;            // Hold ends by itself: its keyup may never come
+  // The listeners of the page's keys, there only while a key is set.
+  const KEY_EVENTS = ObjectFreeze(['keydown', 'keyup', 'blur', 'pagehide']);
+  const KEYS_OPTIONS = ObjectFreeze({ capture: true, passive: false });   // it may cancel the key
+  const TYPED_ROLES = ObjectFreeze(['textbox', 'searchbox', 'combobox']);
+  const UNTYPED_INPUTS = ObjectFreeze(['button', 'checkbox', 'radio', 'range']);
+  // The A-B repeat (R-9): the shortest stretch, how far before the end B may be (a stretch up to
+  // the very end would end the track first), and when a jump back is judged: still not near A
+  // then, the player does not let itself be moved, and the repeat ends.
+  const LOOP_MIN_S = 0.5;
+  const LOOP_END_S = 0.25;
+  const LOOP_JUDGE_MS = 1000;
+  const LOOP_NEAR_S = 1;
+  const LOOP_TICK_MIN_MS = 10;
+  const LOOP_EVENTS = ObjectFreeze([
+    'timeupdate', 'playing', 'pause', 'ended', 'ratechange', 'seeking', 'seeked', 'loadstart', 'emptied',
+  ]);
 
   // The site lists' constants (§2.1.2), used when neither the cache nor the configuration has a
   // valid list. [A: Apple Music's players] The served lists replace them without a reinstall.
@@ -521,6 +557,28 @@ function createCrossfx(env) {
   // What the user set on this very page with the page tools: a speed of its own, and Hold down.
   // Only in this frame, and only until the page tools go or the mode changes (takeState).
   const local = { rate: null, hold: false };
+  // The A-B repeat's timers (the element's record has the rest), and the user's latest click or key.
+  let loopTimer = null;
+  let judgeTimer = null;
+  let gestureAt = -Infinity;
+  // The page's keys (R-7): listened to; the code that holds Hold down; the codes whose keydown the
+  // page did not get, so that it does not get their keyup either.
+  let keysOn = false;
+  let heldCode = '';
+  let holdTimer = null;
+  let eaten = [];
+  // The badge and its panel (R-8): its nodes while it is there, and what lasts until the reload.
+  const badge = {
+    nodes: null,
+    gone: false,                 // hidden by the user, taken out too often, or not possible here
+    returns: 0,
+    open: false,
+    x: BADGE_X,                  // where the user wants it; it is shown inside the frame
+    y: BADGE_Y,
+    drag: null,
+    dragged: false,              // the click that ends a drag is none
+    layout: '',
+  };
   // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
   const fx = {
     ctx: null,
@@ -547,6 +605,10 @@ function createCrossfx(env) {
     ends: 0,                     // z: ends of the sound CrossFX's reverb plays for, modulo 1000
     pendingTimer: null,
   };
+  // The site rules (R-6): CrossFX has some, so the state queries carry this frame's fingerprints;
+  // and those, once worked out (sitePrints).
+  let asksSite = false;
+  let prints = null;
   // Talking to CrossFX (§2.1.6).
   const net = {
     lastGoodPort: 0,
@@ -565,6 +627,9 @@ function createCrossfx(env) {
   const mediaListener = guard(onMediaEvent);
   const soundListener = guard(onSoundEvent);
   const gestureListener = guard(onGesture);
+  const loopListener = guard(onLoopEvent);
+  const keyListener = guard(onKeyEvent);
+  const fullscreenListener = guard(liftBadge);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
 
@@ -606,7 +671,11 @@ function createCrossfx(env) {
         } catch (e) { /* the other elements still go back */ }
       });
     };
-    const steps = [restoreEach, stopTimers, stopAudioTimers, keepAllAudible, dropGuard, dropHooks];
+    const deafen = function () {
+      hearKeys(false);
+    };
+    const steps = [restoreEach, dropLoop, endHold, deafen, removeBadge, stopTimers, stopAudioTimers, keepAllAudible,
+      dropGuard, dropHooks];
     for (let i = 0; i < steps.length; i++) {
       try {
         steps[i]();
@@ -847,6 +916,7 @@ function createCrossfx(env) {
   }
   function goQuiet() {
     if (quiet) return;
+    dropPageTools();             // before the restore: the end of Hold applies the mode again
     restoreAll();
     quiet = true;
     stopTimers();
@@ -1167,6 +1237,7 @@ function createCrossfx(env) {
   // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
   // started by a click or key]. The in-page reverb's gesture rules (§4.6) hang on here too.
   function onGesture(event) {
+    if (safeRead(event, 'isTrusted') === true) gestureAt = now();
     if (quiet || inert) {
       keepRoutedAudible(null);   // a routed element's context, resumed (§4.6, fix sc9)
       return;
@@ -1189,6 +1260,7 @@ function createCrossfx(env) {
   }
   function onVisibility() {
     if (quiet || inert) return;
+    endHold();
     if (safeRead(safeRead(win, 'document'), 'visibilityState') === 'visible') scanAll();
   }
   function addDiscoveryListeners() {
@@ -1219,6 +1291,8 @@ function createCrossfx(env) {
       writes: [],
       pitchWritten: null,        // the pitch value we last wrote; another value since is the page's
       playingSince: -1,
+      startedAt: -1,             // when it last started to play; -1: never on this page
+      loop: null,                // the A-B repeat: { a, b, last, jumping, jumpAt }; b < 0 until B
       // Live detection (§2.1.3.1), each for the current source.
       siteLive: false,           // a per-site rule, read at loadstart and on duration changes
       grownLive: false,          // a growth rule fired
@@ -1252,6 +1326,7 @@ function createCrossfx(env) {
     if (safeRead(el, 'paused') === false) {
       rec.playingSince = now();
       rec.playingAt = rec.playingSince;
+      rec.startedAt = rec.playingSince;
     }
     // Registered before its fetch could start (readyState 0): the attribute now is the one the
     // fetch takes [A]. Later on, the next loadstart tells.
@@ -1434,18 +1509,20 @@ function createCrossfx(env) {
   }
 
   // ------------------------------------------------------------------- eligibility (§2.1.3)
+  // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
+  function isStream(el) {
+    try {
+      const stream = el.srcObject;
+      return stream != null && typeof stream.getTracks === 'function';
+    } catch (e) {
+      return true;
+    }
+  }
   // 'yes' (take it), 'no' (hands off, and put back what we changed) or 'wait' (the duration is
   // not known yet: keep what is in place until loadedmetadata or durationchange says more).
   function eligibility(rec) {
     const el = rec.el;
-    // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
-    let mediaStream = false;
-    try {
-      const stream = el.srcObject;
-      mediaStream = stream != null && typeof stream.getTracks === 'function';
-    } catch (e) {
-      mediaStream = true;
-    }
+    const mediaStream = isStream(el);
     const duration = safeRead(el, 'duration');
     const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
     // The stall guard is about our rate: the reverb without one asks nothing more of the buffer.
@@ -1648,7 +1725,10 @@ function createCrossfx(env) {
     switch (type) {
       case 'play':
       case 'playing':
-        if (rec.playingSince < 0) rec.playingSince = now();
+        if (rec.playingSince < 0) {
+          rec.playingSince = now();
+          rec.startedAt = rec.playingSince;
+        }
         if (type === 'playing') rec.playingAt = now();
         applyOne(rec);
         if (type === 'play' && known) kick('play');
@@ -1757,6 +1837,143 @@ function createCrossfx(env) {
     return pair('t', '' + topFrame) + pair('h', handler) + pair('e', engine) + pair('j', late ? '1' : '0')
       + pair('w', world) + pair('o', '' + hookMiss) + pair('s', '' + cfg.rev) + pair('d', answeredProbe ? '1' : '0');
   }
+  // The site rules (R-6). The rules never come to a page, nor does the site's name leave it:
+  // CrossFX gets keyed fingerprints of the name and can only tell whether it is one of those in
+  // its rules. A program without S, on CrossFX's port, cannot try names against them.
+  //
+  // SipHash-2-4 of `text`'s ASCII codes under the 16 bytes that 32 hex digits spell, as 16 hex
+  // digits, the highest first. On 32-bit halves (`h`igh and `l`ow) and with no library call but
+  // the captured ones, so that nothing of the page's runs in it.
+  function sipHash(keyHex, text) {
+    const nibble = function (i) {
+      const c = charCodeAt(keyHex, i);
+      return c < 58 ? c - 48 : c - 87;
+    };
+    // The key's four 32-bit words, little-endian.
+    const word = function (n) {
+      let value = 0;
+      for (let i = 3; i >= 0; i--) value = value << 8 | nibble(8 * n + 2 * i) << 4 | nibble(8 * n + 2 * i + 1);
+      return value;
+    };
+    let h0 = word(1) ^ 0x736f6d65;
+    let l0 = word(0) ^ 0x70736575;
+    let h1 = word(3) ^ 0x646f7261;
+    let l1 = word(2) ^ 0x6e646f6d;
+    let h2 = word(1) ^ 0x6c796765;
+    let l2 = word(0) ^ 0x6e657261;
+    let h3 = word(3) ^ 0x74656462;
+    let l3 = word(2) ^ 0x79746573;
+    const rounds = function (count) {
+      for (let i = 0; i < count; i++) {
+        let sum;
+        let t;
+        sum = (l0 >>> 0) + (l1 >>> 0);
+        h0 = h0 + h1 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l0 = sum | 0;
+        t = h1 << 13 | l1 >>> 19;
+        l1 = (l1 << 13 | h1 >>> 19) ^ l0;
+        h1 = t ^ h0;
+        t = h0;
+        h0 = l0;
+        l0 = t;
+        sum = (l2 >>> 0) + (l3 >>> 0);
+        h2 = h2 + h3 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l2 = sum | 0;
+        t = h3 << 16 | l3 >>> 16;
+        l3 = (l3 << 16 | h3 >>> 16) ^ l2;
+        h3 = t ^ h2;
+        sum = (l0 >>> 0) + (l3 >>> 0);
+        h0 = h0 + h3 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l0 = sum | 0;
+        t = h3 << 21 | l3 >>> 11;
+        l3 = (l3 << 21 | h3 >>> 11) ^ l0;
+        h3 = t ^ h0;
+        sum = (l2 >>> 0) + (l1 >>> 0);
+        h2 = h2 + h1 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l2 = sum | 0;
+        t = h1 << 17 | l1 >>> 15;
+        l1 = (l1 << 17 | h1 >>> 15) ^ l2;
+        h1 = t ^ h2;
+        t = h2;
+        h2 = l2;
+        l2 = t;
+      }
+    };
+    // Eight bytes a block, little-endian; the last block ends with the length's low byte.
+    const length = text.length;
+    const byteAt = function (i) {
+      return i < length ? charCodeAt(text, i) & 255 : 0;
+    };
+    for (let at = 0; at <= length; at += 8) {
+      let high = 0;
+      let low = 0;
+      for (let i = 3; i >= 0; i--) {
+        high = high << 8 | byteAt(at + 4 + i);
+        low = low << 8 | byteAt(at + i);
+      }
+      if (length - at < 8) high = high & 0xffffff | (length & 255) << 24;
+      h3 ^= high;
+      l3 ^= low;
+      rounds(2);
+      h0 ^= high;
+      l0 ^= low;
+    }
+    l2 ^= 0xff;
+    rounds(4);
+    const halves = [h0 ^ h1 ^ h2 ^ h3, l0 ^ l1 ^ l2 ^ l3];
+    let out = '';
+    for (let n = 0; n < 2; n++) {
+      for (let shift = 28; shift >= 0; shift -= 4) out += '0123456789abcdef'[halves[n] >>> shift & 15];
+    }
+    return out;
+  }
+  // The names a rule for this frame's site may stand under, the most exact first: the name itself,
+  // then its last four, three and two parts (as crossfx_core::site_rules::site_tails). None for
+  // what no rule can name: an address, a name of one part, a frame without a name.
+  function siteNames(name) {
+    const names = [];
+    const starts = [0];          // where each part begins
+    let numeric = true;          // the last part is all digits: an address
+    if (name.length < 1 || name.length > 253) return names;
+    for (let i = 0; i < name.length; i++) {
+      const c = charCodeAt(name, i);
+      if (c === 46) {
+        if (i === starts[starts.length - 1]) return names;
+        starts[starts.length] = i + 1;
+        numeric = true;
+      } else if (c <= 32 || c >= 127 || c === 58 || c === 91) {
+        return names;            // not ASCII, or an IPv6 address
+      } else if (c < 48 || c > 57) {
+        numeric = false;
+      }
+    }
+    const parts = starts.length;
+    if (parts < 2 || numeric) return names;
+    names[0] = name;
+    for (let tail = SITE_TAIL_MAX; tail >= 2; tail--) {
+      if (tail < parts) names[names.length] = strSlice(name, starts[parts - tail]);
+    }
+    return names;
+  }
+  function sitePrints() {
+    if (prints === null) {
+      const names = siteNames(host);
+      prints = [];
+      for (let i = 0; i < names.length; i++) prints[i] = sipHash(cfg.proof, names[i]);
+    }
+    return prints;
+  }
+  // `u`: the first one or two of them, run together; `y`: the others, when there are any.
+  function siteQuery() {
+    const list = sitePrints();
+    let u = '';
+    let y = '';
+    for (let i = 0; i < list.length; i++) {
+      if (i < 2) u += list[i];
+      else y += list[i];
+    }
+    return (u !== '' ? pair('u', u) : '') + (y !== '' ? pair('y', y) : '');
+  }
   function helloQuery() {
     let query = '?c=' + frameId + commonQuery();
     if (landing !== null) query += pair('l', '1') + pair('n', landing);
@@ -1764,17 +1981,19 @@ function createCrossfx(env) {
   }
   // `whole` asks for the whole state, a 200 even when nothing changed (b11): no instance. Not a
   // version of 0, which beside this instance's `i` would end the reverb gate's hold in CrossFX:
-  // a report without `i` leaves the hold of the frame's last report as it was.
+  // a report without `i` leaves the hold of the frame's last report as it was. The first one with
+  // the site's fingerprints asks for the whole state too: what is in force came without them.
   function stateQuery(whole) {
     const c = counts();
     const r = c.r > c.p ? c.p : c.r;
     const q = c.q > c.p - r ? c.p - r : c.q;
     let query = '?c=' + frameId;
     query += pair('v', applied !== null ? '' + applied.version : '0');
-    if (applied !== null && !whole) query += pair('i', applied.instance);
+    if (applied !== null && !whole && !(asksSite && !applied.rules)) query += pair('i', applied.instance);
     query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
       + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev)
       + pair('z', '' + fx.ends);
+    if (asksSite) query += siteQuery();
     return query;
   }
   // The last line of defence of §2.1.6: the URL as a whole must match
@@ -3119,6 +3338,657 @@ function createCrossfx(env) {
     }, next - at > 1 ? next - at : 1);
   }
 
+  // ------------------------------------------------------------------ the page tools (1.3.0)
+  // What the user may do on the page itself, in this frame alone; CrossFX is never told, and takes
+  // no order from a page. All of it is off until the user turns it on in CrossFX: without `page`
+  // in the answer there is no listener, no timer and no node of it.
+  function pageTools() {
+    return stateInForce() ? applied.page : null;
+  }
+  function toolKey(tools, action) {
+    for (let i = 0; i < tools.keys.length; i++) if (tools.keys[i].action === action) return tools.keys[i];
+    return null;
+  }
+  // After every answer, and with nothing in force any more: what is not wanted now goes.
+  function syncPageTools() {
+    const tools = pageTools();
+    if (tools === null || !(tools.badge || toolKey(tools, 'loop') !== null)) dropLoop();
+    if (tools === null || toolKey(tools, 'hold') === null) endHold();
+    hearKeys(tools !== null && tools.keys.length > 0);
+    showBadge();
+  }
+  // With the fail-safe and the quiet state; a fault does the same step by step. A speed set on this page is kept: after a
+  // fail-safe it comes back with the rest (takeState says when it ends).
+  function dropPageTools() {
+    dropLoop();
+    endHold();
+    hearKeys(false);
+    removeBadge();
+  }
+  // How much of the element is seen in the frame, in CSS pixels squared; 0 for a sound alone.
+  function visibleArea(el) {
+    try {
+      const box = el.getBoundingClientRect();
+      const width = MathMin(box.right, win.innerWidth) - MathMax(box.left, 0);
+      const height = MathMin(box.bottom, win.innerHeight) - MathMax(box.top, 0);
+      return width > 0 && height > 0 ? width * height : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+  // The one element the user means, of those that have played here and that `fits` takes: a
+  // playing one first, then one that is heard (a film before the silent clip behind the page),
+  // then the largest on the screen, then the last started.
+  function pickPlayer(fits) {
+    let best = null;
+    let bestMarks = null;
+    forEachRecord(function (rec) {
+      // An element out of the document tells no listener that it plays (Spotify's).
+      if (rec.startedAt < 0 && isPlaying(rec.el)) rec.startedAt = now();
+      if (rec.startedAt < 0 || !fits(rec)) return;
+      const marks = [isPlaying(rec.el) ? 1 : 0, isAudible(rec) ? 1 : 0, visibleArea(rec.el), rec.startedAt];
+      let better = best === null;
+      for (let i = 0; !better && i < marks.length; i++) {
+        if (marks[i] < bestMarks[i]) return;
+        better = marks[i] > bestMarks[i];
+      }
+      best = rec;
+      bestMarks = marks;
+    });
+    return best;
+  }
+
+  // The speed set on this page (R-7, R-8): on every element of the frame the modes may speed up or
+  // slow down, until the mode changes in CrossFX or the page is left.
+  function canSpeed(rec) {
+    const verdict = eligibility(rec);
+    if (verdict === 'yes') return true;
+    // Given up after a fight with the page: the user's own step takes it again (localChanged).
+    return rec.givenUp && !rec.stalled && canLoop(rec);
+  }
+  function anySpeedable() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && canSpeed(rec)) found = true;
+    });
+    return found;
+  }
+  // A step of the user's is no fight with the page: without this a key held down would use up
+  // the budget of writes.
+  function localChanged() {
+    rearmAll();
+    applyAll();
+    reverbEvaluate(null, false);
+    showBadge();
+  }
+  // The speed without one set here: the mode's, or in Normal the player's own.
+  function ownSpeed() {
+    if (applied.rate !== null) return applied.rate;
+    const rec = pickPlayer(canSpeed);
+    const rate = rec === null ? 1 : rec.ours ? rec.pageRate : readRateValue(rec.el, 'playbackRate');
+    return typeof rate === 'number' && NumberIsFinite(rate) && rate > 0 ? rate : 1;
+  }
+  function stepRate(step) {
+    const own = ownSpeed();
+    const from = local.rate !== null ? local.rate : own;
+    const to = clamp(MathRound((from + step) * 100) / 100, RATE_MIN, RATE_MAX);
+    // Back at the speed there would be anyway: that one is in force again, and follows CrossFX.
+    local.rate = fixed3(to) === fixed3(own) ? null : to;
+    localChanged();
+  }
+  // 1x. In Normal the players are given back rather than held at 1, so that the page's own speed
+  // menu goes on working; one that is at another speed of the page's is set to 1 once.
+  function resetRate() {
+    local.rate = applied.rate === null || fixed3(applied.rate) === fixed3(1) ? null : 1;
+    localChanged();
+    if (applied.rate !== null || local.hold) return;
+    forEachRecord(function (rec) {
+      if (!rec.ours && canSpeed(rec) && readRateValue(rec.el, 'playbackRate') !== 1) writeRateValue(rec.el, 'playbackRate', 1);
+    });
+    showBadge();
+  }
+  function startHold(code) {
+    heldCode = code;
+    local.hold = true;
+    if (holdTimer !== null) clearTimer(holdTimer);
+    holdTimer = later(endHold, HOLD_MAX_MS);
+    localChanged();
+  }
+  function endHold() {
+    if (holdTimer !== null) clearTimer(holdTimer);
+    holdTimer = null;
+    heldCode = '';
+    if (!local.hold) return;
+    local.hold = false;
+    localChanged();
+  }
+
+  // The keys (R-7): one physical key, alone or with Shift, that the user chose in CrossFX; none is
+  // chosen at first. Never with Ctrl, Alt or the system key, which belong to the browser, the
+  // system and AltGr. The key is the user's own press only (isTrusted), never one typed into
+  // something, and is left to the page where there is no player it could act on.
+  function hearKeys(on) {
+    if (on === keysOn) return;
+    keysOn = on;
+    eaten = [];
+    for (let i = 0; i < KEY_EVENTS.length; i++) {
+      if (on) listen(KEY_EVENTS[i], keyListener, KEYS_OPTIONS);
+      else unlisten(KEY_EVENTS[i], keyListener, true);
+    }
+  }
+  function onKeyEvent(event) {
+    if (safeRead(event, 'isTrusted') !== true) return;
+    const type = safeRead(event, 'type');
+    if (type === 'keydown') {
+      onKeyDown(event);
+      return;
+    }
+    if (type === 'keyup') {
+      const code = safeRead(event, 'code');
+      const at = indexIn(eaten, code);
+      if (at >= 0) {
+        eat(event);
+        const kept = [];
+        for (let i = 0; i < eaten.length; i++) if (i !== at) kept[kept.length] = eaten[i];
+        eaten = kept;
+      }
+      if (heldCode !== '' && code === heldCode) endHold();
+      return;
+    }
+    // The window's own blur; one of an element inside it only moves the focus within the page.
+    if (type === 'blur' && typeof safeRead(safeRead(event, 'target'), 'nodeType') === 'number') return;
+    eaten = [];
+    endHold();
+  }
+  function onKeyDown(event) {
+    const tools = pageTools();
+    if (tools === null) return;
+    const code = safeRead(event, 'code');
+    // Its own repeats, also after Shift was let go first.
+    if (indexIn(eaten, code) >= 0 && code === heldCode) {
+      eat(event);
+      return;
+    }
+    if (safeRead(event, 'ctrlKey') || safeRead(event, 'altKey') || safeRead(event, 'metaKey')) return;
+    const shift = safeRead(event, 'shiftKey') === true;
+    let key = null;
+    for (let i = 0; i < tools.keys.length; i++) {
+      if (tools.keys[i].code === code && tools.keys[i].shift === shift) key = tools.keys[i];
+    }
+    if (key === null || isComposing(event) || isTyping(event)) return;
+    if (key.action === 'loop' ? loopedRecord() === null && pickPlayer(canLoop) === null : !anySpeedable()) return;
+    eat(event);
+    if (indexIn(eaten, code) < 0) eaten[eaten.length] = code;
+    if (key.action === 'slower') stepRate(-STEP);
+    else if (key.action === 'faster') stepRate(STEP);
+    else if (safeRead(event, 'repeat') === true) return;   // the others: one press, one action
+    else if (key.action === 'reset') resetRate();
+    else if (key.action === 'hold') startHold(code);
+    else loopNext();
+  }
+  function eat(event) {
+    try {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } catch (e) { /* the page gets the key too */ }
+  }
+  // An input method at work, or AltGr on a system that does not report it as Ctrl+Alt.
+  function isComposing(event) {
+    if (safeRead(event, 'isComposing') === true || safeRead(event, 'keyCode') === 229) return true;
+    try {
+      return event.getModifierState('AltGraph') === true;
+    } catch (e) {
+      return false;
+    }
+  }
+  // Whether the key goes into something one types in: where it was pressed, seen from the window
+  // (a closed shadow tree shows its host alone), or where the focus is, through open shadow trees.
+  function isTyping(event) {
+    const doc = safeRead(win, 'document');
+    if (safeRead(doc, 'designMode') === 'on') return true;
+    let focus = safeRead(doc, 'activeElement');
+    let target = safeRead(event, 'target');
+    try {
+      const path = event.composedPath();
+      if (safeRead(path, 'length') > 0) target = path[0];
+    } catch (e) { /* the target then */ }
+    if (isTypedIn(target, focus)) return true;
+    for (let depth = 0; focus !== null && typeof focus === 'object' && depth < SHADOW_DEPTH_MAX; depth++) {
+      if (isTypedIn(focus, focus)) return true;
+      focus = safeRead(safeRead(focus, 'shadowRoot'), 'activeElement');
+    }
+    return false;
+  }
+  function isTypedIn(node, focus) {
+    const name = safeRead(node, 'localName');
+    if (typeof name !== 'string') return false;
+    if (name === 'textarea' || name === 'select') return true;
+    if (name === 'input') return indexIn(UNTYPED_INPUTS, safeRead(node, 'type')) < 0;
+    if (safeRead(node, 'isContentEditable') === true) return true;
+    try {
+      const role = node.getAttribute('role');
+      if (typeof role === 'string' && indexIn(TYPED_ROLES, strToLowerCase(role)) >= 0) return true;
+    } catch (e) { /* no role */ }
+    // A custom element in focus that shows no shadow tree may have a field in a closed one.
+    return node === focus && strIndexOf(name, '-') >= 0 && !isShadowRoot(safeRead(node, 'shadowRoot'));
+  }
+
+  // The A-B repeat (R-9), of one element a frame: its own events and a timer aimed at B, only
+  // while it plays. It writes `currentTime` and nothing else. The user may leave the stretch at
+  // any time: only playback that itself runs from before B past it goes back to A.
+  function canLoop(rec) {
+    const duration = safeRead(rec.el, 'duration');
+    return typeof duration === 'number' && duration >= MIN_DURATION_S && duration <= LIVE_DURATION_S
+      && !rec.siteLive && !rec.grownLive && !isStream(rec.el);
+  }
+  function positionOf(el) {
+    const at = safeRead(el, 'currentTime');
+    return typeof at === 'number' && NumberIsFinite(at) ? at : NaN;
+  }
+  function loopedRecord() {
+    let found = null;
+    forEachRecord(function (rec) {
+      if (rec.loop !== null) found = rec;
+    });
+    return found;
+  }
+  function hearLoop(el, on) {
+    try {
+      const fn = safeRead(el, on ? 'addEventListener' : 'removeEventListener');
+      if (typeof fn !== 'function') return;
+      for (let i = 0; i < LOOP_EVENTS.length; i++) {
+        ReflectApply(fn, el, [LOOP_EVENTS[i], loopListener, on ? CAPTURE_PASSIVE : true]);
+      }
+    } catch (e) { /* the timer alone then follows it */ }
+  }
+  function stopLoopTimers() {
+    if (loopTimer !== null) clearTimer(loopTimer);
+    if (judgeTimer !== null) clearTimer(judgeTimer);
+    loopTimer = null;
+    judgeTimer = null;
+  }
+  function dropLoop() {
+    stopLoopTimers();
+    let dropped = false;
+    forEachRecord(function (rec) {
+      if (rec.loop === null) return;
+      rec.loop = null;
+      hearLoop(rec.el, false);
+      dropped = true;
+    });
+    if (dropped) showBadge();
+  }
+  // One key or button, in turn: A here, B here, no repeat.
+  function loopNext() {
+    let rec = loopedRecord();
+    const player = pickPlayer(canLoop);
+    // A was set in what does not play any more, and something else does: A is wanted there.
+    if (rec !== null && rec.loop.b < 0 && player !== null && isPlaying(player.el) && !isPlaying(rec.el)) {
+      dropLoop();
+      rec = null;
+    }
+    if (rec === null) {
+      const at = player !== null ? positionOf(player.el) : NaN;
+      if (at !== at) return;
+      player.loop = { a: at, b: -1, last: at, jumping: false, jumpAt: -Infinity };
+      hearLoop(player.el, true);
+    } else if (rec.loop.b < 0) {
+      setLoopEnd(rec);
+    } else {
+      dropLoop();
+    }
+    showBadge();
+  }
+  // B may be before A: they change places. Too short a stretch is not taken, and B still waits.
+  function setLoopEnd(rec) {
+    const loop = rec.loop;
+    const at = positionOf(rec.el);
+    const duration = safeRead(rec.el, 'duration');
+    if (at !== at || !canLoop(rec)) return;
+    const a = at < loop.a ? at : loop.a;
+    const b = MathMin(at < loop.a ? loop.a : at, duration - LOOP_END_S);
+    if (b - a < LOOP_MIN_S) return;
+    loop.a = a;
+    loop.b = b;
+    loop.last = a;               // as if it had just run from A: standing at B, it goes back
+    checkLoop(rec);
+  }
+  function checkLoop(rec) {
+    const loop = rec.loop;
+    if (loopTimer !== null) clearTimer(loopTimer);
+    loopTimer = null;
+    if (!canLoop(rec)) {
+      dropLoop();
+      return;
+    }
+    const el = rec.el;
+    // Paused, or on its way somewhere: `playing` and `seeked` come back here.
+    if (loop.b < 0 || !isPlaying(el) || safeRead(el, 'seeking') === true) return;
+    const at = positionOf(el);
+    if (at !== at) return;
+    if (at >= loop.b) {
+      if (!loop.jumping && loop.last < loop.b) jumpBack(rec);
+      return;
+    }
+    loop.jumping = false;
+    loop.last = at;
+    const rate = readRateValue(el, 'playbackRate');
+    const speed = typeof rate === 'number' && rate > WRITE_MIN ? rate : WRITE_MIN;
+    loopTimer = later(function () {
+      loopTimer = null;
+      const looped = loopedRecord();
+      if (looped !== null) checkLoop(looped);
+    }, MathMax(MathCeil((loop.b - at) / speed * 1000), LOOP_TICK_MIN_MS));
+  }
+  function jumpBack(rec) {
+    const loop = rec.loop;
+    loop.last = loop.a;
+    loop.jumping = true;
+    loop.jumpAt = now();
+    rec.seekAt = loop.jumpAt;    // the stall guard does not count the wait after it
+    writeValue(rec.el, 'currentTime', loop.a);
+    if (judgeTimer !== null) clearTimer(judgeTimer);
+    judgeTimer = later(judgeJump, LOOP_JUDGE_MS);
+  }
+  // A second after a jump: a player that did not take it, or took it back (some keep the position
+  // themselves), is left alone. A slow network is no refusal, nor is the user's own seek.
+  function judgeJump() {
+    judgeTimer = null;
+    const rec = loopedRecord();
+    if (rec === null) return;
+    const loop = rec.loop;
+    if (safeRead(rec.el, 'seeking') === true) {
+      judgeTimer = later(judgeJump, LOOP_JUDGE_MS);
+      return;
+    }
+    const at = positionOf(rec.el);
+    if (gestureAt > loop.jumpAt || (at >= loop.a - LOOP_NEAR_S && at < loop.b)) {
+      loop.jumping = false;
+      return;
+    }
+    dropLoop();
+  }
+  function onLoopEvent(event) {
+    const el = safeRead(event, 'target');
+    const rec = isMedia(el) ? weakMapGet(records, el) : undefined;
+    if (!rec || rec.loop === null) return;
+    const loop = rec.loop;
+    switch (safeRead(event, 'type')) {
+      case 'loadstart':
+      case 'emptied':
+        // Another source: YouTube plays every video, and the advertisements, in one element.
+        dropLoop();
+        return;
+      case 'seeking': {
+        const at = positionOf(el);
+        if (at === at) loop.last = at;
+        if (loopTimer !== null) clearTimer(loopTimer);
+        loopTimer = null;
+        return;
+      }
+      case 'ended':
+        // The timer was late (a tab in the background) and the end came first.
+        if (loop.b >= 0 && loop.last < loop.b && !loop.jumping) {
+          jumpBack(rec);
+          playAgain(el);
+        }
+        return;
+      default:
+        checkLoop(rec);
+    }
+  }
+  function playAgain(el) {
+    try {
+      const promise = ReflectApply(el.play, el, []);
+      // Refused: it stays at A, paused, and the page hears of no unhandled rejection.
+      if (promise !== null && typeof promise === 'object' && PromiseThen !== null) {
+        ReflectApply(PromiseThen, promise, [undefined, function () {}]);
+      }
+    } catch (e) { /* it stays at A */ }
+  }
+
+  // The badge (R-8): "CFX 0.85x" in a corner of a frame with a player, and behind it a panel with
+  // the same actions as the keys. In a closed shadow tree, made of nodes and text alone, each style
+  // set by `style.setProperty`: a strict Content-Security-Policy and Trusted Types refuse none of
+  // that. A page can see that the node is there, and so that CrossFX is installed; the settings say
+  // so. No timer: it is drawn anew with an answer of CrossFX and with what the user does here.
+  function isLive(rec) {
+    const duration = safeRead(rec.el, 'duration');
+    return !isStream(rec.el) && (rec.siteLive || rec.grownLive || duration === Infinity
+      || (typeof duration === 'number' && duration > LIVE_DURATION_S));
+  }
+  function deservesBadge(rec) {
+    return canLoop(rec) || isLive(rec);
+  }
+  function showBadge() {
+    try {
+      drawBadge();
+    } catch (e) {
+      // A document it cannot live in (an SVG or XML file, say): the page goes without it.
+      badge.gone = true;
+      removeBadge();
+    }
+  }
+  function drawBadge() {
+    const tools = pageTools();
+    const wanted = tools !== null && tools.badge && !badge.gone
+      && win.innerWidth >= BADGE_MIN_WIDTH && win.innerHeight >= BADGE_MIN_HEIGHT;
+    const rec = wanted ? pickPlayer(deservesBadge) : null;
+    if (rec === null) {
+      removeBadge();
+      return;
+    }
+    if (badge.nodes === null) {
+      badge.nodes = buildBadge();
+      attachBadge();
+      listen('fullscreenchange', fullscreenListener, CAPTURE_PASSIVE);
+    } else if (safeRead(badge.nodes.host, 'isConnected') !== true) {
+      // A page that rebuilds itself takes it out unknowingly; one that insists has its way.
+      badge.returns++;
+      if (badge.returns > BADGE_RETURNS) {
+        badge.gone = true;
+        removeBadge();
+        return;
+      }
+      attachBadge();
+    }
+    const n = badge.nodes;
+    const words = tools.text;
+    const live = isLive(rec);
+    const rate = readRateValue(rec.el, 'playbackRate');
+    const speed = (typeof rate === 'number' && NumberIsFinite(rate) ? numToFixed(rate, 2) : '1.00') + '\u00d7';
+    const source = live ? words.live : local.hold || local.rate !== null ? words.tab : applied.rule ? words.rule : words.mode;
+    const loop = loopedRecord();
+    setText(n.badge, 'CFX ' + speed);
+    setAttribute(n.badge, 'aria-expanded', badge.open ? 'true' : 'false');
+    setAttribute(n.box, 'aria-label', words.mode);
+    setText(n.source, source !== '' ? speed + ' \u00b7 ' + source : speed);
+    setAttribute(n.slower, 'aria-label', words.slower);
+    setAttribute(n.faster, 'aria-label', words.faster);
+    setText(n.reset, words.reset !== '' ? words.reset : '1\u00d7');
+    setText(n.loop, (loop === null ? words.set_a : loop.loop.b < 0 ? words.set_b : words.stop) || 'A\u2013B');
+    setAttribute(n.hide, 'aria-label', words.hide);
+    const still = !anySpeedable();
+    setDisabled(n.slower, still);
+    setDisabled(n.faster, still);
+    setDisabled(n.reset, still);
+    setDisabled(n.loop, loop === null && pickPlayer(canLoop) === null);
+    if (badge.open !== n.shown) {
+      n.shown = badge.open;
+      setStyles(n.box, { display: badge.open ? 'flex' : 'none' }, '');
+    }
+    // Measured only when its size or the frame's may have changed.
+    const layout = win.innerWidth + ' ' + win.innerHeight + ' ' + badge.open + ' ' + n.said;
+    if (layout !== badge.layout) {
+      badge.layout = layout;
+      placeBadge();
+    }
+  }
+  function setStyles(node, styles, priority) {
+    const style = node.style;
+    for (const name in styles) {
+      if (hasOwn(styles, name)) style.setProperty(name, styles[name], priority);
+    }
+  }
+  // Only what differs is written: a screen reader is told of changes, not of every answer.
+  function setText(node, value) {
+    if (node.textContent === value) return;
+    node.textContent = value;
+    badge.nodes.said++;
+  }
+  function setAttribute(node, name, value) {
+    if (value === '') node.removeAttribute(name);
+    else if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  function setDisabled(node, value) {
+    if (node.disabled === value) return;
+    node.disabled = value;
+    setStyles(node, { opacity: value ? '0.45' : '1', cursor: value ? 'default' : 'pointer' }, '');
+  }
+  function buildBadge() {
+    const doc = win.document;
+    const make = function (name, parent, styles) {
+      const node = doc.createElement(name);
+      if (styles !== null) setStyles(node, styles, '');
+      if (parent !== null) parent.appendChild(node);
+      return node;
+    };
+    // The host stands in the page: nothing of the page's style may reach it, or come through it.
+    const host = make('div', null, null);
+    setStyles(host, {
+      all: 'initial', position: 'fixed', left: BADGE_X + 'px', bottom: BADGE_Y + 'px', top: 'auto', right: 'auto',
+      'z-index': '2147483647', display: 'block', width: 'max-content', 'max-width': '100vw', direction: 'ltr',
+      'color-scheme': 'dark', color: '#ffffff', font: '13px/1.4 system-ui, sans-serif',
+    }, 'important');
+    const root = ReflectApply(nativeAttachShadow, host, [{ mode: 'closed' }]);
+    // The badge first, for the keyboard; the panel opens above it.
+    const frame = make('div', root, {
+      display: 'flex', 'flex-direction': 'column-reverse', 'align-items': 'flex-start', gap: '6px',
+    });
+    const face = {
+      background: '#1b1b1f', color: '#ffffff', border: '1px solid #8a8a94', 'border-radius': '6px', font: 'inherit',
+      margin: '0', 'box-sizing': 'border-box',
+    };
+    const button = function (parent, label, act) {
+      const node = make('button', parent, face);
+      setStyles(node, { background: '#33343a', padding: '3px 9px', 'min-width': '28px', 'min-height': '28px',
+        cursor: 'pointer' }, '');
+      node.setAttribute('type', 'button');
+      node.setAttribute('dir', 'auto');
+      node.textContent = label;
+      onBadge(node, 'click', act);
+      return node;
+    };
+    const handle = button(frame, 'CFX', function (event) {
+      const dragged = badge.dragged && safeRead(event, 'detail') !== 0;   // 0: by the keyboard
+      badge.dragged = false;
+      if (dragged) return;
+      badge.open = !badge.open;
+      showBadge();
+    });
+    setStyles(handle, { background: '#1b1b1f', padding: '2px 8px', 'touch-action': 'none', 'user-select': 'none' }, '');
+    const box = make('div', frame, face);
+    setStyles(box, { display: 'none', 'flex-direction': 'column', gap: '6px', padding: '8px', 'max-width': '300px' }, '');
+    box.setAttribute('role', 'group');
+    const source = make('div', box, null);
+    source.setAttribute('role', 'status');
+    source.setAttribute('dir', 'auto');
+    const row = make('div', box, { display: 'flex', 'flex-wrap': 'wrap', gap: '6px' });
+    const nodes = {
+      host: host, badge: handle, box: box, source: source, shown: false, said: 0,
+      slower: button(row, '\u2212', function () { stepRate(-STEP); }),
+      faster: button(row, '+', function () { stepRate(STEP); }),
+      reset: button(row, '', resetRate),
+      loop: button(row, '', loopNext),
+      hide: button(row, '\u00d7', function () {
+        badge.gone = true;
+        removeBadge();
+      }),
+    };
+    onBadge(handle, 'pointerdown', startDrag);
+    onBadge(handle, 'pointermove', moveDrag);
+    onBadge(handle, 'pointerup', endDrag);
+    onBadge(handle, 'pointercancel', endDrag);
+    for (let i = 0; i < BADGE_KEEPS.length; i++) onBadge(frame, BADGE_KEEPS[i], keepEvent);
+    onBadge(frame, 'keydown', function (event) {
+      if (safeRead(event, 'key') !== 'Escape' || !badge.open) return;
+      badge.open = false;
+      handle.focus();
+      showBadge();
+    });
+    return nodes;
+  }
+  // The user's own events only: a page cannot press these buttons.
+  function onBadge(node, type, act) {
+    node.addEventListener(type, guard(function (event) {
+      if (safeRead(event, 'isTrusted') === true) act(event);
+    }));
+  }
+  function keepEvent(event) {
+    event.stopPropagation();
+    // The focus stays where it was, on the player: the site's own keys go on working.
+    if (safeRead(event, 'type') === 'mousedown') event.preventDefault();
+  }
+  function attachBadge() {
+    win.document.documentElement.appendChild(badge.nodes.host);
+    liftBadge();
+  }
+  // Over an element in full screen, which covers everything but the top layer. Without popovers in
+  // the engine there is no badge in full screen.
+  function liftBadge() {
+    if (badge.nodes === null) return;
+    const host = badge.nodes.host;
+    try {
+      // Out of the top layer first, so that it goes back in above what came since.
+      if (host.hasAttribute('popover')) host.removeAttribute('popover');
+      if (safeRead(win.document, 'fullscreenElement') == null || typeof host.showPopover !== 'function') return;
+      host.setAttribute('popover', 'manual');
+      host.showPopover();
+    } catch (e) { /* it stays under the full screen */ }
+  }
+  function placeBadge() {
+    const box = badge.nodes.host.getBoundingClientRect();
+    setStyles(badge.nodes.host, {
+      left: clamp(badge.x, 0, MathMax(win.innerWidth - box.width, 0)) + 'px',
+      bottom: clamp(badge.y, 0, MathMax(win.innerHeight - box.height, 0)) + 'px',
+    }, 'important');
+  }
+  function startDrag(event) {
+    badge.dragged = false;
+    if (event.button !== 0) return;
+    const box = badge.nodes.host.getBoundingClientRect();
+    badge.drag = { x: event.clientX, y: event.clientY, left: box.left, bottom: win.innerHeight - box.bottom };
+    try {
+      badge.nodes.badge.setPointerCapture(event.pointerId);
+    } catch (e) { /* it follows as long as the pointer is on it */ }
+  }
+  function moveDrag(event) {
+    const drag = badge.drag;
+    if (drag === null || badge.nodes === null) return;
+    const x = event.clientX - drag.x;
+    const y = event.clientY - drag.y;
+    if (!badge.dragged && MathAbs(x) + MathAbs(y) <= DRAG_FROM) return;
+    badge.dragged = true;
+    badge.x = drag.left + x;
+    badge.y = drag.bottom - y;
+    placeBadge();
+  }
+  function endDrag() {
+    badge.drag = null;
+  }
+  function removeBadge() {
+    const nodes = badge.nodes;
+    if (nodes === null) return;
+    badge.nodes = null;
+    badge.drag = null;
+    badge.open = false;
+    badge.layout = '';
+    unlisten('fullscreenchange', fullscreenListener, true);
+    try {
+      nodes.host.remove();
+    } catch (e) { /* not in the page any more */ }
+  }
+
   // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
   function hasProof(headers) {
     if (typeof headers !== 'string') return false;
@@ -3313,6 +4183,7 @@ function createCrossfx(env) {
     if (restored) return;
     restored = true;
     restoreAll();
+    dropPageTools();
   }
   // The 3 s rule, for rounds still waiting on a request and for busy rounds: restore 3 s after
   // the later of the last valid answer and the start of the first unanswered round.
@@ -3342,12 +4213,29 @@ function createCrossfx(env) {
     net.lastRoundAt = startedAt;
     if (net.failStreak === 0) net.streakStartAt = startedAt;
     if (applied !== null) armWatchdog();
+    const asked = asksSite;
     runRound(PATH_STATE, stateQuery, function (result) {
       net.inFlight = false;
       if (inert || quiet) return;
-      if (result.ok) onValidState(result);
+      if (result.ok && !asked && mustAskSite(result)) startStateRound();
+      else if (result.ok) onValidState(result);
       else onFailedRound(result);
     });
+  }
+  // CrossFX has rules, and this answer came to a query without the site's fingerprints: it is the
+  // general mode's, perhaps not this site's. It is not applied, so that no other mode flashes up;
+  // what is in force stays, and the same question goes out again with them, once. A site no rule
+  // can name takes the answer as it is.
+  function mustAskSite(result) {
+    const body = result.body;
+    if (body === null || own(body, 'rules') !== true || !stateIsSound(body) || sitePrints().length === 0) return false;
+    asksSite = true;
+    net.lastGoodPort = result.port;
+    net.lastValidAt = now();
+    net.failStreak = 0;
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    return true;
   }
   function onValidState(result) {
     // A 200 with the state already in force (a bare 204 asked again, b11) counts as a 204.
@@ -3372,6 +4260,7 @@ function createCrossfx(env) {
     fx.answerSeq++;
     applyAll();
     reverbEvaluate(changed ? 'version' : null, true);
+    syncPageTools();
     if (net.again) {
       startStateRound();
       return;
@@ -3488,16 +4377,20 @@ function createCrossfx(env) {
   // answer to its fingerprints.
   function inForce(body) {
     return applied !== null && own(body, 'instance') === applied.instance
-      && own(body, 'version') === applied.version && (own(body, 'rule') === true) === applied.rule;
+      && own(body, 'version') === applied.version && (own(body, 'rule') === true) === applied.rule
+      && (own(body, 'rules') === true) === applied.rules;
   }
   function takeSitesOf(body) {
     const served = own(body, 'sites');
     if (served !== undefined) takeServedSites(served);
   }
+  function stateIsSound(body) {
+    return isToken(own(body, 'instance'), 1, 32) && isIntIn(own(body, 'version'), 0, VERSION_MAX);
+  }
   function takeState(body) {
+    if (!stateIsSound(body)) return false;
     const instance = own(body, 'instance');
     const version = own(body, 'version');
-    if (!isToken(instance, 1, 32) || !isIntIn(version, 0, VERSION_MAX)) return false;
     const modeSince = own(body, 'mode_since');
     const mode = own(body, 'mode');
     const poll = own(body, 'poll_ms');
@@ -3521,9 +4414,11 @@ function createCrossfx(env) {
       page: readPage(own(body, 'page')),
     });
     applied = next;
+    asksSite = next.rules && sitePrints().length > 0;
     if (previous === null || previous.modeSince !== next.modeSince || next.page === null) {
       local.rate = null;
       local.hold = false;
+      endHold();                 // nothing is written here: the answer's own pass follows
     }
     // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
     // every element's fight budget (§2.1.5).
@@ -3678,6 +4573,19 @@ function createCrossfx(env) {
       lastGoodPort: net.lastGoodPort,
       polling: pollingWanted,
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
+      tools: {
+        keysOn: keysOn,
+        holding: heldCode,
+        badge: badge.nodes,
+        badgeGone: badge.gone,
+        loopNext: loopNext,
+        loop: function () {
+          const rec = loopedRecord();
+          return rec !== null ? { el: rec.el, a: rec.loop.a, b: rec.loop.b, timed: loopTimer !== null } : null;
+        },
+      },
+      sipHash: sipHash,
+      siteNames: siteNames,
       record: function (el) {
         return weakMapGet(records, el) || null;
       },
