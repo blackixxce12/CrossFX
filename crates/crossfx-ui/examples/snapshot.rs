@@ -671,12 +671,12 @@ fn demo_cable_names() -> CableNamesPane {
         },
         names: CableNames {
             sides: vec![
-                side(DeviceDirection::Output, cable_names::OUTPUT, "CABLE Input"),
                 side(
                     DeviceDirection::Output,
-                    cable_names::OUTPUT_16CH,
+                    cable_names::OUTPUT,
                     "CABLE In 16ch",
                 ),
+                side(DeviceDirection::Output, "CABLE Input", "CABLE Input"),
                 side(DeviceDirection::Input, cable_names::INPUT, "CABLE Output"),
             ],
             refused: Some(Refusal::AccessDenied),

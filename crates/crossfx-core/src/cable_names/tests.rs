@@ -164,10 +164,12 @@ fn pc() -> Pc {
     }
 }
 
+/// The lanes on these endpoints, and nothing known of one that is on none.
 fn lanes(output: Option<&str>, input: Option<&str>) -> Lanes {
+    let on = |id: Option<&str>| id.map_or(Stand::Unknown, |id| Stand::On(id.to_owned()));
     Lanes {
-        output: output.map(str::to_owned),
-        input: input.map(str::to_owned),
+        output: on(output),
+        input: on(input),
     }
 }
 
@@ -176,19 +178,19 @@ fn names_of(pc: &Pc) -> Vec<&str> {
 }
 
 #[test]
-fn the_cable_gets_its_three_names_and_each_is_in_the_journal_first() {
+fn only_the_sides_the_lanes_use_are_named_and_each_is_in_the_journal_first() {
     let mut pc = pc();
-    let outcome = pc.run(&lanes(Some(IN), Some(IN)), NAMES);
-    assert_eq!(names_of(&pc), [OUTPUT, OUTPUT_16CH, INPUT]);
+    let outcome = pc.run(&lanes(Some(WIDE), Some(OUT)), NAMES);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT]);
     assert_eq!(outcome.refused, None);
-    assert_eq!(outcome.changes.len(), 3);
+    assert_eq!(outcome.changes.len(), 2);
     assert_eq!(pc.log[..2], ["keep", "write CrossFX Output"]);
     assert!(pc.journal().entries.iter().all(|entry| entry.done));
     assert!(pc.sides.iter().all(|side| side.adapter == ADAPTER));
     // A second run has nothing to do.
     let log = pc.log.len();
     assert_eq!(
-        pc.run(&lanes(Some(IN), Some(IN)), NAMES),
+        pc.run(&lanes(Some(WIDE), Some(OUT)), NAMES),
         Outcome::default()
     );
     assert_eq!(pc.log.len(), log);
@@ -199,16 +201,18 @@ fn turning_it_off_puts_every_byte_back_and_empties_the_journal() {
     let mut pc = pc();
     pc.side(OUT).name = "Мой кабель  é ".into();
     let before = pc.all();
-    pc.run(&lanes(Some(IN), None), BARE);
-    assert!(pc.sides.iter().all(|side| side.adapter.is_empty()));
-    pc.run(&lanes(Some(IN), None), OFF);
+    let both = lanes(Some(WIDE), Some(OUT));
+    pc.run(&both, BARE);
+    assert!(pc.side(WIDE).adapter.is_empty() && pc.side(OUT).adapter.is_empty());
+    assert_eq!(pc.side(IN).adapter, ADAPTER, "no lane is on that one");
+    pc.run(&both, OFF);
     assert_eq!(pc.all(), before);
     assert_eq!(pc.disk, None);
-    // Likewise with no lane on the cable any more, and by the uninstall.
-    pc.run(&lanes(Some(IN), None), BARE);
+    // Likewise with nothing known of the lanes, and by the uninstall.
+    pc.run(&both, BARE);
     pc.run(&Lanes::default(), OFF);
     assert_eq!(pc.all(), before);
-    pc.run(&lanes(Some(IN), None), BARE);
+    pc.run(&both, BARE);
     let mut journal = pc.journal();
     let steps = plan_thorough(
         &journal,
@@ -222,19 +226,83 @@ fn turning_it_off_puts_every_byte_back_and_empties_the_journal() {
 }
 
 #[test]
-fn without_a_lane_on_a_cable_nothing_is_done() {
+fn while_nothing_is_known_of_the_lanes_nothing_is_done() {
     let mut pc = pc();
     assert_eq!(pc.run(&Lanes::default(), BARE), Outcome::default());
     assert_eq!(pc.run(&lanes(Some("{speakers}"), None), BARE).changes, []);
     assert_eq!(pc.log, [""; 0]);
-    // Names given before stay while the lanes are elsewhere.
-    pc.run(&lanes(Some(IN), None), NAMES);
-    pc.run(&Lanes::default(), NAMES);
-    assert_eq!(pc.name(IN), OUTPUT);
+    // The next start, a lane switched off, a device that is away: the names given before stay, and
+    // so do they once the lanes are up.
+    let both = lanes(Some(WIDE), Some(OUT));
+    pc.run(&both, BARE);
+    let (log, named) = (pc.log.len(), pc.all());
+    for lanes in [Lanes::default(), both.clone(), Lanes::default()] {
+        assert_eq!(pc.run(&lanes, BARE), Outcome::default());
+    }
+    let away = pc.sides.remove(1);
+    assert_eq!(
+        pc.run(&Lanes::UNUSED, BARE).changes.len(),
+        2,
+        "the microphone's name and adapter"
+    );
+    pc.sides.insert(1, away);
+    assert_eq!(pc.name(WIDE), OUTPUT, "its own went nowhere");
+    pc.run(&both, BARE);
+    assert_eq!(pc.all(), named);
+    assert!(pc.log.len() > log);
     assert_eq!(
         CableNames::of(&Journal::default(), &cable(), &Lanes::default()),
-        CableNames::default()
+        CableNames {
+            lanes: Lanes::UNUSED,
+            ..CableNames::default()
+        }
     );
+}
+
+/// The APO mode or FxSound's driver: nobody listens to the cable, so nothing is called by
+/// CrossFX's name; and it is named again when a lane comes back.
+#[test]
+fn a_cable_no_lane_has_a_use_for_gets_its_names_back() {
+    let mut pc = pc();
+    let speakers = Lanes {
+        output: Stand::On(WIDE.into()),
+        input: Stand::Unused,
+    };
+    for _ in 0..2 {
+        pc.run(&speakers, BARE);
+        assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, "CABLE Output"]);
+        pc.run(&Lanes::UNUSED, BARE);
+        assert_eq!(pc.sides, cable());
+        assert_eq!(pc.disk, None);
+    }
+    // Each side by itself: the microphone stays on the cable the speakers have left.
+    pc.run(&lanes(Some(WIDE), Some(OUT)), NAMES);
+    let microphone = Lanes {
+        output: Stand::Unused,
+        input: Stand::On(OUT.into()),
+    };
+    pc.run(&microphone, NAMES);
+    assert_eq!(names_of(&pc), ["CABLE Input", "CABLE In 16ch", INPUT]);
+    // A name the user gave meanwhile is left, and is theirs when the lane is back.
+    pc.side(OUT).name = "Voice".into();
+    pc.run(&Lanes::UNUSED, NAMES);
+    assert_eq!(pc.name(OUT), "Voice");
+    pc.run(&microphone, NAMES);
+    assert_eq!(pc.name(OUT), "Voice");
+}
+
+/// The cable was the microphone's and is the speakers' now, whose lane is the only one known to be
+/// on it: "CrossFX Input" there would give a call the PC's sound.
+#[test]
+fn a_cable_that_is_the_other_lane_s_keeps_no_name_of_the_first() {
+    let mut pc = pc();
+    pc.run(&lanes(None, Some(OUT)), BARE);
+    assert_eq!(names_of(&pc), ["CABLE Input", "CABLE In 16ch", INPUT]);
+    pc.run(&lanes(Some(WIDE), None), BARE);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, "CABLE Output"]);
+    assert_eq!(pc.side(OUT).adapter, ADAPTER);
+    pc.run(&lanes(None, Some(OUT)), BARE);
+    assert_eq!(names_of(&pc), ["CABLE Input", "CABLE In 16ch", INPUT]);
 }
 
 #[test]
@@ -242,7 +310,7 @@ fn the_other_cable_is_not_touched() {
     let mut pc = pc();
     pc.sides.extend(second());
     let other = pc.all()[3..].to_vec();
-    pc.run(&lanes(Some(IN), None), BARE);
+    pc.run(&lanes(Some(WIDE), None), BARE);
     assert_eq!(pc.all()[3..], other);
 }
 
@@ -250,37 +318,43 @@ fn the_other_cable_is_not_touched() {
 fn two_lanes_on_two_cables_name_a_side_of_each() {
     let mut pc = pc();
     pc.sides.extend(second());
-    let mic = format!("{IN}-a");
-    pc.run(&lanes(Some(IN), Some(&mic)), NAMES);
+    let mic = format!("{OUT}-a");
+    pc.run(&lanes(Some(WIDE), Some(&mic)), NAMES);
     assert_eq!(
         names_of(&pc),
-        [OUTPUT, OUTPUT_16CH, "CABLE Output", "CABLE Input", INPUT]
+        ["CABLE Input", OUTPUT, "CABLE Output", "CABLE Input", INPUT]
     );
     // The microphone lane off for now: its name stays where it is.
-    pc.run(&lanes(Some(IN), None), NAMES);
-    assert_eq!(pc.name(&format!("{OUT}-a")), INPUT);
-    // Moved to the first cable for good: the name moves with it, and is on one device only.
-    pc.run(&lanes(Some(IN), Some(IN)), NAMES);
+    pc.run(&lanes(Some(WIDE), None), NAMES);
+    assert_eq!(pc.name(&mic), INPUT);
+    // Moved to the first cable: the name moves with it, and is on one device only.
+    pc.run(&lanes(None, Some(OUT)), NAMES);
     assert_eq!(
         names_of(&pc),
-        [OUTPUT, OUTPUT_16CH, INPUT, "CABLE Input", "CABLE Output"]
+        [
+            "CABLE Input",
+            "CABLE In 16ch",
+            INPUT,
+            "CABLE Input",
+            "CABLE Output"
+        ]
     );
 }
 
 #[test]
 fn a_name_the_user_gave_is_theirs_until_the_switch_is_turned_anew() {
     let mut pc = pc();
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     pc.run(&both, NAMES);
     pc.side(OUT).name = "Voice".into();
     assert_eq!(pc.run(&both, NAMES).changes, []);
     assert_eq!(pc.name(OUT), "Voice");
     // Also when it is the very name it had.
-    pc.side(IN).name = "CABLE Input".into();
+    pc.side(WIDE).name = "CABLE In 16ch".into();
     pc.run(&both, NAMES);
-    assert_eq!(pc.name(IN), "CABLE Input");
+    assert_eq!(pc.name(WIDE), "CABLE In 16ch");
     pc.run(&both, BARE);
-    assert_eq!(pc.side(IN).adapter, ADAPTER);
+    assert_eq!(pc.side(WIDE).adapter, ADAPTER);
     pc.run(&both, OFF);
     assert_eq!(names_of(&pc), ["CABLE Input", "CABLE In 16ch", "Voice"]);
     pc.run(&both, NAMES);
@@ -292,7 +366,7 @@ fn a_name_the_user_gave_is_theirs_until_the_switch_is_turned_anew() {
 #[test]
 fn a_cable_updated_or_installed_again_is_named_again() {
     let mut pc = pc();
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     pc.run(&both, NAMES);
     // Updated in place: the same endpoints, VB-Audio's names, a later driver.
     for (side, old) in pc.sides.iter_mut().zip(cable()) {
@@ -300,16 +374,16 @@ fn a_cable_updated_or_installed_again_is_named_again() {
         side.installed = 8;
     }
     pc.run(&both, NAMES);
-    assert_eq!(names_of(&pc), [OUTPUT, OUTPUT_16CH, INPUT]);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT]);
     // Installed again: new endpoints. What the journal says of the old ones hurts nobody.
     pc.sides = cable();
     for side in &mut pc.sides {
         side.id.push_str("-new");
     }
-    let new = format!("{IN}-new");
-    pc.run(&lanes(Some(&new), Some(&new)), NAMES);
-    assert_eq!(names_of(&pc), [OUTPUT, OUTPUT_16CH, INPUT]);
-    pc.run(&lanes(Some(&new), Some(&new)), OFF);
+    let (wide, out) = (format!("{WIDE}-new"), format!("{OUT}-new"));
+    pc.run(&lanes(Some(&wide), Some(&out)), NAMES);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT]);
+    pc.run(&lanes(Some(&wide), Some(&out)), OFF);
     assert_eq!(
         names_of(&pc),
         ["CABLE Input", "CABLE In 16ch", "CABLE Output"]
@@ -318,8 +392,8 @@ fn a_cable_updated_or_installed_again_is_named_again() {
 
 #[test]
 fn a_run_killed_at_any_write_is_finished_or_undone_by_the_next() {
-    let both = lanes(Some(IN), Some(IN));
-    for at in 0..6 {
+    let both = lanes(Some(WIDE), Some(OUT));
+    for at in 0..4 {
         for wish in [BARE, OFF] {
             let mut pc = pc();
             pc.killed_at = Some(at);
@@ -332,7 +406,7 @@ fn a_run_killed_at_any_write_is_finished_or_undone_by_the_next() {
             } else {
                 assert_eq!(
                     names_of(&pc),
-                    [OUTPUT, OUTPUT_16CH, INPUT],
+                    ["CABLE Input", OUTPUT, INPUT],
                     "killed at {at}"
                 );
                 pc.run(&both, OFF);
@@ -344,8 +418,8 @@ fn a_run_killed_at_any_write_is_finished_or_undone_by_the_next() {
 
 #[test]
 fn a_refusal_changes_nothing_and_is_told() {
-    let both = lanes(Some(IN), Some(IN));
-    for refused in [IN, WIDE, OUT] {
+    let both = lanes(Some(WIDE), Some(OUT));
+    for refused in [WIDE, OUT] {
         let mut pc = pc();
         pc.refuse
             .insert((refused.into(), true), Refusal::AccessDenied);
@@ -366,10 +440,10 @@ fn a_refusal_changes_nothing_and_is_told() {
 fn a_refused_adapter_leaves_the_names() {
     let mut pc = pc();
     pc.refuse.insert((OUT.into(), false), Refusal::AccessDenied);
-    let outcome = pc.run(&lanes(Some(IN), Some(IN)), BARE);
+    let outcome = pc.run(&lanes(Some(WIDE), Some(OUT)), BARE);
     assert_eq!(outcome.refused, Some(Refusal::AccessDenied));
-    assert_eq!(outcome.changes.len(), 3);
-    assert_eq!(names_of(&pc), [OUTPUT, OUTPUT_16CH, INPUT]);
+    assert_eq!(outcome.changes.len(), 2);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT]);
     assert!(pc.sides.iter().all(|side| side.adapter == ADAPTER));
 }
 
@@ -377,7 +451,7 @@ fn a_refused_adapter_leaves_the_names() {
 fn no_journal_no_change() {
     let mut pc = pc();
     pc.no_disk = true;
-    let outcome = pc.run(&lanes(Some(IN), Some(IN)), BARE);
+    let outcome = pc.run(&lanes(Some(WIDE), Some(OUT)), BARE);
     assert!(matches!(outcome.refused, Some(Refusal::NoJournal(_))));
     assert_eq!(pc.sides, cable());
     assert_eq!(pc.log, [""; 0]);
@@ -387,12 +461,14 @@ fn no_journal_no_change() {
 fn empty_brackets_are_filled_with_crossfxs_name() {
     let mut pc = pc();
     pc.brackets = true;
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     assert_eq!(pc.run(&both, BARE).refused, None);
-    assert!(pc.sides.iter().all(|side| side.adapter == "CrossFX"));
+    for id in [WIDE, OUT] {
+        assert_eq!(pc.side(id).adapter, "CrossFX");
+    }
     assert_eq!(pc.run(&both, BARE), Outcome::default());
     assert_eq!(
-        pc.journal().adapter_of(IN),
+        pc.journal().adapter_of(WIDE),
         Some(ADAPTER),
         "the cable is still known"
     );
@@ -402,45 +478,118 @@ fn empty_brackets_are_filled_with_crossfxs_name() {
 
 #[test]
 fn names_with_no_record_are_vb_cables_own() {
-    let both = lanes(Some(IN), Some(IN));
-    let mut pc = pc();
-    pc.run(&both, BARE);
+    let both = lanes(Some(WIDE), Some(OUT));
+    // With the second way in and without it, and beside another cable whose adapter is numbered.
+    let old: Vec<Side> = cable().into_iter().filter(|side| side.id != WIDE).collect();
+    let numbered: Vec<Side> = cable()
+        .into_iter()
+        .map(|side| Side {
+            adapter: format!("2- {ADAPTER}"),
+            ..side
+        })
+        .collect();
+    for (sides, way_in) in [(cable(), WIDE), (old, IN), (numbered, WIDE)] {
+        let both = lanes(Some(way_in), Some(OUT));
+        let mut pc = Pc {
+            sides: sides.clone(),
+            ..Pc::default()
+        };
+        pc.run(&both, BARE);
+        pc.disk = None;
+        // Another account of this PC: nothing is written, and its journal can put them back.
+        assert_eq!(pc.run(&both, BARE).changes, []);
+        pc.run(&both, OFF);
+        assert_eq!(pc.sides, sides);
+        // The uninstall, with no record at all.
+        pc.run(&both, BARE);
+        let mut journal = Journal::default();
+        let steps = plan_thorough(
+            &journal,
+            &Journal::default(),
+            &pc.sides,
+            &Lanes::default(),
+            OFF,
+        );
+        carry_out(&mut journal, steps, &mut pc);
+        assert_eq!(pc.sides, sides);
+    }
+    // A cable whose names are not known keeps CrossFX's: none is made up for it.
+    let mut pc = Pc {
+        sides: second(),
+        ..Pc::default()
+    };
+    let mic = lanes(None, Some(&format!("{OUT}-a")));
+    pc.run(&mic, NAMES);
     pc.disk = None;
-    // Another account of this PC: nothing is written, and its journal can put them back.
-    assert_eq!(pc.run(&both, BARE).changes, []);
-    pc.run(&both, OFF);
-    assert_eq!(pc.sides, cable());
-    // The uninstall, with no record at all.
-    pc.run(&both, BARE);
-    let mut journal = Journal::default();
     let steps = plan_thorough(
-        &journal,
+        &Journal::default(),
         &Journal::default(),
         &pc.sides,
-        &Lanes::default(),
+        &both,
         OFF,
     );
-    carry_out(&mut journal, steps, &mut pc);
-    assert_eq!(pc.sides, cable());
+    assert_eq!(steps, []);
+}
+
+/// What the elevated helper does with what [`CableNames::of`] has it told: its journal is its own,
+/// and it knows neither the lanes nor what the user named.
+#[test]
+fn the_helper_puts_back_what_is_not_told_and_leaves_what_is() {
+    let mut pc = pc();
+    pc.sides.extend(second());
+    let mic = format!("{OUT}-a");
+    pc.run(&lanes(Some(WIDE), Some(&mic)), NAMES);
+    // The speakers in the APO mode, the microphone's lane not up yet: its name is to stay.
+    let now = Lanes {
+        output: Stand::Unused,
+        input: Stand::Unknown,
+    };
+    let told = CableNames::of(&pc.journal(), &pc.sides, &now).lanes;
+    assert_eq!(told.input, Stand::On(mic.clone()));
+    assert_eq!(told.output, Stand::Unused);
+    let mut helpers = Journal::default();
+    let steps = plan_thorough(&helpers, &Journal::default(), &pc.sides, &told, NAMES);
+    let mut journal = pc.disk.take();
+    carry_out(&mut helpers, steps, &mut pc);
+    std::mem::swap(&mut journal, &mut pc.disk);
+    assert_eq!(
+        names_of(&pc),
+        [
+            "CABLE Input",
+            "CABLE In 16ch",
+            "CABLE Output",
+            "CABLE Input",
+            INPUT
+        ]
+    );
+    // The engine's own journal takes that for no hand of the user's.
+    pc.run(&now, NAMES);
+    pc.run(&lanes(Some(WIDE), Some(&mic)), NAMES);
+    assert_eq!(pc.name(WIDE), OUTPUT);
+    // And a name of the user's is not told at all, or the helper would write over it.
+    pc.side(WIDE).name = "Games".into();
+    pc.run(&lanes(Some(WIDE), Some(&mic)), NAMES);
+    let told = CableNames::of(&pc.journal(), &pc.sides, &lanes(Some(WIDE), Some(&mic))).lanes;
+    assert_eq!((told.output, told.input), (Stand::Unused, Stand::On(mic)));
 }
 
 #[test]
 fn the_helpers_journal_says_what_a_name_was() {
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     let mut pc = pc();
-    pc.side(IN).name = "Games".into();
+    pc.side(WIDE).name = "Games".into();
     pc.run(&both, NAMES);
     let helpers = pc.disk.take().expect("a journal");
     let mut journal = Journal::default();
     let steps = plan(&journal, &helpers, &pc.sides, &both, NAMES);
     carry_out(&mut journal, steps, &mut pc);
     pc.run(&both, OFF);
-    assert_eq!(pc.name(IN), "Games");
+    assert_eq!(pc.name(WIDE), "Games");
 }
 
 #[test]
 fn an_endpoint_that_is_away_keeps_its_entry() {
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     let mut pc = pc();
     pc.run(&both, NAMES);
     let out = pc.sides.pop().expect("the way out");
@@ -470,7 +619,6 @@ fn a_gone_cable_is_known_by_the_names_it_was_given() {
     for label in [
         "CrossFX Output",
         "CrossFX Input",
-        "CrossFX Output 16ch",
         "CrossFX Input (CrossFX)",
         "CrossFX Input ()",
     ] {
@@ -488,7 +636,7 @@ fn a_gone_cable_is_known_by_the_names_it_was_given() {
 
 #[test]
 fn what_is_told_names_the_devices_as_windows_shows_them() {
-    let both = lanes(Some(IN), Some(IN));
+    let both = lanes(Some(WIDE), Some(OUT));
     let mut pc = pc();
     pc.run(&both, BARE);
     let told = CableNames::of(&pc.journal(), &pc.sides, &both);
@@ -500,15 +648,18 @@ fn what_is_told_names_the_devices_as_windows_shows_them() {
     assert_eq!(
         rows,
         [
-            (OUTPUT, "CABLE Input (VB-Audio Virtual Cable)"),
-            (OUTPUT_16CH, "CABLE In 16ch (VB-Audio Virtual Cable)"),
+            (OUTPUT, "CABLE In 16ch (VB-Audio Virtual Cable)"),
+            (
+                "CABLE Input (VB-Audio Virtual Cable)",
+                "CABLE Input (VB-Audio Virtual Cable)"
+            ),
             (INPUT, "CABLE Output (VB-Audio Virtual Cable)"),
         ]
     );
     assert_eq!(told.microphone.as_deref(), Some(INPUT));
     assert_eq!(told.given().map(|side| side.now.as_str()), Some(INPUT));
     // With the speakers alone on the cable, no word of the microphone.
-    let told = CableNames::of(&pc.journal(), &pc.sides, &lanes(Some(IN), None));
+    let told = CableNames::of(&pc.journal(), &pc.sides, &lanes(Some(WIDE), None));
     assert_eq!(told.microphone, None);
     assert_eq!(told.given().map(|side| side.now.as_str()), Some(OUTPUT));
 }

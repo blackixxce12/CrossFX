@@ -48,7 +48,7 @@ fn render_probe(registered: &[&str]) -> apo::ApoProbe {
     }
 }
 
-fn mic_probe(mic: &str) -> capture_apo::CaptureProbe {
+pub(super) fn mic_probe(mic: &str) -> capture_apo::CaptureProbe {
     capture_apo::CaptureProbe {
         selected: Some(SelectedMicrophone::Eligible { registered: true }),
         selected_id: Some(mic.to_owned()),

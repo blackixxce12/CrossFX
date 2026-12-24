@@ -7,7 +7,8 @@
 //! them changes or the message comes again.
 
 use crossfx_core::DeviceDirection;
-use crossfx_core::cable_names::{self, CableNames, Journal, Lanes, Wish};
+use crossfx_core::audio_mode::{Entry, InputPath, InputReason};
+use crossfx_core::cable_names::{self, CableNames, Journal, Lanes, Stand, Wish};
 use crossfx_core::messages::AudioToUi;
 
 // Virtual Audio Cable's lines are the user's to name in its own control panel, and are paired by
@@ -40,23 +41,52 @@ impl Naming {
 }
 
 impl<S: System> Engine<S> {
+    /// How the speakers' lane stands to VB-Audio's cables. Not on one is [`Stand::Unused`] only
+    /// where the sound mode that runs is another: a lane that is switched off, still coming up or
+    /// without its device in the cable mode is on its way back.
+    fn output_stand(&self) -> Stand {
+        match self.mode.as_ref().and_then(|mode| mode.effective) {
+            Some(Entry::Apo | Entry::FxsoundCrossfx | Entry::FxsoundOther) => Stand::Unused,
+            Some(Entry::Cable) | None => {
+                on(&self.lanes.output, |device| Some(device.render.clone()))
+            }
+        }
+    }
+
+    /// Likewise the microphone's. Its lane starts detached at every start and is switched on once
+    /// the application has seen the device, so that "off" is no word of what the user wants; the
+    /// APO's path is, and so is a cable that is the speakers' or the user's own, whose way out
+    /// gives the PC's sound.
+    fn input_stand(&self) -> Stand {
+        let Some(path) = self.capture_path.as_ref().map(|path| path.resolution.path) else {
+            return Stand::Unknown;
+        };
+        if self.input_uses_capture_rules() {
+            return Stand::Unused;
+        }
+        match path {
+            InputPath::None(InputReason::CableInUse | InputReason::NeedsSecondCable) => {
+                Stand::Unused
+            }
+            _ => on(&self.lanes.input, |device| device.capture.clone()),
+        }
+    }
+
     /// Have the cable's names follow the switches and the lanes, and tell the application how they
     /// stand. The last thing after the lanes' rules, so that they are named by where they are.
     pub(super) fn follow_cable_names(&mut self) {
         let Some(wish) = self.naming.wish else {
             return;
         };
-        if self.endpoint_retry.is_some() || self.asleep_since.is_some() {
+        // The names are the PC's: they follow the CrossFX in front of the user, or two sessions with
+        // two sound modes would each undo the other's.
+        if self.endpoint_retry.is_some() || self.asleep_since.is_some() || !self.console {
             return;
         }
-        let on = |lane: &Lane| -> Option<String> {
-            let device: &VirtualDevice = lane.virtual_device.as_ref()?;
-            (lane.enabled && is_vb_audio(device.kind)).then(|| device.render.clone())
-        };
         let seen = Seen {
             lanes: Lanes {
-                output: on(&self.lanes.output),
-                input: on(&self.lanes.input),
+                output: self.output_stand(),
+                input: self.input_stand(),
             },
             endpoints: self
                 .endpoints
@@ -94,6 +124,15 @@ impl<S: System> Engine<S> {
             self.notify(AudioToUi::CableNames(names));
         }
     }
+}
+
+/// The endpoint of VB-Audio's cable `lane` is on, by `side`, while it is on.
+fn on(lane: &Lane, side: impl FnOnce(&VirtualDevice) -> Option<String>) -> Stand {
+    lane.virtual_device
+        .as_ref()
+        .filter(|device| lane.enabled && is_vb_audio(device.kind))
+        .and_then(side)
+        .map_or(Stand::Unknown, Stand::On)
 }
 
 /// Put back every name CrossFX gave the virtual cable, as this user and on this thread: the

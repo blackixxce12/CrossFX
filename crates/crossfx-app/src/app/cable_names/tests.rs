@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
-use crossfx_core::cable_names::{Named, Refusal};
+use crossfx_core::cable_names::{Named, Refusal, Stand};
 use crossfx_core::messages::AudioToUi;
 use crossfx_ui::dialogs::settings::SettingsAction;
 
@@ -23,8 +23,8 @@ fn renamed() -> CableNames {
             users: false,
         }],
         lanes: Lanes {
-            output: None,
-            input: Some(IN.to_owned()),
+            output: Stand::Unused,
+            input: Stand::On(IN.to_owned()),
         },
         ..CableNames::default()
     }
@@ -130,8 +130,8 @@ fn the_helper_runs_on_a_click_alone_and_the_engine_looks_again_after_it() {
 #[test]
 fn the_helper_is_told_the_switches_and_the_lanes() {
     let lanes = Lanes {
-        output: Some(IN.to_owned()),
-        input: None,
+        output: Stand::On(IN.to_owned()),
+        input: Stand::Unused,
     };
     let wish = |names, bare| Wish { names, bare };
     assert_eq!(
@@ -142,8 +142,9 @@ fn the_helper_is_told_the_switches_and_the_lanes() {
         helper_arguments(&lanes, wish(false, true)),
         "cable-names --restore"
     );
+    // No lane has a use for the cable: what Windows refused was to put the names back.
     assert_eq!(
-        helper_arguments(&Lanes::default(), wish(true, false)),
-        "cable-names --give"
+        helper_arguments(&Lanes::UNUSED, wish(true, false)),
+        "cable-names --restore"
     );
 }
