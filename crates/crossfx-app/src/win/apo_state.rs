@@ -588,6 +588,134 @@ pub fn write_mode_record(record: &ModeRecordSnapshot) -> Result<(), u32> {
     result
 }
 
+/// Write one REG_SZ of `HKCU\Software\CrossFX\Mode`, and flush the key.
+fn write_mode_text(name: &str, text: &str) -> Result<(), u32> {
+    let handle = create_key(HKEY_CURRENT_USER, MODE_KEY)?;
+    let result = set_value(handle, name, REG_SZ, &encode_sz(text)).and_then(|()| {
+        // SAFETY: `handle` is open.
+        let flushed = unsafe { RegFlushKey(handle) };
+        if flushed == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(flushed.0)
+        }
+    });
+    // SAFETY: the key created above, closed once.
+    let _ = unsafe { RegCloseKey(handle) };
+    result
+}
+
+/// Write `mic_apo_keep`: the microphones the capture APO stays on although another one is due
+/// ([`crossfx_core::apo_vendor::keep_text`]). Before the `mic_apo_due` it goes with.
+///
+/// # Errors
+///
+/// The Win32 error code of the failing registry call.
+pub fn write_mic_apo_keep(text: &str) -> Result<(), u32> {
+    write_mode_text("mic_apo_keep", text)
+}
+
+/// The microphones `mic_apo_keep` names; none where it is absent (up to 1.2.x) or no text.
+#[must_use]
+pub fn read_mic_apo_keep() -> Vec<String> {
+    match reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "mic_apo_keep") {
+        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)
+            .map(|text| crossfx_core::apo_vendor::parse_keep(&text))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Write `apo_output_due`: the playback device the helper's next `--output-…` run is about.
+/// Returns success.
+#[must_use]
+pub fn write_output_due(endpoint: &str) -> bool {
+    match write_mode_text("apo_output_due", endpoint) {
+        Ok(()) => true,
+        Err(code) => {
+            log::warn!("could not write apo_output_due (Win32 error {code})");
+            false
+        }
+    }
+}
+
+/// How long the helper may take to say its plan: it reads the registry and the endpoints only.
+const PLAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Ask the installed helper for its plan: `plan --json`, with the rights CrossFX has, no window
+/// and no administrator prompt. It writes nothing. Called on a thread of its own.
+///
+/// # Errors
+///
+/// Why there is no plan.
+pub fn read_plan()
+-> Result<crossfx_core::apo_offers::EffectPlan, crossfx_core::apo_offers::PlanFailure> {
+    use crossfx_core::apo_offers::PlanFailure;
+
+    let Some(helper) = installed_helper_path().filter(|path| path.is_file()) else {
+        return Err(PlanFailure::Missing);
+    };
+    match output_of(&helper, &["plan", "--json"], PLAN_TIMEOUT) {
+        Ok(json) => crate::app::effect_setup::parse_plan(&json),
+        Err(error) => {
+            log::warn!("the APO helper gave no plan: {error}");
+            Err(PlanFailure::Unreadable)
+        }
+    }
+}
+
+/// What `program` prints when run hidden with `arguments`, ended after `timeout`.
+fn output_of(
+    program: &Path,
+    arguments: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut child = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map_err(|error| format!("it could not be started: {error}"))?;
+    // Read while it runs: a plan longer than the pipe would otherwise hold it up for good.
+    let stdout = child.stdout.take();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let reader = std::thread::Builder::new()
+        .name("crossfx-apo-plan-out".to_owned())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stdout.is_some_and(|mut out| out.read_to_end(&mut bytes).is_ok());
+            let _ = tx.send(read.then_some(bytes));
+        });
+    let end = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    if let Err(error) = reader {
+        end(&mut child);
+        return Err(format!("its output could not be read: {error}"));
+    }
+    let Ok(bytes) = rx.recv_timeout(timeout) else {
+        end(&mut child);
+        return Err("it did not end in time".to_owned());
+    };
+    // Its output has ended, so it has, or is about to.
+    let status = child
+        .wait()
+        .map_err(|error| format!("waiting for it failed: {error}"))?;
+    if !status.success() {
+        return Err(format!("it ended with {status}"));
+    }
+    let bytes = bytes.ok_or("its output could not be read")?;
+    String::from_utf8(bytes).map_err(|_| "its output is no text".to_owned())
+}
+
 /// Minimum interval between two capture-removal task wakes from this process: a rapid series of
 /// `mic_apo_due` changes (dragging the microphone list, a cable toggling) wakes the task at most
 /// once per window; the task's own minute repetition is the fallback, so nothing is lost.

@@ -164,6 +164,52 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     // The speed modes (`crossfx-app/src/app/speed.rs`) tell the Windows engine's warning about the
     // original FxSound by its text; the string is the engine's, audited with `crossfx-audio`.
     ("crossfx_audio::ORIGINAL_FXSOUND_RUNNING", &[]),
+    // `items` in `dialogs/effect_setup.rs`: its captions and paragraphs.
+    (
+        "text",
+        &[
+            "CrossFX's effect is set up on this device.",
+            "CrossFX's effect is not set up on this device yet.",
+            "Audio enhancements are off",
+            "While they are off, Windows runs no effect on this device, CrossFX's included.",
+            "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again.",
+            "Audio enhancements",
+            "CrossFX turned them on. Removing CrossFX's effect turns them off again.",
+            "The maker's own effects",
+            "The microphone's maker has set up effects of its own. Choose how CrossFX's effect runs with them. Removing it brings the maker's settings back exactly as they were.",
+            "The voice may be cleaned twice. If Windows cannot run them together, it may turn off every effect of this microphone: then choose the other way.",
+            "CrossFX's effect takes the maker's place. Effects that the maker has put elsewhere in Windows keep running.",
+            "Programs that ask for the raw microphone",
+            "Such browsers and call programs usually remove noise and echo themselves, so the voice may be processed twice. Windows decides whether it runs the effect for them.",
+            "Not possible together with the maker's effects.",
+            "Exclusive control",
+            "A program that takes exclusive control of the device bypasses CrossFX's effect.",
+            "Such programs then share the device, or cannot use it. Removing CrossFX's effect brings the setting back.",
+            "Windows does not say how this is set.",
+            "Known from another port",
+            "With the same choices as there. The other port keeps its own.",
+            "Not possible on this device.",
+            "“Remove APO…” brings back everything CrossFX changed on this device.",
+            "Starts after Windows restarts",
+        ],
+    ),
+    // The two ways to run beside the maker's effects, in `dialogs/effect_setup.rs`.
+    (
+        "label",
+        &[
+            "Together with the maker's effects",
+            "Instead of the maker's effect",
+        ],
+    ),
+    // The notices with a device's name in `app/effect_setup.rs`.
+    (
+        "template",
+        &[
+            "“%s” was not set up as you chose. Open its options in CrossFX's settings to see how it is set now.",
+            "“%s” could not be set up as you chose: its settings stay as they were.",
+            "CrossFX's effect was set up on “%s”, but another microphone is in use now.",
+        ],
+    ),
 ];
 
 // ---------------------------------------------------------------------------------------------

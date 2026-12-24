@@ -1346,3 +1346,55 @@ fn plan_offers_an_outputs_switches_as_repair_changes_them() {
         assert_ne!(run_output(&mut os, OUTPUT_ON).exit, Exit::Changed);
     }
 }
+
+/// The app reads this very JSON (`crossfx_core::apo_offers`): the names of its fields are a
+/// contract between two programs that an update can replace one at a time.
+#[test]
+fn the_app_reads_the_plan_as_it_is_written() {
+    use crossfx_core::apo_offers::{EffectPlan, Side};
+    use crossfx_core::apo_vendor::VendorMode;
+
+    let read = |os: &mut FakeOs| -> (engine::PlanDocument, EffectPlan) {
+        let document = engine::plan(os).expect("a plan");
+        let json = serde_json::to_string_pretty(&document).expect("JSON");
+        let plan = serde_json::from_str(&json).expect("the app's reading of it");
+        (document, plan)
+    };
+    let mut os = realtek();
+    let (document, plan) = read(&mut os);
+    assert_eq!(plan.version, document.version);
+    assert_eq!(plan.settings_record, "absent");
+    assert_eq!(plan.microphones.len(), document.capture_endpoints.len());
+    assert_eq!(plan.outputs.len(), document.endpoints.len());
+    let guid = document
+        .capture_endpoints
+        .iter()
+        .find(|endpoint| {
+            endpoint
+                .reason
+                .is_some_and(|reason| reason == "vendor_effects")
+        })
+        .expect("the maker's microphone")
+        .guid
+        .clone();
+    let microphone = plan.device(Side::Microphone, &guid).expect("it");
+    assert!(microphone.has_vendor_effects());
+    assert!(!microphone.eligible && !microphone.listed);
+    let vendor = microphone.offers.vendor_effects.as_ref().expect("offer");
+    assert!(vendor.beside && vendor.instead && vendor.mode.is_none());
+    assert!(microphone.offers.raw.is_some());
+
+    assert_eq!(run(&mut os, BESIDE).exit, Exit::Changed);
+    let (_, plan) = read(&mut os);
+    assert_eq!(plan.settings_record, "present");
+    let microphone = plan.device(Side::Microphone, &guid).expect("it");
+    assert!(microphone.listed);
+    assert_eq!(
+        microphone
+            .offers
+            .vendor_effects
+            .as_ref()
+            .and_then(|v| v.chosen()),
+        Some(VendorMode::Beside)
+    );
+}

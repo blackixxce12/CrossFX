@@ -9,6 +9,7 @@
 //! draws it last, over a dimmed backdrop that takes the pointer), so that it is a window state of
 //! Settings alone: Escape and the ✕ close it and not Settings. It opens at its top every time.
 
+use super::effect_setup::OPTIONS;
 use super::{ChromeResponse, DialogChrome, DialogResponse, TextButton, frame_rect};
 use crate::AssetCache;
 use crate::modes::{APO_BUSY_TIP, APO_REMOVE, ModeDetails};
@@ -41,6 +42,8 @@ pub enum ModeDetailsAction {
     OpenUrl(String),
     /// Entry 1's secondary «Удалить APO…» button.
     RemoveApo,
+    /// The button to the effect's options on the device in use.
+    Options,
 }
 
 /// The face a block's caption is set in.
@@ -124,6 +127,22 @@ impl<'a> ModeDetailsPane<'a> {
         let inner = Rect::from_min_max(content.min + TEXT_INSET, content.max - TEXT_INSET);
         let button_height = 24.0;
         let mut text_bottom = inner.bottom();
+        if self.details.options {
+            let label = tr(OPTIONS);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(label.clone(), super::normal_font(), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let width = (label_width + button_height).min(inner.width() / 2.0 - 6.0);
+            let rect = Rect::from_min_size(
+                pos2(inner.left(), inner.bottom() - button_height),
+                vec2(width, button_height),
+            );
+            let button = TextButton::new(&label).show(ui, rect, palette, id.with("options"));
+            response.push_if(button.clicked(), ModeDetailsAction::Options);
+            text_bottom = rect.top() - 8.0;
+        }
         if self.details.remove_apo {
             let label = tr(APO_REMOVE);
             let label_width = ui
@@ -131,7 +150,13 @@ impl<'a> ModeDetailsPane<'a> {
                 .layout_no_wrap(label.clone(), super::normal_font(), Color32::PLACEHOLDER)
                 .size()
                 .x;
-            let width = (label_width + button_height).min(inner.width());
+            // Beside the options' button each has half of the row.
+            let room = if self.details.options {
+                inner.width() / 2.0 - 6.0
+            } else {
+                inner.width()
+            };
+            let width = (label_width + button_height).min(room);
             let rect = Rect::from_min_size(
                 pos2(inner.right() - width, inner.bottom() - button_height),
                 vec2(width, button_height),

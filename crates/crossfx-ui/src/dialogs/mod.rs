@@ -35,6 +35,7 @@
 pub mod calibration;
 pub mod changelog;
 pub mod device_effects;
+pub mod effect_setup;
 pub mod message;
 pub mod mode_details;
 pub mod mode_pane;

@@ -1067,50 +1067,38 @@ fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
     })
 }
 
+/// What a microphone's effect lists say: `(malformed, foreign, ours)`.
+///
+/// `ours`: the composite MFX list names CrossFX's effect once and first, the place the helper
+/// gives it (`crossfx_core::apo_vendor`), and nothing else names it. The maker's effects may then
+/// stand behind it or in the other lists: the user agreed to that, "beside" or "instead", and
+/// Windows runs ours all the same. `foreign`: others' effects with no such set-up of ours.
 fn capture_lists_state(data: &CaptureRegData) -> (bool, bool, bool) {
     let mut malformed = false;
-    let mut foreign = false;
-    let mut ours = false;
+    let mut others = false;
+    let mut placed = false;
+    let mut misplaced = false;
     for (pid, value) in &data.clsid_lists {
-        match value {
-            FxValue::Absent => {}
-            FxValue::Malformed => malformed = true,
-            FxValue::Present(list) => {
-                if list.is_empty() {
-                    continue;
-                }
-                let has_ours = list
-                    .iter()
-                    .any(|entry| entry.eq_ignore_ascii_case(CLSID_CAPTURE_APO));
-                let exact_ours = list.len() == 1 && list[0].eq_ignore_ascii_case(CLSID_CAPTURE_APO);
-                if *pid == 14 {
-                    if has_ours {
-                        if exact_ours {
-                            ours = true;
-                        } else {
-                            // Duplicates of our CLSID or foreign entries in `,14`.
-                            foreign = true;
-                            if list.len() > 1
-                                && list
-                                    .iter()
-                                    .all(|e| e.eq_ignore_ascii_case(CLSID_CAPTURE_APO))
-                            {
-                                malformed = true;
-                            }
-                        }
-                    } else {
-                        foreign = true;
-                    }
-                } else {
-                    // Every other capture CLSID list (1, 2, 5..20) must be empty; any non-empty
-                    // list is vendor effects even when it names our own CLSID alone (parity with
-                    // the helper's `CAPTURE_EMPTY_CLSID_LIST_PIDS` rule).
-                    foreign = true;
-                }
+        let list = match value {
+            FxValue::Absent => continue,
+            FxValue::Malformed => {
+                malformed = true;
+                continue;
             }
+            FxValue::Present(list) => list,
+        };
+        let is_ours = |entry: &String| entry.eq_ignore_ascii_case(CLSID_CAPTURE_APO);
+        let times = list.iter().filter(|entry| is_ours(entry)).count();
+        others |= list.len() > times;
+        if *pid == 14 && times == 1 && list.first().is_some_and(is_ours) {
+            placed = true;
+        } else {
+            // Twice, behind another effect, or in a list CrossFX never writes.
+            misplaced |= times > 0;
         }
     }
-    (malformed, foreign, ours)
+    let ours = placed && !misplaced;
+    (malformed, misplaced || (others && !ours), ours)
 }
 
 /// Evaluate one capture endpoint's eligibility and list state (fail closed, mirroring the
@@ -2533,6 +2521,14 @@ mod tests {
                 14,
                 vec!["{55555555-5555-4555-8555-555555555555}".to_owned()],
             ),
+            // Ours is the one closest to the device, or it is not the helper's doing.
+            (
+                14,
+                vec![
+                    "{55555555-5555-4555-8555-555555555555}".to_owned(),
+                    CLSID_CAPTURE_APO.to_owned(),
+                ],
+            ),
         ] {
             let mut data = capture_reg_data();
             data.clsid_lists = vec![(pid, FxValue::Present(list))];
@@ -2540,6 +2536,41 @@ mod tests {
             assert_eq!(eval.reason, Some("vendor_effects"), "pid {pid}");
             assert!(!eval.registered);
         }
+        // Set up with the maker's effects on the user's word: beside them, or instead of the one
+        // in the mode place while those in the others go on.
+        let maker = || "{55555555-5555-4555-8555-555555555555}".to_owned();
+        let own = || CLSID_CAPTURE_APO.to_owned();
+        for (lists, ok) in [
+            (vec![(14, vec![own(), maker()])], true),
+            (
+                vec![
+                    (5, vec![maker()]),
+                    (13, vec![maker()]),
+                    (14, vec![own(), maker()]),
+                    (15, vec![maker()]),
+                ],
+                true,
+            ),
+            (vec![(13, vec![maker()]), (14, vec![own()])], true),
+            (vec![(13, vec![own()]), (14, vec![own(), maker()])], false),
+            (vec![(14, vec![own(), maker(), own()])], false),
+            (vec![(13, vec![maker()])], false),
+        ] {
+            let mut data = capture_reg_data();
+            data.clsid_lists = lists
+                .iter()
+                .map(|(pid, list)| (*pid, FxValue::Present(list.clone())))
+                .collect();
+            let eval = evaluate_capture_endpoint(&ep, &data);
+            assert_eq!(eval.reason.is_none(), ok, "{lists:?}");
+            assert_eq!(eval.registered, ok, "{lists:?}");
+        }
+        let mut data = capture_reg_data();
+        data.clsid_lists.push((13, FxValue::Malformed));
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("vendor_effects")
+        );
         // Format, enhancements, combined Bluetooth, missing FxProperties, broken devnode.
         let mut data = capture_reg_data();
         for channels in [1, 4, 8] {

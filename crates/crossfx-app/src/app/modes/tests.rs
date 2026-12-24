@@ -1605,6 +1605,7 @@ fn remove_while_busy_sends_nothing_and_a_lost_or_unspawned_helper_restores_the_e
     a.apo_busy = true;
     a.apo_helper = Some(rx);
     a.apo_run = Some(crate::app::apo::ApoRun {
+        microphone: None,
         command: crate::app::apo::ApoCommand::Remove,
         select_on_success: false,
         select_input_on_success: false,
@@ -1926,8 +1927,8 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
             .map(|record| record.mic_apo_due.as_str()),
         Some("{11111111-1111-4111-8111-111111111111}")
     );
-    // The microphone the user picked cannot have the effect (vendor effects): due cleared and task
-    // woken.
+    // The maker's effects are for the user to decide about: the record stays, even though the user
+    // picked this microphone.
     a.users_microphone = capture_snapshot("", "", None).endpoint;
     let vendor = InputFacts {
         selected: SelectedMicrophone::Ineligible {
@@ -1939,6 +1940,25 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
     a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
         "none",
         "vendor_effects",
+        None,
+    ))));
+    assert_eq!(a.mic_apo_due(), None);
+    assert_eq!(
+        a.mode_record.mic_apo_due(),
+        "{11111111-1111-4111-8111-111111111111}"
+    );
+    // The microphone the user picked cannot have the effect at all (an effect pack): due cleared
+    // and task woken.
+    let pack = InputFacts {
+        selected: SelectedMicrophone::Ineligible {
+            reason: "effect_pack",
+        },
+        ..needs_setup
+    };
+    tell_input(&mut a, &AudioInputMode::Auto, pack);
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "effect_pack",
         None,
     ))));
     assert_eq!(a.mic_apo_due(), Some(String::new()));
@@ -3722,3 +3742,6 @@ fn a_picked_cable_never_becomes_the_effects_microphone() {
         .expect("a status line");
     assert!(line.ends_with(": Line In (USB Audio)"), "{line}");
 }
+
+#[cfg(windows)]
+mod effect_setup;

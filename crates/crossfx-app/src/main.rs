@@ -2365,6 +2365,7 @@ impl<'a> Shell<'a> {
 
         // What the audio thread has said since the pane opened: the echo canceller's state and
         // whether there is still a microphone to calibrate.
+        self.rt.app.look_for_former_port();
         self.rt.app.refresh_settings_state(&mut state);
         // The line under Settings ▸ Browser's buttons goes on time even with nothing else to draw.
         if let Some(left) = state.browser_message_remaining(Instant::now()) {
@@ -2920,6 +2921,7 @@ impl eframe::App for Shell<'_> {
         if self.rt.app.calibration_is_live()
             || self.rt.app.output_calibration_is_live()
             || self.rt.app.apo_busy()
+            || self.rt.app.effect_plan_reading()
             || self.rt.app.driver_busy()
         {
             // Measured behind a minimised window too, which has no frames; an APO helper run is

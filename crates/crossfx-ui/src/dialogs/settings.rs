@@ -57,10 +57,11 @@
 //! `CrossFX` Run value.
 
 use super::device_effects::DeviceEffectsPane;
+use super::effect_setup::{OPTIONS, PORT_TICK};
 use super::output_calibration::CALIBRATE;
 use super::{
     ChromeResponse, DialogChrome, DialogResponse, TextButton, draw_fitted, draw_truncated,
-    draw_wrapped, link, normal_font, small_font, title_font,
+    draw_wrapped, link, link_in, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
 use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane};
@@ -76,6 +77,7 @@ use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
 use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
+use crossfx_core::apo_offers::Side;
 use crossfx_core::audio_mode::Entry;
 use crossfx_core::enhancers::Finding;
 use crossfx_core::i18n::tr_args;
@@ -1108,6 +1110,8 @@ pub struct SettingsState {
     pub experimental_audio_tab: AudioTab,
     /// The open Audio input child entry's Details dialog, if any.
     pub input_mode_details: Option<crossfx_core::audio_mode::InputEntry>,
+    /// The options of CrossFX's effect on a device, while their dialog is up. The controller's.
+    pub effect_setup: Option<super::effect_setup::EffectSetupView>,
     /// The dialog "Device effects" (Windows, [`Platform::device_effects`]): what it says. Live
     /// state, as [`SettingsState::modes`] is.
     pub device_effects: DeviceEffectsPane,
@@ -1354,10 +1358,28 @@ impl SettingsState {
     /// incomplete, not loaded or waiting for a restart: one confirmation and UAC, like entry 1.
     #[must_use]
     pub fn capture_setup_action(&self) -> Option<SettingsAction> {
+        if self.capture_setup_by_options() {
+            return Some(SettingsAction::OpenEffectSetup(Side::Microphone));
+        }
         Some(match self.capture_setup_primary()? {
             ApoPrimary::SetUp => SettingsAction::InputApoSetUp,
             ApoPrimary::Restore | ApoPrimary::StartNow => SettingsAction::InputApoRepair,
         })
+    }
+
+    /// Whether the set-up goes through the effect's options: Windows or the microphone's maker
+    /// stands in its way and the user has to agree to a change, or the microphone is known from
+    /// another port.
+    fn capture_setup_by_options(&self) -> bool {
+        self.capture_pane_active()
+            && self.capture_microphone.as_ref().is_some_and(|snapshot| {
+                snapshot.path == "none"
+                    && match snapshot.state.as_str() {
+                        "vendor_effects" | "enhancements_off" => true,
+                        "not_set_up" => self.modes.former_port,
+                        _ => false,
+                    }
+            })
     }
 
     /// Which of the selector's primary actions the capture APO's button is, for the state it is
@@ -1369,7 +1391,7 @@ impl SettingsState {
             return None;
         }
         match snapshot.state.as_str() {
-            "not_set_up" => Some(ApoPrimary::SetUp),
+            "not_set_up" | "vendor_effects" | "enhancements_off" => Some(ApoPrimary::SetUp),
             "not_registered" | "not_loaded" => Some(ApoPrimary::Restore),
             "restart_pending" => Some(ApoPrimary::StartNow),
             _ => None,
@@ -1384,7 +1406,8 @@ impl SettingsState {
             return None;
         }
         match snapshot.state.as_str() {
-            "not_set_up" => Some(tr(APO_SET_UP)),
+            "not_set_up" if self.modes.former_port => Some(tr(PORT_TICK)),
+            "not_set_up" | "vendor_effects" | "enhancements_off" => Some(tr(APO_SET_UP)),
             "not_registered" | "not_loaded" => Some(tr(APO_RESTORE)),
             "restart_pending" => Some(tr(APO_START_NOW)),
             _ => None,
@@ -1496,6 +1519,7 @@ impl SettingsState {
             audio_input: None,
             experimental_audio_tab: AudioTab::Output,
             input_mode_details: None,
+            effect_setup: None,
             device_effects: DeviceEffectsPane::default(),
             device_effects_open: false,
             hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
@@ -1862,6 +1886,10 @@ pub enum SettingsAction {
     InputApoRepair,
     /// Audio input: the capture-only Remove APO action.
     InputApoRemove,
+    /// Open the options of CrossFX's effect on the device in use.
+    OpenEffectSetup(crossfx_core::apo_offers::Side),
+    /// What the dialog of those options asks for.
+    EffectSetup(super::effect_setup::EffectSetupAction),
     /// Audio input: open the Details dialog of `entry`.
     ShowInputDetails(crossfx_core::audio_mode::InputEntry),
     /// The Audio input Details dialog's close button or Escape.
@@ -1987,7 +2015,8 @@ impl<'a> SettingsDialog<'a> {
         let details = self.state.mode_details;
         let input_details = self.state.input_mode_details;
         let effects = self.state.device_effects_open;
-        let covered = details.is_some() || input_details.is_some() || effects;
+        let setup = self.state.effect_setup.as_ref();
+        let covered = details.is_some() || input_details.is_some() || effects || setup.is_some();
 
         // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
         // disabled, at full strength, since the dialog's own backdrop dims it.
@@ -2017,6 +2046,24 @@ impl<'a> SettingsDialog<'a> {
             for action in shown.actions {
                 response.push(action);
             }
+        } else if let Some(setup) = setup {
+            use super::effect_setup::{EffectSetupAction, EffectSetupDialog};
+            let modes = &self.state.modes;
+            let shown = EffectSetupDialog::new(setup, modes.apo_busy, modes.original_running).show(
+                ui,
+                outer,
+                palette,
+                assets,
+                id.with("effect-setup"),
+            );
+            for action in shown.actions {
+                response.push(match (action, setup.side) {
+                    // With the question every removal asks first.
+                    (EffectSetupAction::Remove, Side::Microphone) => SettingsAction::InputApoRemove,
+                    (EffectSetupAction::Remove, Side::Output) => SettingsAction::ApoRemove,
+                    (action, _) => SettingsAction::EffectSetup(action),
+                });
+            }
         } else if let Some(entry) = details {
             // The Details dialog of the sound-mode selector, over everything.
             let view = crate::modes::details(entry, &self.state.modes);
@@ -2037,6 +2084,9 @@ impl<'a> SettingsDialog<'a> {
                         SettingsAction::OpenUrl(url)
                     }
                     super::mode_details::ModeDetailsAction::RemoveApo => SettingsAction::ApoRemove,
+                    super::mode_details::ModeDetailsAction::Options => {
+                        SettingsAction::OpenEffectSetup(Side::Output)
+                    }
                 });
             }
         } else if let Some(entry) = input_details {
@@ -2058,6 +2108,9 @@ impl<'a> SettingsDialog<'a> {
                     }
                     super::mode_details::ModeDetailsAction::RemoveApo => {
                         SettingsAction::InputApoRemove
+                    }
+                    super::mode_details::ModeDetailsAction::Options => {
+                        SettingsAction::OpenEffectSetup(Side::Microphone)
                     }
                 });
             }
@@ -4625,7 +4678,39 @@ fn microphone_pane(
             response.push(SettingsAction::SetEchoCancel(!state.settings.echo_cancel));
         }
         if state.capture_pane_active() {
-            let status_rect = echo_status_rect_on(pane, Platform::WINDOWS);
+            let mut status_rect = echo_status_rect_on(pane, Platform::WINDOWS);
+            if state
+                .capture_microphone
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.path == "apo")
+            {
+                // The way to the effect's options while it runs, at the end of the line that
+                // says it does.
+                let label = tr(OPTIONS);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), small_font(), Color32::PLACEHOLDER)
+                    .size()
+                    .x;
+                let rect = Rect::from_min_max(
+                    pos2(status_rect.right() - width, status_rect.top()),
+                    status_rect.max,
+                );
+                status_rect.max.x = rect.left() - microphone::LABEL_GAP;
+                if link_in(
+                    ui,
+                    rect,
+                    &label,
+                    small_font(),
+                    palette,
+                    Align2::RIGHT_CENTER,
+                    id.with("capture-options"),
+                )
+                .clicked()
+                {
+                    response.push(SettingsAction::OpenEffectSetup(Side::Microphone));
+                }
+            }
             if let Some(line) = state.capture_path_line() {
                 draw_truncated(
                     ui.painter(),
@@ -4645,7 +4730,10 @@ fn microphone_pane(
                     .capture_setup_label()
                     .unwrap_or_else(|| tr(APO_SET_UP));
                 let row = echo_reference_row_rect(pane);
-                let primary = state.capture_setup_primary();
+                // The options only open; what may not run now is out of use in them.
+                let primary = state
+                    .capture_setup_primary()
+                    .filter(|_| !state.capture_setup_by_options());
                 let disabled = primary.is_some_and(|it| state.modes.primary_disabled(it));
                 let button = TextButton::new(&label).enabled(!disabled).show(
                     ui,
@@ -10430,6 +10518,16 @@ mod tests {
         };
         for (snapshot, action, runs_beside_the_original) in [
             ("not_set_up", SettingsAction::InputApoSetUp, true),
+            (
+                "vendor_effects",
+                SettingsAction::OpenEffectSetup(Side::Microphone),
+                true,
+            ),
+            (
+                "enhancements_off",
+                SettingsAction::OpenEffectSetup(Side::Microphone),
+                true,
+            ),
             ("not_registered", SettingsAction::InputApoRepair, false),
             ("not_loaded", SettingsAction::InputApoRepair, false),
             ("restart_pending", SettingsAction::InputApoRepair, false),
@@ -10463,7 +10561,9 @@ mod tests {
                     .expect("drawn")
                     .1;
                 let asked = window.click(&state, button.center());
-                if busy || (original && !runs_beside_the_original) {
+                // The options only open, whatever runs.
+                let opens = matches!(action, SettingsAction::OpenEffectSetup(_));
+                if (busy && !opens) || (original && !runs_beside_the_original) {
                     assert!(asked.is_empty(), "{snapshot} {busy} {original}: {asked:?}");
                 } else {
                     assert_eq!(
@@ -10474,6 +10574,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_effects_options_are_a_link_beside_the_path_and_lie_over_the_window() {
+        use super::super::effect_setup::{EffectSetupAction, EffectSetupView};
+        use crate::views::testing::texts;
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        use crossfx_core::apo_offers::{Consent, PlanFailure, PlanReading};
+        use crossfx_core::audio_mode::{ApoFacts, ModeFacts, resolve};
+        let facts = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let mut state = microphone_state();
+        state.platform = Platform::WINDOWS;
+        state.has_microphone = true;
+        state.settings.audio_mode = AudioMode::Apo;
+        state.settings.audio_input_mode = crossfx_core::AudioInputMode::Apo;
+        state.settings.input_enabled = true;
+        state.capture_apo_supported = true;
+        state.modes = ModesPane {
+            resolution: Some(resolve(&AudioMode::Apo, &facts)),
+            ..ModesPane::default()
+        };
+        state.capture_microphone = Some(ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            ..ApoMicrophoneSnapshot::default()
+        });
+        let mut window = Window::new(ThemeMode::Dark);
+        let find = |window: &mut Window, state: &SettingsState, label: &str| {
+            window.frame(state, Vec::new());
+            texts(&window.frame(state, Vec::new()).1)
+                .into_iter()
+                .find(|(text, ..)| text == label)
+                .map(|(_, rect, ..)| rect)
+        };
+        let link = find(&mut window, &state, OPTIONS).expect("the link");
+        assert_eq!(
+            window.click(&state, link.center()),
+            [SettingsAction::OpenEffectSetup(Side::Microphone)]
+        );
+        state.effect_setup = Some(EffectSetupView {
+            side: Side::Microphone,
+            name: "Microphone".to_owned(),
+            reading: PlanReading::Failed(PlanFailure::Unreadable),
+            ticked: Consent::default(),
+            note: None,
+        });
+        let again = find(&mut window, &state, "Try again").expect("the button");
+        assert_eq!(
+            window.click(&state, again.center()),
+            [SettingsAction::EffectSetup(EffectSetupAction::Reread)]
+        );
     }
 
     #[test]

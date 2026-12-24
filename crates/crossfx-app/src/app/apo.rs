@@ -29,6 +29,11 @@ pub const APO_HELPER_TIMEOUT: Duration = Duration::from_secs(135);
 /// audio thread has a moment to write its disengaged blob before the helper restarts the service.
 pub const APO_REMOVE_DISENGAGE_WAIT: Duration = Duration::from_millis(250);
 
+/// Delay before a set-up starts the helper where CrossFX had the microphone open for its own
+/// meters: the audio thread has to let go of it (it waits for its stream for up to half a
+/// second), or the helper takes it for somebody recording.
+pub const APO_LET_GO_WAIT: Duration = Duration::from_millis(700);
+
 /// The helper verb the window asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApoCommand {
@@ -67,6 +72,9 @@ pub struct ApoHelperRequest {
     pub capture_only: bool,
     /// `--render-only` (1.2.1): remove only the render APO.
     pub render_only: bool,
+    /// What the user agreed to beyond the registration, as `repair`'s switches
+    /// ([`crossfx_core::apo_offers::Consent::switches`]): compiled-in words, never a device.
+    pub setup: Vec<&'static str>,
 }
 
 impl ApoHelperRequest {
@@ -80,6 +88,7 @@ impl ApoHelperRequest {
             restart_audio: true,
             capture_only: false,
             render_only: false,
+            setup: Vec::new(),
         }
     }
 
@@ -106,6 +115,7 @@ impl ApoHelperRequest {
                 if self.capture_only {
                     args.push("--capture-only".to_owned());
                 }
+                args.extend(self.setup.iter().map(|&switch| switch.to_owned()));
                 args.push(format!("--record-id={id}"));
             }
             (ApoCommand::Remove, _) => {
@@ -237,6 +247,9 @@ pub struct ApoRun {
     /// The run targets the microphone input side (1.2.1): input completion and `mic_apo_due`
     /// hold, and removal uses `--capture-only` rather than `--render-only`.
     pub input: bool,
+    /// The microphone of an input set-up or repair, where the user agreed to choices on a certain
+    /// one; `None`: the one selected.
+    pub microphone: Option<String>,
 }
 
 /// The result of a thread's helper run, sent back to the controller.
@@ -303,13 +316,19 @@ impl App {
             return false;
         }
         self.apo_busy = true;
+        if run.command == ApoCommand::Remove {
+            self.microphone_run = None;
+        }
         if run.input && matches!(run.command, ApoCommand::Register | ApoCommand::Repair) {
             self.apo_input_setup = true;
+            self.microphone_run = None;
+            self.begin_microphone_run(run.microphone.as_deref());
         }
         // A set-up or a repair registers the capture APO on the microphone in use now, and a
         // removal in the Audio input tab is that microphone's: the user's word on it, whoever
         // chose it. Not on one that cannot have the effect: nothing is decided about it here.
-        if (run.input || run.command != ApoCommand::Remove)
+        if self.microphone_run.is_none()
+            && (run.input || run.command != ApoCommand::Remove)
             && self.audio_input.as_ref().is_some_and(|resolution| {
                 matches!(
                     resolution.facts.selected,
@@ -325,8 +344,21 @@ impl App {
         // Path E finds its due capture microphone in `HKCU\Software\CrossFX\Mode`: write it
         // synchronously before the helper starts (plan 2.2, and 1.2.1 input setup).
         self.note_mode_record();
-        let wait_before = (run.command == ApoCommand::Remove).then_some(APO_REMOVE_DISENGAGE_WAIT);
-        let spawned = (self.apo_spawn)(run.clone(), request, self.run_apo_helper, wait_before);
+        // CrossFX's own hold on the microphone, for its live meters, would be somebody recording
+        // to the helper, which then leaves the audio service alone.
+        let held = self.microphone_held;
+        self.hold_microphone_as_needed();
+        let wait_before = if run.command == ApoCommand::Remove {
+            Some(APO_REMOVE_DISENGAGE_WAIT)
+        } else {
+            (held && !self.microphone_held).then_some(APO_LET_GO_WAIT)
+        };
+        // The helper takes the microphone from the record. Choices agreed to for one are never
+        // carried out on another that a failed write left there.
+        let recorded = run.microphone.is_none() || self.microphone_run_recorded();
+        let spawned = recorded
+            .then(|| (self.apo_spawn)(run.clone(), request, self.run_apo_helper, wait_before))
+            .flatten();
         match spawned {
             Some(rx) => {
                 self.apo_helper = Some(rx);
@@ -334,14 +366,25 @@ impl App {
                 true
             }
             None => {
-                log::warn!("the APO helper could not be started on a thread");
+                log::warn!(
+                    "the APO helper was not started: {}",
+                    if recorded {
+                        "no thread for it"
+                    } else {
+                        "its microphone could not be recorded"
+                    }
+                );
                 self.apo_helper = None;
                 self.apo_busy = false;
                 self.apo_completion_pending = false;
                 self.apo_input_setup = false;
                 self.apo_input_completion = false;
                 self.apo_run = None;
-                self.raise_notice(Words::new(modes::apo_missing_notice));
+                self.end_microphone_run(None);
+                self.hold_microphone_as_needed();
+                if recorded || !self.say_not_possible() {
+                    self.raise_notice(Words::new(modes::apo_missing_notice));
+                }
                 self.send(UiToAudio::RefreshApo);
                 if run.command == ApoCommand::Remove && run.restore_engine_mode {
                     self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
@@ -374,6 +417,7 @@ impl App {
             select_input_on_success: input,
             restore_engine_mode: false,
             input,
+            microphone: None,
         };
         let _ = self.start_apo_run(run, request);
     }
@@ -398,6 +442,7 @@ impl App {
             select_input_on_success: false,
             restore_engine_mode: false,
             input,
+            microphone: None,
         };
         let _ = self.start_apo_run(run, request);
     }
@@ -423,6 +468,7 @@ impl App {
             select_input_on_success: false,
             restore_engine_mode,
             input: false,
+            microphone: None,
         };
         if self.start_apo_run(run, request) {
             self.send(UiToAudio::DisengageApoOutput);
@@ -443,6 +489,7 @@ impl App {
             select_input_on_success: false,
             restore_engine_mode: false,
             input: true,
+            microphone: None,
         };
         if self.start_apo_run(run, request) {
             self.send(UiToAudio::DisengageApoInput);
@@ -469,6 +516,9 @@ impl App {
                 self.apo_input_setup = false;
                 self.apo_input_completion = false;
                 let run = self.apo_run.take();
+                self.end_microphone_run(None);
+                self.hold_microphone_as_needed();
+                self.effect_run_ended(&ApoHelperResult::Failed(1));
                 self.raise_notice(Words::new(|| modes::apo_failed_notice(1)));
                 self.send(UiToAudio::RefreshApo);
                 if run
@@ -492,13 +542,17 @@ impl App {
         self.apo_input_completion = completing && finished.run.input;
         self.apo_input_setup = false;
         self.apo_run = None;
+        self.end_microphone_run(Some(&finished.result));
+        self.hold_microphone_as_needed();
         self.refresh_apo_record();
         log::info!(
             "APO helper {} ended: {:?}",
             finished.run.command.verb(),
             finished.result
         );
+        let said = self.effect_run_ended(&finished.result);
         match &finished.result {
+            _ if said => {}
             ApoHelperResult::Cancelled => {
                 self.raise_notice(Words::new(modes::apo_cancelled_notice));
             }
@@ -527,7 +581,9 @@ impl App {
                 ApoCommand::Register if finished.run.select_on_success => {
                     self.set_audio_mode(AudioMode::Apo);
                 }
-                ApoCommand::Register if finished.run.select_input_on_success => {
+                ApoCommand::Register | ApoCommand::Repair
+                    if finished.run.select_input_on_success =>
+                {
                     self.set_audio_input_mode(AudioInputMode::Apo);
                 }
                 ApoCommand::Remove => {

@@ -26,6 +26,14 @@ pub struct ModeRecordWriter {
     enabled: bool,
     /// The record last written (or kept in memory by a test's writer).
     last: Option<ModeRecordSnapshot>,
+    /// `mic_apo_keep`: the microphones the capture APO stays on although another one is due, as
+    /// bare endpoint GUIDs. Beside the record and not in it: it is written by itself, and always
+    /// before the `mic_apo_due` it goes with, since the removal task may run between the two.
+    keep: Vec<String>,
+    /// The last write of the record failed: what the helper reads is an older one.
+    failed: bool,
+    /// The same of `keep`.
+    keep_failed: bool,
 }
 
 impl ModeRecordWriter {
@@ -35,6 +43,9 @@ impl ModeRecordWriter {
         Self {
             enabled,
             last: None,
+            keep: Vec::new(),
+            failed: false,
+            keep_failed: false,
         }
     }
 
@@ -46,6 +57,9 @@ impl ModeRecordWriter {
         Self {
             enabled,
             last: initial,
+            keep: Vec::new(),
+            failed: false,
+            keep_failed: false,
         }
     }
 
@@ -55,7 +69,10 @@ impl ModeRecordWriter {
     #[must_use]
     pub fn new_loaded(enabled: bool) -> Self {
         let initial = if enabled { stored_record() } else { None };
-        Self::hydrated(enabled, initial)
+        Self {
+            keep: if enabled { stored_keep() } else { Vec::new() },
+            ..Self::hydrated(enabled, initial)
+        }
     }
 
     /// The last record written or kept, for tests.
@@ -71,6 +88,63 @@ impl ModeRecordWriter {
         self.last
             .as_ref()
             .map_or("", |last| last.mic_apo_due.as_str())
+    }
+
+    /// The microphones that stay set up although another one is due.
+    #[must_use]
+    pub fn mic_apo_keep(&self) -> &[String] {
+        &self.keep
+    }
+
+    /// Whether what the helper reads is the last record: no write of it failed.
+    #[must_use]
+    pub const fn written(&self) -> bool {
+        !self.failed && !self.keep_failed
+    }
+
+    /// The registry refuses every write from now on, as far as [`Self::written`] says.
+    #[cfg(all(test, windows))]
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Write `mic_apo_keep`, before the `mic_apo_due` it goes with. Returns whether it changed.
+    pub fn set_mic_apo_keep(&mut self, keep: Vec<String>) -> bool {
+        let changed = self.keep != keep;
+        if self.enabled && (changed || self.keep_failed) {
+            let result = write_keep(&crossfx_core::apo_vendor::keep_text(&keep));
+            self.keep_failed = result.is_err();
+            if let Err(code) = result {
+                log::warn!("could not write mic_apo_keep (Win32 error {code})");
+            }
+        }
+        self.keep = keep;
+        changed
+    }
+
+    /// Put `mic_apo_due` back to what it was before a run that changed nothing.
+    pub fn restore_mic_apo_due(&mut self, due: &str) {
+        if let Some(last) = self.last.as_mut()
+            && last.mic_apo_due != due
+        {
+            due.clone_into(&mut last.mic_apo_due);
+            self.store();
+        }
+    }
+
+    /// Write the last record, and remember whether that worked.
+    fn store(&mut self) {
+        let Some(snapshot) = self.last.as_ref().filter(|_| self.enabled) else {
+            return;
+        };
+        let result = write(snapshot);
+        self.failed = result.is_err();
+        if let Err(code) = result {
+            log::warn!(
+                "could not write HKCU\\Software\\CrossFX\\Mode (Win32 error {code}): the paper \
+                 record is stale"
+            );
+        }
     }
 
     /// Mirror a saved choice before the engine has resolved an effective entry: an existing
@@ -89,15 +163,7 @@ impl ModeRecordWriter {
         }
         last.audio_mode = audio_mode.to_owned();
         last.mic_apo_due = target.to_owned();
-        let snapshot = last.clone();
-        if self.enabled
-            && let Err(code) = write(&snapshot)
-        {
-            log::warn!(
-                "could not write HKCU\\Software\\CrossFX\\Mode (Win32 error {code}): the paper \
-                 record is stale"
-            );
-        }
+        self.store();
         due_changed
     }
 
@@ -136,17 +202,13 @@ impl ModeRecordWriter {
             mic_apo_due: mic_apo_due.unwrap_or(previous_due).to_owned(),
         };
         if self.last.as_ref() == Some(&snapshot) {
+            if self.failed {
+                self.store();
+            }
             return false;
         }
-        if self.enabled
-            && let Err(code) = write(&snapshot)
-        {
-            log::warn!(
-                "could not write HKCU\\Software\\CrossFX\\Mode (Win32 error {code}): the paper \
-                 record is stale"
-            );
-        }
         self.last = Some(snapshot);
+        self.store();
         due_changed
     }
 
@@ -173,6 +235,26 @@ fn write(record: &ModeRecordSnapshot) -> Result<(), u32> {
 #[cfg(not(windows))]
 fn write(_record: &ModeRecordSnapshot) -> Result<(), u32> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn write_keep(text: &str) -> Result<(), u32> {
+    crate::win::apo_state::write_mic_apo_keep(text)
+}
+
+#[cfg(not(windows))]
+fn write_keep(_text: &str) -> Result<(), u32> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn stored_keep() -> Vec<String> {
+    crate::win::apo_state::read_mic_apo_keep()
+}
+
+#[cfg(not(windows))]
+fn stored_keep() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(windows)]
