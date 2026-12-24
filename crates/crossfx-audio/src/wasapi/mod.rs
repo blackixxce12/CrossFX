@@ -2175,6 +2175,9 @@ pub(crate) struct Engine<S: System> {
     /// The stream of silence that runs the output lane for the calibration window's test sound
     /// (`test_sound`), and when it goes at the latest.
     probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
+    /// The volumes the hearing check's last tone is heard through, as the GUI was told, and when
+    /// they were read (`test_sound`); `None` for any other sound.
+    tone_volume: Option<(crossfx_core::calibration::ProbeVolume, Instant)>,
     /// What the effect plays besides the presets, in APO mode.
     apo_stages: apo_stages::StagesLink,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
@@ -2531,6 +2534,7 @@ impl<S: System> Engine<S> {
             input_spec_pending: false,
             calibration,
             probe_silence: None,
+            tone_volume: None,
             apo_stages: apo_stages::StagesLink::default(),
             measurement_hold: false,
             measure: None,

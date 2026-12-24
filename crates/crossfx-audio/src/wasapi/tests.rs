@@ -1440,6 +1440,82 @@ fn the_output_stream_plays_its_real_devices_calibration_from_its_start() {
     assert_eq!(h.engine.calibration.spec().speakers, None);
 }
 
+/// The hearing check's thresholds hold at one volume only: before every tone the GUI is told the
+/// volumes of the virtual and of the real device, and again when one moves while the tone lives.
+/// A channel check's sound tells nothing.
+#[test]
+fn a_tone_of_the_hearing_check_tells_the_volumes_it_is_heard_through() {
+    use crossfx_core::calibration::{
+        Ear, Listening, ProbeRequest, ProbeSound, ProbeVolume, TONE_SILENT,
+    };
+    let mut h = harness();
+    h.start();
+    let _ = h.messages();
+    let request = |generation: u32, sound: ProbeSound| ProbeRequest {
+        generation,
+        device: speakers().id,
+        port: String::new(),
+        sound,
+        listening: Listening::Headphones,
+        step: 0,
+    };
+    let told = |h: &mut Harness| -> Vec<ProbeVolume> {
+        (h.messages().into_iter())
+            .filter_map(|message| match message {
+                AudioToUi::ToneVolume(volume) => Some(volume),
+                _ => None,
+            })
+            .collect()
+    };
+    let set = |h: &mut Harness, id: &str, db: f32| {
+        let fake = h.fake();
+        let mut mixer = fake.mixer.lock().expect("the mixer");
+        let level = super::levelling::EndpointLevel {
+            muted: false,
+            scalar: 0.5,
+            master: db,
+            channels: vec![db; 2],
+            lowest: -65.0,
+            highest: 0.0,
+            own: false,
+        };
+        mixer.devices.insert(id.to_owned(), level);
+    };
+    h.send(UiToAudio::PlayProbe(request(1, ProbeSound::Channel(0))));
+    h.tick(Duration::from_millis(300));
+    assert!(
+        told(&mut h).is_empty(),
+        "the channel check asks for no volume"
+    );
+
+    set(&mut h, &speakers().id, -12.0);
+    set(&mut h, &fxsound().id, -4.0);
+    let tone = ProbeSound::Tone {
+        ear: Ear::Left,
+        hz: 1,
+        down: TONE_SILENT,
+    };
+    h.send(UiToAudio::PlayProbe(request(2, tone)));
+    let first = told(&mut h);
+    assert_eq!(first.len(), 1, "a silent tone is asked for like any other");
+    assert_eq!(first[0].levels_db, [-4.0, -4.0, -12.0, -12.0]);
+    h.tick(Duration::from_millis(300));
+    assert!(told(&mut h).is_empty(), "nothing moved");
+    set(&mut h, &speakers().id, -9.0);
+    h.tick(Duration::from_millis(300));
+    let moved = told(&mut h);
+    assert_eq!(moved.len(), 1);
+    assert!(!moved[0].is_same(&first[0]), "{moved:?}");
+    // The next tone tells it whatever was told before: the window counts on hearing it.
+    h.send(UiToAudio::PlayProbe(request(3, tone)));
+    assert_eq!(told(&mut h), moved);
+    // With the silence gone nobody listens, and nothing is read any more.
+    h.tick(test_sound::SILENCE_LONGEST + Duration::from_millis(100));
+    set(&mut h, &speakers().id, -3.0);
+    h.tick(Duration::from_millis(300));
+    assert!(told(&mut h).is_empty());
+}
+
 /// The calibration window's test sound (AGENTS.md 3.13, design §4.3, §4.4): handed to the output
 /// lane for the device it plays to, with a stream of silence into the lane's own virtual device to
 /// run it; refused for any other device; the silence goes a second after a stop, and never lasts

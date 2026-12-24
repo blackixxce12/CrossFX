@@ -18,7 +18,9 @@
 //!   device, and the silence goes there ([`super::apo_stages`]).
 //!
 //! The thread that plays the silence is the real system's ([`Silence::start`]); the engine reaches
-//! it through `System::play_silence`, which the tests fake. No device's volume is read or written.
+//! it through `System::play_silence`, which the tests fake. No device's volume is written; for a
+//! tone of the hearing check they are read and told to the GUI ([`AudioToUi::ToneVolume`]), since
+//! its thresholds hold at one volume only.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest,
+    PROBE_SILENCE_AFTER, PROBE_START_LIMIT, ProbeArm, ProbeRefusal, ProbeRequest, ProbeSound,
+    ProbeVolume,
 };
 use crossfx_core::messages::{AudioToUi, DspEvent};
 
@@ -44,6 +47,9 @@ pub(crate) const SILENCE_LONGEST: Duration = Duration::from_millis(
 
 /// How often the silence thread looks whether it is to stop, at the longest.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// How often the volumes a tone is heard through are read while it lives.
+const TONE_VOLUME_EVERY: Duration = Duration::from_millis(200);
 
 /// The stream of silence (module docs): a thread of its own, which stops when this is dropped or
 /// when its time is up, whichever comes first.
@@ -144,12 +150,34 @@ impl<S: System> Engine<S> {
             listening: request.listening,
             step: request.step,
             asked: now,
-            measure: matches!(
-                request.sound,
-                crossfx_core::calibration::ProbeSound::Measure(_)
-            ),
+            measure: matches!(request.sound, ProbeSound::Measure(_)),
         };
+        self.tone_volume = None;
+        if matches!(request.sound, ProbeSound::Tone { .. }) {
+            self.tell_tone_volume(&runs_on, now);
+        }
         self.hand_probe(arm, runs_on, SILENCE_LONGEST, now);
+    }
+
+    /// Read the volumes a tone is heard through — of the device `runs_on`, the lane's own virtual
+    /// one, and of the real one, which are the same in APO mode — and tell the GUI when they are
+    /// not what it was told.
+    fn tell_tone_volume(&mut self, runs_on: &str, now: Instant) {
+        let real = self.lanes.get(DeviceDirection::Output).target.clone();
+        let mut volume = ProbeVolume::default();
+        for id in std::iter::once(runs_on).chain(real.as_deref().filter(|real| *real != runs_on)) {
+            if let Some(level) =
+                (self.system.endpoint_level(id)).filter(super::levelling::EndpointLevel::is_known)
+            {
+                volume.muted |= level.muted;
+                volume.levels_db.extend(level.channels);
+            }
+        }
+        let told = self.tone_volume.take();
+        if told.as_ref().is_none_or(|(told, _)| *told != volume) {
+            self.notify(AudioToUi::ToneVolume(volume.clone()));
+        }
+        self.tone_volume = Some((volume, now));
     }
 
     /// Hand `arm` to what plays it, the output lane or the effect, with silence into `runs_on` for
@@ -222,6 +250,14 @@ impl<S: System> Engine<S> {
             .is_some_and(|(_, until)| now >= *until)
         {
             self.probe_silence = None;
+        }
+        if self.probe_silence.is_none() {
+            self.tone_volume = None;
+        }
+        let due = (self.tone_volume.as_ref())
+            .is_some_and(|(_, read)| now.saturating_duration_since(*read) >= TONE_VOLUME_EVERY);
+        if due && let Some(runs_on) = self.probe_runs_on() {
+            self.tell_tone_volume(&runs_on, now);
         }
     }
 

@@ -2324,6 +2324,9 @@ struct Shared {
     /// The test sound last handed to the output lane, while it may still play: what a device that
     /// rises above 100 % stops (`test_sound::stop_above_full`).
     probe_live: Option<test_sound::Live>,
+    /// The volumes the hearing check's last tone is heard through, as the GUI was told
+    /// (`test_sound::tell_tone_volume`); `None` for any other sound.
+    tone_volume: Option<crossfx_core::calibration::ProbeVolume>,
     /// A microphone measurement is armed (K5, design §5.1): the integration hook future hooks
     /// that mix the computer's sound into the microphone or re-route either lane on their own
     /// must consult, staying quiet while it is `true`. Set only by the measurement request and
@@ -2402,6 +2405,7 @@ impl Shared {
             asleep_since: None,
             lane_events: PerDirection::default(),
             probe_silence: None,
+            tone_volume: None,
             probe_live: None,
             measurement_hold: false,
             measure: None,
@@ -3792,6 +3796,7 @@ fn close_session(shared: &mut Shared) {
     // The test sound's stream of silence was this session's.
     shared.probe_silence = None;
     shared.probe_live = None;
+    shared.tone_volume = None;
     // The echo canceller first. It is on a connection of its own (`aec`), so nothing here depends
     // on it, but it was loaded for this server and these devices, and it is loaded again for the
     // next ones once the lanes are back. Its source goes from the registry with the rest.
@@ -13906,6 +13911,7 @@ mod tests {
             devices: vec![device],
             available,
             above_full: None,
+            levels_cdb: Vec::new(),
         }
     }
 

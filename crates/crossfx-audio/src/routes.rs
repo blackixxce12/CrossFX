@@ -104,6 +104,9 @@ pub struct Route {
     /// 100 % on any channel; `None` when the route does not say. The calibration's test sound is
     /// refused while it does (AGENTS.md 3.13, design §4.1): it would be raised past its cap.
     pub above_full: Option<bool>,
+    /// The same volumes in hundredths of a decibel, one per channel; empty when the route does not
+    /// say. Only told to the hearing check, whose thresholds hold at one volume.
+    pub levels_cdb: Vec<i32>,
 }
 
 impl Route {
@@ -155,7 +158,13 @@ impl Route {
                 _ => Vec::new(),
             })
             .unwrap_or_default();
-        let above_full = prop(libspa::sys::SPA_PARAM_ROUTE_props).and_then(volume_above_full);
+        let volumes = prop(libspa::sys::SPA_PARAM_ROUTE_props)
+            .and_then(channel_volumes)
+            .unwrap_or_default();
+        // Linear above one, with a little room for rounding.
+        let above_full =
+            (!volumes.is_empty()).then(|| volumes.iter().any(|volume| *volume > 1.001));
+        let levels_cdb = volumes.into_iter().map(centibels).collect();
         Some(Self {
             index,
             name,
@@ -163,13 +172,18 @@ impl Route {
             devices,
             available,
             above_full,
+            levels_cdb,
         })
     }
 }
 
-/// Whether a route's `props` object says a channel's volume is above 100 % (linear above one,
-/// with a little room for rounding); `None` when it carries no volumes.
-fn volume_above_full(props: &Pod) -> Option<bool> {
+/// A linear volume in hundredths of a decibel.
+fn centibels(volume: f32) -> i32 {
+    (100.0 * crossfx_core::calibration::ProbeVolume::db(volume)).round() as i32
+}
+
+/// The channels' volumes a route's `props` object carries, linear; `None` when it carries none.
+fn channel_volumes(props: &Pod) -> Option<Vec<f32>> {
     let object = props.as_object().ok()?;
     let volumes = object
         .find_prop(Id(libspa::sys::SPA_PROP_channelVolumes))?
@@ -177,9 +191,7 @@ fn volume_above_full(props: &Pod) -> Option<bool> {
     let mut padded = volumes.as_bytes().to_vec();
     padded.resize(padded.len().next_multiple_of(8), 0);
     match PodDeserializer::deserialize_any_from(&padded).ok()?.1 {
-        Value::ValueArray(ValueArray::Float(volumes)) if !volumes.is_empty() => {
-            Some(volumes.iter().any(|volume| *volume > 1.001))
-        }
+        Value::ValueArray(ValueArray::Float(volumes)) if !volumes.is_empty() => Some(volumes),
         _ => None,
     }
 }
@@ -281,6 +293,17 @@ impl CardRoutes {
             .find(|route| route.device == Some(profile_device))
             .and_then(|route| route.above_full)
             .unwrap_or(false)
+    }
+
+    /// The volumes of the active route of the card's device `profile_device`
+    /// ([`Route::levels_cdb`]); empty when it does not say.
+    #[must_use]
+    pub fn levels_cdb(&self, profile_device: u32) -> &[i32] {
+        self.active
+            .routes
+            .iter()
+            .find(|route| route.device == Some(profile_device))
+            .map_or(&[], |route| route.levels_cdb.as_slice())
     }
 }
 
@@ -473,6 +496,7 @@ pub(crate) mod tests {
             available,
             // `route_pod` gives an active route volumes of 0.4.
             above_full: device.map(|_| false),
+            levels_cdb: device.map_or_else(Vec::new, |_| vec![-796, -796]),
         }
     }
 

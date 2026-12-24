@@ -1261,6 +1261,9 @@ pub enum AudioToUi {
         generation: u32,
         reason: crate::calibration::ProbeRefusal,
     },
+    /// The volumes a tone of the hearing check is heard through: before every tone, and again when
+    /// they change while it is asked for or plays, or shortly after.
+    ToneVolume(crate::calibration::ProbeVolume),
     /// A measurement ([`UiToAudio::Measure`]) could not start: the window says why. `generation`
     /// is the request's.
     MeasureRefused {
