@@ -46,7 +46,7 @@ use crate::layout;
 use crate::state::{NoticeLink, RULE_BY_APP_TOOLTIP, UiAction, UiResponse, UiState};
 use crate::theme::{FxColor, Palette};
 use crate::views::{self, ViewScratch, at, titlebar, window_origin, window_rect};
-use crate::widgets::{FESTIVE_FRAME_INTERVAL, festive};
+use crate::widgets::festive;
 use crossfx_core::ViewMode;
 use crossfx_core::i18n::tr_args;
 use egui::text::{LayoutJob, TextWrapping};
@@ -101,12 +101,11 @@ pub fn show(
 ) -> UiResponse {
     crate::typeface::sync(ui.ctx(), palette.is_windows());
     let origin = window_origin(ui);
-    let dt = ui.input(|i| i.stable_dt);
-    if state.ambient_motion_active(scratch.logo_fade > 0.0) {
-        scratch
-            .festive
-            .advance(dt, state.audio_active && state.power);
-    }
+    scratch.festive.tick(
+        ui.input(|i| i.time),
+        state.ambient_motion_active(scratch.logo_fade > 0.0),
+        state.audio_active && state.power,
+    );
 
     ui.painter().rect_filled(
         window_rect(origin, ViewMode::Lite),
@@ -158,7 +157,6 @@ pub fn show(
 
     if state.snow_active() || state.garland_active() {
         let window = window_rect(origin, ViewMode::Lite);
-        let active = state.audio_active && state.power;
         if state.snow_active() {
             festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
         }
@@ -168,14 +166,12 @@ pub fn show(
                 window,
                 origin.y + layout::TITLE_BAR_HEIGHT + layout::TITLE_BAR_DIVIDER_HEIGHT,
                 scratch.festive.garland_phase(),
-                active,
+                state.ambient_effects_lit(),
                 palette,
             );
         }
     }
-    if state.ambient_motion_active(scratch.logo_fade > 0.0) {
-        ui.ctx().request_repaint_after(FESTIVE_FRAME_INTERVAL);
-    }
+    festive::request_frame(ui.ctx(), state, scratch.logo_fade > 0.0);
 
     response
 }

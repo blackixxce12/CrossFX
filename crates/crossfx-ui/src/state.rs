@@ -622,6 +622,12 @@ pub struct UiState {
     pub rainbow_wordmark: bool,
     /// Less motion: suppresses ambient decoration motion and uses the classic visualizer.
     pub reduced_motion: bool,
+    /// The ambient decorations move without sound and with the power off too.
+    pub animate_without_sound: bool,
+    /// Nobody can see the window although it is neither hidden nor minimised: the screen is
+    /// locked, or on Windows the window is on another virtual desktop. The decorations then ask
+    /// for no frames.
+    pub out_of_sight: bool,
     pub view: ViewMode,
 
     // ---- presets ---------------------------------------------------------------------------
@@ -845,6 +851,8 @@ impl Default for UiState {
             garland_animation: false,
             rainbow_wordmark: false,
             reduced_motion: false,
+            animate_without_sound: false,
+            out_of_sight: false,
             view: ViewMode::Pro,
             presets: Vec::new(),
             selected_preset: None,
@@ -969,12 +977,23 @@ impl UiState {
 
     /// Whether ambient decoration should advance and ask for frames this frame.
     ///
-    /// At rest with silent meters it is `false` however the switches are set: the snow and
-    /// garland do not repaint the window while nothing plays. `tail` is true while the
-    /// visualizer or the logo is still fading after the sound stopped.
+    /// At rest with silent meters it is `false`: the snow and garland do not repaint the window
+    /// while nothing plays, unless the user asked for that ([`Self::animate_without_sound`]).
+    /// `tail` is true while the visualizer or the logo is still fading after the sound stopped.
+    /// Never while the window is [out of sight](Self::out_of_sight).
     #[must_use]
     pub const fn ambient_motion_active(&self, tail: bool) -> bool {
-        self.ambient_effects_wanted() && self.power && (self.audio_active || tail)
+        self.ambient_effects_wanted()
+            && !self.out_of_sight
+            && (self.animate_without_sound || (self.power && (self.audio_active || tail)))
+    }
+
+    /// Whether the ambient decorations look as they do with sound: the garland at its full
+    /// brightness, the wordmark in its full colours. With sound, or always when they move without
+    /// it.
+    #[must_use]
+    pub const fn ambient_effects_lit(&self) -> bool {
+        self.animate_without_sound || (self.audio_active && self.power)
     }
 
     /// Whether a help tip CrossFX added to a control the original has is shown: not while
@@ -1814,5 +1833,66 @@ mod tests {
             ..rainbow
         };
         assert!(playing.ambient_motion_active(false));
+    }
+
+    #[test]
+    fn ambient_motion_runs_without_sound_and_power_when_asked_to() {
+        let snow = UiState {
+            snow_animation: true,
+            animate_without_sound: true,
+            ..UiState::default()
+        };
+        let garland = UiState {
+            garland_animation: true,
+            animate_without_sound: true,
+            ..UiState::default()
+        };
+        let rainbow = UiState {
+            rainbow_wordmark: true,
+            animate_without_sound: true,
+            ..UiState::default()
+        };
+        for decorated in [snow, garland, rainbow] {
+            for (power, audio_active) in [(true, false), (false, false), (false, true)] {
+                let mut state = UiState {
+                    power,
+                    audio_active,
+                    ..decorated.clone()
+                };
+                assert!(state.ambient_motion_active(false), "{power} {audio_active}");
+                assert!(state.ambient_effects_lit());
+
+                // Nobody looking: still, with sound or without.
+                state.out_of_sight = true;
+                assert!(!state.ambient_motion_active(true));
+                state.power = true;
+                state.audio_active = true;
+                assert!(!state.ambient_motion_active(true));
+                state.out_of_sight = false;
+
+                // Less motion and the original's look are stronger.
+                state.reduced_motion = true;
+                assert!(!state.ambient_motion_active(true));
+                state.reduced_motion = false;
+                state.windows_parity = WindowsParity::Interface;
+                assert!(!state.ambient_motion_active(true));
+            }
+        }
+        // With no decoration there is nothing to move.
+        let plain = UiState {
+            animate_without_sound: true,
+            ..UiState::default()
+        };
+        assert!(!plain.ambient_motion_active(true));
+    }
+
+    #[test]
+    fn the_decorations_are_dimmed_in_silence_only_while_they_follow_the_sound() {
+        let mut state = UiState::default();
+        assert!(!state.ambient_effects_lit());
+        state.audio_active = true;
+        assert!(state.ambient_effects_lit());
+        state.power = false;
+        assert!(!state.ambient_effects_lit());
     }
 }

@@ -92,7 +92,7 @@ pub struct ViewScratch {
     /// The Pro window's speed popup, while it is open ([`speed::SpeedPopup`]).
     pub speed_popup: Option<speed::SpeedPopup>,
     /// Elapsed time of the ambient decorations (snowfall, garland, rainbow wordmark). It
-    /// advances only while sound or the fade tail moves, and holds still at rest.
+    /// advances only while they move ([`UiState::ambient_motion_active`]), and holds still at rest.
     pub festive: FestiveAnimation,
 }
 
@@ -786,6 +786,119 @@ mod tests {
     use super::*;
     use crate::state::PresetEntry;
     use egui::pos2;
+    use std::time::Duration;
+
+    /// The frames painted in ten seconds by a window that paints when it asked to, and besides
+    /// that every `others` (a pointer moving over it), after a second to settle in. The scratch
+    /// it ends with goes with them.
+    fn frames_in_ten_seconds(state: &UiState, others: Option<f64>) -> (usize, ViewScratch) {
+        let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, window_size(state.view));
+        // What an event loop keeps: the earliest frame asked for that is not painted yet.
+        let (mut now, mut due) = (0.0_f64, 0.0_f64);
+        let mut other = others.unwrap_or(f64::INFINITY);
+        let mut frames = 0;
+        while now < 11.0 {
+            if now >= 1.0 {
+                frames += 1;
+            }
+            if due <= now {
+                due = f64::INFINITY;
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                ..Default::default()
+            };
+            let testing::Harness {
+                ctx,
+                scratch,
+                assets,
+                palette,
+                ..
+            } = &mut harness;
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show(ui, state, scratch, *palette, assets);
+            });
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            output.drop_without_applying_deltas();
+            if delay < Duration::MAX {
+                due = due.min(now + delay.as_secs_f64());
+            }
+            // A frame takes a moment, or one asked for at once would be at the same time.
+            now = due.min(other).max(now + 0.001);
+            if other <= now {
+                other += others.unwrap_or(f64::INFINITY);
+            }
+        }
+        (frames, harness.scratch)
+    }
+
+    fn decorated(view: ViewMode) -> UiState {
+        UiState {
+            view,
+            snow_animation: true,
+            garland_animation: true,
+            rainbow_wordmark: true,
+            animate_without_sound: true,
+            ..UiState::default()
+        }
+    }
+
+    #[test]
+    fn decorations_without_sound_take_thirty_frames_a_second_and_none_unseen() {
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            for power in [true, false] {
+                let state = UiState {
+                    power,
+                    ..decorated(view)
+                };
+                let (frames, scratch) = frames_in_ten_seconds(&state, None);
+                assert!(
+                    (270..=304).contains(&frames),
+                    "{view:?}, power {power}: {frames} frames in ten seconds"
+                );
+                // They move, and nothing else does: the visualizer never leaves its rest.
+                assert!(scratch.festive.elapsed() > 4.0);
+                assert!(scratch.visualizer.is_settled());
+
+                for still in [
+                    UiState {
+                        out_of_sight: true,
+                        ..state.clone()
+                    },
+                    UiState {
+                        reduced_motion: true,
+                        ..state.clone()
+                    },
+                    UiState {
+                        animate_without_sound: false,
+                        ..state.clone()
+                    },
+                ] {
+                    let (frames, scratch) = frames_in_ten_seconds(&still, None);
+                    assert_eq!(frames, 0, "{view:?}, power {power}");
+                    assert_eq!(scratch.festive.elapsed(), 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_over_the_window_adds_no_frames_of_the_decorations_and_no_speed() {
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let alone = frames_in_ten_seconds(&decorated(view), None).1;
+            let (frames, scratch) = frames_in_ten_seconds(&decorated(view), Some(1.0 / 144.0));
+            // The pointer's hundred and forty-four, and the decorations' at most.
+            assert!(frames <= 1440 + 304, "{view:?}: {frames}");
+            assert!(
+                (scratch.festive.elapsed() - alone.festive.elapsed()).abs() < 0.1,
+                "{view:?}: {} and {}",
+                scratch.festive.elapsed(),
+                alone.festive.elapsed()
+            );
+        }
+    }
 
     fn preset(name: &str, factory: bool) -> PresetEntry {
         PresetEntry {

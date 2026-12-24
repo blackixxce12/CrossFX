@@ -568,6 +568,15 @@ pub struct Settings {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub reduced_motion: bool,
+    /// Snow, garland and the rainbow wordmark move in silence and with the power off too, not
+    /// only while sound plays. Off by default, since a window that moves costs the processor and
+    /// the battery something for as long as it is open. Written only when on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub animate_without_sound: bool,
     /// Start with no window, tray only: whether the window was hidden to the tray when CrossFX
     /// last ran (`FxController.cpp:911-934`, `docs/spec/07-startup-tray.md` §7.1). Written when the
     /// window shows and when it hides into a tray icon that is on screen; `--hide` and `--show`
@@ -920,6 +929,7 @@ impl Default for Settings {
             garland_animation: None,
             rainbow_wordmark: false,
             reduced_motion: false,
+            animate_without_sound: false,
             run_minimized: false,
 
             language: "en".into(),
@@ -1894,6 +1904,7 @@ mod tests {
             "garland_animation",
             "rainbow_wordmark",
             "reduced_motion",
+            "animate_without_sound",
         ] {
             assert!(!text.contains(hidden), "default wrote {hidden}:\n{text}");
         }
@@ -1902,12 +1913,14 @@ mod tests {
         assert!(!defaults.snow_active());
         assert!(!defaults.garland_active());
         assert!(!defaults.reduced_motion);
+        assert!(!defaults.animate_without_sound);
 
         let christmas = Settings {
             theme_preset: crate::ThemePreset::Christmas,
             visualizer_style: crate::VisualizerStyle::Aurora,
             rainbow_wordmark: true,
             reduced_motion: true,
+            animate_without_sound: true,
             ..Settings::default()
         };
         assert!(christmas.snow_active());
@@ -1932,7 +1945,8 @@ mod tests {
              snow_animation = \"yes\"\n\
              garland_animation = 4\n\
              rainbow_wordmark = [1]\n\
-             reduced_motion = \"on\"\n",
+             reduced_motion = \"on\"\n\
+             animate_without_sound = 1\n",
         )
         .expect("lenient parse never fails");
         assert!(!malformed.power);
@@ -1942,6 +1956,7 @@ mod tests {
         assert_eq!(malformed.garland_animation, None);
         assert!(!malformed.rainbow_wordmark);
         assert!(!malformed.reduced_motion);
+        assert!(!malformed.animate_without_sound);
     }
 
     #[test]

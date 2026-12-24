@@ -367,7 +367,13 @@ fn paint_logo(ui: &Ui, state: &UiState, scratch: &mut ViewScratch, palette: Pale
     let colour = if state.rainbow_wordmark_active() {
         // The phase comes from the shared ambient clock, which advances only while sound flows
         // or the fade tail is settling, so the hue stops moving at rest and resumes smoothly.
+        // Moving without sound too, it has the colours it has with it.
         let hue = (scratch.festive.elapsed() * 0.18) % 1.0;
+        let fade = if state.animate_without_sound {
+            1.0
+        } else {
+            fade
+        };
         let rainbow = Color32::from(egui::ecolor::Hsva::new(
             hue,
             if fade > 0.1 { 0.85 } else { 0.45 },

@@ -49,9 +49,7 @@ use crate::views::{
 };
 use crate::widgets::icon_button;
 use crate::widgets::slider::Fidelity;
-use crate::widgets::{
-    EqualizerWidget, FESTIVE_FRAME_INTERVAL, FxSlider, IconButton, VisualizerWidget, festive,
-};
+use crate::widgets::{EqualizerWidget, FxSlider, IconButton, VisualizerWidget, festive};
 use crossfx_core::apo::CaptureMetersState;
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::{Effect, ViewMode, WindowsLook, scale};
@@ -215,13 +213,12 @@ pub fn show(
 ) -> UiResponse {
     crate::typeface::sync(ui.ctx(), palette.is_windows());
     let origin = window_origin(ui);
-    let dt = ui.input(|i| i.stable_dt);
     let ambient_tail_before = scratch.logo_fade > 0.0 || !scratch.visualizer.is_settled();
-    if state.ambient_motion_active(ambient_tail_before) {
-        scratch
-            .festive
-            .advance(dt, state.audio_active && state.power);
-    }
+    scratch.festive.tick(
+        ui.input(|i| i.time),
+        state.ambient_motion_active(ambient_tail_before),
+        state.audio_active && state.power,
+    );
 
     // `setOpaque(false)` plus a rounded fill is what makes the corners round instead of black
     // (`FxWindow.cpp:131-139`); the backend clear colour must be transparent for it to show.
@@ -294,10 +291,10 @@ pub fn show(
 
     // The festive overlays paint over the finished window. Their clock is advanced only while
     // sound flows or the visualizer/logo tail settles, and the window is asked for another
-    // frame only then: in silence nothing requests repaints for them.
+    // frame only then: in silence nothing requests repaints for them, unless the user has them
+    // move without sound.
     if state.snow_active() || state.garland_active() {
         let window = window_rect(origin, ViewMode::Pro);
-        let active = state.audio_active && state.power;
         if state.snow_active() {
             festive::paint_snow(ui, window, scratch.festive.snow_phase(), palette);
         }
@@ -307,15 +304,13 @@ pub fn show(
                 window,
                 origin.y + layout::TITLE_BAR_HEIGHT + layout::TITLE_BAR_DIVIDER_HEIGHT,
                 scratch.festive.garland_phase(),
-                active,
+                state.ambient_effects_lit(),
                 palette,
             );
         }
     }
     let ambient_tail = scratch.logo_fade > 0.0 || !scratch.visualizer.is_settled();
-    if state.ambient_motion_active(ambient_tail) {
-        ui.ctx().request_repaint_after(FESTIVE_FRAME_INTERVAL);
-    }
+    festive::request_frame(ui.ctx(), state, ambient_tail);
 
     response
 }

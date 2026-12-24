@@ -730,6 +730,14 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// Whether the session's screen is locked, for the window's decorations.
+    fn screen_locked(&self) -> bool {
+        #[cfg(windows)]
+        return self.signals.as_ref().is_some_and(Signals::screen_locked);
+        #[cfg(not(windows))]
+        self.sleep.as_ref().is_some_and(SleepWatch::screen_locked)
+    }
+
     /// One tick of everything that has to keep happening whether or not a window exists: pull
     /// what the audio thread published, answer forwarded command lines, act on tray clicks, push
     /// the model into the tray. Returns what the window layer was asked to do.
@@ -914,6 +922,11 @@ impl Runtime {
             identity::PRODUCT,
             options,
             Box::new(move |cc| {
+                // Still hidden here: eframe shows the window with its first frame.
+                #[cfg(windows)]
+                if let Some(window) = cc.winit_window() {
+                    crossfx_app::win::frame::plain_edges(window);
+                }
                 let palette = runtime.app.palette();
                 theme::apply(&cc.egui_ctx, palette);
                 // The zoom factor is ours (see `fit_zoom`); Ctrl+/- must not fight it.
@@ -1444,6 +1457,21 @@ const fn is_minimised(known: &Minimised) -> bool {
         Some(true) => true,
         Some(false) => known.record && known.asked_lately && !known.touched,
         None => known.record && !known.touched,
+    }
+}
+
+/// Whether the window is on a virtual desktop that is not the one on screen. Windows tells nobody
+/// of it, so it is asked at every frame; coming back is noticed at the next, a second later at the
+/// most ([`KEEPALIVE`]). On Linux it is the compositor that withholds the frames of such a window.
+fn on_another_desktop(frame: &eframe::Frame) -> bool {
+    #[cfg(windows)]
+    return frame
+        .winit_window()
+        .is_some_and(|window| crossfx_app::win::frame::is_cloaked(window));
+    #[cfg(not(windows))]
+    {
+        let _ = frame;
+        false
     }
 }
 
@@ -2892,8 +2920,9 @@ impl eframe::App for Shell<'_> {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame_began = Instant::now();
+        self.rt.app.state.out_of_sight = self.rt.screen_locked() || on_another_desktop(frame);
         // What holds automatic preset switches while the user's hand is busy (item 3.6, design S
         // §4.1): a held pointer button, any preset popup, menu or question, and any input to the
         // window for the tuning wait's 60 s.

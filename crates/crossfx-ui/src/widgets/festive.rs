@@ -2,9 +2,12 @@
 //!
 //! The overlays are painted only from the window's own frames. They advance their clock and ask
 //! for another frame only while the meters say sound is flowing (or the visualizer and logo are
-//! still settling after it stopped), so in silence the window is not repainted for them; see
-//! [`UiState::ambient_motion_active`](crate::state::UiState::ambient_motion_active) and the views.
+//! still settling after it stopped), so in silence the window is not repainted for them, unless
+//! the user has them move without sound; see [`UiState::ambient_motion_active`].
+//!
+//! [`request_frame`] is the one place that asks for those frames, for both views.
 
+use crate::state::UiState;
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, Shape, Stroke, Ui, pos2};
 
@@ -12,6 +15,24 @@ use egui::{Color32, Pos2, Rect, Shape, Stroke, Ui, pos2};
 /// visualizer's own sheet runs at 30 Hz; this keeps the Lite view and a settled strip from
 /// repainting faster than that.
 pub const FESTIVE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Ask for the frame the ambient decorations move in next, [`FESTIVE_FRAME_INTERVAL`] from now, or
+/// for none while they stand still: some thirty a second, with sound or without. egui keeps the
+/// earliest request there is, so a frame painted for the pointer or the visualizer meanwhile takes
+/// this one's place and none is added.
+///
+/// A minimised window runs no view and asks for nothing here, and hidden to the tray there is no
+/// window; behind a lock screen [`UiState::out_of_sight`] says so. `tail` as in
+/// [`UiState::ambient_motion_active`].
+pub fn request_frame(ctx: &egui::Context, state: &UiState, tail: bool) {
+    if state.ambient_motion_active(tail) {
+        ctx.request_repaint_after(FESTIVE_FRAME_INTERVAL);
+    }
+}
+
+/// The decorations' seconds in a second of the clock. Their speeds were chosen when a frame counted
+/// for a sixtieth of a second whatever it had taken, at thirty frames a second.
+const PACE: f64 = 0.5;
 
 /// How much faster snow falls while sound is flowing.
 const SNOW_AUDIO_BOOST: f64 = 1.15;
@@ -30,6 +51,8 @@ pub struct FestiveAnimation {
     elapsed: f64,
     snow_phase: f64,
     garland_phase: f64,
+    /// When the last frame that moved them was, on egui's clock; `None` at rest.
+    last: Option<f64>,
 }
 
 impl FestiveAnimation {
@@ -39,6 +62,20 @@ impl FestiveAnimation {
             elapsed: 0.0,
             snow_phase: 0.0,
             garland_phase: 0.0,
+            last: None,
+        }
+    }
+
+    /// Bring the clocks to the frame at `now`, on egui's clock, while the overlays are `moving`
+    /// ([`UiState::ambient_motion_active`]); `audio_active` as in [`Self::advance`].
+    ///
+    /// By the time between the frames and not by their number: in a silent window the pointer
+    /// moving over it is what most frames are for, and the snow would race along with it. The
+    /// first frame after a rest moves nothing, however long the rest was.
+    pub fn tick(&mut self, now: f64, moving: bool, audio_active: bool) {
+        let last = std::mem::replace(&mut self.last, moving.then_some(now));
+        if let (true, Some(last)) = (moving, last) {
+            self.advance(((now - last) * PACE) as f32, audio_active);
         }
     }
 
@@ -301,6 +338,36 @@ mod tests {
         assert_eq!(anim.elapsed(), 0.25);
         anim.advance(1.0, false);
         assert!((anim.elapsed() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_festive_clock_goes_by_the_time_and_not_by_the_frames() {
+        // Ten seconds: thirty frames a second, and a pointer moving on a 144 Hz display.
+        for rate in [30_u32, 144] {
+            let mut anim = FestiveAnimation::new();
+            for frame in 0..=rate * 10 {
+                anim.tick(f64::from(frame) / f64::from(rate), true, false);
+            }
+            assert!(
+                (f64::from(anim.elapsed()) - 10.0 * PACE).abs() < 1e-3,
+                "{rate} Hz: {}",
+                anim.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rest_is_not_made_up_for() {
+        let mut anim = FestiveAnimation::new();
+        anim.tick(1.0, true, false);
+        anim.tick(1.1, true, false);
+        let moved = anim.clone();
+        anim.tick(1.2, false, false);
+        assert_eq!(anim.elapsed(), moved.elapsed(), "it holds still");
+        anim.tick(900.0, true, false);
+        assert_eq!(anim.elapsed(), moved.elapsed(), "and goes on from there");
+        anim.tick(900.1, true, false);
+        assert!(anim.elapsed() > moved.elapsed());
     }
 
     #[test]

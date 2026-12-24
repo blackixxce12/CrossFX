@@ -1,4 +1,5 @@
-//! The window toolkit's cargo features the program cannot do without but builds without.
+//! What the program needs of the window toolkit and builds without: cargo features, and calls the
+//! compiler does not miss.
 
 /// eframe 0.37 made the system clipboard a feature of its own, and CrossFX takes eframe without
 /// its defaults. Without the feature egui keeps what is copied inside the program: «Скопировать
@@ -21,4 +22,50 @@ fn the_window_is_built_with_the_system_clipboard() {
             "eframe without `{feature}`: {features:?}"
         );
     }
+}
+
+/// Every `.rs` file under `dir`, with its text.
+fn sources(dir: &std::path::Path, found: &mut Vec<(std::path::PathBuf, String)>) {
+    for entry in std::fs::read_dir(dir).expect("a source directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            found.push((path, text));
+        }
+    }
+}
+
+/// On Windows every window CrossFX makes gives up the shadow, the border line and the rounding
+/// Windows 11 draws round it (`win::frame::plain_edges`), and nothing asks for them again:
+/// egui-winit puts the shadow back at each `ViewportCommand::Decorations`.
+#[test]
+fn windows_draws_no_edges_of_its_own_round_the_window() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for name in ["crossfx-app", "crossfx-ui"] {
+        sources(&crates.join(name).join("src"), &mut files);
+    }
+    let mut windows = 0;
+    for (path, text) in &files {
+        let code = || {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+        };
+        assert!(
+            !code().any(|line| line.contains("ViewportCommand::Decorations")),
+            "{} brings the shadow back",
+            path.display()
+        );
+        let made = code()
+            .filter(|line| line.contains("eframe::run_native("))
+            .count();
+        let plain = code()
+            .filter(|line| line.contains("win::frame::plain_edges("))
+            .count();
+        assert_eq!(made, plain, "{}: a window with edges", path.display());
+        windows += made;
+    }
+    assert_eq!(windows, 1, "CrossFX has one window");
 }
