@@ -2237,6 +2237,15 @@ fn the_setup_programs_apo_task_is_the_helpers_to_offer() {
         iss.contains("The effect for a microphone is turned on separately, in CrossFX's Settings."),
         "the task does not say that the microphone effect is Settings' own"
     );
+    // What follows that sentence names the effect it means: "it" would be the microphone's.
+    for named in [
+        "\nenglish.ApoStays=The audio effect is installed already;",
+        "\nrussian.ApoStays=Звуковой эффект уже установлен;",
+        "the setup installs the audio effect instead, unless",
+        "вместо него будет установлен звуковой эффект, если",
+    ] {
+        assert!(iss.contains(named), "{named}");
+    }
 }
 
 /// The .msi's APO item: a hidden feature for the command line, in every form, off unless something

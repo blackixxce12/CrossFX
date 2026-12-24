@@ -355,17 +355,18 @@ russian.WhyNoDevice=нет подходящего устройства восп�
 english.WhyUnknown=this computer could not be checked (the setup log has the details)
 russian.WhyUnknown=не удалось проверить этот компьютер (подробности — в журнале установки)
 ; The APO's task, and below the list what it is: ApoAbout, then ApoStays over an installed APO, or
-; ApoFallback where the driver is offered too. ApoDone is for the last page.
+; ApoFallback where the driver is offered too: both come after the microphone's sentence, so each
+; names the audio effect. ApoDone is for the last page.
 english.ApoGroup=CrossFX's audio effect, which works without a driver:
 russian.ApoGroup=Звуковой эффект CrossFX, который работает без драйвера:
 english.ApoTask=Install CrossFX's audio effect (APO)
 russian.ApoTask=Установить звуковой эффект CrossFX (APO)
 english.ApoAbout=The audio effect (APO) processes the sound inside Windows, on your own playback devices. The effect for a microphone is turned on separately, in CrossFX's Settings.
 russian.ApoAbout=Звуковой эффект (APO) обрабатывает звук внутри Windows, на ваших устройствах воспроизведения. Эффект для микрофона включается отдельно, в настройках CrossFX.
-english.ApoStays=It is installed already; an unticked box does not remove it.
-russian.ApoStays=Он уже установлен; снятый флажок его не удаляет.
-english.ApoFallback=If the driver is chosen but cannot be installed, the setup installs the effect instead, unless you have unticked it yourself.
-russian.ApoFallback=Если драйвер выбран, но установить его не удастся, вместо него будет установлен этот эффект, если вы сами не сняли его флажок.
+english.ApoStays=The audio effect is installed already; an unticked box does not remove it.
+russian.ApoStays=Звуковой эффект уже установлен; снятый флажок его не удаляет.
+english.ApoFallback=If the driver is chosen but cannot be installed, the setup installs the audio effect instead, unless you have unticked it yourself.
+russian.ApoFallback=Если драйвер выбран, но установить его не удастся, вместо него будет установлен звуковой эффект, если вы сами не сняли его флажок.
 english.ApoDone=CrossFX's audio effect (APO) is installed.
 russian.ApoDone=Звуковой эффект CrossFX (APO) установлен.
 ; The APO step (R4-D43): progress line, and the uninstaller's note when an unhook fails and the
