@@ -729,9 +729,11 @@ Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0):
 
   https://creativecommons.org/licenses/by-sa/4.0/legalcode.en
 
-Each profile is shown with its author, and saved with the author's name and OPRA's. CrossFX uses
-a profile's filters and overall gain as they are and changes only their notation. It leaves out
-the profiles made from Rtings' measurements and those it cannot play whole.
+Each profile is shown with its author, and saved with the author's name and OPRA's. CrossFX keeps
+a profile's filters and overall gain in its own notation. When it plays them, it lowers the overall
+gain further where the filters would otherwise raise a frequency above its input, never raises it
+above 0 dB, and skips a filter too high for the device's sample rate. It leaves out the profiles
+made from Rtings' measurements and those it cannot play whole.
 
 The logo. The picture "opra" in the window (assets/opra/opra_logo.png in the source, from
 https://github.com/opra-project/OPRA/blob/main/images/opra_logo.png) is the logo of the OPRA
