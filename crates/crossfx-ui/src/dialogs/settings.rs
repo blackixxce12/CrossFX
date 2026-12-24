@@ -2550,6 +2550,9 @@ pub fn button_and_words(ctx: &Context, row: Rect, label: &str) -> (Rect, Rect) {
             .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
             .size()
             .x
+    /// The output runs through the APO: "Level" stays grey, and without its tooltip, which tells
+    /// what CrossFX's own playback would do to the device.
+    pub apo: bool,
     });
     let height = general::FONT_BUTTON_HEIGHT;
     let button = Rect::from_min_size(
@@ -2640,7 +2643,7 @@ fn quiet_output_row(
     let label = level_label(quiet);
     let note = if quiet.kept {
         Some(tr(STOP_LEVELLING_NOTE))
-    } else if quiet.by_hand {
+    } else if quiet.by_hand || quiet.apo {
         None
     } else {
         Some(tr(LEVEL_NOTE))
@@ -13992,6 +13995,7 @@ mod tests {
             let (_, shapes) = window.frame(&state, Vec::new());
             let found = crate::views::testing::texts(&shapes);
             let at = |label: &str| found.iter().find(|(text, ..)| text == label).map(|t| t.1);
+                apo: false,
             let (said, button) = (at(text).expect("said"), at(LEVEL_BUTTON).expect("offered"));
             assert!(layout.text.contains_rect(said) && layout.button.contains_rect(button));
             assert_eq!(
@@ -14183,9 +14187,9 @@ mod tests {
     fn the_volume_row_and_the_vb_cable_offer_fit_in_every_language() {
         use crate::dialogs::tests::{every_translation, test_context};
         use crate::state::{
-            KEPT_OUTPUT, LEVEL_FAILED, LEVEL_FULL, LEVEL_IN_USE, LEVEL_NOT_THROUGH, LEVEL_OWN,
-            LEVEL_ROW_NAME_CHARS, LEVEL_TOO_QUIET, LEVEL_UNKNOWN, LEVEL_VIRTUAL, LEVELLING_STOPPED,
-            QUIET_OUTPUT, SILENT_MUTED, SILENT_ZERO, level_row_name,
+            KEPT_OUTPUT, LEVEL_APO, LEVEL_FAILED, LEVEL_FULL, LEVEL_IN_USE, LEVEL_NOT_THROUGH,
+            LEVEL_OWN, LEVEL_ROW_NAME_CHARS, LEVEL_TOO_QUIET, LEVEL_UNKNOWN, LEVEL_VIRTUAL,
+            LEVELLING_STOPPED, QUIET_OUTPUT, SILENT_MUTED, SILENT_ZERO, level_row_name,
         };
         let ctx = test_context();
         let layout = output_layout(pane_rect(content()), true);
@@ -14270,6 +14274,7 @@ mod tests {
         }
     }
 
+                LEVEL_APO,
     /// A script connected: three frames, two players.
     fn connected() -> BrowserSummary {
         BrowserSummary {

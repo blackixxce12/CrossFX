@@ -34,8 +34,9 @@ use crossfx_core::silent_output::{RealOutput, Telling, Why};
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::QuietOutputRow;
 use crossfx_ui::state::{
-    LEVEL_FULL, LEVEL_NOT_THROUGH, LEVEL_OWN, LEVEL_UNKNOWN, LEVEL_VIRTUAL, NOTICE_LIFETIME,
-    NoticeLink, kept_output, level_row_name, levelled_notice, quiet_notice, silent_notice,
+    LEVEL_APO, LEVEL_FULL, LEVEL_NOT_THROUGH, LEVEL_OWN, LEVEL_UNKNOWN, LEVEL_VIRTUAL,
+    NOTICE_LIFETIME, NoticeLink, kept_output, level_row_name, levelled_notice, quiet_notice,
+    silent_notice,
 };
 use std::time::{Duration, Instant};
 
@@ -315,11 +316,17 @@ impl App {
                 .map(|output| output.device.clone()),
             kept: button == LevelButton::Stop,
             by_hand: button == LevelButton::Windows,
+            apo: self.output_runs_the_apo(),
         }
     }
 
     /// How the real output stands, and the button for that.
     fn level_row(&self) -> (String, LevelButton) {
+        // First of all the reasons: the sound does go through CrossFX, and there is no second
+        // level. So it stands with the power off too: turning it on brings nothing to level.
+        if self.output_runs_the_apo() {
+            return (tr(LEVEL_APO), LevelButton::Grey);
+        }
         let Some(output) = self.real_output.as_ref() else {
             // A virtual device the lane plays to is not among the real ones.
             let on = self.attached(DeviceDirection::Output);

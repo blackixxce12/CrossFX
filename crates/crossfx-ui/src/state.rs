@@ -204,6 +204,10 @@ pub const LEVEL_NOT_THROUGH: &str = "The sound does not go through CrossFX now."
 pub const LEVEL_UNKNOWN: &str = "The volume of %s cannot be read.";
 /// The lane plays to a virtual device the user picked.
 pub const LEVEL_VIRTUAL: &str = "%s is a virtual device: there is nothing to level.";
+/// The output runs through the APO: no virtual device stands before the real one, so the two
+/// levels "Level" brings together are one.
+pub const LEVEL_APO: &str = "In APO mode there is nothing to level: there is no virtual device, \
+                             and Windows' slider sets the whole volume.";
 /// A device that is not low, with [`OPEN_WINDOWS_SETTINGS`]
 /// ([`crossfx_core::quiet_output::Quiet::by_hand`]).
 pub const LEVEL_OWN: &str = "%s sets its volume itself.";

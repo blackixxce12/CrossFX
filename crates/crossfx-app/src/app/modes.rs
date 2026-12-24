@@ -75,6 +75,15 @@ impl App {
         self.audio_mode.as_ref()
     }
 
+    /// Whether the output runs through the APO now — the mode in effect, not the one chosen: with
+    /// `apo` chosen and unavailable the sound goes by another way, and that way's rules hold.
+    #[must_use]
+    pub fn output_runs_the_apo(&self) -> bool {
+        self.audio_mode
+            .as_ref()
+            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+    }
+
     /// The `audio_mode` of `--status` and `--watch`: `None` where [`App::audio_mode`] is.
     #[must_use]
     pub fn audio_mode_status(&self) -> Option<AudioModeStatus> {
@@ -747,11 +756,7 @@ impl App {
         if self.apo_calls_notified || !PLATFORM.audio_modes {
             return;
         }
-        let apo_effective = self
-            .audio_mode
-            .as_ref()
-            .is_some_and(|resolution| resolution.effective == Some(Entry::Apo));
-        if apo_effective && !self.settings.input_enabled {
+        if self.output_runs_the_apo() && !self.settings.input_enabled {
             self.apo_calls_notified = true;
             self.raise_notice(Words::new(|| tr(APO_CALLS_NOTICE)));
         }

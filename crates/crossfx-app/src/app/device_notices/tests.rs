@@ -808,3 +808,59 @@ fn the_volume_row_is_always_there_and_says_why_there_is_nothing_to_level() {
     hear(&mut app, None);
     assert_eq!(app.quiet_output_row(Instant::now()).text, not_through);
 }
+
+#[test]
+fn in_apo_mode_there_is_nothing_to_level_and_the_row_says_why() {
+    use crossfx_core::AudioMode;
+    use crossfx_core::audio_mode::{ApoFacts, Entry, ModeFacts, resolve};
+    const NOTHING: &str = "In APO mode there is nothing to level: there is no virtual device, \
+                           and Windows' slider sets the whole volume.";
+    let facts = |registered: bool| ModeFacts {
+        apo: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            installed: true,
+            eligible_endpoints: 1,
+            registered,
+            registration_present: registered,
+            default_on: true,
+            ..ApoFacts::default()
+        },
+        cable: true,
+        ..ModeFacts::default()
+    };
+    let mut app = App::headless_for_tests();
+    let tell = |app: &mut App, chosen: AudioMode, registered: bool| {
+        let resolution = resolve(&chosen, &facts(registered));
+        let effective = resolution.effective;
+        app.receive(AudioToUi::AudioMode(resolution));
+        effective
+    };
+    let row = |app: &App| app.quiet_output_row(Instant::now() + LEVELLED_ROW);
+
+    // The APO runs, with the power on or off: grey, its own reason, and no word of a lane's work.
+    assert_eq!(tell(&mut app, AudioMode::Apo, true), Some(Entry::Apo));
+    for power in [true, false] {
+        app.state.power = power;
+        let row = row(&app);
+        assert_eq!((row.text.as_str(), row.level), (NOTHING, None), "{power}");
+        assert!(row.apo && !row.kept && !row.by_hand);
+    }
+    app.state.power = true;
+    // The lane's last word on its device, heard after the change of the mode: still grey.
+    hear(
+        &mut app,
+        low(SPEAKERS, 20, Some(quiet_output::Found::ByTheLane)),
+    );
+    assert_eq!((row(&app).text.as_str(), row(&app).level), (NOTHING, None));
+
+    // The APO chosen, and the cable in effect: the lane's own rules.
+    assert_eq!(tell(&mut app, AudioMode::Apo, false), Some(Entry::Cable));
+    let lane = row(&app);
+    assert_eq!(lane.text, quiet_text(20));
+    assert!(lane.level.is_some() && !lane.apo);
+    hear(&mut app, None);
+    let lane = row(&app);
+    assert_eq!(lane.text, "The sound does not go through CrossFX now.");
+    assert!(lane.level.is_none() && !lane.apo);
+}
