@@ -1832,7 +1832,8 @@ pub struct ApoMicrophoneStatus {
     pub heartbeat: Option<ApoCaptureHeartbeatStatus>,
     /// Whether the heartbeat is fresh.
     pub fresh: bool,
-    /// Where the live meters come from while the microphone's page is in sight: `off`, `waiting`,
+    /// Where the live meters come from while they are read, by the microphone's page in sight or a
+    /// `--watch --meters` stream (which knows the first three and `old_effect`): `off`, `waiting`,
     /// `live` (another program records), `listening` (CrossFX keeps the microphone open for them),
     /// `old_effect`, `denied`, `in_use`, `no_microphone` or `no_answer`; `null` outside
     /// `path = "apo"`.

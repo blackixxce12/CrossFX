@@ -221,15 +221,18 @@ impl CaptureMetersView {
         }
     }
 
+    /// Whether the effect that Windows has loaded is still taken for one without meters.
+    fn believes_the_effect_old(&self, now: Instant) -> bool {
+        self.old_effect
+            .is_some_and(|since| now.saturating_duration_since(since) < OLD_EFFECT_FOR)
+    }
+
     /// What is to be done with no meters to show, at `now`: the state to report, and whether the
     /// microphone is to be opened.
     fn without_meters(&mut self, now: Instant) -> (CaptureMetersState, bool) {
         let quiet_since = *self.quiet_since.get_or_insert(now);
         let passed = |since: Instant, time| now.saturating_duration_since(since) >= time;
-        if self
-            .old_effect
-            .is_some_and(|since| !passed(since, OLD_EFFECT_FOR))
-        {
+        if self.believes_the_effect_old(now) {
             self.close_listener("Windows still runs the effect of an earlier version");
             return (CaptureMetersState::OldEffect, false);
         }
@@ -331,13 +334,6 @@ impl<S: System> Engine<S> {
             return;
         }
         self.silence_capture_meters();
-        // Only the page in sight is a reason to open the microphone, and only it says why there
-        // are no meters: its moment without them starts when it comes.
-        if !self.recorders.awake {
-            self.capture_meters.quiet_since = None;
-            self.capture_meters.state = CaptureMetersState::Waiting;
-            return;
-        }
         // An effect that has read a blob says which version of it it knows.
         let mut fresh = self
             .capture_heartbeats
@@ -347,6 +343,19 @@ impl<S: System> Engine<S> {
         if fresh.peek().is_some() {
             let old = fresh.all(|beat| beat.applied_minor < APO_CAPTURE_BLOB_MINOR_METERS);
             self.capture_meters.old_effect = old.then_some(now);
+        }
+        // Only the page in sight is a reason to open the microphone, and its moment without
+        // meters starts when it comes. Of the reasons there are none, a stream is told the one
+        // that is learnt from another program's recording.
+        if !self.recorders.awake {
+            let view = &mut self.capture_meters;
+            view.quiet_since = None;
+            view.state = if view.believes_the_effect_old(now) {
+                CaptureMetersState::OldEffect
+            } else {
+                CaptureMetersState::Waiting
+            };
+            return;
         }
         let (state, open) = self.capture_meters.without_meters(now);
         self.capture_meters.state = state;

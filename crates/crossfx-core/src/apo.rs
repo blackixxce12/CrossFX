@@ -1079,7 +1079,8 @@ pub struct ApoMicrophoneSnapshot {
     pub reason: Option<String>,
     /// PC-sound-in-mic is on while the capture APO path has no lane mixing point.
     pub pc_sound_in_mic_blocked: bool,
-    /// Where the live meters come from while they are looked at.
+    /// Where the live meters come from while they are looked at, or read by a `--watch --meters`
+    /// stream.
     pub meters: CaptureMetersState,
     /// How the effect's echo reference meets the microphone, as the latest meters say.
     pub alignment: Option<CaptureAlignment>,

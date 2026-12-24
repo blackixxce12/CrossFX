@@ -2539,6 +2539,10 @@ fn a_meters_stream_reads_the_meters_and_never_opens_the_microphone() {
     assert_eq!(meters_state(&h), CaptureMetersState::Waiting);
     assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
 
+    // The effect of CrossFX 1.2 has none to give, and the status says so.
+    beats(&mut h, 20, 0, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::OldEffect);
+
     // The stream goes: the effect is told, and the meters are off.
     beats(&mut h, 20, 1, somebody);
     let _ = take_capture_writes(&mut h);
