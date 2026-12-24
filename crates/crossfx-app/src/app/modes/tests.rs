@@ -1672,6 +1672,7 @@ fn capture_snapshot(
         cap_held: Some(true),
         reference_packets: Some(600),
         raw_supported: Some(true),
+        raw_processed: false,
         heartbeat,
         fresh: heartbeat.is_some(),
         engaged: path == "apo" && state == "engaged",
@@ -1690,6 +1691,21 @@ fn capture_snapshot(
             dropped_frames: 3,
             jumps: 4,
         }),
+    }
+}
+
+#[test]
+fn the_pane_knows_whether_the_effect_is_given_raw_too() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    assert!(!a.modes_pane().raw_processed);
+    for raw_processed in [true, false] {
+        a.receive(AudioToUi::ApoMicrophone(Some(
+            crossfx_core::apo::ApoMicrophoneSnapshot {
+                raw_processed,
+                ..capture_snapshot("apo", "engaged", None)
+            },
+        )));
+        assert_eq!(a.modes_pane().raw_processed, raw_processed);
     }
 }
 

@@ -1322,6 +1322,8 @@ impl<S: System> Engine<S> {
         {
             snapshot.state = "not_registered".to_owned();
         }
+        snapshot.raw_processed =
+            matches!(decision.path, MicApoPath::Apo) && self.capture_probe.raw_processed;
         snapshot.meters = self.capture_meters.state;
         snapshot.alignment = self.capture_meters.live().map(|meters| meters.alignment);
         snapshot
@@ -1361,6 +1363,7 @@ impl<S: System> Engine<S> {
             && a.echo == b.echo
             && a.cap_held == b.cap_held
             && a.raw_supported == b.raw_supported
+            && a.raw_processed == b.raw_processed
             && a.fresh == b.fresh
             && a.engaged == b.engaged
             && a.processing == b.processing

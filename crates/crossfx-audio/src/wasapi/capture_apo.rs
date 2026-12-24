@@ -497,6 +497,8 @@ pub(crate) fn status_snapshot(
         cap_held: fresh_hb.map(|hb| hb.cap_held),
         reference_packets: fresh_hb.map(|hb| hb.ref_packets),
         raw_supported,
+        // The engine's, from its probe.
+        raw_processed: false,
         heartbeat: fresh_hb.copied(),
         fresh: fresh_hb.is_some(),
         engaged: session_engaged,

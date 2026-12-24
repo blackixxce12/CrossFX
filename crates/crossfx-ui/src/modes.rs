@@ -1054,6 +1054,9 @@ pub struct ModesPane {
     /// That microphone is not set up, and CrossFX's effect is on it in the port it was in before
     /// (the helper's word, [`crossfx_core::apo_offers::PreviousPort`]).
     pub former_port: bool,
+    /// The effect is on that microphone and is given RAW streams too
+    /// ([`crossfx_core::apo::ApoMicrophoneSnapshot::raw_processed`]).
+    pub raw_processed: bool,
 }
 
 /// The primary action of entry 1 for its current reason (rev 4 R4-D42).
@@ -1712,7 +1715,9 @@ pub fn input_details(entry: InputEntry, pane: &ModesPane) -> ModeDetails {
         InputEntry::Cable => tr(INPUT_DETAILS_CABLE),
     })];
     if entry == InputEntry::Apo {
-        if crossfx_core::apo::BROWSER_RAW.names_browsers() {
+        if pane.raw_processed {
+            // Not unprocessed for certain then, nor processed: Windows decides, as the option says.
+        } else if crossfx_core::apo::BROWSER_RAW.names_browsers() {
             blocks.push(plain(tr(APO_MICROPHONE_LONG_RAW_BROWSER)));
         } else {
             blocks.push(plain(tr(APO_MICROPHONE_LONG_RAW)));
@@ -3574,6 +3579,22 @@ mod tests {
                 .iter()
                 .any(|block| block.caption.as_deref() == Some("No virtual cable installed"))
         );
+    }
+
+    #[test]
+    fn apo_input_details_call_raw_unprocessed_only_where_the_effect_is_not_given_it() {
+        let facts = input_facts_for(SelectedMicrophone::Eligible { registered: true });
+        let mut pane = input_pane(&crossfx_core::AudioInputMode::Auto, facts);
+        let raw_words = |pane: &ModesPane| {
+            input_details(InputEntry::Apo, pane)
+                .blocks
+                .iter()
+                .filter(|block| block.text.contains("RAW"))
+                .count()
+        };
+        assert_eq!(raw_words(&pane), 1);
+        pane.raw_processed = true;
+        assert_eq!(raw_words(&pane), 0);
     }
 
     #[test]

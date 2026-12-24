@@ -3000,3 +3000,28 @@ fn a_microphone_whose_list_leaves_raw_out_is_measured_with_the_effect_on() {
     assert!(h.engine.measure.is_some() && h.engine.capture_session.engaged);
     assert!(!engaged_writes(&mut h).contains(&false));
 }
+
+#[test]
+fn the_status_says_at_once_whether_the_effect_is_given_raw_too() {
+    let mut h = raw_capture_harness(false);
+    assert!(!h.engine.capture_status_snapshot().raw_processed);
+    let probe = capture_apo::CaptureProbe {
+        raw_processed: true,
+        ..h.fake().capture_probe.clone()
+    };
+    h.fake().capture_probe = probe;
+    // Nothing else changes, and the status was told just now.
+    h.engine.capture_status_at = Some(h.now);
+    let _ = h.messages();
+    h.engine.reprobe_capture_facts(h.now);
+    h.engine.publish_capture_status(h.now, false);
+    assert!(latest_microphone(&h).is_some_and(|snapshot| snapshot.raw_processed));
+
+    // Where the effect does not have the microphone, nothing of CrossFX's processes RAW.
+    h.fake().capture_probe.selected = Some(SelectedMicrophone::Ineligible {
+        reason: "vendor_effects",
+    });
+    h.engine.reprobe_capture_facts(h.now);
+    h.engine.publish_capture_status(h.now, false);
+    assert!(latest_microphone(&h).is_some_and(|snapshot| !snapshot.raw_processed));
+}
