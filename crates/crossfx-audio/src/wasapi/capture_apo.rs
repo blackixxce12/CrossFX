@@ -26,6 +26,10 @@ pub(crate) struct CaptureProbe {
     pub selected_name: Option<String>,
     /// Whether the selected microphone supports RAW processing (`RawProcessingSupported`).
     pub raw_supported: Option<bool>,
+    /// Whether CrossFX's effect is on the selected microphone and its mode list lets RAW streams
+    /// through it: they are processed too then, a measurement's included, while the blob is
+    /// engaged.
+    pub raw_processed: bool,
     /// Capture endpoints listing the capture CLSID in composite MFX `,14`.
     pub listed: Vec<String>,
     /// Eligible capture endpoints listing the capture CLSID with their context key.
@@ -493,6 +497,8 @@ pub(crate) fn status_snapshot(
         cap_held: fresh_hb.map(|hb| hb.cap_held),
         reference_packets: fresh_hb.map(|hb| hb.ref_packets),
         raw_supported,
+        // The engine's, from its probe.
+        raw_processed: false,
         heartbeat: fresh_hb.copied(),
         fresh: fresh_hb.is_some(),
         engaged: session_engaged,

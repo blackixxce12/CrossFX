@@ -54,6 +54,7 @@ fn mic_probe(mic: &str) -> capture_apo::CaptureProbe {
         selected_id: Some(mic.to_owned()),
         selected_name: Some("Microphone (Realtek(R) Audio)".to_owned()),
         raw_supported: Some(false),
+        raw_processed: false,
         listed: vec![mic.to_owned()],
         registered: vec![mic.to_owned()],
         missing_context: Vec::new(),
@@ -2659,4 +2660,368 @@ fn the_lane_through_a_cable_asks_nothing_of_the_effect() {
     beats(&mut h, 100, 1, nobody);
     assert!(h.fake().capture_listened.is_empty());
     assert_eq!(meters_state(&h), CaptureMetersState::Off);
+}
+
+// ---- measurements of a microphone whose RAW streams the effect processes too (1.3) ------------
+
+/// The effect on a microphone that supports RAW; `raw_processed`: its mode list names RAW.
+fn raw_capture_harness(raw_processed: bool) -> Harness {
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(true);
+    probe.raw_processed = raw_processed;
+    let mut h = capture_harness_with(
+        vec![speakers(), microphone(), mic2()],
+        AudioMode::Apo,
+        probe,
+    );
+    h.fake().mic_raw = Some(true);
+    start_capture(&mut h);
+    assert!(h.engine.capture_session.engaged);
+    let _ = take_capture_writes(&mut h);
+    h.forget();
+    h
+}
+
+fn measures(h: &Harness) -> bool {
+    h.engine
+        .lanes
+        .input
+        .stream
+        .as_ref()
+        .is_some_and(|stream| stream.plan().capture_only)
+}
+
+/// Whether each capture blob written since the last look was an engaged one.
+fn engaged_writes(h: &mut Harness) -> Vec<bool> {
+    take_capture_writes(h)
+        .iter()
+        .map(|(_, blob)| blob.engaged)
+        .collect()
+}
+
+fn measure_request(generation: u32, mic: &str) -> crossfx_core::calibration::MeasureRequest {
+    crossfx_core::calibration::MeasureRequest {
+        generation,
+        device: speakers().id.clone(),
+        port: String::new(),
+        mic: mic.to_owned(),
+        kind: crossfx_core::calibration::MeasureKind::Bass,
+        listening: crossfx_core::calibration::Listening::Speakers,
+        step: 0,
+    }
+}
+
+/// The wizard asks for its stream and gets it, the effect off.
+fn wizard_measures(h: &mut Harness) {
+    h.send(UiToAudio::CaptureMeasurement(true));
+    h.tick(Duration::from_millis(33));
+    assert!(measures(h));
+    assert_eq!(engaged_writes(h), [false]);
+}
+
+#[test]
+fn the_wizard_hears_raw_only_with_the_effect_that_processes_it_off() {
+    let mut h = raw_capture_harness(true);
+    h.send(UiToAudio::CaptureMeasurement(true));
+    // The word to the effect first, the stream on the next beat.
+    assert_eq!(engaged_writes(&mut h), [false]);
+    assert!(!measures(&h));
+    h.tick(Duration::from_millis(33));
+    assert!(measures(&h));
+    let stream = h.engine.lanes.input.stream.as_ref().expect("the stream");
+    assert_eq!(stream.plan().raw_override, Some(true));
+    assert_eq!(stream.plan().capture, microphone().id);
+    // Long enough for a lease to have been renewed.
+    for _ in 0..100 {
+        h.tick(Duration::from_millis(33));
+    }
+    assert!(measures(&h));
+    assert_eq!(engaged_writes(&mut h), [] as [bool; 0]);
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert!(!measures(&h));
+    assert_eq!(engaged_writes(&mut h), [true], "back once");
+    assert!(h.engine.capture_session.engaged);
+}
+
+#[test]
+fn the_wizard_hears_nothing_until_the_effect_was_told_to_stop() {
+    let mut h = raw_capture_harness(true);
+    h.fake().capture_write_error = Some("0x88890004".to_owned());
+    h.send(UiToAudio::CaptureMeasurement(true));
+    for _ in 0..60 {
+        h.tick(Duration::from_millis(33));
+        assert!(!measures(&h), "the effect may still process its last blob");
+    }
+    h.fake().capture_write_error = None;
+    for _ in 0..8 {
+        h.tick(Duration::from_millis(33));
+    }
+    assert_eq!(engaged_writes(&mut h), [false]);
+    assert!(measures(&h));
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert_eq!(engaged_writes(&mut h), [true]);
+}
+
+#[test]
+fn the_wizard_waits_for_a_running_effect_to_stop_but_not_for_a_dead_one() {
+    let mut h = raw_capture_harness(true);
+    let id = microphone().id;
+    // Another program records RAW: its object is the one the measurement will hear.
+    let beat = |h: &mut Harness, state| {
+        let mut hb = heartbeat(state, 1, 7, h.fake().filetime);
+        hb.mode = crossfx_core::apo::APO_CAPTURE_MODE_RAW;
+        h.fake().capture_raw_heartbeats.insert(id.clone(), hb);
+    };
+    beat(&mut h, ApoAckState::Processing);
+    h.send(UiToAudio::CaptureMeasurement(true));
+    for _ in 0..5 {
+        h.tick(Duration::from_millis(33));
+    }
+    assert!(!measures(&h));
+    beat(&mut h, ApoAckState::Disengaged);
+    h.tick(Duration::from_millis(33));
+    assert!(measures(&h));
+    h.send(UiToAudio::CaptureMeasurement(false));
+
+    // Left behind by an audio engine that is gone, and fresh for five seconds: not waited out.
+    beat(&mut h, ApoAckState::Processing);
+    h.send(UiToAudio::CaptureMeasurement(true));
+    h.tick(Duration::from_millis(500));
+    assert!(!measures(&h));
+    h.tick(Duration::from_millis(600));
+    assert!(measures(&h));
+}
+
+#[test]
+fn whatever_ends_the_wizards_raw_measurement_brings_the_effect_back() {
+    // The stream does not open.
+    let mut h = raw_capture_harness(true);
+    h.fake().refuse_streams = true;
+    h.send(UiToAudio::CaptureMeasurement(true));
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.capture_measurement_failed && !measures(&h));
+    assert_eq!(engaged_writes(&mut h), [false, true]);
+    // The next attempt is a new one.
+    h.fake().refuse_streams = false;
+    h.send(UiToAudio::CaptureMeasurement(false));
+    wizard_measures(&mut h);
+
+    // The stream ends on its own.
+    h.engine.stop_lane(IN, crate::wasapi::Stop::Keep);
+    h.engine.on_capture_measurement_ended();
+    h.tick(Duration::from_millis(33));
+    assert_eq!(engaged_writes(&mut h), [true]);
+
+    // Sleep, and the power switch: off for as long as they last, and back after them.
+    let mut h = raw_capture_harness(true);
+    wizard_measures(&mut h);
+    h.send(UiToAudio::SystemSleeping(true));
+    assert!(!measures(&h));
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert!(!h.engine.capture_session.engaged);
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.capture_session.engaged);
+
+    let mut h = raw_capture_harness(true);
+    wizard_measures(&mut h);
+    let power = |want| UiToAudio::SetAsDefault {
+        direction: IN,
+        want,
+    };
+    h.send(power(false));
+    assert!(!measures(&h));
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert!(!h.engine.capture_session.engaged);
+    h.send(power(true));
+    assert!(h.engine.capture_session.engaged);
+}
+
+#[test]
+fn another_microphone_ends_the_pause_of_the_measured_one() {
+    // The wizard's: the effect goes to the microphone picked now, which gives RAW unprocessed.
+    let mut h = raw_capture_harness(true);
+    wizard_measures(&mut h);
+    let mut other = mic_probe(&mic2().id);
+    other.raw_supported = Some(true);
+    h.fake().capture_probe = other;
+    h.send(UiToAudio::SelectDevice {
+        node_name: mic2().id.clone(),
+        direction: IN,
+    });
+    h.engine.devices_dirty = true;
+    h.tick(Duration::from_millis(33));
+    assert_eq!(
+        h.engine.capture_session.active_endpoint,
+        Some(mic2().id.clone())
+    );
+
+    // The output calibration's.
+    let mut h = raw_capture_harness(true);
+    h.send(UiToAudio::Measure(measure_request(1, &microphone().id)));
+    assert!(h.engine.measure.is_some() && !h.engine.capture_session.engaged);
+    h.fake().capture_probe = mic_probe(&mic2().id);
+    h.send(UiToAudio::SelectDevice {
+        node_name: mic2().id.clone(),
+        direction: IN,
+    });
+    assert_eq!(
+        h.engine.capture_session.active_endpoint,
+        Some(mic2().id.clone())
+    );
+}
+
+#[test]
+fn a_measured_microphone_that_went_away_comes_back_with_its_effect() {
+    let mut h = raw_capture_harness(true);
+    let probe = h.fake().capture_probe.clone();
+    let list = |h: &mut Harness, endpoints: Vec<Endpoint>, probe: capture_apo::CaptureProbe| {
+        h.fake().endpoints = endpoints;
+        h.fake().capture_probe = probe;
+        h.send(UiToAudio::RescanDevices);
+    };
+    let gone = capture_apo::CaptureProbe {
+        selected: None,
+        selected_id: None,
+        raw_supported: None,
+        raw_processed: false,
+        listed: Vec::new(),
+        registered: Vec::new(),
+        ..probe.clone()
+    };
+    wizard_measures(&mut h);
+    list(&mut h, vec![speakers(), mic2()], gone.clone());
+    assert!(!measures(&h) && !h.engine.capture_session.engaged);
+    h.send(UiToAudio::CaptureMeasurement(false));
+    list(
+        &mut h,
+        vec![speakers(), microphone(), mic2()],
+        probe.clone(),
+    );
+    assert!(h.engine.capture_session.engaged);
+
+    h.send(UiToAudio::Measure(measure_request(1, &microphone().id)));
+    assert!(h.engine.measure.is_some() && !h.engine.capture_session.engaged);
+    list(&mut h, vec![speakers(), mic2()], gone);
+    h.send(UiToAudio::StopMeasure { generation: 1 });
+    list(&mut h, vec![speakers(), microphone(), mic2()], probe);
+    assert!(h.engine.capture_session.engaged);
+}
+
+#[test]
+fn the_output_calibration_opens_the_microphone_with_the_effect_already_off() {
+    use crossfx_core::calibration::MeasureFault;
+    let mut h = raw_capture_harness(true);
+    let id = microphone().id;
+    let back = |h: &mut Harness, why: &str| {
+        assert!(h.engine.measure.is_none(), "{why}");
+        assert!(h.engine.capture_session.engaged, "{why}");
+        assert_eq!(engaged_writes(h), [true], "{why}");
+        h.fake().measure_workers.clear();
+    };
+
+    // Stopped by the window.
+    h.send(UiToAudio::Measure(measure_request(1, &id)));
+    assert_eq!(h.fake().measure_workers, [(id.clone(), Some(false))]);
+    assert_eq!(engaged_writes(&mut h), [false]);
+    h.send(UiToAudio::StopMeasure { generation: 1 });
+    back(&mut h, "stopped");
+
+    // Followed to its own end: off all the while, for longer than the lease's renewal.
+    h.send(UiToAudio::Measure(measure_request(2, &id)));
+    assert_eq!(engaged_writes(&mut h), [false]);
+    let mut beats = 0;
+    while h.engine.measure.is_some() {
+        assert!(!h.engine.capture_session.engaged);
+        assert!(h.fake().capture_writes.is_empty());
+        beats += 1;
+        assert!(beats < 1_000, "the measurement never ended");
+        h.tick(Duration::from_millis(33));
+    }
+    assert!(beats > 61, "{beats} beats");
+    assert!(h.messages().contains(&AudioToUi::Measurement {
+        generation: 2,
+        outcome: Err(MeasureFault::Interrupted),
+    }));
+    back(&mut h, "finished");
+
+    // One in place of another: no word to the effect between the two.
+    h.send(UiToAudio::Measure(measure_request(3, &id)));
+    h.send(UiToAudio::Measure(measure_request(4, &id)));
+    assert_eq!(engaged_writes(&mut h), [false]);
+    // Asleep: off as everything is, and back when the system wakes.
+    h.send(UiToAudio::SystemSleeping(true));
+    assert!(h.engine.measure.is_none() && !h.engine.capture_session.engaged);
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(Duration::from_millis(33));
+    back(&mut h, "woken");
+}
+
+#[test]
+fn the_output_calibration_is_refused_while_the_effect_cannot_be_switched_off() {
+    use crossfx_core::calibration::MeasureRefusal;
+    let mut h = raw_capture_harness(true);
+    h.fake().capture_write_error = Some("0x88890004".to_owned());
+    h.send(UiToAudio::Measure(measure_request(1, &microphone().id)));
+    assert!(h.messages().contains(&AudioToUi::MeasureRefused {
+        generation: 1,
+        reason: MeasureRefusal::MicNotRaw,
+    }));
+    assert!(h.engine.measure.is_none() && !h.engine.measurement_hold);
+    assert!(h.fake().measure_workers.is_empty(), "nothing was opened");
+    h.fake().capture_write_error = None;
+    h.tick(Duration::from_millis(250));
+    assert!(h.engine.capture_session.engaged, "the effect goes on");
+    h.send(UiToAudio::Measure(measure_request(2, &microphone().id)));
+    assert!(h.engine.measure.is_some());
+}
+
+/// As in 1.2: a RAW stream passes the effect by, and other programs keep theirs processed.
+#[test]
+fn a_microphone_whose_list_leaves_raw_out_is_measured_with_the_effect_on() {
+    let mut h = raw_capture_harness(false);
+    h.send(UiToAudio::CaptureMeasurement(true));
+    assert!(measures(&h), "at once");
+    for _ in 0..100 {
+        h.tick(Duration::from_millis(33));
+    }
+    h.send(UiToAudio::CaptureMeasurement(false));
+    h.send(UiToAudio::Measure(measure_request(1, &microphone().id)));
+    assert!(h.engine.measure.is_some());
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.capture_session.engaged);
+    assert!(!engaged_writes(&mut h).contains(&false));
+
+    // Nor does the measurement of another microphone concern the effect.
+    let mut h = raw_capture_harness(true);
+    h.send(UiToAudio::Measure(measure_request(1, &mic2().id)));
+    assert_eq!(h.fake().measure_workers.len(), 1);
+    h.tick(Duration::from_millis(33));
+    assert!(h.engine.measure.is_some() && h.engine.capture_session.engaged);
+    assert!(!engaged_writes(&mut h).contains(&false));
+}
+
+#[test]
+fn the_status_says_at_once_whether_the_effect_is_given_raw_too() {
+    let mut h = raw_capture_harness(false);
+    assert!(!h.engine.capture_status_snapshot().raw_processed);
+    let probe = capture_apo::CaptureProbe {
+        raw_processed: true,
+        ..h.fake().capture_probe.clone()
+    };
+    h.fake().capture_probe = probe;
+    // Nothing else changes, and the status was told just now.
+    h.engine.capture_status_at = Some(h.now);
+    let _ = h.messages();
+    h.engine.reprobe_capture_facts(h.now);
+    h.engine.publish_capture_status(h.now, false);
+    assert!(latest_microphone(&h).is_some_and(|snapshot| snapshot.raw_processed));
+
+    // Where the effect does not have the microphone, nothing of CrossFX's processes RAW.
+    h.fake().capture_probe.selected = Some(SelectedMicrophone::Ineligible {
+        reason: "vendor_effects",
+    });
+    h.engine.reprobe_capture_facts(h.now);
+    h.engine.publish_capture_status(h.now, false);
+    assert!(latest_microphone(&h).is_some_and(|snapshot| !snapshot.raw_processed));
 }

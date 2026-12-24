@@ -1439,15 +1439,16 @@ impl SettingsState {
         }
     }
 
-    /// The RAW hint only where the microphone supports RAW, its browser variant chosen by
-    /// `BROWSER_RAW` (the Voice Clarity note lives in the selector's Details).
+    /// The RAW hint only where the microphone supports RAW and the effect is not given RAW streams
+    /// too, its browser variant chosen by `BROWSER_RAW` (the Voice Clarity note lives in the
+    /// selector's Details).
     #[must_use]
     pub fn capture_raw_hint(&self) -> Option<String> {
         let snapshot = self
             .capture_microphone
             .as_ref()
             .filter(|snapshot| snapshot.path == "apo")?;
-        (snapshot.raw_supported == Some(true)).then(|| {
+        (snapshot.raw_supported == Some(true) && !snapshot.raw_processed).then(|| {
             if crossfx_core::apo::BROWSER_RAW.names_browsers() {
                 tr(MIC_CAPTURE_RAW_HINT)
             } else {
@@ -10672,6 +10673,24 @@ mod tests {
         let old = hover("apo", CaptureMetersState::OldEffect, None);
         assert_eq!(old.as_deref(), Some(MIC_METERS_OLD_EFFECT));
         assert_eq!(hover("cable", CaptureMetersState::Listening, None), None);
+    }
+
+    #[test]
+    fn the_raw_hint_is_not_said_where_the_effect_gets_raw_too() {
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        let mut state = microphone_state();
+        let mut hint = |raw_processed| {
+            state.capture_microphone = Some(ApoMicrophoneSnapshot {
+                path: "apo".to_owned(),
+                raw_supported: Some(true),
+                raw_processed,
+                ..ApoMicrophoneSnapshot::default()
+            });
+            (state.capture_raw_hint(), state.capture_path_hover())
+        };
+        let said = hint(false).0.expect("the hint");
+        assert!(said.contains("unprocessed"), "{said}");
+        assert_eq!(hint(true), (None, None));
     }
 
     #[test]

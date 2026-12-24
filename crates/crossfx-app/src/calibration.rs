@@ -986,7 +986,9 @@ impl CalibrationState {
             self.awake = true;
             commands.push(Command::KeepInputAwake(true));
         }
-        // Capture APO path: RAW bypasses the effect, so the blob stays engaged. Otherwise the
+        // Capture APO path: a RAW stream needs no hold. It passes the effect by, or, where the
+        // microphone's mode list gives the effect RAW too, the engine itself has the effect off
+        // for as long as the measurement is asked for, before it opens the stream. Otherwise the
         // blob is disengaged first and the wizard waits for the acknowledgement with a new lock
         // counter before measuring (plan 3.2, the P6-style bound).
         self.capture_active = false;
@@ -2863,7 +2865,7 @@ mod capture_hold_tests {
     }
 
     #[test]
-    fn raw_capture_holds_nothing_and_keeps_the_blob_engaged() {
+    fn raw_capture_asks_for_no_hold() {
         let t0 = Instant::now();
         let idle = Meters::default();
         let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(true));

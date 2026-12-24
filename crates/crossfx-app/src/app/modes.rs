@@ -626,6 +626,10 @@ impl App {
             input: self.audio_input.clone(),
             microphone: self.effects_microphone(),
             former_port: self.knows_former_port(),
+            raw_processed: self
+                .apo_microphone
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.raw_processed),
         }
     }
 

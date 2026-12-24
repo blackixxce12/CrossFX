@@ -1061,6 +1061,9 @@ pub struct ApoMicrophoneSnapshot {
     pub reference_packets: Option<u64>,
     /// Whether the selected microphone supports RAW processing.
     pub raw_supported: Option<bool>,
+    /// Whether the effect is on the microphone and Windows is told to give it the RAW streams too,
+    /// so that an application which opens one may well get it processed.
+    pub raw_processed: bool,
     /// The latest capture heartbeat read from the `Volatile` store.
     pub heartbeat: Option<ApoCaptureHeartbeat>,
     /// Whether the heartbeat is fresh (not in the future, at most 5 s old, non-zero pid).
