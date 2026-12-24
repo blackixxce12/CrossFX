@@ -179,6 +179,8 @@ function createCrossfx(env) {
   const winAddListener = win.addEventListener;
   const winRemoveListener = win.removeEventListener;
   const winDispatch = win.dispatchEvent;
+  // The badge's shadow root is made with the native, past the script's own hook and any later patch.
+  const nativeAttachShadow = safeRead(safeRead(safeRead(win, 'Element'), 'prototype'), 'attachShadow');
   const winReceiver = crossfxPickReceiver(ReflectApply, winRemoveListener, win, ['crossfx-probe', function () {}, true]);
   const EventCtor = win.Event;
   // The in-page reverb's context (§4.6), taken now like the other natives; null where the
@@ -256,6 +258,20 @@ function createCrossfx(env) {
   const PAGE_WORD_MAX = 60;
   const HOLD_RATE_MIN = 1.05;
   const HOLD_RATE = 2;
+  // The badge (R-8): the smallest frame that gets one (most advertisements are smaller), how often a
+  // page that takes it out gets it back, its first place from the left and the bottom (above the
+  // controls of a player that fills the frame), and how far a press moves before it is a drag.
+  const BADGE_MIN_WIDTH = 300;
+  const BADGE_MIN_HEIGHT = 150;
+  const BADGE_RETURNS = 3;
+  const BADGE_X = 12;
+  const BADGE_Y = 64;
+  const DRAG_FROM = 4;
+  // What happens on the badge is not also a click or a key on the player behind it.
+  const BADGE_KEEPS = ObjectFreeze([
+    'click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend',
+    'keydown', 'keypress', 'keyup',
+  ]);
   const STEP = 0.05;                     // one press of Slower or Faster
   const HOLD_MAX_MS = 600000;            // Hold ends by itself: its keyup may never come
   // The listeners of the page's keys, there only while a key is set.
@@ -551,6 +567,18 @@ function createCrossfx(env) {
   let heldCode = '';
   let holdTimer = null;
   let eaten = [];
+  // The badge and its panel (R-8): its nodes while it is there, and what lasts until the reload.
+  const badge = {
+    nodes: null,
+    gone: false,                 // hidden by the user, taken out too often, or not possible here
+    returns: 0,
+    open: false,
+    x: BADGE_X,                  // where the user wants it; it is shown inside the frame
+    y: BADGE_Y,
+    drag: null,
+    dragged: false,              // the click that ends a drag is none
+    layout: '',
+  };
   // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
   const fx = {
     ctx: null,
@@ -601,6 +629,7 @@ function createCrossfx(env) {
   const gestureListener = guard(onGesture);
   const loopListener = guard(onLoopEvent);
   const keyListener = guard(onKeyEvent);
+  const fullscreenListener = guard(liftBadge);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
 
@@ -642,7 +671,11 @@ function createCrossfx(env) {
         } catch (e) { /* the other elements still go back */ }
       });
     };
-    const steps = [restoreEach, dropPageTools, stopTimers, stopAudioTimers, keepAllAudible, dropGuard, dropHooks];
+    const deafen = function () {
+      hearKeys(false);
+    };
+    const steps = [restoreEach, dropLoop, endHold, deafen, removeBadge, stopTimers, stopAudioTimers, keepAllAudible,
+      dropGuard, dropHooks];
     for (let i = 0; i < steps.length; i++) {
       try {
         steps[i]();
@@ -3322,13 +3355,15 @@ function createCrossfx(env) {
     if (tools === null || !(tools.badge || toolKey(tools, 'loop') !== null)) dropLoop();
     if (tools === null || toolKey(tools, 'hold') === null) endHold();
     hearKeys(tools !== null && tools.keys.length > 0);
+    showBadge();
   }
-  // With the fail-safe, the quiet state and a fault. A speed set on this page is kept: after a
+  // With the fail-safe and the quiet state; a fault does the same step by step. A speed set on this page is kept: after a
   // fail-safe it comes back with the rest (takeState says when it ends).
   function dropPageTools() {
     dropLoop();
     endHold();
     hearKeys(false);
+    removeBadge();
   }
   // How much of the element is seen in the frame, in CSS pixels squared; 0 for a sound alone.
   function visibleArea(el) {
@@ -3348,6 +3383,8 @@ function createCrossfx(env) {
     let best = null;
     let bestMarks = null;
     forEachRecord(function (rec) {
+      // An element out of the document tells no listener that it plays (Spotify's).
+      if (rec.startedAt < 0 && isPlaying(rec.el)) rec.startedAt = now();
       if (rec.startedAt < 0 || !fits(rec)) return;
       const marks = [isPlaying(rec.el) ? 1 : 0, isAudible(rec) ? 1 : 0, visibleArea(rec.el), rec.startedAt];
       let better = best === null;
@@ -3382,6 +3419,7 @@ function createCrossfx(env) {
     rearmAll();
     applyAll();
     reverbEvaluate(null, false);
+    showBadge();
   }
   // The speed without one set here: the mode's, or in Normal the player's own.
   function ownSpeed() {
@@ -3407,6 +3445,7 @@ function createCrossfx(env) {
     forEachRecord(function (rec) {
       if (!rec.ours && canSpeed(rec) && readRateValue(rec.el, 'playbackRate') !== 1) writeRateValue(rec.el, 'playbackRate', 1);
     });
+    showBadge();
   }
   function startHold(code) {
     heldCode = code;
@@ -3570,11 +3609,14 @@ function createCrossfx(env) {
   }
   function dropLoop() {
     stopLoopTimers();
+    let dropped = false;
     forEachRecord(function (rec) {
       if (rec.loop === null) return;
       rec.loop = null;
       hearLoop(rec.el, false);
+      dropped = true;
     });
+    if (dropped) showBadge();
   }
   // One key or button, in turn: A here, B here, no repeat.
   function loopNext() {
@@ -3595,6 +3637,7 @@ function createCrossfx(env) {
     } else {
       dropLoop();
     }
+    showBadge();
   }
   // B may be before A: they change places. Too short a stretch is not taken, and B still waits.
   function setLoopEnd(rec) {
@@ -3702,6 +3745,248 @@ function createCrossfx(env) {
         ReflectApply(PromiseThen, promise, [undefined, function () {}]);
       }
     } catch (e) { /* it stays at A */ }
+  }
+
+  // The badge (R-8): "CFX 0.85x" in a corner of a frame with a player, and behind it a panel with
+  // the same actions as the keys. In a closed shadow tree, made of nodes and text alone, each style
+  // set by `style.setProperty`: a strict Content-Security-Policy and Trusted Types refuse none of
+  // that. A page can see that the node is there, and so that CrossFX is installed; the settings say
+  // so. No timer: it is drawn anew with an answer of CrossFX and with what the user does here.
+  function isLive(rec) {
+    const duration = safeRead(rec.el, 'duration');
+    return !isStream(rec.el) && (rec.siteLive || rec.grownLive || duration === Infinity
+      || (typeof duration === 'number' && duration > LIVE_DURATION_S));
+  }
+  function deservesBadge(rec) {
+    return canLoop(rec) || isLive(rec);
+  }
+  function showBadge() {
+    try {
+      drawBadge();
+    } catch (e) {
+      // A document it cannot live in (an SVG or XML file, say): the page goes without it.
+      badge.gone = true;
+      removeBadge();
+    }
+  }
+  function drawBadge() {
+    const tools = pageTools();
+    const wanted = tools !== null && tools.badge && !badge.gone
+      && win.innerWidth >= BADGE_MIN_WIDTH && win.innerHeight >= BADGE_MIN_HEIGHT;
+    const rec = wanted ? pickPlayer(deservesBadge) : null;
+    if (rec === null) {
+      removeBadge();
+      return;
+    }
+    if (badge.nodes === null) {
+      badge.nodes = buildBadge();
+      attachBadge();
+      listen('fullscreenchange', fullscreenListener, CAPTURE_PASSIVE);
+    } else if (safeRead(badge.nodes.host, 'isConnected') !== true) {
+      // A page that rebuilds itself takes it out unknowingly; one that insists has its way.
+      badge.returns++;
+      if (badge.returns > BADGE_RETURNS) {
+        badge.gone = true;
+        removeBadge();
+        return;
+      }
+      attachBadge();
+    }
+    const n = badge.nodes;
+    const words = tools.text;
+    const live = isLive(rec);
+    const rate = readRateValue(rec.el, 'playbackRate');
+    const speed = (typeof rate === 'number' && NumberIsFinite(rate) ? numToFixed(rate, 2) : '1.00') + '\u00d7';
+    const source = live ? words.live : local.hold || local.rate !== null ? words.tab : applied.rule ? words.rule : words.mode;
+    const loop = loopedRecord();
+    setText(n.badge, 'CFX ' + speed);
+    setAttribute(n.badge, 'aria-expanded', badge.open ? 'true' : 'false');
+    setAttribute(n.box, 'aria-label', words.mode);
+    setText(n.source, source !== '' ? speed + ' \u00b7 ' + source : speed);
+    setAttribute(n.slower, 'aria-label', words.slower);
+    setAttribute(n.faster, 'aria-label', words.faster);
+    setText(n.reset, words.reset !== '' ? words.reset : '1\u00d7');
+    setText(n.loop, (loop === null ? words.set_a : loop.loop.b < 0 ? words.set_b : words.stop) || 'A\u2013B');
+    setAttribute(n.hide, 'aria-label', words.hide);
+    const still = !anySpeedable();
+    setDisabled(n.slower, still);
+    setDisabled(n.faster, still);
+    setDisabled(n.reset, still);
+    setDisabled(n.loop, loop === null && pickPlayer(canLoop) === null);
+    if (badge.open !== n.shown) {
+      n.shown = badge.open;
+      setStyles(n.box, { display: badge.open ? 'flex' : 'none' }, '');
+    }
+    // Measured only when its size or the frame's may have changed.
+    const layout = win.innerWidth + ' ' + win.innerHeight + ' ' + badge.open + ' ' + n.said;
+    if (layout !== badge.layout) {
+      badge.layout = layout;
+      placeBadge();
+    }
+  }
+  function setStyles(node, styles, priority) {
+    const style = node.style;
+    for (const name in styles) {
+      if (hasOwn(styles, name)) style.setProperty(name, styles[name], priority);
+    }
+  }
+  // Only what differs is written: a screen reader is told of changes, not of every answer.
+  function setText(node, value) {
+    if (node.textContent === value) return;
+    node.textContent = value;
+    badge.nodes.said++;
+  }
+  function setAttribute(node, name, value) {
+    if (value === '') node.removeAttribute(name);
+    else if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  function setDisabled(node, value) {
+    if (node.disabled === value) return;
+    node.disabled = value;
+    setStyles(node, { opacity: value ? '0.45' : '1', cursor: value ? 'default' : 'pointer' }, '');
+  }
+  function buildBadge() {
+    const doc = win.document;
+    const make = function (name, parent, styles) {
+      const node = doc.createElement(name);
+      if (styles !== null) setStyles(node, styles, '');
+      if (parent !== null) parent.appendChild(node);
+      return node;
+    };
+    // The host stands in the page: nothing of the page's style may reach it, or come through it.
+    const host = make('div', null, null);
+    setStyles(host, {
+      all: 'initial', position: 'fixed', left: BADGE_X + 'px', bottom: BADGE_Y + 'px', top: 'auto', right: 'auto',
+      'z-index': '2147483647', display: 'block', width: 'max-content', 'max-width': '100vw', direction: 'ltr',
+      'color-scheme': 'dark', color: '#ffffff', font: '13px/1.4 system-ui, sans-serif',
+    }, 'important');
+    const root = ReflectApply(nativeAttachShadow, host, [{ mode: 'closed' }]);
+    // The badge first, for the keyboard; the panel opens above it.
+    const frame = make('div', root, {
+      display: 'flex', 'flex-direction': 'column-reverse', 'align-items': 'flex-start', gap: '6px',
+    });
+    const face = {
+      background: '#1b1b1f', color: '#ffffff', border: '1px solid #8a8a94', 'border-radius': '6px', font: 'inherit',
+      margin: '0', 'box-sizing': 'border-box',
+    };
+    const button = function (parent, label, act) {
+      const node = make('button', parent, face);
+      setStyles(node, { background: '#33343a', padding: '3px 9px', 'min-width': '28px', 'min-height': '28px',
+        cursor: 'pointer' }, '');
+      node.setAttribute('type', 'button');
+      node.setAttribute('dir', 'auto');
+      node.textContent = label;
+      onBadge(node, 'click', act);
+      return node;
+    };
+    const handle = button(frame, 'CFX', function (event) {
+      const dragged = badge.dragged && safeRead(event, 'detail') !== 0;   // 0: by the keyboard
+      badge.dragged = false;
+      if (dragged) return;
+      badge.open = !badge.open;
+      showBadge();
+    });
+    setStyles(handle, { background: '#1b1b1f', padding: '2px 8px', 'touch-action': 'none', 'user-select': 'none' }, '');
+    const box = make('div', frame, face);
+    setStyles(box, { display: 'none', 'flex-direction': 'column', gap: '6px', padding: '8px', 'max-width': '300px' }, '');
+    box.setAttribute('role', 'group');
+    const source = make('div', box, null);
+    source.setAttribute('role', 'status');
+    source.setAttribute('dir', 'auto');
+    const row = make('div', box, { display: 'flex', 'flex-wrap': 'wrap', gap: '6px' });
+    const nodes = {
+      host: host, badge: handle, box: box, source: source, shown: false, said: 0,
+      slower: button(row, '\u2212', function () { stepRate(-STEP); }),
+      faster: button(row, '+', function () { stepRate(STEP); }),
+      reset: button(row, '', resetRate),
+      loop: button(row, '', loopNext),
+      hide: button(row, '\u00d7', function () {
+        badge.gone = true;
+        removeBadge();
+      }),
+    };
+    onBadge(handle, 'pointerdown', startDrag);
+    onBadge(handle, 'pointermove', moveDrag);
+    onBadge(handle, 'pointerup', endDrag);
+    onBadge(handle, 'pointercancel', endDrag);
+    for (let i = 0; i < BADGE_KEEPS.length; i++) onBadge(frame, BADGE_KEEPS[i], keepEvent);
+    onBadge(frame, 'keydown', function (event) {
+      if (safeRead(event, 'key') !== 'Escape' || !badge.open) return;
+      badge.open = false;
+      handle.focus();
+      showBadge();
+    });
+    return nodes;
+  }
+  // The user's own events only: a page cannot press these buttons.
+  function onBadge(node, type, act) {
+    node.addEventListener(type, guard(function (event) {
+      if (safeRead(event, 'isTrusted') === true) act(event);
+    }));
+  }
+  function keepEvent(event) {
+    event.stopPropagation();
+    // The focus stays where it was, on the player: the site's own keys go on working.
+    if (safeRead(event, 'type') === 'mousedown') event.preventDefault();
+  }
+  function attachBadge() {
+    win.document.documentElement.appendChild(badge.nodes.host);
+    liftBadge();
+  }
+  // Over an element in full screen, which covers everything but the top layer. Without popovers in
+  // the engine there is no badge in full screen.
+  function liftBadge() {
+    if (badge.nodes === null) return;
+    const host = badge.nodes.host;
+    try {
+      // Out of the top layer first, so that it goes back in above what came since.
+      if (host.hasAttribute('popover')) host.removeAttribute('popover');
+      if (safeRead(win.document, 'fullscreenElement') == null || typeof host.showPopover !== 'function') return;
+      host.setAttribute('popover', 'manual');
+      host.showPopover();
+    } catch (e) { /* it stays under the full screen */ }
+  }
+  function placeBadge() {
+    const box = badge.nodes.host.getBoundingClientRect();
+    setStyles(badge.nodes.host, {
+      left: clamp(badge.x, 0, MathMax(win.innerWidth - box.width, 0)) + 'px',
+      bottom: clamp(badge.y, 0, MathMax(win.innerHeight - box.height, 0)) + 'px',
+    }, 'important');
+  }
+  function startDrag(event) {
+    badge.dragged = false;
+    if (event.button !== 0) return;
+    const box = badge.nodes.host.getBoundingClientRect();
+    badge.drag = { x: event.clientX, y: event.clientY, left: box.left, bottom: win.innerHeight - box.bottom };
+    try {
+      badge.nodes.badge.setPointerCapture(event.pointerId);
+    } catch (e) { /* it follows as long as the pointer is on it */ }
+  }
+  function moveDrag(event) {
+    const drag = badge.drag;
+    if (drag === null || badge.nodes === null) return;
+    const x = event.clientX - drag.x;
+    const y = event.clientY - drag.y;
+    if (!badge.dragged && MathAbs(x) + MathAbs(y) <= DRAG_FROM) return;
+    badge.dragged = true;
+    badge.x = drag.left + x;
+    badge.y = drag.bottom - y;
+    placeBadge();
+  }
+  function endDrag() {
+    badge.drag = null;
+  }
+  function removeBadge() {
+    const nodes = badge.nodes;
+    if (nodes === null) return;
+    badge.nodes = null;
+    badge.drag = null;
+    badge.open = false;
+    badge.layout = '';
+    unlisten('fullscreenchange', fullscreenListener, true);
+    try {
+      nodes.host.remove();
+    } catch (e) { /* not in the page any more */ }
   }
 
   // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
@@ -4291,6 +4576,8 @@ function createCrossfx(env) {
       tools: {
         keysOn: keysOn,
         holding: heldCode,
+        badge: badge.nodes,
+        badgeGone: badge.gone,
         loopNext: loopNext,
         loop: function () {
           const rec = loopedRecord();

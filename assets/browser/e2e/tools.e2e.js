@@ -1,12 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The page tools in real engines (1.3.0): the page's keys with Hold (R-7) and the
-// A-B repeat (R-9).
+// The page tools in real engines (1.3.0): the page's keys with Hold (R-7), the A-B
+// repeat (R-9), and the badge (R-8) under a strict policy, in full screen and by the keyboard.
 'use strict';
 
 // `page` of /v1/state as CrossFX 1.3.0 serves it with the suggested keys, without the badge.
 const KEYS = [['slower', 'KeyZ'], ['faster', 'KeyX'], ['reset', 'KeyC'], ['hold', 'KeyV'], ['loop', 'KeyB']]
   .map(([action, code]) => ({ a: action, c: code, s: true }));
 const TOOLS = { badge: false, hold_rate: 2, keep_pitch: false, keys: KEYS, text: {} };
+
+const WORDS = { mode: 'Speed mode of CrossFX', rule: 'Rule for this site', tab: 'This tab only', slower: 'Slower',
+  faster: 'Faster', reset: 'Normal speed', set_a: 'Set A', set_b: 'Set B', stop: 'Stop repeat',
+  hide: 'Hide until reload', live: 'Live stream: the speed stays normal' };
+const BADGE = { badge: true, hold_rate: 2, keep_pitch: false, keys: [], text: WORDS };
+
+// The badge as tools.html has it: its texts, where its parts are, and whether a click there would
+// meet it (elementFromPoint gives the host for anything in its closed tree).
+function badgeOf(page) {
+  return page.evaluate(() => {
+    const n = window.__crossfxE2E.copies[0].debug().tools.badge;
+    if (n === null) return null;
+    const middle = (node) => {
+      const box = node.getBoundingClientRect();
+      const at = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      return Object.assign(at, { met: box.width > 0 && document.elementFromPoint(at.x, at.y) === n.host });
+    };
+    return { text: n.badge.textContent, source: n.source.textContent, open: n.badge.getAttribute('aria-expanded') === 'true',
+      badge: middle(n.badge), faster: middle(n.faster), hide: middle(n.hide), focused: document.activeElement === n.host,
+      full: document.fullscreenElement !== null, position: getComputedStyle(n.host).position };
+  });
+}
 
 function player(page) {
   return page.evaluate(() => {
@@ -137,6 +159,105 @@ module.exports = [
       h.assert((await player(page)).rate === 1, 'the key does nothing any more');
       h.assert(h.crossfx.stateQueries().every((q) => Object.keys(q).every((name) => 'cvimprqxthejwosdkz'.includes(name))),
         'no query says anything of the keys');
+    },
+  },
+  {
+    // Nothing is evaluated in this page: whether Playwright's own evaluation passes the policy is
+    // no question of ours. The page logs how things stand (badge.html).
+    name: 'tools: under a strict Content-Security-Policy with Trusted Types the badge is there, styled, and works',
+    async run(h) {
+      h.crossfx.serve({ mode: 'slowed', rate: 0.85, page: BADGE });
+      const page = await h.page();
+      let last = null;
+      page.on('console', (message) => {
+        const text = message.text();
+        if (text.startsWith('e2e-badge ')) last = JSON.parse(text.slice('e2e-badge '.length));
+      });
+      const until = (what, test) => h.waitFor(what, () => (last !== null && test(last) ? last : false));
+      await page.goto(h.url('player', 'badge.html'));
+      const start = await until('the page', (r) => r.play !== null);
+      await page.mouse.click(start.play.x, start.play.y);
+      const shown = await until('the badge', (r) => r.badge !== null && r.rate === 0.85);
+      h.note(JSON.stringify(shown));
+      h.assert(shown.badge.text === 'CFX 0.85\u00d7', 'its text: ' + JSON.stringify(shown.badge));
+      h.assert(shown.badge.position === 'fixed' && shown.badge.met && shown.badge.x < 200,
+        'its style took hold, in the corner: ' + JSON.stringify(shown.badge));
+      await page.mouse.click(shown.badge.x, shown.badge.y);
+      const open = await until('the panel', (r) => r.badge !== null && r.badge.faster !== null);
+      await page.mouse.click(open.badge.faster.x, open.badge.faster.y);
+      await until('Faster', (r) => Math.abs(r.rate - 0.9) < 0.001 && r.badge.text === 'CFX 0.90\u00d7');
+      await page.mouse.click(open.badge.hide.x, open.badge.hide.y);
+      await until('hidden', (r) => r.badge === null);
+      await h.sleep(600);
+      h.assert(last.badge === null, 'it stays hidden');
+      h.assert(last.violations.length === 0, 'no violation of the policy: ' + JSON.stringify(last.violations));
+    },
+  },
+  {
+    name: 'tools: the badge by the keyboard, over the full screen, and gone with the power',
+    async run(h) {
+      h.crossfx.serve({ page: BADGE });
+      const page = await startPlayer(h);
+      const shown = await h.waitFor('the badge', async () => {
+        const b = await badgeOf(page);
+        return b !== null && b.badge.met ? b : false;
+      });
+      h.assert(shown.text === 'CFX 1.00\u00d7' && !shown.open, 'in Normal: ' + JSON.stringify(shown));
+      h.assert((await player(page)).rate === 1, 'and nothing is changed');
+      // From the last field on: the page's own controls, then the badge, the last in the page.
+      await page.click('#full', { trial: true });
+      await page.evaluate(() => document.getElementById('full').focus());
+      await page.keyboard.press('Tab');
+      await h.waitFor('the focus on the badge', async () => (await badgeOf(page)).focused);
+      await page.keyboard.press('Enter');
+      await h.waitFor('the panel open', async () => (await badgeOf(page)).open);
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Enter');
+      await h.waitFor('Faster by the keyboard', async () => (await badgeOf(page)).text === 'CFX 1.05\u00d7');
+      await page.keyboard.press('Escape');
+      const closed = await h.waitFor('the panel closed', async () => {
+        const b = await badgeOf(page);
+        return b.open ? false : b;
+      });
+      h.assert(closed.focused, 'the focus stays on the badge');
+
+      await page.click('#full');
+      let full = null;
+      try {
+        full = await h.waitFor('full screen', async () => {
+          const b = await badgeOf(page);
+          return b !== null && b.full ? b : false;
+        }, 5000);
+      } catch (e) {
+        h.note('NOT CHECKED: this headless engine gave no full screen ('
+          + await page.evaluate(() => window.e2e.fullError || 'no error') + ')');
+      }
+      if (full !== null) {
+        const over = await h.waitFor('the badge over the full screen', async () => {
+          const b = await badgeOf(page);
+          return b.badge.met ? b : false;
+        });
+        await page.mouse.click(over.badge.x, over.badge.y);
+        await h.waitFor('the panel over the full screen', async () => {
+          const b = await badgeOf(page);
+          return b.open && b.faster.met;
+        });
+        await page.evaluate(() => document.exitFullscreen());
+        await h.waitFor('the badge after the full screen', async () => {
+          const b = await badgeOf(page);
+          return !b.full && b.badge.met;
+        });
+        h.note('checked over the full screen');
+      }
+
+      const nodes = () => page.evaluate(() => document.documentElement.children.length);
+      const before = await nodes();
+      delete h.crossfx.state.page;
+      h.crossfx.serve({ mode: 'original' });
+      await h.waitFor('no badge', async () => (await badgeOf(page)) === null);
+      h.assert(await nodes() === before - 1, 'no node of it is left');
+      h.assert((await player(page)).rate === 1, 'the speed set here went too');
     },
   },
 ];

@@ -243,6 +243,12 @@ function makePage(options) {
   function Element() {}
   Element.prototype.attachShadow = function (init) {
     var root = makeContainer(makeTarget({ nodeType: 11, host: this, mode: init && init.mode }));
+    root.children = [];
+    root.appendChild = function (child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    };
     this._shadowRootForTests = root;
     if (init && init.mode === 'open') this.shadowRoot = root;
     return root;
@@ -317,6 +323,69 @@ function makePage(options) {
   };
   win.HTMLMediaElement = HTMLMediaElement;
   win.Element = Element;
+  win.innerWidth = 1280;
+  win.innerHeight = 720;
+  // The nodes a script may add to the page (the badge): a small tree with attributes, inline
+  // style by setProperty alone, popovers, focus, and events that go up to the shadow root.
+  // `win.noPopover`: an engine without them. `doc.created` has every node made.
+  doc.created = [];
+  doc.createElement = function (name) {
+    var node = makeTarget(Object.create(Element.prototype));
+    var plain = makeElement(name);
+    for (var key in plain) node[key] = plain[key];
+    node.children = [];
+    node.parentNode = null;
+    node.textContent = '';
+    node.disabled = false;
+    node.styles = {};
+    node.style = { setProperty: function (property, value, priority) {
+      if (property === 'all') node.styles = {};
+      node.styles[property] = value + (priority ? ' !' + priority : '');
+    } };
+    node.removeAttribute = function (attribute) {
+      delete this._attributes[attribute];
+      if (attribute === 'popover') this.shown = false;
+    };
+    node.appendChild = appendChild;
+    node.remove = function () {
+      if (this.parentNode === null) return;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+      this.shown = false;
+    };
+    Object.defineProperty(node, 'isConnected', { get: function () {
+      var up = this;
+      while (up.parentNode || up.host) up = up.parentNode || up.host;
+      return up === doc.documentElement;
+    } });
+    node.focus = function () { doc.focused = this; };
+    node.box = { width: 80, height: 28 };
+    node.getBoundingClientRect = function () {
+      var left = parseFloat(this.styles.left);
+      var bottom = win.innerHeight - parseFloat(this.styles.bottom);
+      return { left: left, bottom: bottom, right: left + this.box.width, top: bottom - this.box.height,
+        width: this.box.width, height: this.box.height };
+    };
+    if (!win.noPopover) {
+      node.showPopover = function () {
+        if (!this.hasAttribute('popover') || !this.isConnected || this.shown) throw new Error('InvalidStateError');
+        this.shown = true;
+        doc.lifted = (doc.lifted || 0) + 1;
+      };
+    }
+    doc.created.push(node);
+    return node;
+  };
+  function appendChild(child) {
+    if (child.parentNode) child.remove();
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  if (doc.documentElement !== null) {
+    doc.documentElement.children = [];
+    doc.documentElement.appendChild = appendChild;
+  }
 
   // Event path of a media event: the open shadow root it lives in (media events are not
   // composed and stop there), else the window when the element is in the document, else none;
@@ -415,6 +484,23 @@ function makePage(options) {
       };
       for (var name in props || {}) event[name] = props[name];
       win._fire(event, 'capture');
+      return event;
+    },
+    // The user's own event on a node of the badge, up to its shadow root and out of it to the page
+    // unless something stops it; `isTrusted: false` in `props` is the page's. Returns the event.
+    press: function (node, type, props) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.detail = 1;
+      event.button = 0;
+      event.left = true;         // it left the shadow tree
+      event.prevented = false;
+      event.stopPropagation = function () { this.left = false; };
+      event.preventDefault = function () { this.prevented = true; };
+      event.target = node;
+      for (var name in props || {}) event[name] = props[name];
+      if (node.disabled && type === 'click') return event;
+      for (var at = node; at && event.left; at = at.parentNode) at._fire(event, 'target');
       return event;
     },
     // An event of the window itself, or of a node in it seen on its way down: blur, pagehide.

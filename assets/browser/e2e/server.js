@@ -208,6 +208,14 @@ const FILES = {
   '/browser/e2e/calibration.page.js': path.join(here, 'calibration.page.js'),
 };
 
+// The headers a page has besides the common ones. badge.html has the strictest policy a site with
+// a player can have: no style and no markup from a string, by any way (R-8). `connect-src` is for
+// the GM shim, whose requests a manager would make outside the page.
+const PAGE_HEADERS = {
+  'badge.html': { 'Content-Security-Policy': "default-src 'none'; media-src *; connect-src 'self'; "
+    + "script-src 'nonce-e2e'; require-trusted-types-for 'script'" },
+};
+
 function sendMedia(req, res, body, extra) {
   const headers = Object.assign({ 'Content-Type': 'audio/wav', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' },
     extra);
@@ -275,7 +283,8 @@ function startServer() {
     }
     let text = fs.readFileSync(file, 'utf8');
     if (page) text = text.split('{PORT}').join(String(port));
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'text/plain', 'Cache-Control': 'no-store' });
+    res.writeHead(200, Object.assign({ 'Content-Type': TYPES[path.extname(file)] || 'text/plain',
+      'Cache-Control': 'no-store' }, page ? PAGE_HEADERS[page[1]] : {}));
     res.end(text);
   });
   return new Promise((resolve, reject) => {
