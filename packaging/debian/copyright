@@ -101,6 +101,15 @@ Comment:
  CrossFX's own icon, the wave-X: the application icon, the tray's status
  icons and the Windows icon. None of it is FxSound LLC's.
 
+Files: assets/opra/opra_logo.png
+Copyright: OPRA project contributors
+License: OPRA-logo
+Comment:
+ The logo of the OPRA project (https://github.com/opra-project/OPRA), as its
+ repository publishes it (images/opra_logo.png). The calibration window shows
+ it beside the list of headphone profiles. None of OPRA's data is in the
+ source or in the package.
+
 Files: assets/presets/Input/*
 Copyright: 2026 CrossFX contributors
 License: AGPL-3.0-or-later
@@ -1118,3 +1127,13 @@ License: Expat
  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
  .
  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+License: OPRA-logo
+ The README of https://github.com/opra-project/OPRA asks every program that
+ presents a browser of the OPRA database to include the OPRA logo, a brief
+ description of the project and a link to its repository, and offers the logo
+ for that in the images folder of the repository. It puts the repository's code
+ under the MIT licence and its manufacturer, product and equalizer data under
+ CC BY-SA 4.0, and names no other terms for the logo. CrossFX ships the picture
+ unchanged and shows it for that attribution only; the terms CrossFX itself is
+ under do not cover it.

@@ -705,8 +705,44 @@ fn generate() -> String {
         out.push('\n');
     }
     out.push_str(COLOUR_SCHEME_NOTICES);
+    out.push_str(OPRA_NOTICES);
     out
 }
+
+/// OPRA's logo, which is compiled into the binary, and OPRA's data, which is not in it: what the
+/// project's README asks of a program that shows its database, and how CrossFX meets it.
+const OPRA_NOTICES: &str = r#"
+
+================================================================================
+OPRA: the headphone profiles' list and its logo
+================================================================================
+
+CrossFX can show the headphone profiles collected by OPRA, an open, community-maintained
+directory of headphones and of the equalizer settings for them, started by Roon Labs:
+
+  https://github.com/opra-project/OPRA
+
+The data. None of it is in CrossFX or in its packages. The user's computer downloads the list
+from https://opra.roonlabs.net/database_v1.jsonl when the user presses the button for it. OPRA
+licenses its manufacturer, product and equalizer data under the Creative Commons
+Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0):
+
+  https://creativecommons.org/licenses/by-sa/4.0/legalcode.en
+
+Each profile is shown with its author, and saved with the author's name and OPRA's. CrossFX keeps
+a profile's filters and overall gain in its own notation. When it plays them, it lowers the overall
+gain further where the filters would otherwise raise a frequency above its input, never raises it
+above 0 dB, and skips a filter too high for the device's sample rate. It leaves out the profiles
+made from Rtings' measurements and those it cannot play whole.
+
+The logo. The picture "opra" in the window (assets/opra/opra_logo.png in the source, from
+https://github.com/opra-project/OPRA/blob/main/images/opra_logo.png) is the logo of the OPRA
+project. It is not CrossFX's and not under CrossFX's licence. It is shown because the project
+asks for it as attribution: a program that presents a browser of its database is to include the
+logo, a brief description of the project and a link to its repository. Its shape and proportions
+are unchanged; it is drawn in the text colour of the window's theme. CrossFX is not affiliated
+with OPRA or Roon Labs, and neither endorses it.
+"#;
 
 /// The attributions and licences of the community colour schemes CrossFX's optional themes are
 /// adapted from, appended to the generated crate notices. The names are kept as the projects
@@ -860,6 +896,10 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         "Rosé Pine — Rosé Pine, MIT",
         "Kanagawa — Tommaso Laurenzi (rebelot), MIT",
         "Everforest — sainnhe, MIT",
+        // OPRA's data and its logo, which its terms ask to be named.
+        "https://github.com/opra-project/OPRA",
+        "CC BY-SA 4.0",
+        "is the logo of the OPRA\nproject",
     ] {
         assert!(text.contains(needed), "the file does not have {needed}");
     }

@@ -2699,6 +2699,8 @@ begin
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic-guard.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\update-check.toml'));
+        DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\opra.jsonl'));
+        DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\opra.toml'));
         // CrossFX's scratch files, its own whatever file they were written for: <name>.toml.tmp
         // and .<name>.<pid>.<n>.tmp, which a write leaves when CrossFX is killed between the
         // write and the rename. Nothing ever reads them back.

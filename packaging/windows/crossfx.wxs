@@ -485,9 +485,9 @@
                   Return="ignore" />
     <!-- In the same user's %LOCALAPPDATA%\CrossFX (Settings::local_dir()), the files CrossFX keeps
          for itself go on a real uninstall: the crash guard's restart mark and logs, the last
-         panic's files and the last update check; the notifications' icon goes with
-         StartMenuShortcut above. What records the user's own choices stays, as %APPDATA%\CrossFX
-         does: browser.toml (the browser script's key), claimed-defaults.toml (the defaults CrossFX
+         panic's files, the last update check and the downloaded list of headphone profiles; the
+         notifications' icon goes with StartMenuShortcut above. What records the user's own choices
+         stays, as %APPDATA%\CrossFX does: browser.toml (the browser script's key), claimed-defaults.toml (the defaults CrossFX
          holds, with the user's picks), fxvad-defaults-done.toml (the first defaults done) and
          fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
          the real devices the user levelled with "Level": where each was heard, and whether a run
@@ -502,7 +502,7 @@
          matters when a file or the folder is not there: Return="ignore". -->
     <CustomAction Id="ForgetLocalFiles"
                   Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in (guard-restart.toml guard.log guard.old.log last-panic.txt last-panic-guard.txt update-check.toml) do @del /f /q &quot;[LocalAppDataFolder]CrossFX\%f&quot;) &amp; rd &quot;[LocalAppDataFolder]CrossFX&quot;&quot;"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in (guard-restart.toml guard.log guard.old.log last-panic.txt last-panic-guard.txt update-check.toml opra.jsonl opra.toml) do @del /f /q &quot;[LocalAppDataFolder]CrossFX\%f&quot;) &amp; rd &quot;[LocalAppDataFolder]CrossFX&quot;&quot;"
                   Execute="immediate"
                   Return="ignore" />
     <InstallExecuteSequence>

@@ -4,8 +4,9 @@
 //! The parts, each switched on its own, for one device and port:
 //!
 //! * **The headphone profile**: up to [`MOST_FILTERS`] peak and shelf filters and a preamp, read
-//!   from a file the user chose (AutoEq's "EqualizerAPO ParametricEq"). Played first inside the
-//!   music chain, in front of the presets (`crossfx_dsp::correction`).
+//!   from a file the user chose (AutoEq's "EqualizerAPO ParametricEq") or from the headphone list
+//!   (`crate::opra`). Played first inside the music chain, in front of the presets
+//!   (`crossfx_dsp::correction`).
 //! * **The speakers**: the front pair swapped, a channel's polarity inverted, a channel turned down.
 //!   Played last, behind the volume (`crossfx_dsp::speakers`).
 //! * **The hearing check** (1.3.0): what each ear of the person needs, seven gains a side, played
@@ -656,6 +657,8 @@ pub struct Playing {
 /// port = "analog-output-headphones"   # Linux: the card's route; left out when empty
 /// name = "Headphones (USB)"
 /// profile = "Example Headphones"
+/// profile_by = "Somebody"             # from the headphone list only
+/// profile_source = "OPRA"
 /// profile_on = true
 /// preamp_db = -5.2
 /// filters = ["LSC 90 4.5 0.7", "PK 250 -1.8 0.6"]
@@ -685,6 +688,12 @@ pub struct OutputCalibration {
     /// The profile's name: the file's name without its `ParametricEq` ending.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub profile: String,
+    /// Who made the profile, and the collection it was found in, for one from the headphone list
+    /// (`crate::opra`): its licence asks for both to be named. Empty for one from a file.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile_by: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile_source: String,
     /// Whether the profile plays.
     #[serde(skip_serializing_if = "is_false")]
     pub profile_on: bool,
@@ -871,6 +880,12 @@ impl OutputCalibration {
         if let Some(value) = take(&mut table, "profile", text) {
             entry.profile = value;
         }
+        if let Some(value) = take(&mut table, "profile_by", text) {
+            entry.profile_by = value;
+        }
+        if let Some(value) = take(&mut table, "profile_source", text) {
+            entry.profile_source = value;
+        }
         if let Some(value) = take(&mut table, "profile_on", toml::Value::as_bool) {
             entry.profile_on = value;
         }
@@ -957,6 +972,8 @@ impl OutputCalibration {
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
             && self.profile.is_empty()
+            && self.profile_by.is_empty()
+            && self.profile_source.is_empty()
             && !self.swap_front
             && self.invert.is_empty()
             && self.levels_db.is_empty()
@@ -2190,6 +2207,27 @@ response_right = ["PK 900 1.1 0.5"]
 
     fn sides() -> OutputCalibration {
         entry(&format!("{FULL}{SIDES}"))
+    }
+
+    #[test]
+    fn who_made_a_profile_is_kept_and_never_stops_the_profile() {
+        let named = FULL.replace(
+            "profile_on",
+            "profile_by = \"Somebody\"\nprofile_source = \"OPRA\"\nprofile_on",
+        );
+        let read = entry(&named);
+        assert_eq!(read.profile_by, "Somebody");
+        assert_eq!(read.profile_source, "OPRA");
+        assert_eq!(read.spec(), entry(FULL).spec());
+        let written = toml::to_string(&read).unwrap();
+        assert!(written.contains("profile_by = \"Somebody\"\nprofile_source = \"OPRA\"\n"));
+        assert_eq!(entry(&written), read);
+        let plain = toml::to_string(&entry(FULL)).unwrap();
+        assert!(!plain.contains("profile_by") && !plain.contains("profile_source"));
+        // Of the wrong type: kept as it was, and the profile plays.
+        let odd = entry(&FULL.replace("profile_on", "profile_by = 5\nprofile_on"));
+        assert_eq!(odd.extra["profile_by"], toml::Value::Integer(5));
+        assert_eq!(odd.spec(), entry(FULL).spec());
     }
 
     #[test]

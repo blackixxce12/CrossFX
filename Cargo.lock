@@ -656,6 +656,7 @@ dependencies = [
  "dirs",
  "eframe",
  "env_logger",
+ "flate2",
  "getrandom",
  "jiff",
  "ksni",
@@ -710,6 +711,7 @@ dependencies = [
  "dirs",
  "log",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
 ]

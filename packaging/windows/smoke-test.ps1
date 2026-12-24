@@ -403,13 +403,14 @@ function Assert-Extras([string]$what, [bool]$desktop, [bool]$autostart) {
 # What CrossFX writes into %LOCALAPPDATA%\CrossFX (Settings::local_dir()), by what a real uninstall
 # does with it (wave 5; crossfx.iss's usPostUninstall, crossfx.wxs's StartMenuShortcut and
 # ForgetLocalFiles): the files CrossFX keeps for itself go - the notifications' icon, the crash
-# guard's restart mark and logs, the last panic's files, the last update check; the files that
+# guard's restart mark and logs, the last panic's files, the last update check, the downloaded list
+# of headphone profiles; the files that
 # record the user's own choices stay - the browser script's key, the defaults CrossFX holds, the
 # first defaults' done-mark and the levels it left (on the FxSound device, 18.3, and, since 1.1.2,
 # on the real devices the user levelled: the one record by which a device a run left raised is
 # lowered at the next start) - and with them the folder, which goes only when nothing is left in
 # it. An upgrade keeps them all.
-$localRemoved = @('notification.png', 'guard-restart.toml', 'guard.log', 'guard.old.log', 'last-panic.txt', 'last-panic-guard.txt', 'update-check.toml')
+$localRemoved = @('notification.png', 'guard-restart.toml', 'guard.log', 'guard.old.log', 'last-panic.txt', 'last-panic-guard.txt', 'update-check.toml', 'opra.jsonl', 'opra.toml')
 $localKept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml', 'fxsound-level.toml')
 # CrossFX's scratch files (<name>.toml.tmp, and .<name>.<pid>.<n>.tmp from crossfx_core::atomic), left
 # when CrossFX is killed between a write and its rename: its own, whatever file they were for, so

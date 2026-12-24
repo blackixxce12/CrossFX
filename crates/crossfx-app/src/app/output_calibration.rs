@@ -40,6 +40,7 @@ impl App {
             .layout;
         let context = self.output_calibration_context(&device);
         self.output_calibration = Some(Wizard::open(&device, &port, layout, context, now));
+        self.show_headphone_list();
         self.calibration_sound_state = self.sound_state();
         true
     }
@@ -174,6 +175,7 @@ impl App {
         report: crossfx_core::calibration::ProbeReport,
         now: Instant,
     ) {
+        self.tend_headphone_list();
         if self.output_calibration.is_none() {
             return;
         }
@@ -440,7 +442,28 @@ impl App {
                 Command::OpenLink(url) => {
                     self.open_link(url);
                 }
+                Command::Headphones(ask) => {
+                    if let Some(shelf) = &mut self.headphone_list {
+                        shelf.ask(ask);
+                    }
+                    self.show_headphone_list();
+                }
             }
+        }
+    }
+
+    /// Take in what became of the list of headphone profiles, and let it go with the window.
+    fn tend_headphone_list(&mut self) {
+        let open = self.output_calibration.is_some();
+        if (self.headphone_list.as_mut()).is_some_and(|shelf| shelf.poll(open)) {
+            self.show_headphone_list();
+        }
+    }
+
+    /// Hand the open window the list as it is now.
+    fn show_headphone_list(&mut self) {
+        if let (Some(shelf), Some(wizard)) = (&self.headphone_list, &mut self.output_calibration) {
+            wizard.set_catalogue(shelf.state());
         }
     }
 
@@ -500,6 +523,66 @@ fn card_of(description: &str) -> Option<&str> {
 mod tests {
     use super::{card_of, processing_facts};
     use crossfx_core::enhancers::{Kind, OutputFacts};
+
+    /// The window over a list that `answers` are fetched for: what is pressed goes to the server
+    /// once, by its button, and what comes back is on the page.
+    #[test]
+    fn the_headphone_list_is_fetched_by_its_button_alone_and_goes_with_the_window() {
+        use crate::app::App;
+        use crate::catalogue::Shelf;
+        use crate::catalogue::tests::made_up;
+        use crate::updates::Answer;
+        use crate::updates::tests::Fake;
+        use crossfx_ui::dialogs::output_calibration::{CatalogueAction, OcAction, Query};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = Arc::new(Fake::new([Ok(Answer {
+            status: 200,
+            body: made_up("Acme", 1000),
+            ..Answer::default()
+        })]));
+        let mut app = App::headless_for_tests();
+        app.headphone_list = Some(Shelf::new(
+            Arc::<Fake>::clone(&fake),
+            Some(dir.path().join("headphones")),
+            &crate::wake::Waker::new(),
+        ));
+        app.calibration_place = Some(("dev".to_owned(), String::new()));
+        assert!(app.open_output_calibration());
+        let settle = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(60);
+            let busy = |app: &App| {
+                let shelf = app.headphone_list.as_ref().expect("a shelf");
+                shelf.state().busy.is_some()
+            };
+            while busy(app) {
+                assert!(Instant::now() < until, "the job does not end");
+                app.tend_headphone_list();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let page = |app: &App| {
+            let view = app.output_calibration_view().expect("the window");
+            view.catalogue_page.expect("the list's page")
+        };
+        app.handle_output_calibration(OcAction::OpenProfile);
+        app.handle_output_calibration(OcAction::Catalogue(CatalogueAction::Open));
+        settle(&mut app);
+        assert!(!page(&app).list && fake.asked().is_empty());
+        app.handle_output_calibration(OcAction::Catalogue(CatalogueAction::Download));
+        assert!(page(&app).busy.is_some(), "said at once");
+        settle(&mut app);
+        assert!(page(&app).list && page(&app).busy.is_none());
+        let search = CatalogueAction::Search(Query::new("model 0042"));
+        app.handle_output_calibration(OcAction::Catalogue(search));
+        assert_eq!(page(&app).found, ["Acme Model 0042"]);
+        app.cancel_output_calibration();
+        app.tend_headphone_list();
+        assert!(app.headphone_list.as_ref().unwrap().state().list.is_none());
+        assert_eq!(fake.asked().len(), 1);
+    }
 
     #[test]
     fn a_cards_name_is_what_its_endpoints_names_end_in() {

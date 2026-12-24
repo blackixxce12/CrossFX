@@ -89,6 +89,8 @@ pub(crate) enum Command {
     Compared(OutputCalibration, Compare),
     /// Open this address in the user's browser.
     OpenLink(&'static str),
+    /// Read, fetch or delete the list of headphone profiles.
+    Headphones(crate::catalogue::Ask),
     /// Start a microphone measurement (`UiToAudio::Measure`).
     Measure(MeasureRequest),
     /// Stop the measurement in flight (`UiToAudio::StopMeasure`): the engine fades the probe out
@@ -98,8 +100,8 @@ pub(crate) enum Command {
     },
 }
 
-/// Where a headphone profile is found (design §2): opened in the user's browser, never fetched by
-/// CrossFX.
+/// Where a headphone profile's file is found (design §2): opened in the user's browser, never
+/// fetched by CrossFX. The list it can fetch is another one ([`crate::catalogue`]).
 pub(crate) const AUTOEQ: &str = "https://autoeq.app/";
 
 /// Why a chosen, dropped or pasted file gives no profile.
@@ -116,6 +118,9 @@ pub(crate) enum ProfileProblem {
 #[derive(Debug, Clone, PartialEq)]
 struct ProfileDraft {
     name: String,
+    /// Who made it and which collection it is from; empty for one from a file.
+    by: String,
+    source: String,
     preamp_db: f32,
     /// In the settings' form ([`ProfileFilter::text`]).
     filters: Vec<String>,
@@ -162,6 +167,8 @@ impl ProfileDraft {
             .collect();
         Ok(Self {
             name,
+            by: String::new(),
+            source: String::new(),
             preamp_db,
             filters: filters.iter().map(ProfileFilter::text).collect(),
             curve,
@@ -179,12 +186,19 @@ impl ProfileDraft {
             .iter()
             .map(|text| ProfileFilter::parse(text))
             .collect::<Option<Vec<_>>>()?;
-        Self::new(entry.profile.clone(), entry.preamp_db, &filters).ok()
+        let draft = Self::new(entry.profile.clone(), entry.preamp_db, &filters).ok()?;
+        Some(Self {
+            by: entry.profile_by.clone(),
+            source: entry.profile_source.clone(),
+            ..draft
+        })
     }
 
     /// `entry` with this profile, switched on.
     fn put_into(&self, entry: &mut OutputCalibration) {
         entry.profile.clone_from(&self.name);
+        entry.profile_by.clone_from(&self.by);
+        entry.profile_source.clone_from(&self.source);
         entry.preamp_db = self.preamp_db;
         entry.filters.clone_from(&self.filters);
         entry.profile_on = true;
@@ -193,6 +207,8 @@ impl ProfileDraft {
     fn is_in(&self, entry: &OutputCalibration) -> bool {
         entry.profile_on
             && entry.profile == self.name
+            && entry.profile_by == self.by
+            && entry.profile_source == self.source
             && entry.preamp_db.to_bits() == self.preamp_db.to_bits()
             && entry.filters == self.filters
     }
@@ -201,6 +217,8 @@ impl ProfileDraft {
 /// `entry` without its profile.
 fn without_profile(entry: &mut OutputCalibration) {
     entry.profile.clear();
+    entry.profile_by.clear();
+    entry.profile_source.clear();
     entry.preamp_db = 0.0;
     entry.filters.clear();
     entry.profile_on = false;
@@ -2408,7 +2426,8 @@ impl Wizard {
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.
-            self.message.map(message_text).or_else(|| {
+            let message = self.message.map(message_text);
+            message.or_else(|| self.catalogue_message()).or_else(|| {
                 (self.page == OcPage::Done)
                     .then(|| self.blocked_note())
                     .flatten()
@@ -2530,6 +2549,9 @@ impl Wizard {
         };
         if let Some(draft) = &self.profile {
             view.name.clone_from(&draft.name);
+            view.by = catalogue::by_line(&draft.by);
+            view.from_opra =
+                draft.source == crossfx_ui::dialogs::output_calibration::catalogue::OPRA;
             view.curve.clone_from(&draft.curve);
             view.louder_db = draft.quieter_db;
             view.changed = !self.saved.as_ref().is_some_and(|entry| draft.is_in(entry));

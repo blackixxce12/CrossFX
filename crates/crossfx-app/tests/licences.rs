@@ -125,6 +125,11 @@ fn licence_section(doc: &str) -> &str {
     &section[..end]
 }
 
+/// The artwork of other projects the tree carries, by its path and by whom `debian/copyright` gives
+/// it to: neither the original's nor CrossFX's.
+const OTHERS_ARTWORK: [(&str, &str); 1] =
+    [("assets/opra/opra_logo.png", "OPRA project contributors")];
+
 /// The notices of the parts of the tree compiled into the binary under licences of their own, by
 /// the names `packaging/build-tarball.sh` installs them under in `share/doc/crossfx`, beside
 /// `LICENSE` (`COPYING.rnnoise`, `OFL.noto`, …). `tests/packaging.rs` holds every Linux package to
@@ -508,7 +513,8 @@ fn the_architecture_doc_names_each_image_crossfx_drew_and_none_of_the_originals(
 
 /// `debian/copyright`, which a `.deb`'s packager reads in place of that section, gives the artwork
 /// the holders the section gives it: FxSound LLC each of the original's images, and CrossFX's
-/// contributors alone everything else, the images CrossFX drew and its own icon.
+/// contributors alone everything else, the images CrossFX drew and its own icon, but for
+/// [`OTHERS_ARTWORK`], which is its own projects'.
 #[test]
 fn debian_copyright_gives_the_artwork_the_holders_the_architecture_doc_gives_it() {
     let stanzas = stanzas(&text("packaging/debian/copyright"));
@@ -518,14 +524,19 @@ fn debian_copyright_gives_the_artwork_the_holders_the_architecture_doc_gives_it(
         let original = path
             .strip_prefix("assets/images/")
             .is_some_and(|name| ORIGINAL_IMAGES.contains(&name));
+        let others = OTHERS_ARTWORK.iter().find(|(known, _)| *known == path);
         let right = if original {
             holders.contains("FxSound LLC")
+        } else if let Some((_, whose)) = others {
+            holders == *whose
         } else {
             holders.contains("CrossFX contributors") && !holders.contains("FxSound LLC")
         };
         if !right {
             let whose = if original {
                 "the original's"
+            } else if let Some((_, whose)) = others {
+                whose
             } else {
                 "CrossFX's own"
             };
@@ -547,6 +558,24 @@ fn rust_sources(dir: &Path, into: &mut String) {
             rust_sources(&path, into);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             into.push_str(&fs::read_to_string(&path).unwrap_or_default());
+        }
+    }
+}
+
+/// Each project whose artwork the tree carries is named by `NOTICE` and by the notices every
+/// package installs, with the file and with where the project is.
+#[test]
+fn the_notices_name_the_artwork_of_other_projects() {
+    let artwork = artwork();
+    for (path, _) in OTHERS_ARTWORK {
+        assert!(artwork.iter().any(|known| known == path), "{path} is gone");
+        for file in ["NOTICE", THIRD_PARTY] {
+            let text = flowing(&text(file));
+            assert!(text.contains(path), "{file} does not name {path}");
+            assert!(
+                text.contains("https://github.com/opra-project/OPRA"),
+                "{file} does not say where the project of {path} is"
+            );
         }
     }
 }

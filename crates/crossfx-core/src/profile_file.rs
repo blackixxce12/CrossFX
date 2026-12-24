@@ -2,9 +2,9 @@
 //! "EqualizerAPO ParametricEq" text, which is a small part of Equalizer APO's configuration
 //! language.
 //!
-//! CrossFX distributes no profile and opens no connection for one: the user downloads the file
+//! CrossFX distributes no profile and opens no connection for such a file: the user downloads it
 //! from autoeq.app in their own browser and chooses it, drops it on the window or pastes its text
-//! (design §2).
+//! (design §2). The headphone list the user can have CrossFX download instead is `crate::opra`.
 //!
 //! **What is read:** `Preamp:`, `Filter n: ON|OFF` with `PK`, `PEQ`, `LS`, `LSC`, `LSQ`, `HS`,
 //! `HSC`, `HSQ`, each with `Fc`, `Gain` and `Q`; comments (`#`), blank lines, a byte-order mark,

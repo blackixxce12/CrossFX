@@ -10,6 +10,9 @@
 //! What is here decides; the system asks: WinHTTP on Windows (`crate::win::http`), the curl program
 //! on Linux (`Curl`), both behind [`Transport`]. `crate::app` has the switch, the question, the
 //! lines in Settings and the notice.
+//!
+//! [`Transport`] serves one more request, the list of headphone profiles (`crate::catalogue`), which
+//! is made at the press of its button alone. [`Server`] names all the servers there are.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 /// Where the newest release is asked for.
 pub const LATEST: &str = "https://api.github.com/repos/blackixxce12/CrossFX/releases/latest";
-/// The one host that is ever asked, with its scheme: a redirect anywhere else is not followed.
-pub const ORIGIN: &str = "https://api.github.com/";
+/// The one host the update check asks, with its scheme: a redirect anywhere else is not followed.
+pub const ORIGIN: &str = Server::GitHub.origin();
 /// Where a release's page is, before its tag.
 const RELEASE_PAGE: &str = "https://github.com/blackixxce12/CrossFX/releases/tag/";
 /// What the request names itself.
@@ -196,7 +199,7 @@ impl Kept {
 
 /// Whether `text` is an ETag that can go into a header as it is: `"…"` or `W/"…"`, printable ASCII
 /// with no quote inside.
-fn is_etag(text: &str) -> bool {
+pub(crate) fn is_etag(text: &str) -> bool {
     text.len() <= 256
         && text
             .strip_prefix("W/")
@@ -255,14 +258,83 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
-/// What asks GitHub. It follows no redirect itself, sends no cookies and no credentials, and reads
-/// at most [`SIZE_LIMIT`] of an answer.
+/// The servers CrossFX asks, all of them: a request names one, and no address from an answer or a
+/// file ever becomes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    /// The update check's.
+    GitHub,
+    /// The list of headphone profiles' (`crate::catalogue`).
+    Opra,
+}
+
+impl Server {
+    /// Its address: HTTPS, the host and the slash after it.
+    #[must_use]
+    pub const fn origin(self) -> &'static str {
+        match self {
+            Self::GitHub => "https://api.github.com/",
+            Self::Opra => "https://opra.roonlabs.net/",
+        }
+    }
+
+    /// Its host.
+    #[must_use]
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::GitHub => "api.github.com",
+            Self::Opra => "opra.roonlabs.net",
+        }
+    }
+}
+
+/// One GET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub server: Server,
+    /// What follows [`Server::origin`], without a slash before it.
+    pub path: &'a str,
+    /// The `Accept` header, its name included.
+    pub accept: &'static str,
+    /// The `If-None-Match` header's value.
+    pub etag: Option<&'a str>,
+    /// The most time it takes.
+    pub within: Duration,
+    /// The largest body that is read, in bytes, after it was unpacked.
+    pub limit: usize,
+    /// The body may come packed; the transport unpacks it.
+    pub gzip: bool,
+}
+
+impl<'a> Request<'a> {
+    /// The update check's, for `url`, which begins with [`ORIGIN`].
+    fn for_updates(url: &'a str, etag: Option<&'a str>, within: Duration) -> Option<Self> {
+        Some(Self {
+            server: Server::GitHub,
+            path: url.strip_prefix(ORIGIN)?,
+            accept: ACCEPT,
+            etag,
+            within,
+            limit: SIZE_LIMIT,
+            gzip: false,
+        })
+    }
+
+    /// The whole address.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("{}{}", self.server.origin(), self.path)
+    }
+}
+
+/// What asks a [`Server`]. It follows no redirect itself, sends no cookies and no credentials, and
+/// reads no more of an answer than the request's limit.
 pub trait Transport: Send + Sync {
-    /// GET `url`, which begins with [`ORIGIN`], with `etag` as its `If-None-Match`.
+    /// Make `request`.
     ///
     /// # Errors
-    /// No whole answer came `within` the time.
-    fn get(&self, url: &str, etag: Option<&str>, within: Duration) -> Result<Answer, Failure>;
+    /// No whole answer came within the time and the size.
+    fn get(&self, request: &Request<'_>) -> Result<Answer, Failure>;
 }
 
 /// Whether `url` is one a redirect may lead to: the same host over HTTPS, in plain characters.
@@ -327,7 +399,9 @@ pub fn check(transport: &dyn Transport, kept: &Kept, now: i64) -> Result<Kept, F
         if left.is_zero() {
             return Err(Failure::other("no answer in time"));
         }
-        let answer = transport.get(&url, etag, left)?;
+        let request = Request::for_updates(&url, etag, left)
+            .ok_or_else(|| Failure::other("not an address of api.github.com"))?;
+        let answer = transport.get(&request)?;
         if !matches!(answer.status, 301 | 302 | 307 | 308) {
             return take(&answer, kept, etag.is_some(), now);
         }
@@ -362,7 +436,7 @@ impl Default for Curl {
 impl Curl {
     /// Its arguments. `--disable` has to be the first; a proxy's own headers stay out of the
     /// output, which begins with the answer's.
-    fn arguments(url: &str, etag: Option<&str>, within: Duration) -> Vec<String> {
+    fn arguments(request: &Request<'_>) -> Vec<String> {
         let mut arguments: Vec<String> = [
             "--disable",
             "--silent",
@@ -376,20 +450,23 @@ impl Curl {
             "--user-agent",
             USER_AGENT,
             "--header",
-            ACCEPT,
+            request.accept,
             "--max-filesize",
         ]
         .map(str::to_owned)
         .to_vec();
-        arguments.push(SIZE_LIMIT.to_string());
+        arguments.push(request.limit.to_string());
         arguments.push("--max-time".to_owned());
-        arguments.push(within.as_secs().max(1).to_string());
-        if let Some(etag) = etag {
+        arguments.push(request.within.as_secs().max(1).to_string());
+        if request.gzip {
+            arguments.push("--compressed".to_owned());
+        }
+        if let Some(etag) = request.etag {
             arguments.push("--header".to_owned());
             arguments.push(format!("If-None-Match: {etag}"));
         }
         arguments.push("--url".to_owned());
-        arguments.push(url.to_owned());
+        arguments.push(request.url());
         arguments
     }
 
@@ -428,44 +505,86 @@ impl Curl {
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl Transport for Curl {
-    fn get(&self, url: &str, etag: Option<&str>, within: Duration) -> Result<Answer, Failure> {
+impl Curl {
+    /// Run the program once: its answer, or why there is none, with the program's own exit code
+    /// where it gave one.
+    fn run(&self, request: &Request<'_>) -> Result<Answer, (Failure, Option<i32>)> {
         use std::io::Read as _;
         use std::process::{Command, Stdio};
 
         /// Room for the headers beside the body.
         const HEADERS: usize = 64 * 1024;
 
+        let too_large = || (Failure::other("the answer is too large"), None);
         let mut child = Command::new(&self.program)
-            .args(Self::arguments(url, etag, within))
+            .args(Self::arguments(request))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => Failure::NoCurl,
-                _ => Failure::other(format!("curl did not start: {err}")),
+                std::io::ErrorKind::NotFound => (Failure::NoCurl, None),
+                _ => (Failure::other(format!("curl did not start: {err}")), None),
             })?;
         let mut output = Vec::new();
-        let most = SIZE_LIMIT + HEADERS;
+        let most = request.limit + HEADERS;
         let read = child
             .stdout
             .take()
             .map(|stdout| stdout.take(most as u64 + 1).read_to_end(&mut output));
-        // An older curl holds an answer of unannounced length to no size.
+        // An older curl holds an answer of unannounced length to no size, and one that came
+        // packed to its packed size.
         if output.len() > most {
             let _ = child.kill();
         }
         let ended = child.wait();
         if output.len() > most {
-            return Err(Failure::other("the answer is too large"));
+            return Err(too_large());
         }
         match (read, ended) {
             (Some(Ok(_)), Ok(status)) if status.success() => {
-                Self::answer(&output).ok_or_else(|| Failure::other("curl's output has no answer"))
+                let answer = Self::answer(&output)
+                    .ok_or_else(|| (Failure::other("curl's output has no answer"), None))?;
+                if answer.body.len() > request.limit {
+                    return Err(too_large());
+                }
+                Ok(answer)
             }
-            (_, Ok(status)) => Err(Failure::other(format!("curl ended with {status}"))),
-            (_, Err(err)) => Err(Failure::other(format!("curl: {err}"))),
+            (_, Ok(status)) => Err((
+                Failure::other(format!("curl ended with {status}")),
+                status.code(),
+            )),
+            (_, Err(err)) => Err((Failure::other(format!("curl: {err}")), None)),
+        }
+    }
+
+    /// Whether curl's exit `code` says that it cannot unpack: 2, an option its library does not
+    /// support; 4, a feature it was built without; 61, a packing it does not know.
+    const fn cannot_unpack(code: Option<i32>) -> bool {
+        matches!(code, Some(2 | 4 | 61))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Transport for Curl {
+    fn get(&self, request: &Request<'_>) -> Result<Answer, Failure> {
+        let until = Instant::now() + request.within;
+        match self.run(request) {
+            // A curl built without zlib: the same again, not packed, in the time that is left.
+            Err((failure, code)) if request.gzip && Self::cannot_unpack(code) => {
+                let within = until.saturating_duration_since(Instant::now());
+                if within.is_zero() {
+                    return Err(failure);
+                }
+                log::info!("curl cannot unpack ({failure:?}): asking for it unpacked");
+                self.run(&Request {
+                    gzip: false,
+                    within,
+                    ..*request
+                })
+                .map_err(|(failure, _)| failure)
+            }
+            outcome => outcome.map_err(|(failure, _)| failure),
         }
     }
 }
@@ -498,12 +617,17 @@ pub(crate) mod tests {
     }
 
     impl Transport for Fake {
-        fn get(&self, url: &str, etag: Option<&str>, within: Duration) -> Result<Answer, Failure> {
-            assert!(within <= TIME_LIMIT);
-            self.asked
-                .lock()
-                .unwrap()
-                .push((url.to_owned(), etag.map(str::to_owned)));
+        fn get(&self, request: &Request<'_>) -> Result<Answer, Failure> {
+            let etag = request.etag.map(str::to_owned);
+            self.asked.lock().unwrap().push((request.url(), etag));
+            if request.server == Server::GitHub {
+                // The update check's request is what it was before there was another.
+                assert!(request.within <= TIME_LIMIT);
+                assert_eq!(
+                    (request.accept, request.limit, request.gzip),
+                    (ACCEPT, SIZE_LIMIT, false)
+                );
+            }
             self.answers
                 .lock()
                 .unwrap()
@@ -752,7 +876,9 @@ pub(crate) mod tests {
 
     #[test]
     fn curl_is_held_to_https_to_one_address_and_to_the_limits() {
-        let arguments = Curl::arguments(LATEST, Some("W/\"a\""), TIME_LIMIT);
+        let request = Request::for_updates(LATEST, Some("W/\"a\""), TIME_LIMIT).unwrap();
+        assert_eq!(request.url(), LATEST);
+        let arguments = Curl::arguments(&request);
         assert_eq!(
             arguments.join(" "),
             "--disable --silent --globoff --proto =https --max-redirs 0 --include \
@@ -762,6 +888,54 @@ pub(crate) mod tests {
              --url https://api.github.com/repos/blackixxce12/CrossFX/releases/latest"
         );
         assert!(!arguments.iter().any(|a| a == "--location" || a == "-L"));
+        // The other server's: packed, and larger; nothing else is different.
+        let list = Request {
+            server: Server::Opra,
+            path: "database_v1.jsonl",
+            accept: "Accept: */*",
+            etag: None,
+            within: Duration::from_secs(60),
+            limit: 32 * 1024 * 1024,
+            gzip: true,
+        };
+        assert_eq!(
+            Curl::arguments(&list).join(" "),
+            "--disable --silent --globoff --proto =https --max-redirs 0 --include \
+             --suppress-connect-headers --user-agent CrossFX \
+             --header Accept: */* --max-filesize 33554432 --max-time 60 --compressed \
+             --url https://opra.roonlabs.net/database_v1.jsonl"
+        );
+    }
+
+    #[test]
+    fn there_are_two_servers_and_each_address_is_its_hosts() {
+        for (server, host) in [
+            (Server::GitHub, "api.github.com"),
+            (Server::Opra, "opra.roonlabs.net"),
+        ] {
+            assert_eq!(server.host(), host);
+            assert_eq!(server.origin(), format!("https://{host}/"));
+        }
+        assert!(Request::for_updates("https://opra.roonlabs.net/x", None, TIME_LIMIT).is_none());
+    }
+
+    #[test]
+    fn only_a_curl_that_cannot_unpack_is_asked_again() {
+        for code in [2, 4, 61] {
+            assert!(Curl::cannot_unpack(Some(code)), "{code}");
+        }
+        // Not found, no connection, too large, too slow, a certificate, a signal.
+        for code in [
+            Some(6),
+            Some(7),
+            Some(63),
+            Some(28),
+            Some(60),
+            Some(0),
+            None,
+        ] {
+            assert!(!Curl::cannot_unpack(code), "{code:?}");
+        }
     }
 
     #[test]
@@ -786,6 +960,12 @@ pub(crate) mod tests {
         let curl = Curl {
             program: dir.path().join("no-curl-here"),
         };
-        assert_eq!(curl.get(LATEST, None, TIME_LIMIT), Err(Failure::NoCurl));
+        let request = Request::for_updates(LATEST, None, TIME_LIMIT).unwrap();
+        assert_eq!(curl.get(&request), Err(Failure::NoCurl));
+        let packed = Request {
+            gzip: true,
+            ..request
+        };
+        assert_eq!(curl.get(&packed), Err(Failure::NoCurl));
     }
 }

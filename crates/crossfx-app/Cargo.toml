@@ -28,7 +28,7 @@ rc-test-knobs = []
 crash-test = []
 
 [dependencies]
-crossfx-core = { workspace = true }
+crossfx-core = { workspace = true, features = ["opra"] }
 crossfx-ui = { workspace = true }
 crossfx-dsp = { workspace = true }
 crossfx-preset = { workspace = true }
@@ -141,6 +141,8 @@ windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "UI_Notifications",
 ] }
+# Unpacks the downloaded list of headphone profiles (`win::http`): curl does it elsewhere.
+flate2 = "1.1"
 # The winit eframe runs on, for its message hook (`win::hotkeys::message`).
 winit = { workspace = true }
 # The notification-area icon and its menu (`win::tray`), on a thread with a message loop of its own.

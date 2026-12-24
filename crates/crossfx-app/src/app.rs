@@ -723,6 +723,9 @@ pub struct App {
     /// The calibration window for speakers and headphones (AGENTS.md 3.13), while it is open:
     /// driven from [`App::poll_audio`] with the output lane's meters (`app/output_calibration`).
     output_calibration: Option<crate::output_calibration::Wizard>,
+    /// The list of headphone profiles that window can search. `None` until
+    /// [`App::serve_updates`], which only the running program calls: no test asks a server.
+    headphone_list: Option<crate::catalogue::Shelf>,
     /// The real device and port the output lane plays on, as the engine last said
     /// (`AudioToUi::CalibrationPlace`): what the window keeps its entry under.
     calibration_place: Option<(String, String)>,
@@ -988,6 +991,7 @@ impl App {
             tray_stale: false,
             calibration: None,
             output_calibration: None,
+            headphone_list: None,
             calibration_place: None,
             calibration_sound_state: (false, false, false, None),
             priority_sent: [None, None],
@@ -4357,6 +4361,7 @@ impl App {
             tray_stale: false,
             calibration: None,
             output_calibration: None,
+            headphone_list: None,
             calibration_place: None,
             calibration_sound_state: (false, false, false, None),
             priority_sent: [None, None],
