@@ -197,7 +197,7 @@
 //! [`RECORDER_LINGER`] after: the Linux lane's capture is passive in the same way. In the
 //! capture APO path there is no lane stream: for the meters' `KeepInputAwake` the effect is asked
 //! for its live meters, and while nobody records the microphone is kept open unread
-//! ([`capture_meters`]), and the calibration wizard opens its capture-only measurement stream through
+//! ([`capture_meters`]; a `--watch --meters` stream asks for the meters alone), and the calibration wizard opens its capture-only measurement stream through
 //! [`UiToAudio::CaptureMeasurement`] only while measuring
 //! (`docs/spec/12-audio-io.md` §19.8), and the original stops its stream "to allow PC to sleep if
 //! no audio is playing" (§10). Meanwhile the lane is attached and holds the recording default on
@@ -2446,6 +2446,8 @@ pub(crate) struct Engine<S: System> {
     capture_measurement: bool,
     /// The effect's live meters while the microphone's page is in sight.
     capture_meters: capture_meters::CaptureMetersView,
+    /// A `--watch --meters` stream reads them ([`UiToAudio::WatchInputMeters`]).
+    capture_meters_watched: bool,
     /// This Windows session is locked ([`Event::Locked`]).
     locked: bool,
     /// The capture-only calibration measurement stream failed to start (honest failure; reset
@@ -2652,6 +2654,7 @@ impl<S: System> Engine<S> {
             capture_restart_verified: false,
             capture_measurement: false,
             capture_meters: capture_meters::CaptureMetersView::default(),
+            capture_meters_watched: false,
             locked: false,
             capture_measurement_failed: false,
             capture_disengage_retry: Vec::new(),
@@ -3429,9 +3432,12 @@ impl<S: System> Engine<S> {
                 self.recorders.set(awake, recording, now);
                 self.follow_recorders(now);
                 if !awake {
+                    // The microphone opened for the page is let go of; for a stream that reads
+                    // the meters the next beat goes on with whoever else records.
                     self.leave_capture_meters("nobody looks at them any more");
                 }
             }
+            UiToAudio::WatchInputMeters(watched) => self.watch_capture_meters(watched),
             // Windows does not move a stream onto a route of its own: the output-lane entries
             // naming a preset are the rules of the chooser (item 3.6, design S), applied at once.
             UiToAudio::SetAppRoutes(routes) => self.set_app_routes(routes, now),

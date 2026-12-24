@@ -57,6 +57,55 @@ pub const SPEED_MODES_HIDDEN: &str = "the speed modes are hidden: tick Settings 
                                       speed modes (and keep Settings > Experimental > Like the \
                                       original FxSound LLC below Everything) first";
 
+/// Why the command line, D-Bus and the assistant are refused a rate ([`App::check_speed_rate`]).
+/// Plain English, as [`SPEED_MODES_HIDDEN`]. The window's slider cannot leave its range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RateRefusal {
+    /// The speed modes are hidden.
+    Hidden,
+    /// Normal has no rate of its own.
+    Normal,
+    /// `rate` is outside what `mode` takes now, `range`; `wide` is what it takes with the wider
+    /// range on, when that is off and would do.
+    OutOfRange {
+        mode: SpeedMode,
+        rate: f64,
+        range: (f64, f64),
+        wide: Option<(f64, f64)>,
+    },
+}
+
+impl std::fmt::Display for RateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hidden => f.write_str(SPEED_MODES_HIDDEN),
+            Self::Normal => f.write_str(
+                "the speed mode is Normal, which has no speed of its own: choose slowed, speed or \
+                 slowed_reverb with it",
+            ),
+            Self::OutOfRange {
+                mode,
+                rate,
+                range: (min, max),
+                wide,
+            } => {
+                write!(
+                    f,
+                    "the speed of {} goes from {min} to {max}, not {rate}",
+                    mode.key()
+                )?;
+                if let Some((min, max)) = wide {
+                    write!(
+                        f,
+                        "; from {min} to {max} with Settings > Browser > Wider speed range on"
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// At most one [`AppEvent::SpeedMode`] for a rate or strength change, and one
 /// [`AppEvent::Browser`], per this long (design §5.4).
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -742,6 +791,22 @@ impl App {
         }
     }
 
+    /// Whether no browser script has ever connected, as far as is known: with the file that says so
+    /// held by another program, one may have. What greys the modes in the window
+    /// (`BrowserSummary::script_missing`), without a script that has stopped answering.
+    #[must_use]
+    pub fn script_never_connected(&self) -> bool {
+        let status = self.browser_status();
+        status.script_seen == 0 && status.frames == 0 && !self.browser.facts_unread
+    }
+
+    /// The newest script revision `browser.toml` says it has seen: for the tests of the other
+    /// modules, which do not see [`FileFacts`].
+    #[cfg(test)]
+    pub(super) const fn script_seen_for_tests(&mut self, revision: u32) {
+        self.browser.facts.script_seen = revision;
+    }
+
     /// Whether the browser script does not answer: `--status`'s `browser.script_silent`.
     #[must_use]
     pub const fn script_silent(&self) -> bool {
@@ -888,6 +953,63 @@ impl App {
             self.settings_dirty = true;
             self.sync_params_from_state();
         }
+    }
+
+    /// Whether `mode` takes `rate` as it stands: in the range its slider has now, which is refused
+    /// rather than moved to the nearest end — what is typed is meant, and a mode playing at
+    /// another speed than the one asked for would say nothing of it.
+    ///
+    /// # Errors
+    /// The [`RateRefusal`].
+    pub fn check_speed_rate(&self, mode: SpeedMode, rate: f64) -> Result<(), RateRefusal> {
+        if self.speed_modes_hidden() {
+            return Err(RateRefusal::Hidden);
+        }
+        let ends = |wide| {
+            mode.rate_range_in(wide)
+                .map(|range| (*range.start(), *range.end()))
+        };
+        // Neither holds a number that is not finite.
+        let holds = |(min, max): (f64, f64)| (min..=max).contains(&rate);
+        let wide_on = self.settings.speed_wide_range;
+        let Some(range) = ends(wide_on) else {
+            return Err(RateRefusal::Normal);
+        };
+        if holds(range) {
+            return Ok(());
+        }
+        Err(RateRefusal::OutOfRange {
+            mode,
+            rate,
+            range,
+            wide: ends(true).filter(|wide| !wide_on && holds(*wide)),
+        })
+    }
+
+    /// [`App::set_speed_rate`] for what has no slider: the command line, D-Bus and the assistant.
+    ///
+    /// # Errors
+    /// As [`App::check_speed_rate`], and then nothing is changed.
+    pub fn set_speed_rate_or_refuse(
+        &mut self,
+        mode: SpeedMode,
+        rate: f64,
+    ) -> Result<(), RateRefusal> {
+        self.check_speed_rate(mode, rate)?;
+        self.set_speed_rate(mode, rate);
+        Ok(())
+    }
+
+    /// «Keep the original pitch» from the command line and D-Bus, as its tick box sets it.
+    ///
+    /// # Errors
+    /// [`SPEED_MODES_HIDDEN`] while the speed modes, and the box with them, are hidden.
+    pub fn set_speed_keep_pitch(&mut self, on: bool) -> Result<(), &'static str> {
+        if self.speed_modes_hidden() {
+            return Err(SPEED_MODES_HIDDEN);
+        }
+        self.change_speed_extras(&SettingsAction::SetSpeedKeepPitch(on));
+        Ok(())
     }
 
     /// Set the reverb strength, in per cent, snapped to its step and range.

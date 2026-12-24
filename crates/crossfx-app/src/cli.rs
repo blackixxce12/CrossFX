@@ -458,6 +458,37 @@ pub struct Cli {
     )]
     pub next_speed_mode: bool,
 
+    /// The speed of a speed mode, such as `0.8` or `1.25`: of the one `--speed-mode` names on the
+    /// same line, else of the one in use. Saved.
+    ///
+    /// A CrossFX addition. Slowed and Slowed + Reverb take 0.5 to 0.95 and Speed 1.05 to 1.5, in
+    /// steps of 0.01; "Wider speed range" in Settings > Browser, which this option does not turn
+    /// on, takes them from 0.25 and up to 4. Anything outside is refused rather than moved to the
+    /// nearest speed, and so is a speed for Normal, which has none of its own. Refused while the
+    /// speed modes are hidden.
+    #[arg(
+        long = "speed-rate",
+        alias = "speed_rate",
+        value_name = "RATE",
+        allow_negative_numbers = true,
+        conflicts_with = "next_speed_mode",
+        value_parser = parse_speed_rate
+    )]
+    pub speed_rate: Option<f64>,
+
+    /// Keep voices and music at their own pitch while a speed mode changes the speed: `on`, `off`
+    /// or `toggle`, as `--power` takes them; saved.
+    ///
+    /// A CrossFX addition: "Keep the original pitch" in Settings > Browser. Refused while the
+    /// speed modes are hidden.
+    #[arg(
+        long = "keep-pitch",
+        alias = "keep_pitch",
+        value_name = "0|1|toggle",
+        value_parser = parse_power
+    )]
+    pub keep_pitch: Option<PowerArg>,
+
     /// Print a fresh link to the browser script's landing page, valid for ten minutes, and exit.
     ///
     /// A CrossFX addition (item 3.10), for a browser on which the window's button cannot open the
@@ -604,7 +635,8 @@ pub struct Cli {
     #[arg(long = "watch")]
     pub watch: bool,
 
-    /// With `--watch`, also stream the microphone's meters, at most four times a second.
+    /// With `--watch`, also stream the microphone's meters, at most four times a second. They move
+    /// while a program records; the stream never switches the microphone on.
     #[arg(long = "meters", requires = "watch")]
     pub meters: bool,
 
@@ -913,6 +945,11 @@ pub enum Command {
     SpeedMode(crossfx_core::SpeedMode),
     /// The speed mode after the one in use (`--next-speed-mode`).
     NextSpeedMode,
+    /// The speed of the speed mode in use, which `--speed-mode` on the same line has just chosen
+    /// (`--speed-rate`).
+    SpeedRate(f64),
+    /// «Keep the original pitch» (`--keep-pitch`).
+    KeepPitch(PowerCommand),
     /// The preset an application runs through in one direction (`--app-preset`,
     /// `--app-input-preset`). `app` is the text the user named it by; the store resolves it.
     AppPreset {
@@ -1127,6 +1164,13 @@ impl Cli {
         }
         if self.next_speed_mode {
             commands.push(Command::NextSpeedMode);
+        }
+        // After the mode, wherever it stands on the line: the speed is that mode's.
+        if let Some(rate) = self.speed_rate {
+            commands.push(Command::SpeedRate(rate));
+        }
+        if let Some(keep) = self.keep_pitch {
+            commands.push(Command::KeepPitch(keep.into()));
         }
         if let Some(bands) = self.num_bands {
             commands.push(Command::NumBands(bands));
@@ -1412,6 +1456,8 @@ impl Command {
             Self::SpeedMode(_) => true,
             // Steps from the mode the start begins with, which the settings say.
             Self::NextSpeedMode => true,
+            // The speed of that same mode, and a setting.
+            Self::SpeedRate(_) | Self::KeepPitch(_) => true,
             // A toggle of a window that is not there yet brings it up: `main` reads it as `--show`.
             Self::Window(window) => matches!(window, WindowCommand::Hide | WindowCommand::Toggle),
             // Questions for a running instance, which a cold start proves there is not; `main`
@@ -1451,7 +1497,11 @@ impl Command {
             // `ListApps` does.
             Self::ListApps { .. } => ParityClass::Full,
             // The speed modes are CrossFX's own, hidden at Everything (design §5.4).
-            Self::SpeedMode(_) | Self::NextSpeedMode | Self::BrowserInstallUrl => ParityClass::Full,
+            Self::SpeedMode(_)
+            | Self::NextSpeedMode
+            | Self::SpeedRate(_)
+            | Self::KeepPitch(_)
+            | Self::BrowserInstallUrl => ParityClass::Full,
             Self::Power(power) => match power {
                 PowerCommand::On | PowerCommand::Off => ParityClass::Interface,
                 // `--toggle-power` is the stand-in for the original's hotkey, which never raised
@@ -1619,6 +1669,17 @@ pub(crate) fn parse_speed_mode(value: &str) -> Result<crossfx_core::SpeedMode, S
     crossfx_core::SpeedMode::parse(value).ok_or_else(|| {
         format!("expected original, normal, slowed, speed or slowed_reverb, got `{value}`")
     })
+}
+
+/// `--speed-rate`'s value: a finite number. Which speeds the mode takes is the controller's to
+/// say ([`crate::app::App::check_speed_rate`]): it depends on the mode in use and on the settings.
+fn parse_speed_rate(value: &str) -> Result<f64, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|rate| rate.is_finite())
+        .ok_or_else(|| format!("expected a number such as 0.85 or 1.25, got `{value}`"))
 }
 
 /// `--audio-mode`'s value: one of the five settings values, in any case
@@ -3288,6 +3349,8 @@ mod tests {
                 },
                 Full,
             ),
+            (Command::SpeedRate(0.8), Full),
+            (Command::KeepPitch(PowerCommand::On), Full),
             (Command::ForgetDevice("Old".into()), Never),
             (Command::NumBands(31), Interface),
             (Command::Language("fr".into()), Interface),

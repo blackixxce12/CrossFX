@@ -1290,6 +1290,157 @@ fn speed_mode_takes_every_key_and_alias_and_the_url_is_a_question() {
     assert!(answer.failed);
 }
 
+/// A command line, run as the running instance runs one forwarded to it.
+fn line(app: &mut App, args: &[&str]) -> commands::Outcome {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from(std::iter::once(&"crossfx").chain(args)).expect("parses");
+    commands::run(app, &cli.commands())
+}
+
+#[test]
+fn speed_rate_and_keep_pitch_are_read_and_refused_like_their_neighbours() {
+    use crate::cli::PowerCommand;
+    use clap::Parser as _;
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once(&"crossfx").chain(args))
+            .map(|cli| cli.commands())
+            .map_err(|err| err.to_string())
+    };
+    for args in [
+        &["--speed-rate=0.8"][..],
+        &["--speed_rate", "0.8"][..],
+        &["--speed-rate= 0.8 "][..],
+    ] {
+        assert_eq!(parse(args).unwrap(), [Command::SpeedRate(0.8)], "{args:?}");
+    }
+    for (value, keep) in [
+        ("on", PowerCommand::On),
+        ("1", PowerCommand::On),
+        ("OFF", PowerCommand::Off),
+        ("0", PowerCommand::Off),
+        ("toggle", PowerCommand::Toggle),
+    ] {
+        for option in ["--keep-pitch", "--keep_pitch"] {
+            let commands = parse(&[&format!("{option}={value}")]).unwrap();
+            assert_eq!(commands, [Command::KeepPitch(keep)], "{option} {value}");
+        }
+    }
+    // The mode first, wherever it stands on the line.
+    let mode_then_rate = [
+        Command::SpeedMode(SpeedMode::Slowed),
+        Command::SpeedRate(0.7),
+    ];
+    for args in [
+        ["--speed-rate=0.7", "--speed-mode=slowed"],
+        ["--speed-mode=slowed", "--speed-rate=0.7"],
+    ] {
+        assert_eq!(parse(&args).unwrap(), mode_then_rate);
+    }
+    for bad in [
+        "", " ", "nan", "NaN", "inf", "-inf", "1,25", "1.25x", "fast",
+    ] {
+        let refusal = parse(&[&format!("--speed-rate={bad}")]).expect_err(bad);
+        assert!(
+            refusal.contains("a number such as 0.85 or 1.25"),
+            "{refusal}"
+        );
+    }
+    assert!(parse(&["--keep-pitch=yes"]).is_err());
+    // Which mode the speed would be of is for the step to say.
+    assert!(parse(&["--next-speed-mode", "--speed-rate=0.7"]).is_err());
+    // Settings, silent like the others: at a start too, and no window.
+    for command in [
+        Command::SpeedRate(0.7),
+        Command::KeepPitch(PowerCommand::On),
+    ] {
+        assert!(command.honoured_at_cold_start());
+        assert_eq!(command.parity_class(), crossfx_core::ParityClass::Full);
+    }
+}
+
+#[test]
+fn the_command_line_sets_the_speed_of_the_mode_named_or_in_use() {
+    let (mut app, _engine, _dir) = started();
+    let rates = |app: &App| app.settings().speed_rates();
+    // Normal has none, and nothing is changed by asking.
+    let before = rates(&app);
+    let outcome = line(&mut app, &["--speed-rate=0.8"]);
+    assert!(outcome.failed);
+    assert!(outcome.stderr.contains("Normal"), "{}", outcome.stderr);
+    assert_eq!(rates(&app), before);
+
+    let outcome = line(&mut app, &["--speed-rate=0.7", "--speed-mode=slowed"]);
+    assert!(!outcome.failed, "{}", outcome.stderr);
+    assert_eq!(app.speed_mode(), SpeedMode::Slowed);
+    assert_eq!(rates(&app).slowed, 0.7);
+    assert_eq!(rates(&app).slowed_reverb, before.slowed_reverb);
+    // The mode in use, to the nearest step; the ends themselves are taken.
+    for (typed, stored) in [("0.733", 0.73), ("0.5", 0.5), ("0.95", 0.95)] {
+        assert!(!line(&mut app, &[&format!("--speed-rate={typed}")]).failed);
+        assert_eq!(rates(&app).slowed, stored);
+    }
+
+    // Outside the range: refused with its ends, never moved to the nearest.
+    for (rate, wide) in [("0.4", true), ("0.96", false), ("-1", false), ("0", false)] {
+        let outcome = line(&mut app, &["--speed-rate", rate]);
+        assert!(outcome.failed, "{rate}");
+        let said = &outcome.stderr;
+        assert!(said.contains("slowed goes from 0.5 to 0.95"), "{said}");
+        assert!(said.ends_with(rate) != wide, "{said}");
+        assert_eq!(said.contains("Wider speed range"), wide, "{said}");
+        assert_eq!(rates(&app).slowed, 0.95, "{rate}");
+    }
+    assert!(!app.settings().speed_wide_range, "never turned on for it");
+
+    // With the wider range on, up to its own ends.
+    app.change_speed_extras(&SettingsAction::SetSpeedWideRange(true));
+    assert!(!line(&mut app, &["--speed-rate=0.4"]).failed);
+    assert_eq!(rates(&app).slowed, 0.4);
+    let outcome = line(&mut app, &["--speed-rate=0.2"]);
+    assert!(
+        outcome.stderr.ends_with("from 0.25 to 0.95, not 0.2"),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!line(&mut app, &["--speed-mode=speed", "--speed-rate=4"]).failed);
+    assert_eq!(rates(&app).speed, 4.0);
+}
+
+#[test]
+fn a_rate_that_is_not_a_number_is_refused_whoever_sends_it() {
+    let (app, _engine, _dir) = started();
+    for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(app.check_speed_rate(SpeedMode::Speed, rate).is_err());
+    }
+}
+
+#[test]
+fn the_command_line_keeps_the_pitch_and_hidden_modes_refuse_it_once() {
+    let (mut app, _engine, _dir) = started();
+    let kept = |app: &App| app.settings().speed_keep_pitch;
+    for (value, on) in [
+        ("on", true),
+        ("on", true),
+        ("toggle", false),
+        ("toggle", true),
+        ("0", false),
+    ] {
+        let outcome = line(&mut app, &[&format!("--keep-pitch={value}")]);
+        assert_eq!((outcome.failed, outcome.stdout.as_str()), (false, ""));
+        assert!(outcome.window.is_empty());
+        assert_eq!(kept(&app), on, "{value}");
+    }
+    app.set_speed_modes_off(true);
+    let before = app.settings().clone();
+    let outcome = line(
+        &mut app,
+        &["--speed-mode=slowed", "--speed-rate=0.7", "--keep-pitch=on"],
+    );
+    assert!(outcome.failed);
+    assert_eq!(outcome.stderr, SPEED_MODES_HIDDEN, "said once");
+    assert_eq!(app.settings(), &before);
+}
+
 #[test]
 fn the_command_line_sets_the_mode_and_prints_a_link_kind_url() {
     let (mut app, _engine, _dir, _key) = serving();

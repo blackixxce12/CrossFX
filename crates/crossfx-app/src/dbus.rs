@@ -16,7 +16,8 @@
 //!            ToggleWindow(), Quit(), Apply(as argv) → (b ok, s stdout, s stderr),
 //!            ListPresets() → s, ListDevices() → s,
 //!            SetAppPreset(s app, s direction, s preset), ListApps() → s, ForgetDevice(s),
-//!            SetWindowsParity(s level, b force), SetSpeedMode(s), BrowserInstallUrl() → s
+//!            SetWindowsParity(s level, b force), SetSpeedMode(s), SetSpeedRate(d),
+//!            SetKeepPitch(b), BrowserInstallUrl() → s
 //! properties Version (s, const), Power (b), Preset (s), Output (s), Input (s), Direction (s),
 //!            WindowsParity (s), SpeedMode (s)
 //! signals    PowerChanged(b), PresetChanged(s direction, s name),
@@ -139,7 +140,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // =============================================================================================
 
 /// One method call, with its arguments as they came off the bus.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     TogglePower,
     SetPower(bool),
@@ -178,6 +179,10 @@ pub enum Call {
     },
     /// The speed mode, as `--speed-mode` takes it (item 3.10).
     SetSpeedMode(String),
+    /// The speed of the speed mode in use, as `--speed-rate` takes it.
+    SetSpeedRate(f64),
+    /// «Keep the original pitch», as `--keep-pitch` sets it.
+    SetKeepPitch(bool),
     /// A fresh landing-page link of the `link` kind, as `--browser-install-url` prints it.
     BrowserInstallUrl,
 }
@@ -212,6 +217,8 @@ impl Call {
             Self::ForgetDevice(_) => "ForgetDevice",
             Self::SetWindowsParity { .. } => "SetWindowsParity",
             Self::SetSpeedMode(_) => "SetSpeedMode",
+            Self::SetSpeedRate(_) => "SetSpeedRate",
+            Self::SetKeepPitch(_) => "SetKeepPitch",
             Self::BrowserInstallUrl => "BrowserInstallUrl",
         }
     }
@@ -293,6 +300,17 @@ impl Call {
                 force: *force,
             }],
             Self::SetSpeedMode(mode) => vec![Command::SpeedMode(cli::parse_speed_mode(mode)?)],
+            Self::SetSpeedRate(rate) => {
+                if !rate.is_finite() {
+                    return Err(format!("expected a finite number, got `{rate}`"));
+                }
+                vec![Command::SpeedRate(*rate)]
+            }
+            Self::SetKeepPitch(on) => vec![Command::KeepPitch(if *on {
+                PowerCommand::On
+            } else {
+                PowerCommand::Off
+            })],
             Self::BrowserInstallUrl => vec![Command::BrowserInstallUrl],
         })
     }
@@ -317,6 +335,8 @@ impl Call {
             | Self::SetAppPreset { .. }
             | Self::ListApps
             | Self::SetSpeedMode(_)
+            | Self::SetSpeedRate(_)
+            | Self::SetKeepPitch(_)
             | Self::BrowserInstallUrl => ParityClass::Full,
             Self::TogglePower
             | Self::SetPower(_)
@@ -1032,6 +1052,18 @@ impl Service {
     /// `--speed-mode` does; refused while the speed modes are hidden.
     async fn set_speed_mode(&self, mode: &str) -> Result<(), MethodError> {
         self.run_quietly(Call::SetSpeedMode(mode.to_owned())).await
+    }
+
+    /// Set the speed of the speed mode in use, as `--speed-rate` does; refused for Normal, outside
+    /// the mode's range and while the speed modes are hidden.
+    async fn set_speed_rate(&self, rate: f64) -> Result<(), MethodError> {
+        self.run_quietly(Call::SetSpeedRate(rate)).await
+    }
+
+    /// Keep voices and music at their own pitch while a speed mode changes the speed, or not, as
+    /// `--keep-pitch` does; refused while the speed modes are hidden.
+    async fn set_keep_pitch(&self, on: bool) -> Result<(), MethodError> {
+        self.run_quietly(Call::SetKeepPitch(on)).await
     }
 
     /// A fresh link to the browser script's landing page, valid for ten minutes, as
@@ -1835,6 +1867,8 @@ mod tests {
                 force: false,
             },
             Call::SetSpeedMode("slowed".to_owned()),
+            Call::SetSpeedRate(0.8),
+            Call::SetKeepPitch(true),
             Call::BrowserInstallUrl,
         ]
     }
@@ -1861,7 +1895,7 @@ mod tests {
         let mut members: Vec<_> = every_call().iter().map(Call::member).collect();
         members.sort_unstable();
         members.dedup();
-        assert_eq!(members.len(), 26);
+        assert_eq!(members.len(), 28);
     }
 
     fn argv(args: &[&str]) -> Vec<String> {
@@ -2707,6 +2741,8 @@ mod tests {
                 ],
             ),
             ("SetSpeedMode", &[r#"type="s" direction="in""#]),
+            ("SetSpeedRate", &[r#"type="d" direction="in""#]),
+            ("SetKeepPitch", &[r#"type="b" direction="in""#]),
             ("BrowserInstallUrl", &[r#"type="s" direction="out""#]),
         ];
         for (member, args) in signatures {
@@ -2720,7 +2756,7 @@ mod tests {
                 assert!(method.contains(arg), "{member} has no {arg}: {method}");
             }
         }
-        assert_eq!(xml.matches("<method ").count(), 26, "{xml}");
+        assert_eq!(xml.matches("<method ").count(), 28, "{xml}");
         for call in every_call() {
             element(&xml, "method", call.member());
         }
@@ -3789,6 +3825,8 @@ mod tests {
                 // The speed modes are hidden at Everything (speed-modes design §2.4, "Everything
                 // parity": the command line refuses them like the microphone commands).
                 | "SetSpeedMode"
+                | "SetSpeedRate"
+                | "SetKeepPitch"
                 | "BrowserInstallUrl" => ParityClass::Full,
                 _ => ParityClass::Never,
             };

@@ -872,7 +872,9 @@ pub fn fan_out(app: &mut App, sinks: &[&dyn EventSink], tray: Option<&dyn TraySi
 
     // Not a mutation, so not in the queue: the meters move on every buffer, and are only worth
     // reading for a subscriber that asked.
-    if sinks.iter().any(|sink| sink.wants_meters()) {
+    let watched = sinks.iter().any(|sink| sink.wants_meters());
+    app.watch_input_meters(watched);
+    if watched {
         let meters = AppEvent::InputMeters(crate::commands::input_meters(&app.state));
         for sink in sinks.iter().filter(|sink| sink.wants_meters()) {
             sink.publish(&meters);
@@ -1273,7 +1275,7 @@ mod tests {
     use crate::app::voice_store_for_tests;
     use crate::audio_link::FakeEngine;
     use crate::tray::TrayState;
-    use crossfx_core::messages::{AudioToUi, Meters};
+    use crossfx_core::messages::{AudioToUi, Meters, UiToAudio};
     use crossfx_core::{Preset, Settings};
     use crossfx_preset::PresetStore;
     use crossfx_preset::input::InputPreset;
@@ -2268,6 +2270,31 @@ mod tests {
 
         fan_out(&mut app, &[&plain], None);
         assert_eq!(plain.take(), [], "nobody asked, so nothing was gathered");
+    }
+
+    /// In the APO mode the effect writes its meters only while it is asked: a `--watch --meters`
+    /// stream asks for them with the window closed too, and never holds the microphone for that.
+    #[test]
+    fn a_meters_stream_asks_the_engine_for_the_microphones_meters_with_the_window_closed() {
+        let (mut app, engine, _dir) = started();
+        let _ = engine.take_sent();
+        let plain = Recorder::default();
+        let metered = Recorder {
+            meters: true,
+            ..Recorder::default()
+        };
+        fan_out(&mut app, &[&plain], None);
+        assert_eq!(engine.take_sent(), [], "nobody reads the meters");
+        fan_out(&mut app, &[&plain, &metered], None);
+        assert_eq!(
+            engine.take_sent(),
+            [UiToAudio::WatchInputMeters(true)],
+            "asked for, and the microphone is not held"
+        );
+        fan_out(&mut app, &[&plain, &metered], None);
+        assert_eq!(engine.take_sent(), [], "said once");
+        fan_out(&mut app, &[&plain], None);
+        assert_eq!(engine.take_sent(), [UiToAudio::WatchInputMeters(false)]);
     }
 
     /// The tray as it would draw, without the language: another test may switch the global one.

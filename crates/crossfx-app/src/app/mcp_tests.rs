@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mcp::governor::Param;
-use crate::mcp::{McpErrorCode, McpOp, McpResult};
+use crate::mcp::{McpErrorCode, McpOp, McpResult, McpSpeedMode};
 use crossfx_core::{AppKey, Preset};
 use serde_json::{Value, json};
 fn preset_with_bass(name: &str, bass_db: f32) -> Preset {
@@ -63,6 +63,15 @@ fn ok(app: &mut App, op: McpOp) -> Value {
     result.value.unwrap_or_else(|| json!({}))
 }
 
+const fn speed_mode(mode: McpSpeedMode, rate: Option<f64>) -> McpOp {
+    McpOp::SetSpeedMode { mode, rate }
+}
+
+/// A browser script that has connected at some time, and answers as far as is known.
+fn with_a_script(app: &mut App) {
+    app.script_seen_for_tests(1);
+}
+
 fn error(app: &mut App, op: McpOp) -> crate::mcp::McpError {
     let result = call(app, op);
     assert!(
@@ -114,6 +123,7 @@ fn the_switch_off_refuses_every_tool_and_says_where_to_enable_it() {
         McpOp::ListDevices,
         McpOp::ListApps,
         McpOp::SetPower { on: false },
+        speed_mode(McpSpeedMode::Normal, None),
     ] {
         let err = error(&mut app, op);
         assert_eq!(err.code, McpErrorCode::Disabled);
@@ -197,6 +207,8 @@ fn status_presets_devices_and_apps_expose_only_the_whitelist_and_no_private_data
         "eq_on",
         "eq_bands",
         "limits",
+        "sound_mode",
+        "speed_mode",
         "version",
     ] {
         assert!(object.contains_key(key), "missing {key}");
@@ -1905,4 +1917,220 @@ fn assistant_calls_keep_the_microphone_hold_while_editing_input_and_power_off_re
         .collect();
     assert!(hold_changes.is_empty(), "{hold_changes:?}");
     assert!(app.microphone_held);
+}
+
+// ------------------------------------------------------------------------------ the speed mode
+
+#[test]
+fn the_speed_mode_is_refused_while_no_script_has_ever_connected() {
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    let before = app.settings.clone();
+    for mode in [
+        McpSpeedMode::Slowed,
+        McpSpeedMode::Speed,
+        McpSpeedMode::SlowedReverb,
+    ] {
+        for rate in [None, Some(0.8)] {
+            let err = error(app, speed_mode(mode, rate));
+            assert_eq!(err.code, McpErrorCode::Refused);
+            assert!(err.message.contains("browser script"), "{}", err.message);
+            assert!(err.message.contains("Settings > Browser"));
+        }
+    }
+    assert_eq!(app.settings, before, "nothing was chosen, no rate saved");
+    // Normal needs no script.
+    let result = ok(app, speed_mode(McpSpeedMode::Normal, None));
+    assert_eq!(
+        result["speed_mode"],
+        json!({
+            "mode": "normal",
+            "effective": "normal",
+            "rate": null,
+            "keep_pitch": false,
+            "hidden": false,
+            "script_connected": false,
+        })
+    );
+}
+
+#[test]
+fn the_speed_mode_and_its_rate_are_set_together_or_not_at_all() {
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    with_a_script(app);
+    let result = ok(app, speed_mode(McpSpeedMode::Slowed, Some(0.7)));
+    assert_eq!(
+        result["speed_mode"],
+        json!({
+            "mode": "slowed",
+            "effective": "slowed",
+            "rate": 0.7,
+            "keep_pitch": false,
+            "hidden": false,
+            "script_connected": true,
+        })
+    );
+    assert_eq!(
+        result["speed_mode"],
+        ok(app, McpOp::GetStatus)["speed_mode"]
+    );
+    assert_eq!(app.speed_mode(), crossfx_core::SpeedMode::Slowed);
+
+    // The rate of a mode is its own, and stays when none is named.
+    let result = ok(app, speed_mode(McpSpeedMode::SlowedReverb, None));
+    assert_eq!(result["speed_mode"]["rate"], 0.85);
+    let result = ok(app, speed_mode(McpSpeedMode::Slowed, None));
+    assert_eq!(result["speed_mode"]["rate"], 0.7);
+
+    // Outside the mode's range: the mode is not chosen either, and the wide range not turned on.
+    let before = app.settings.clone();
+    for (mode, rate, wide) in [
+        (McpSpeedMode::Speed, 2.0, true),
+        (McpSpeedMode::Speed, 0.9, false),
+        (McpSpeedMode::SlowedReverb, 0.3, true),
+        (McpSpeedMode::SlowedReverb, 1.0, false),
+    ] {
+        let err = error(app, speed_mode(mode, Some(rate)));
+        assert_eq!(err.code, McpErrorCode::Invalid);
+        let said = &err.message;
+        assert!(said.contains(mode.name()), "{said}");
+        assert_eq!(said.contains("Wider speed range"), wide, "{said}");
+    }
+    assert_eq!(app.settings, before);
+    app.settings.speed_wide_range = true;
+    let result = ok(app, speed_mode(McpSpeedMode::Speed, Some(4.0)));
+    assert_eq!(result["speed_mode"]["rate"], 4.0);
+}
+
+#[test]
+fn a_speed_mode_with_the_power_off_is_chosen_and_says_that_it_is_not_in_effect() {
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    with_a_script(app);
+    let _ = ok(app, McpOp::SetPower { on: false });
+    let result = ok(app, speed_mode(McpSpeedMode::Speed, None));
+    assert_eq!(result["speed_mode"]["mode"], "speed");
+    assert_eq!(result["speed_mode"]["effective"], "normal");
+    let _ = ok(app, McpOp::SetPower { on: true });
+    assert_eq!(
+        ok(app, McpOp::GetStatus)["speed_mode"]["effective"],
+        "speed"
+    );
+
+    app.set_speed_modes_off(true);
+    for mode in [McpSpeedMode::Normal, McpSpeedMode::Slowed] {
+        let err = error(app, speed_mode(mode, None));
+        assert_eq!(err.code, McpErrorCode::Refused);
+        assert_eq!(err.message, SPEED_MODES_HIDDEN);
+    }
+    let status = ok(app, McpOp::GetStatus);
+    assert_eq!(status["speed_mode"]["mode"], "speed");
+    assert_eq!(status["speed_mode"]["effective"], "normal");
+    assert_eq!(status["speed_mode"]["hidden"], true);
+}
+
+/// The speed mode is no way round the envelope: neither the levels nor their ceilings move, and
+/// the reverb comes at the strength the user set.
+#[test]
+fn a_speed_mode_moves_no_level_and_no_ceiling() {
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    with_a_script(app);
+    app.settings.set_reverb_strength(40);
+    // A level below its ceiling: a mode that counted as the user's change would lose the ceiling.
+    let _ = ok(app, McpOp::SetMasterGain { db: -10.0 });
+    let before = ok(app, McpOp::GetStatus);
+    let reverb = app.settings.reverb_config();
+    for mode in [
+        McpSpeedMode::SlowedReverb,
+        McpSpeedMode::Speed,
+        McpSpeedMode::Normal,
+        McpSpeedMode::SlowedReverb,
+    ] {
+        let _ = ok(app, speed_mode(mode, None));
+        let after = ok(app, McpOp::GetStatus);
+        for key in [
+            "limits",
+            "master_gain_db",
+            "effects",
+            "eq_bands",
+            "preset",
+            "preset_modified",
+        ] {
+            assert_eq!(after[key], before[key], "{mode:?}: {key}");
+        }
+    }
+    assert_eq!(app.settings.reverb_strength().percent(), 40);
+    assert_eq!(app.settings.reverb_config(), reverb);
+}
+
+#[test]
+fn the_status_tells_nothing_of_the_sites_the_port_or_the_key() {
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    with_a_script(app);
+    let site = crossfx_core::site_rules::normalise_site("secret-site.example").expect("a site");
+    app.settings
+        .speed_site_rules
+        .add(crossfx_core::SiteRule::new(
+            &site,
+            crossfx_core::SpeedMode::Slowed,
+            None,
+        ))
+        .expect("added");
+    let status = ok(app, McpOp::GetStatus);
+    let keys: Vec<&str> = status["speed_mode"]
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "effective",
+            "hidden",
+            "keep_pitch",
+            "mode",
+            "rate",
+            "script_connected"
+        ]
+    );
+    let text = status.to_string();
+    for secret in ["secret-site", "rules", "127.0.0.1", "\"key\"", "/install/"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+#[test]
+fn the_sound_mode_names_what_carries_the_output() {
+    use crossfx_core::audio_mode::{Entry, ModeFacts, resolve};
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], Value::Null);
+    let mut resolution = resolve(&crossfx_core::AudioMode::Auto, &ModeFacts::default());
+    for (effective, name) in [
+        (Some(Entry::Apo), "apo"),
+        (Some(Entry::Cable), "cable"),
+        (Some(Entry::FxsoundCrossfx), "driver"),
+        (Some(Entry::FxsoundOther), "driver"),
+        (None, "none"),
+    ] {
+        resolution.effective = effective;
+        app.audio_mode = Some(resolution.clone());
+        let said = ok(app, McpOp::GetStatus)["sound_mode"].clone();
+        if crossfx_core::PLATFORM.audio_modes {
+            assert_eq!(said, name);
+        } else {
+            assert_eq!(said, Value::Null, "Linux has no sound modes");
+        }
+    }
+    if crossfx_core::PLATFORM.audio_modes {
+        resolution.effective = Some(Entry::Apo);
+        app.audio_mode = Some(resolution);
+        app.settings
+            .set_lane_enabled(DeviceDirection::Output, false);
+        assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "none");
+    }
 }

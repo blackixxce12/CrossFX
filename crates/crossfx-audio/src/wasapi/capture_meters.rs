@@ -4,7 +4,8 @@
 //! ([`crossfx_core::apo::ApoCaptureMeters`]).
 //!
 //! They are asked for only while somebody looks at them — the app's
-//! [`UiToAudio::KeepInputAwake`], which is the microphone's page in sight — and go to the input
+//! [`UiToAudio::KeepInputAwake`], which is the microphone's page in sight, or its
+//! [`UiToAudio::WatchInputMeters`], a `crossfx --watch --meters` stream — and go to the input
 //! lane's own meters, so that the window draws them as it draws a lane's.
 //!
 //! # The microphone nobody records
@@ -15,7 +16,8 @@
 //! sound comes out of it, none is kept, and Windows shows its microphone icon meanwhile, which the
 //! page says. It is open only while the page is in sight, the session is the console's and not
 //! locked, and the computer is awake, and it is closed before anything that needs the microphone's
-//! graph to itself: the calibration's hold and its measurement.
+//! graph to itself: the calibration's hold and its measurement. A stream that only reads the
+//! meters never opens it: with nobody recording, that stream is told of silence.
 //!
 //! A refusal (Windows' microphone privacy setting, another program's exclusive hold) is said as it
 //! is and tried again every [`LISTEN_RETRY`]. A microphone that is open and brings no meters is
@@ -24,6 +26,7 @@
 //! so.
 //!
 //! [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
+//! [`UiToAudio::WatchInputMeters`]: crossfx_core::messages::UiToAudio::WatchInputMeters
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -218,15 +221,18 @@ impl CaptureMetersView {
         }
     }
 
+    /// Whether the effect that Windows has loaded is still taken for one without meters.
+    fn believes_the_effect_old(&self, now: Instant) -> bool {
+        self.old_effect
+            .is_some_and(|since| now.saturating_duration_since(since) < OLD_EFFECT_FOR)
+    }
+
     /// What is to be done with no meters to show, at `now`: the state to report, and whether the
     /// microphone is to be opened.
     fn without_meters(&mut self, now: Instant) -> (CaptureMetersState, bool) {
         let quiet_since = *self.quiet_since.get_or_insert(now);
         let passed = |since: Instant, time| now.saturating_duration_since(since) >= time;
-        if self
-            .old_effect
-            .is_some_and(|since| !passed(since, OLD_EFFECT_FOR))
-        {
+        if self.believes_the_effect_old(now) {
             self.close_listener("Windows still runs the effect of an earlier version");
             return (CaptureMetersState::OldEffect, false);
         }
@@ -262,10 +268,11 @@ impl CaptureMetersView {
 }
 
 impl<S: System> Engine<S> {
-    /// Whether the effect is asked for its live meters, and CrossFX may open the microphone for
-    /// them: somebody looks at them, and the effect is what processes the microphone.
+    /// Whether the effect is asked for its live meters: somebody looks at them, in the window or
+    /// on a `--watch --meters` stream, and the effect is what processes the microphone. CrossFX may
+    /// open the microphone for them only for the window ([`Self::tend_capture_meters`]).
     pub(super) fn capture_meters_wanted(&self) -> bool {
-        self.recorders.awake
+        (self.recorders.awake || self.capture_meters_watched)
             && !self.locked
             && !self.capture_measurement
             && self.lanes.input.stream.is_none()
@@ -337,6 +344,19 @@ impl<S: System> Engine<S> {
             let old = fresh.all(|beat| beat.applied_minor < APO_CAPTURE_BLOB_MINOR_METERS);
             self.capture_meters.old_effect = old.then_some(now);
         }
+        // Only the page in sight is a reason to open the microphone, and its moment without
+        // meters starts when it comes. Of the reasons there are none, a stream is told the one
+        // that is learnt from another program's recording.
+        if !self.recorders.awake {
+            let view = &mut self.capture_meters;
+            view.quiet_since = None;
+            view.state = if view.believes_the_effect_old(now) {
+                CaptureMetersState::OldEffect
+            } else {
+                CaptureMetersState::Waiting
+            };
+            return;
+        }
         let (state, open) = self.capture_meters.without_meters(now);
         self.capture_meters.state = state;
         if open {
@@ -362,6 +382,16 @@ impl<S: System> Engine<S> {
             refused: self.capture_meters.refused,
             ..CaptureMetersView::default()
         };
+    }
+
+    /// A `--watch --meters` stream came, or the last one went
+    /// (`UiToAudio::WatchInputMeters`). The blob that asks the effect, or no longer does, is
+    /// written by the control loop as for the page.
+    pub(super) fn watch_capture_meters(&mut self, watched: bool) {
+        self.capture_meters_watched = watched;
+        if !self.recorders.awake && !watched {
+            self.leave_capture_meters("nobody reads them any more");
+        }
     }
 
     /// Forget what was learnt of the effect that Windows has loaded: it may be another now.

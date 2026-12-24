@@ -77,7 +77,8 @@ pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
 };
 pub use speed::{
-    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN, WATCH_INTERVAL,
+    REINSTALL_NOTICE, RETRY_INTERVAL, RateRefusal, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
+    WATCH_INTERVAL,
 };
 pub use updates::UPDATE_QUESTION;
 pub use words::Words;
@@ -756,6 +757,10 @@ pub struct App {
     /// What the engine was last told about holding the microphone awake
     /// ([`UiToAudio::KeepInputAwake`], [`App::hold_microphone_as_needed`]).
     microphone_held: bool,
+    /// A `--watch --meters` stream is open ([`App::watch_input_meters`]).
+    input_meters_watched: bool,
+    /// What the engine was last told about it ([`UiToAudio::WatchInputMeters`]).
+    input_meters_asked: bool,
     /// Depth of an [`App::in_lane`] detour: while the window temporarily shows another lane the
     /// microphone hold is not recomputed until the edit lane is back in place.
     in_lane_depth: u32,
@@ -1008,6 +1013,8 @@ impl App {
             window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
+            input_meters_watched: false,
+            input_meters_asked: false,
             in_lane_depth: 0,
             mcp_internal: false,
             // The user's WirePlumber only for a run that may write the user's files, and never on
@@ -4372,6 +4379,8 @@ impl App {
             window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
+            input_meters_watched: false,
+            input_meters_asked: false,
             in_lane_depth: 0,
             mcp_internal: false,
             wireplumber: wireplumber::WirePlumberHost::none(),
@@ -7792,6 +7801,22 @@ impl App {
             self.microphone_held = hold;
             self.send(UiToAudio::KeepInputAwake(hold));
         }
+        let asked = !self.apo_busy && self.input_meters_watched;
+        if asked != self.input_meters_asked {
+            self.input_meters_asked = asked;
+            self.send(UiToAudio::WatchInputMeters(asked));
+        }
+    }
+
+    /// Whether anybody outside the window reads the microphone's meters now: a `--watch --meters`
+    /// stream, said with every tick ([`crate::events::fan_out`]).
+    ///
+    /// Not the hold of [`App::hold_microphone_as_needed`]: a status bar is no reason to switch the
+    /// microphone on. In the APO mode the effect is asked to measure what some program records
+    /// anyway; it does not measure unasked, and only the window used to ask.
+    pub fn watch_input_meters(&mut self, watched: bool) {
+        self.input_meters_watched = watched;
+        self.hold_microphone_as_needed();
     }
 
     /// The microphone the input lane is about: the one the engine says it is on, or the one picked

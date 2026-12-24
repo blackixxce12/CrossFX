@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::mcp::governor::{Decision, LimitReason, Param, ParamValues, Violation};
-use crate::mcp::{McpError, McpErrorCode, McpOp, McpResult, clean_text, round3};
+use crate::mcp::{McpError, McpErrorCode, McpOp, McpResult, McpSpeedMode, clean_text, round3};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -114,6 +114,7 @@ impl App {
                 dynamic_boost,
             } => self.mcp_set_effects(clarity, ambience, surround, dynamic_boost),
             McpOp::SetEqBand { band, gain_db } => self.mcp_set_eq_band(band, gain_db),
+            McpOp::SetSpeedMode { mode, rate } => self.mcp_set_speed_mode(mode, rate),
         }
     }
 
@@ -301,7 +302,43 @@ impl App {
             "eq_on": snapshot.eq_on,
             "eq_bands": eq_bands,
             "limits": self.governor.limits(&values),
+            "sound_mode": self.mcp_sound_mode(),
+            "speed_mode": self.mcp_speed_mode(),
             "version": crate::crash_test::display_version(),
+        })
+    }
+
+    /// What carries the output lane now: `apo`, `cable`, `driver` (the FxSound driver, whoever
+    /// installed it), or `none` while nothing does — no entry can run, the lane is off, or it
+    /// stands aside for another program. `None` on Linux and before the engine has said.
+    fn mcp_sound_mode(&self) -> Option<&'static str> {
+        use crossfx_core::audio_mode::Entry;
+        if !crossfx_core::PLATFORM.audio_modes {
+            return None;
+        }
+        let resolution = self.audio_mode()?;
+        let runs =
+            self.settings.lane_enabled(DeviceDirection::Output) && self.modes_halt().is_none();
+        Some(match resolution.effective.filter(|_| runs) {
+            Some(Entry::Apo) => "apo",
+            Some(Entry::Cable) => "cable",
+            Some(Entry::FxsoundCrossfx | Entry::FxsoundOther) => "driver",
+            None => "none",
+        })
+    }
+
+    /// The speed mode for the assistant. Never what the user keeps to CrossFX's window or what a
+    /// browser would tell of: the rules for sites, not even their number, the server's port, the
+    /// script's key and links.
+    fn mcp_speed_mode(&self) -> Value {
+        let mode = self.speed_mode();
+        json!({
+            "mode": McpSpeedMode::from(mode).name(),
+            "effective": McpSpeedMode::from(self.effective_speed_mode()).name(),
+            "rate": self.settings.speed_rates().rate(mode),
+            "keep_pitch": self.settings.speed_keep_pitch,
+            "hidden": self.speed_modes_hidden(),
+            "script_connected": !self.script_never_connected() && !self.script_silent(),
         })
     }
 
@@ -387,6 +424,39 @@ impl App {
             self.notify_power();
         }
         Ok(json!({"power": self.state.power}))
+    }
+
+    /// Choose the speed mode, and its rate with it, all or nothing. Unlike the command line, which
+    /// leaves it to the notice in the window, a mode that nothing would play at is refused: the
+    /// assistant would tell the user it worked.
+    ///
+    /// No ceiling of the governor's is concerned: the rate changes no level, and the reverb of
+    /// `slowed_reverb` is mixed in at the strength the user set, which no tool changes, to a sound
+    /// the governed levels have shaped already.
+    fn mcp_set_speed_mode(
+        &mut self,
+        mode: McpSpeedMode,
+        rate: Option<f64>,
+    ) -> Result<Value, McpError> {
+        let mode = crossfx_core::SpeedMode::from(mode);
+        if self.speed_modes_hidden() {
+            return Err(McpError::refused(SPEED_MODES_HIDDEN));
+        }
+        if mode.is_rate_mode() && self.script_never_connected() {
+            return Err(McpError::refused(
+                "The CrossFX browser script has never connected, so the mode would change nothing. \
+                 Ask the user to install it in CrossFX: Settings > Browser.",
+            ));
+        }
+        if let Some(rate) = rate {
+            self.check_speed_rate(mode, rate)
+                .map_err(|refusal| McpError::invalid(refusal.to_string()))?;
+        }
+        self.set_speed_mode(mode).map_err(McpError::refused)?;
+        if let Some(rate) = rate {
+            self.set_speed_rate(mode, rate);
+        }
+        Ok(json!({"speed_mode": self.mcp_speed_mode()}))
     }
 
     fn mcp_set_master_gain(&mut self, db: f64) -> Result<Value, McpError> {

@@ -969,13 +969,15 @@ fn the_meters_let_go_of_the_microphone_while_the_helper_runs() {
     set_plan(vec![microphone(MIC_GUID, false)], Vec::new());
     let mut a = with_microphone("not_set_up", false, "", &[]);
     a.wizard_holds_microphone = true;
-    a.hold_microphone_as_needed();
-    assert!(a.microphone_held);
+    // A `--watch --meters` stream's request goes and comes back with it.
+    a.watch_input_meters(true);
+    assert!(a.microphone_held && a.input_meters_asked);
     open(&mut a, Side::Microphone);
     a.apply_effect_setup();
-    assert!(a.apo_busy() && !a.microphone_held);
+    assert!(a.apo_busy() && !a.microphone_held && !a.input_meters_asked);
     wait_for_helper(&mut a);
     assert!(a.microphone_held, "and take it again afterwards");
+    assert!(a.input_meters_asked);
 }
 
 #[test]

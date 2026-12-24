@@ -69,6 +69,69 @@ pub enum McpOp {
         band: usize,
         gain_db: f64,
     },
+    /// Since 1.3.0. A running CrossFX that does not know an operation refuses the whole frame by
+    /// name, which the bridge turns into "older than this bridge".
+    SetSpeedMode {
+        mode: McpSpeedMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<f64>,
+    },
+}
+
+/// The speed modes as the assistant names them: the command line's names, with `normal` for the
+/// mode whose key is `original` — beside the original FxSound that word would mislead.
+///
+/// Not [`crossfx_core::SpeedMode`] itself, which reads any unknown text as Normal, as a settings
+/// file needs and a crafted frame must not get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSpeedMode {
+    Normal,
+    Slowed,
+    Speed,
+    SlowedReverb,
+}
+
+impl McpSpeedMode {
+    /// The names, in the window's order.
+    pub const NAMES: [&'static str; 4] = ["normal", "slowed", "speed", "slowed_reverb"];
+
+    /// The mode's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    /// The mode by its name, exactly as the schema spells it.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Normal, Self::Slowed, Self::Speed, Self::SlowedReverb]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
+}
+
+impl From<crossfx_core::SpeedMode> for McpSpeedMode {
+    fn from(mode: crossfx_core::SpeedMode) -> Self {
+        use crossfx_core::SpeedMode;
+        match mode {
+            SpeedMode::Original => Self::Normal,
+            SpeedMode::Slowed => Self::Slowed,
+            SpeedMode::Speed => Self::Speed,
+            SpeedMode::SlowedReverb => Self::SlowedReverb,
+        }
+    }
+}
+
+impl From<McpSpeedMode> for crossfx_core::SpeedMode {
+    fn from(mode: McpSpeedMode) -> Self {
+        match mode {
+            McpSpeedMode::Normal => Self::Original,
+            McpSpeedMode::Slowed => Self::Slowed,
+            McpSpeedMode::Speed => Self::Speed,
+            McpSpeedMode::SlowedReverb => Self::SlowedReverb,
+        }
+    }
 }
 
 /// The categories every error from the assistant surface names.
@@ -303,6 +366,35 @@ mod tests {
         let text = serde_json::to_string(&op).expect("serialise");
         assert!(text.contains("set_effects"), "{text}");
         assert_eq!(serde_json::from_str::<McpOp>(&text).expect("parse"), op);
+    }
+
+    #[test]
+    fn the_speed_modes_cross_the_channel_by_name_and_no_other_name_is_read() {
+        for mode in crossfx_core::SpeedMode::ALL {
+            let named = McpSpeedMode::from(mode);
+            assert_eq!(crossfx_core::SpeedMode::from(named), mode);
+            assert_eq!(McpSpeedMode::parse(named.name()), Some(named));
+            assert_eq!(
+                serde_json::to_value(named).expect("json"),
+                Value::from(named.name())
+            );
+        }
+        let read = |text: &str| serde_json::from_str::<McpOp>(text);
+        assert_eq!(
+            read(r#"{"op":"set_speed_mode","mode":"slowed"}"#).expect("parse"),
+            McpOp::SetSpeedMode {
+                mode: McpSpeedMode::Slowed,
+                rate: None
+            }
+        );
+        // `SpeedMode` would read these as Normal.
+        for mode in ["fast", "original", "Slowed", ""] {
+            assert!(McpSpeedMode::parse(mode).is_none(), "{mode:?}");
+            assert!(
+                read(&format!(r#"{{"op":"set_speed_mode","mode":"{mode}"}}"#)).is_err(),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

@@ -138,7 +138,9 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
             one.stderr
                 .push_str("; nothing after it on the line was done");
         }
-        if !one.stderr.is_empty() {
+        // One reason that holds for several options of the line (the speed modes hidden) is said
+        // once.
+        if !one.stderr.is_empty() && !outcome.stderr.lines().any(|said| said == one.stderr) {
             if !outcome.stderr.is_empty() {
                 outcome.stderr.push('\n');
             }
@@ -303,6 +305,22 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
         }
         Command::NextSpeedMode => {
             if let Err(refusal) = app.next_speed_mode() {
+                return Outcome::refused(refusal);
+            }
+        }
+        Command::SpeedRate(rate) => {
+            let mode = app.speed_mode();
+            if let Err(refusal) = app.set_speed_rate_or_refuse(mode, *rate) {
+                return Outcome::refused(refusal.to_string());
+            }
+        }
+        Command::KeepPitch(keep) => {
+            let on = match keep {
+                PowerCommand::On => true,
+                PowerCommand::Off => false,
+                PowerCommand::Toggle => !app.settings().speed_keep_pitch,
+            };
+            if let Err(refusal) = app.set_speed_keep_pitch(on) {
                 return Outcome::refused(refusal);
             }
         }
@@ -1814,7 +1832,8 @@ pub struct ApoMicrophoneStatus {
     pub heartbeat: Option<ApoCaptureHeartbeatStatus>,
     /// Whether the heartbeat is fresh.
     pub fresh: bool,
-    /// Where the live meters come from while the microphone's page is in sight: `off`, `waiting`,
+    /// Where the live meters come from while they are read, by the microphone's page in sight or a
+    /// `--watch --meters` stream (which knows the first three and `old_effect`): `off`, `waiting`,
     /// `live` (another program records), `listening` (CrossFX keeps the microphone open for them),
     /// `old_effect`, `denied`, `in_use`, `no_microphone` or `no_answer`; `null` outside
     /// `path = "apo"`.

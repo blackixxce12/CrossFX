@@ -1135,6 +1135,15 @@ pub enum UiToAudio {
     /// open three seconds more — or, while an application records from the cable, until three
     /// seconds after the last one stops — and is then let go.
     KeepInputAwake(bool),
+    /// Somebody outside the window reads the microphone's meters while `true`: a `crossfx --watch
+    /// --meters` stream.
+    ///
+    /// Only the capture APO path of Windows needs to be told: its effect writes its meters while
+    /// it is asked to. Unlike [`UiToAudio::KeepInputAwake`] this never opens a microphone — no
+    /// stream, no microphone icon, no Bluetooth headset in its call profile for a status bar's
+    /// sake — so the meters move only while some program records. A lane with a stream of its own
+    /// (a virtual cable, Linux) measures whatever runs through it and takes no notice.
+    WatchInputMeters(bool),
     /// Every rule that gives an application a preset of its own, both lanes at once, running or
     /// not, and the rules that follow the lane where they outrank one of those
     /// (`docs/0.4.0-apps.md`, [`AppRoute`]). The full set each time, never a change: the engine
@@ -2112,6 +2121,10 @@ mod tests {
         assert_ne!(
             UiToAudio::KeepInputAwake(true),
             UiToAudio::KeepInputAwake(false)
+        );
+        assert_ne!(
+            UiToAudio::WatchInputMeters(true),
+            UiToAudio::WatchInputMeters(false)
         );
 
         let report = AudioToUi::TargetVolume(headphones(&[0.3, 0.3]));

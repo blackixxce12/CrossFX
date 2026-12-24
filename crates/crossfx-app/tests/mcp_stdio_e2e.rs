@@ -137,7 +137,7 @@ fn the_binary_serves_initialize_tools_list_and_ping_then_exits_zero_at_eof() {
     assert_eq!(values[0]["result"]["serverInfo"]["name"], "crossfx");
     assert_eq!(values[1]["id"], 2);
     let tools = values[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -156,6 +156,7 @@ fn the_binary_serves_initialize_tools_list_and_ping_then_exits_zero_at_eof() {
             "set_bass",
             "set_effects",
             "set_eq_band",
+            "set_speed_mode",
         ]
     );
     assert_eq!(values[2], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));

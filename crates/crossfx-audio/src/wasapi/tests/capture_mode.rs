@@ -2509,6 +2509,86 @@ fn the_microphone_is_opened_for_the_meters_only_while_nobody_records() {
     );
 }
 
+/// A `--watch --meters` stream asks for the meters with the page closed, shows what a recording
+/// program's effect writes, and never opens the microphone itself.
+#[test]
+fn a_meters_stream_reads_the_meters_and_never_opens_the_microphone() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.tick(BEAT);
+    beats(&mut h, 20, 1, somebody);
+    assert_eq!(
+        h.meters.get_mut(IN).read().spectrum[3],
+        0.0,
+        "nobody asked: the effect at work is not asked either"
+    );
+    let _ = take_capture_writes(&mut h);
+
+    h.send(UiToAudio::WatchInputMeters(true));
+    beats(&mut h, 20, 1, somebody);
+    let asked = take_capture_writes(&mut h);
+    assert!(asked[0].1.engaged && asked[0].1.meters, "{asked:?}");
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.5);
+
+    // The recording ends: silence, and no stream of CrossFX's however long it lasts.
+    beats(&mut h, 600, 1, only_crossfx);
+    assert!(h.fake().capture_listened.is_empty());
+    assert_eq!(open_now(&h), 0);
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert_eq!(meters_state(&h), CaptureMetersState::Waiting);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
+
+    // The effect of CrossFX 1.2 has none to give, and the status says so.
+    beats(&mut h, 20, 0, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::OldEffect);
+
+    // The stream goes: the effect is told, and the meters are off.
+    beats(&mut h, 20, 1, somebody);
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::WatchInputMeters(false));
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
+    let told = take_capture_writes(&mut h);
+    assert!(told[0].1.engaged && !told[0].1.meters, "{told:?}");
+    assert_eq!(meters_state(&h), CaptureMetersState::Off);
+}
+
+/// The page and a stream need the meters each for itself: the microphone is open for the page
+/// alone, the request stays until both are gone.
+#[test]
+fn the_page_and_a_meters_stream_come_and_go_in_any_order() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.send(UiToAudio::WatchInputMeters(true));
+    beats(&mut h, 100, 1, only_crossfx);
+    assert!(h.fake().capture_listened.is_empty(), "no page, no stream");
+
+    // The page has its moment without meters from when it comes, not from before.
+    h.send(UiToAudio::KeepInputAwake(true));
+    beats(&mut h, 15, 1, only_crossfx);
+    assert!(h.fake().capture_listened.is_empty(), "not at once");
+    beats(&mut h, 20, 1, only_crossfx);
+    assert_eq!(open_now(&h), 1, "for the page");
+    assert_eq!(meters_state(&h), CaptureMetersState::Listening);
+
+    let asks = |h: &Harness| h.engine.capture_session.last_blob.is_some_and(|b| b.meters);
+    h.send(UiToAudio::KeepInputAwake(false));
+    assert_eq!(open_now(&h), 0, "the page took it, the page lets it go");
+    beats(&mut h, 100, 1, only_crossfx);
+    assert_eq!(h.fake().capture_listened.len(), 1);
+    assert!(asks(&h), "the stream still reads");
+    beats(&mut h, 10, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.send(UiToAudio::WatchInputMeters(false));
+    beats(&mut h, 10, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live, "the page's");
+    assert!(asks(&h));
+    h.send(UiToAudio::KeepInputAwake(false));
+    assert!(!asks(&h));
+}
+
 /// Everything that takes the page out of sight or the microphone away closes it at once.
 #[test]
 fn whatever_ends_the_meters_closes_the_microphone() {
