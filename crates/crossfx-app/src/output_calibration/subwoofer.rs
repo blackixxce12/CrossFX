@@ -181,6 +181,18 @@ fn set_delay(entry: &mut OutputCalibration, positions: &[Position], delay_ms: f3
     }
     let before = fronts(&old) - least(&mut positions.iter().map(|&at| stored(&old, at)));
     entry.delays_ms = old;
+    // The device's other layouts share the entry: what is kept for speakers this one lacks moves
+    // with the rest. Names that are none are left alone.
+    if first != 0.0 {
+        entry.delays_ms.retain(|name, ms| {
+            if Position::parse(name).is_some_and(|position| !positions.contains(&position)) {
+                let moved = (*ms - first).clamp(*DELAY_MS.start(), *DELAY_MS.end());
+                *ms = (moved * 100.0).round() / 100.0;
+                return *ms > 0.0;
+            }
+            true
+        });
+    }
     for (position, ms) in all {
         let ms = ((ms - first) * 100.0).round() / 100.0;
         if ms > 0.0 {

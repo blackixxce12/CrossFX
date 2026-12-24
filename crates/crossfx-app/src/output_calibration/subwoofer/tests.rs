@@ -236,6 +236,54 @@ fn a_speakers_part_switched_off_stays_off_and_only_the_delay_is_offered() {
 }
 
 #[test]
+fn speakers_of_another_layout_keep_their_differences_too() {
+    let with = |delays: &[(&str, f32)]| {
+        with_entry(|entry| {
+            entry.timing_on = true;
+            for &(key, ms) in delays {
+                entry.delays_ms.insert(key.to_owned(), ms);
+            }
+        })
+    };
+    // Measured with rear speakers, which this layout has not.
+    let context = with(&[("RL", 2.0), ("RR", 2.0), ("RC", 18.0), ("other", 2.0)]);
+    let (mut wizard, now) = on_page(surround(), context.clone());
+    let commands = measure(&mut wizard, &reading(5.0, 0.0, false), now);
+    let entry = previewed(&commands).expect("a change");
+    assert!((delay(&entry, "FL") - 5.0).abs() < 0.1, "{entry:?}");
+    for key in ["RL", "RR"] {
+        let apart = delay(&entry, key) - delay(&entry, "FL");
+        assert!((apart - 2.0).abs() < 0.02, "{key}: {entry:?}");
+    }
+    assert_eq!((delay(&entry, "LFE"), delay(&entry, "RC")), (0.0, 20.0));
+    assert_eq!(delay(&entry, "other"), 2.0, "no speaker's name");
+
+    // Nobody here has to wait: they stay as they are.
+    let (mut wizard, now) = on_page(surround(), context);
+    let commands = measure(&mut wizard, &reading(-4.0, 0.0, false), now);
+    let entry = previewed(&commands).expect("a change");
+    assert_eq!(
+        ["RL", "RR", "RC"].map(|key| delay(&entry, key)),
+        [2.0, 2.0, 18.0]
+    );
+
+    // A delay all of this layout's speakers share is taken off, and off the others with it.
+    let all = ["FL", "FR", "FC", "SL", "SR", "LFE"].map(|key| (key, 3.0));
+    let context = with(&[&all[..], &[("RL", 5.0), ("RR", 1.0)]].concat());
+    let (mut wizard, now) = on_page(surround(), context);
+    let commands = measure(&mut wizard, &reading(-4.0, 0.0, false), now);
+    let entry = previewed(&commands).expect("a change");
+    assert_eq!(
+        ["FL", "RL", "RR"].map(|key| delay(&entry, key)),
+        [0.0, 2.0, 0.0]
+    );
+    assert!(
+        !entry.delays_ms.contains_key("RR"),
+        "no delay is kept as none"
+    );
+}
+
+#[test]
 fn delays_switched_off_are_not_switched_on_again() {
     let off = with_entry(|entry| {
         entry.timing_on = false;
