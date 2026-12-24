@@ -2694,7 +2694,7 @@ mod tests {
     #[test]
     fn every_method_is_served_with_its_documented_signature() {
         let xml = introspection();
-        let signatures: [(&str, &[&str]); 26] = [
+        let signatures: &[(&str, &[&str])] = &[
             ("TogglePower", &[r#"type="b" direction="out""#]),
             ("SetPower", &[r#"type="b" direction="in""#]),
             ("NextPreset", &[]),
@@ -2745,7 +2745,7 @@ mod tests {
             ("SetKeepPitch", &[r#"type="b" direction="in""#]),
             ("BrowserInstallUrl", &[r#"type="s" direction="out""#]),
         ];
-        for (member, args) in signatures {
+        for &(member, args) in signatures {
             let method = element(&xml, "method", member);
             assert_eq!(
                 method.matches("<arg ").count(),
@@ -2756,7 +2756,7 @@ mod tests {
                 assert!(method.contains(arg), "{member} has no {arg}: {method}");
             }
         }
-        assert_eq!(xml.matches("<method ").count(), 28, "{xml}");
+        assert_eq!(xml.matches("<method ").count(), signatures.len(), "{xml}");
         for call in every_call() {
             element(&xml, "method", call.member());
         }
