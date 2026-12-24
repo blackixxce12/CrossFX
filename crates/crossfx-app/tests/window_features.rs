@@ -69,3 +69,31 @@ fn windows_draws_no_edges_of_its_own_round_the_window() {
     }
     assert_eq!(windows, 1, "CrossFX has one window");
 }
+
+/// Where the window opens is the system's to choose, each time: CrossFX keeps no place of it and
+/// puts it nowhere. The band of its shadow made it larger than what shows of it (I-11); a place
+/// kept or set would have to be that of the visible part, or the window would creep by the band's
+/// width at each start.
+#[test]
+fn crossfx_neither_keeps_nor_sets_the_place_of_its_window() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for name in ["crossfx-app", "crossfx-ui"] {
+        sources(&crates.join(name).join("src"), &mut files);
+    }
+    for (path, text) in &files {
+        for line in text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+        {
+            for placing in [
+                "ViewportCommand::OuterPosition",
+                ".with_position(",
+                "persist_window: true",
+                "set_outer_position(",
+            ] {
+                assert!(!line.contains(placing), "{}: {line}", path.display());
+            }
+        }
+    }
+}

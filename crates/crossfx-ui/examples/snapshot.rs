@@ -13,6 +13,10 @@
 //! cargo run -p crossfx-ui --example snapshot -- --platform=windows --parity=interface
 //! ```
 //!
+//! `--frame` draws something else instead: the two views and Settings over each, snow and garland
+//! on, in the frame and shadow the application gives its window on Windows, over a desktop of one
+//! colour (`--desktop=RRGGBB`, white by default). The files are `framed-<what>-<theme>-<percent>.png`.
+//!
 //! Flags: `--out=DIR` (default `target/snapshots`), `--lang=CODE,…` (default `en,de,ru,fi,pl,ua,fr`:
 //! English and the languages whose labels run longest), `--scale=N` (pixels per point, default 1),
 //! `--light`, `--platform=linux|windows` (whose Settings to draw: this build's by default),
@@ -46,7 +50,8 @@ use crossfx_ui::dialogs::settings::{
 };
 use crossfx_ui::state::{LEVEL_FULL, NoticeLink, PresetEntry, kept_output, silent_notice};
 use crossfx_ui::typeface::{self, FaceReading, GilroyFaces};
-use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, views};
+use crossfx_ui::widgets::window_frame;
+use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, views};
 use egui::epaint::{ClippedPrimitive, Primitive};
 use egui::{Color32, Pos2, RawInput, Rect, TextureId, Vec2, pos2};
 use std::collections::HashMap;
@@ -85,6 +90,12 @@ fn main() {
         .unwrap_or_default()
         .offered_or_below();
     let gilroy = value("--gilroy").map(read_gilroy);
+    let desktop = value("--desktop")
+        .and_then(|rgb| u32::from_str_radix(rgb, 16).ok())
+        .map_or(Color32::WHITE, |rgb| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            Color32::from_rgb(r, g, b)
+        });
 
     if let Err(error) = std::fs::create_dir_all(&out) {
         eprintln!("{}: {error}", out.display());
@@ -110,7 +121,11 @@ fn main() {
                 palette: Palette::new(theme).windows(parity.interface()),
                 definitions: typeface::definitions(*faces),
             };
-            written += shots.all(platform, parity, faces.is_some());
+            written += if args.iter().any(|arg| arg == "--frame") {
+                shots.framed(platform, parity, desktop)
+            } else {
+                shots.all(platform, parity, faces.is_some())
+            };
         }
     }
     println!("{written} images in {}", out.display());
@@ -224,6 +239,65 @@ impl Shots<'_> {
         written
     }
 
+    /// The window as the application draws it on Windows: its content past the gutter, the shadow
+    /// in it, the line along the edge.
+    fn framed(&self, platform: Platform, parity: WindowsParity, desktop: Color32) -> usize {
+        let theme = if self.palette.is_dark() {
+            "dark"
+        } else {
+            "light"
+        };
+        let gutter = window_frame::gutter(self.scale);
+        let mut written = 0;
+        for (view, name) in [(ViewMode::Pro, "pro"), (ViewMode::Lite, "lite")] {
+            for pane in [false, true] {
+                let mut state = demo_state();
+                state.windows_parity = parity;
+                state.view = view;
+                state.snow_animation = true;
+                state.garland_animation = true;
+                let mut scratch = ViewScratch::new();
+                scratch.framed = true;
+                let settings = demo_settings(platform, SettingsTab::General, parity);
+                let mut icons = NavIcons::new();
+                let mut size = views::window_size(view);
+                if pane {
+                    size = size.max(WINDOW_SIZE);
+                }
+                let what = if pane { "-settings" } else { "" };
+                let percent = (self.scale * 100.0).round();
+                let path = self
+                    .out
+                    .join(format!("framed-{name}{what}-{theme}-{percent}.png"));
+                written +=
+                    self.write_on(&path, size, gutter, Some(desktop), |ui, assets, window| {
+                        window_frame::paint_shadow(ui.painter(), window, gutter);
+                        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(window));
+                        inside.shrink_clip_rect(window);
+                        let ui = &mut inside;
+                        let _ = views::show(ui, &state, &mut scratch, self.palette, assets);
+                        if pane {
+                            // As the application's `dim_backdrop`.
+                            ui.painter().rect_filled(
+                                window,
+                                layout::WINDOW_CORNER_RADIUS,
+                                Color32::from_black_alpha(160),
+                            );
+                            let outer = Rect::from_center_size(window.center(), WINDOW_SIZE);
+                            let _ = SettingsDialog::new(&settings).show(
+                                ui,
+                                outer,
+                                self.palette,
+                                assets,
+                                &mut icons,
+                            );
+                        }
+                    });
+            }
+        }
+        written
+    }
+
     /// The dialog "Device effects", and the notices about the devices in both views.
     fn device_effects(&self, platform: Platform, parity: WindowsParity) -> usize {
         let russian = self.language == "ru";
@@ -286,6 +360,24 @@ impl Shots<'_> {
         size: Vec2,
         mut draw: impl FnMut(&mut egui::Ui, &mut AssetCache, ()),
     ) -> usize {
+        let path = self
+            .out
+            .join(format!("{name}-{}-{}.png", self.language, self.face));
+        self.write_on(&path, size, 0.0, None, |ui, assets, _| draw(ui, assets, ()))
+    }
+
+    /// Lay `draw` out in a window of `size` points with `gutter` round it, rasterise it over
+    /// `desktop` and write it to `path`.
+    fn write_on(
+        &self,
+        path: &Path,
+        size: Vec2,
+        gutter: f32,
+        desktop: Option<Color32>,
+        mut draw: impl FnMut(&mut egui::Ui, &mut AssetCache, Rect),
+    ) -> usize {
+        let size = size + Vec2::splat(2.0 * gutter);
+        let window = Rect::from_min_size(Pos2::ZERO, size).shrink(gutter);
         let ctx = egui::Context::default();
         ctx.set_fonts(self.definitions.clone());
         ctx.set_pixels_per_point(self.scale);
@@ -294,13 +386,14 @@ impl Shots<'_> {
         let mut textures = Textures::default();
         let input = || RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32::same(gutter))),
             ..Default::default()
         };
         // Three frames: the fonts and the artwork arrive in the first, and what is laid out from
         // what the first measured settles in the second.
         let mut primitives = Vec::new();
         for _ in 0..3 {
-            let mut output = ctx.run_ui(input(), |ui| draw(ui, &mut assets, ()));
+            let mut output = ctx.run_ui(input(), |ui| draw(ui, &mut assets, window));
             textures.apply(&output.textures_delta);
             // Applied, here: egui insists on being told so.
             output.textures_delta.clear();
@@ -310,13 +403,13 @@ impl Shots<'_> {
         let width = (size.x * self.scale).round() as u32;
         let height = (size.y * self.scale).round() as u32;
         let mut canvas = Canvas::new(width, height);
+        if let Some(desktop) = desktop {
+            canvas.pixels.fill(unit(desktop));
+        }
         for primitive in &primitives {
             canvas.draw(primitive, &textures, self.scale);
         }
-        let path = self
-            .out
-            .join(format!("{name}-{}-{}.png", self.language, self.face));
-        match canvas.save(&path) {
+        match canvas.save(path) {
             Ok(()) => 1,
             Err(error) => {
                 eprintln!("{}: {error}", path.display());
