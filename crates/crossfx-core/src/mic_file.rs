@@ -40,6 +40,9 @@ const MOST_KEPT: usize = 135;
 /// it may change within a third of an octave. More is a loudspeaker's curve, or no curve at all.
 const MOST_DEVIATION_DB: f32 = 20.0;
 const MOST_JUMP_DB: f32 = 10.0;
+/// The same for every point kept, those outside 20 Hz to 20 kHz too. More, or no number at all, and
+/// the settings would drop the entry ([`MicCalibration::is_valid`]).
+const MOST_KEPT_DB: f32 = 4.0 * MOST_DEVIATION_DB;
 /// The longest name and serial number kept, in characters.
 const MOST_NAME_CHARS: usize = 120;
 const MOST_SERIAL_CHARS: usize = 32;
@@ -101,7 +104,7 @@ impl MicCalibration {
             && self.high_hz.is_finite()
             && self.low_hz <= REACHES_HZ.0
             && self.high_hz >= REACHES_HZ.1
-            && (self.points_db.iter()).all(|db| db.abs() <= 4.0 * MOST_DEVIATION_DB)
+            && (self.points_db.iter()).all(|db| db.abs() <= MOST_KEPT_DB)
             && self.points_db.len() == grid(self.low_hz, self.high_hz).len()
     }
 
@@ -333,6 +336,10 @@ fn curve(points: &[Point]) -> Result<(f32, f32, Vec<f32>), Refusal> {
     let (low, high) = (low as f32, high as f32);
     let grid = grid(low, high);
     let kept: Vec<f32> = grid.iter().map(|&hz| (at(hz) - reference) as f32).collect();
+    // Before the caller lets go of the file this one would replace. Not a number is refused too.
+    if !kept.iter().all(|db| db.abs() <= MOST_KEPT_DB) {
+        return Err(Refusal::NotAMicrophone);
+    }
     // The file's own points and the kept ones between them: a spike between two kept points, and a
     // long way between two of the file's.
     let mut all: Vec<Point> = points
@@ -535,6 +542,15 @@ mod tests {
         let hole =
             file(|hz, _| format!("{hz} {}", if (hz - 4_064.0).abs() < 50.0 { -11 } else { 0 }));
         no(hole, Refusal::NotAMicrophone);
+        // Good from 20 Hz to 20 kHz, and past what the settings keep outside of it: a filter's end
+        // at the top, and a first frequency so low that the line from it is no number.
+        no(
+            format!("{good}22000 -60\n24000 -100\n"),
+            Refusal::NotAMicrophone,
+        );
+        no(format!("1e-310 0\n{good}"), Refusal::NotAMicrophone);
+        let gentle = parse(format!("{good}22000 -10\n24000 -30\n").as_bytes());
+        assert!(gentle.is_ok_and(|parsed| entry(parsed).is_valid()));
         // Not enough of the range: from 500 Hz up, and up to 2 kHz.
         let part = |low: f64, high: f64| {
             (0..=100)
