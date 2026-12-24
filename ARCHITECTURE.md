@@ -874,8 +874,8 @@ where that is refused, the window offers to do it through `crossfx-driver-setup.
 with an administrator prompt. Nothing is written that cannot be put back: what a property held is
 journalled before it is written (`cable-names.toml`; `HKLM\SOFTWARE\CrossFX\CableNames` for the
 helper), a name the user gave is left alone, and a refused name undoes the ones given before it.
-The names go back when the switch is turned off, when neither lane needs the cable any more (the
-speakers through the APO or the FxSound driver and the microphone not through the cable), and at
+The names go back when the switch is turned off, each one when its lane no longer needs the cable
+(the speakers through the APO or the FxSound driver; the microphone not through the cable), and at
 uninstall (`crossfx.exe --uninstalling`, then the helper's
 `--restore`). Which of the cable's two playback devices a lane takes does not change with the
 names: the order is the one of the names they had before. A program that remembers a device by its

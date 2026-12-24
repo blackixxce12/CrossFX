@@ -64,8 +64,8 @@ the speakers' lane uses is called "CrossFX Output" and the cable's recording sid
 microphone's lane uses is called "CrossFX Input"; its other devices keep VB-Audio's names.
 CrossFX says so once, with the old name. Settings > Audio > Cable names... switches this off; a
 second switch there, off and not recommended, also hides "(VB-Audio Virtual Cable)". A name you
-gave a device yourself is left alone, and the old names come back when neither lane needs the
-cable any more and when CrossFX is uninstalled.
+gave a device yourself is left alone, and an old name comes back when its lane no longer needs
+the cable and when CrossFX is uninstalled.
 
 APPEARANCE
 
@@ -827,8 +827,8 @@ CrossFX; пока играет что-то ещё, сменить шаблон �
 имена VB-Audio. CrossFX сообщает об этом один раз и называет прежнее имя. Кнопка «Настройки >
 Аудио > Имена кабеля…» (Cable names…) это выключает; второй переключатель там, по умолчанию
 выключенный и не рекомендуемый, убирает и «(VB-Audio Virtual Cable)». Имя, которое вы дали
-устройству сами, не меняется, а прежние имена возвращаются, когда кабель не нужен ни одному
-тракту, и при удалении CrossFX.
+устройству сами, не меняется, а прежнее имя возвращается, когда его тракту кабель больше не
+нужен, и при удалении CrossFX.
 
 ОФОРМЛЕНИЕ
 
