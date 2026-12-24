@@ -51,6 +51,7 @@ async function startPlayer(h, options) {
 module.exports = [
   {
     name: 'tools: A-B keeps the player between 2 and 4 s, at 1x and at 4x',
+    timeoutMs: 100000,
     async run(h) {
       h.crossfx.serve({ page: TOOLS });
       const page = await startPlayer(h);
@@ -73,19 +74,21 @@ module.exports = [
           return l && { a: l.a, b: l.b };
         });
         h.assert(loop && Math.abs(loop.a - 2) < 0.3 && Math.abs(loop.b - 4) < 0.5, 'the stretch: ' + JSON.stringify(loop));
-        // Every frame's position over 6 s, and how often it went back.
+        // Every position over 6 s, and on until it went back twice: an engine may take a second and
+        // more after each seek to play on, by the delay of its sound output.
         const seen = await page.evaluate(() => new Promise((resolve) => {
           const el = document.getElementById('player');
-          const out = { min: Infinity, max: -Infinity, jumps: 0 };
+          const out = { min: Infinity, max: -Infinity, jumps: 0, ms: 0 };
           let last = el.currentTime;
-          const until = performance.now() + 6000;
+          const from = performance.now();
           const id = setInterval(() => {
             const at = el.currentTime;
             out.min = Math.min(out.min, at);
             out.max = Math.max(out.max, at);
             if (at < last - 0.5) out.jumps++;
             last = at;
-            if (performance.now() > until) {
+            out.ms = Math.round(performance.now() - from);
+            if (out.ms > (out.jumps >= 2 ? 6000 : 30000)) {
               clearInterval(id);
               resolve(out);
             }
@@ -222,6 +225,10 @@ module.exports = [
       });
       h.assert(closed.focused, 'the focus stays on the badge');
 
+      const after = () => h.waitFor('the badge after the full screen', async () => {
+        const b = await badgeOf(page);
+        return !b.full && b.badge.met;
+      });
       await page.click('#full');
       let full = null;
       try {
@@ -244,10 +251,18 @@ module.exports = [
           return b.open && b.faster.met;
         });
         await page.evaluate(() => document.exitFullscreen());
-        await h.waitFor('the badge after the full screen', async () => {
-          const b = await badgeOf(page);
-          return !b.full && b.badge.met;
-        });
+        await after();
+        // A video alone shows nothing over itself that could be pressed: no badge there, and it is
+        // back in its place afterwards.
+        await page.click('#alone');
+        await h.waitFor('the video in full screen', () => page.evaluate(() => document.fullscreenElement !== null
+          && document.fullscreenElement.id === 'film'));
+        await h.sleep(300);
+        h.assert(!(await badgeOf(page)).badge.met, 'no badge over the video alone');
+        h.assert(await page.evaluate(() => !window.__crossfxE2E.copies[0].debug().tools.badge.host.matches(':popover-open')),
+          'nor one that is seen and cannot be pressed');
+        await page.evaluate(() => document.exitFullscreen());
+        await after();
         h.note('checked over the full screen');
       }
 
