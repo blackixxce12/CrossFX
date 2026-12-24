@@ -791,6 +791,22 @@ impl App {
         }
     }
 
+    /// Whether no browser script has ever connected, as far as is known: with the file that says so
+    /// held by another program, one may have. What greys the modes in the window
+    /// (`BrowserSummary::script_missing`), without a script that has stopped answering.
+    #[must_use]
+    pub fn script_never_connected(&self) -> bool {
+        let status = self.browser_status();
+        status.script_seen == 0 && status.frames == 0 && !self.browser.facts_unread
+    }
+
+    /// The newest script revision `browser.toml` says it has seen: for the tests of the other
+    /// modules, which do not see [`FileFacts`].
+    #[cfg(test)]
+    pub(super) const fn script_seen_for_tests(&mut self, revision: u32) {
+        self.browser.facts.script_seen = revision;
+    }
+
     /// Whether the browser script does not answer: `--status`'s `browser.script_silent`.
     #[must_use]
     pub const fn script_silent(&self) -> bool {

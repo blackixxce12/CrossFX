@@ -389,7 +389,12 @@ fn remote_result(response: &crate::ipc::Response, protocol: &str) -> Value {
     }
     if response.v == crate::ipc::PROTOCOL_VERSION {
         let stderr = response.stderr.trim();
-        let error = if stderr.contains("control protocol") || stderr.contains("speaks v") {
+        // A CrossFX from before 1.2.0 refuses the frame's version; a later one that does not know
+        // the operation, by its reader's own words ("unknown variant").
+        let error = if stderr.contains("control protocol")
+            || stderr.contains("speaks v")
+            || stderr.contains("unknown variant")
+        {
             McpError::internal(
                 "The running CrossFX is older than this bridge; update and restart CrossFX.",
             )
@@ -556,11 +561,11 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_eleven_tools_in_order_and_works_before_any_call() {
+    fn tools_list_has_twelve_tools_in_order_and_works_before_any_call() {
         let input = init_lines() + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
         let (_, lines) = serve(&input, &mut ok_handler());
         let tools = lines[1]["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, schema::tool_names());
     }
@@ -693,18 +698,21 @@ mod tests {
             "disabled"
         );
 
-        // Older primary (control protocol v1 refusal).
-        let mut older: Handler = Box::new(|_| {
-            Ok(Response::failed(
-                "CrossFX speaks control protocol v1, the caller speaks v2",
-            ))
-        });
-        let (_, lines) = serve(&input, &mut older);
-        assert_eq!(lines[1]["result"]["isError"], true);
-        let message = lines[1]["result"]["structuredContent"]["error"]["message"]
-            .as_str()
-            .unwrap();
-        assert!(message.contains("older than this bridge"), "{message}");
+        // Older primary: before 1.2.0 (control protocol v1 refusal), and 1.2 handed a tool of
+        // 1.3.0, in the words its reader refuses the frame with.
+        for refusal in [
+            "CrossFX speaks control protocol v1, the caller speaks v2",
+            "malformed request: unknown variant `set_speed_mode`, expected one of `get_status`, \
+             `list_presets` at line 1 column 60",
+        ] {
+            let mut older: Handler = Box::new(move |_| Ok(Response::failed(refusal)));
+            let (_, lines) = serve(&input, &mut older);
+            assert_eq!(lines[1]["result"]["isError"], true);
+            let message = lines[1]["result"]["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap();
+            assert!(message.contains("older than this bridge"), "{message}");
+        }
 
         // No running instance.
         let mut missing: Handler =

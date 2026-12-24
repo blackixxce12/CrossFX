@@ -3980,6 +3980,35 @@ mod tests {
         assert!(server.try_recv().is_none());
     }
 
+    /// A bridge newer than the running CrossFX sends an operation this one has never heard of: it
+    /// is answered, in words the bridge knows for "older than this bridge", and nothing runs.
+    #[test]
+    fn an_assistant_operation_of_a_later_version_is_answered_and_never_dispatched() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        let mut stream = Stream::connect(server.path()).expect("connect");
+        stream
+            .set_read_timeout(Some(REPLY_TIMEOUT))
+            .expect("timeout");
+        stream
+            .write_all(
+                b"{\"v\":2,\"argv\":[],\"cwd\":\"\",\"mcp\":{\"op\":\"set_lights\",\"on\":true}}\n",
+            )
+            .expect("write");
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).expect("read");
+        let response: Response = serde_json::from_str(&line).expect("parse");
+        assert!(!response.ok, "{response:?}");
+        assert!(
+            response.stderr.contains("unknown variant `set_lights`"),
+            "{response:?}"
+        );
+        assert!(server.try_recv().is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_unix_control_socket_is_private_and_only_accepts_a_user_owned_socket() {
