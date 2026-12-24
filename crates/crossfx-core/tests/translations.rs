@@ -215,12 +215,45 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
             "Starts after Windows restarts",
         ],
     ),
-    // The two ways to run beside the maker's effects, in `dialogs/effect_setup.rs`.
+    // The two ways to run beside the maker's effects, in `dialogs/effect_setup.rs`; and the other
+    // ways on from a page of the hearing check (`ways_on` in
+    // `dialogs/output_calibration/hearing.rs`).
     (
         "label",
         &[
             "Together with the maker's effects",
             "Instead of the maker's effect",
+            "Start again",
+            "Skip this ear",
+        ],
+    ),
+    // The hearing check in `dialogs/output_calibration/hearing.rs`: the way on (`ways_on`), what
+    // is said between the tones (`asking`), the sides of its graph (`graph`), and the note about
+    // the maker's effects in the filled pages of the tests (`every_stage`).
+    ("on", &["Continue", "Try again", "Start again"]),
+    ("now", &["Did you hear it?", "Playing…"]),
+    ("name", &["Both ears", "Left ear", "Right ear"]),
+    (
+        "super::PROCESSED_BY",
+        &["%s is processing the sound of this device. Switch it off to calibrate or measure."],
+    ),
+    // What the hearing check says over its buttons (`Wizard::hearing_message` in
+    // `crossfx-app/src/output_calibration/hearing.rs`), whose arms are constants.
+    (
+        "match said { Said::VolumeChanged => VOLUME_CHANGED, Said::OutputChanged => \
+         OUTPUT_CHANGED, Said::TurnUp => TURN_UP, Said::HeardSilence => HEARD_SILENCE, \
+         Said::Disagree => ANSWERS_DISAGREE, // Only behind the effect is the volume the user has \
+         at hand behind the tones too. Said::NothingHeard if self.context.mode == \
+         Some(Entry::Apo) => NO_SOUND_HEARD, Said::NothingHeard => NO_SOUND_HEARD_HERE, }",
+        &[
+            "The volume changed, so the check has to start again.",
+            "The sound output changed, so the check has to start again.",
+            "Turn the volume up and try again.",
+            "You answered \"heard\" to silence several times. Try this ear again.",
+            "The answers for this ear do not agree. Try again.",
+            "No sound was heard. Turn the volume up a little and start again.",
+            "No sound was heard. CrossFX's volume does not change these sounds: turn up the \
+             headphones, speakers or device itself.",
         ],
     ),
     // The notices with a device's name in `app/effect_setup.rs`.
@@ -921,11 +954,16 @@ fn every_argument_the_scan_cannot_read_is_listed_with_its_strings() {
 #[test]
 fn every_string_an_indirect_call_is_listed_with_is_still_written_in_the_interface() {
     // The other half of keeping the list honest: a label renamed at its source and not here
-    // would leave the audit checking the old word.
-    let sources: String = drawing_sources().into_iter().map(|(_, src)| src).collect();
+    // would leave the audit checking the old word. A constant counts by what it reads as: a long
+    // one is written over several lines, and its words are not in the source in one piece.
+    let sources = drawing_sources();
+    let consts: BTreeSet<String> = (sources.iter())
+        .flat_map(|(_, src)| constants(src).into_values().flatten())
+        .collect();
+    let sources: String = sources.into_iter().map(|(_, src)| src).collect();
     for (arg, strings) in INDIRECT_CALLS {
         for string in *strings {
-            let written = sources.contains(&format!("{string:?}"));
+            let written = consts.contains(*string) || sources.contains(&format!("{string:?}"));
             assert!(
                 written,
                 "tr({arg}): {string:?} is not written anywhere in the drawing crates"
