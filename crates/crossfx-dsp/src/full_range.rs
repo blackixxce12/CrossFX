@@ -180,7 +180,11 @@ pub fn decode(capture: &[f32], rate: f64) -> Result<FullReading, MeasureFault> {
             .and_then(|(from, to)| y.get(from..to))
             .ok_or(MeasureFault::Interrupted)
     };
-    let quiet = part(0.15, 0.50)?;
+    // The silence is heard twice, before the left sweep and between the two, and each band takes the
+    // quieter: in the first the room still rings with the marker's 1 kHz, in the second with the
+    // left sweep's top. What rings grows with the volume, so taken for noise it would ask for more
+    // of it without end. Before the marker there is no silence to rely on: music may play there.
+    let quiet = [part(0.15, 0.50)?, part(3.80, 4.05)?];
     let grid = grid();
     let points = grid.iter().take_while(|&&hz| hz <= 0.45 * rate).count();
     if points < FEWEST_POINTS {
@@ -194,10 +198,13 @@ pub fn decode(capture: &[f32], rate: f64) -> Result<FullReading, MeasureFault> {
         .zip([LEFT_SWEEP_SECONDS, RIGHT_SWEEP_SECONDS])
     {
         let sweep = since(sweep);
-        // Each band while the sweep is in it, against the same band of the silence before.
+        // Each band while the sweep is in it, against the same band of the silence.
         for (low, high) in [(200.0, 800.0), (800.0, 3_000.0), (3_000.0, top)] {
             let heard = part(sweep + passes(low), sweep + passes(high) + 0.03)?;
-            let noise = band_power(quiet, rate, low, high).max(1e-30);
+            let noise = (quiet.map(|quiet| band_power(quiet, rate, low, high)))
+                .into_iter()
+                .fold(f64::INFINITY, f64::min)
+                .max(1e-30);
             let signal = band_power(heard, rate, low, high);
             snr_db = snr_db.min(10.0 * ((signal - noise).max(1e-30) / noise).log10());
         }
@@ -865,6 +872,39 @@ mod tests {
                 .is_some_and(|found| found.corrects())
         );
         assert!(analyse(&[good], whole).is_some_and(|found| !found.corrects()));
+    }
+
+    #[test]
+    fn the_marker_s_own_ring_in_the_room_is_no_noise() {
+        let room = |noise| Room {
+            left: Vec::new(),
+            right: Vec::new(),
+            mic: Vec::new(),
+            noise,
+            ppm: 0.0,
+        };
+        // Recorded 0.4 s before the signal, 7 ms away: where the opening marker is over.
+        let over = 0.4 + 0.007 + MARKER_START_SECONDS + MARKER_LENGTH_SECONDS;
+        let (silent, noisy) = (room(0.0).capture(0, RATE), room(0.004).capture(0, RATE));
+        let snr_db = |capture: &[f32], rt60: f64| {
+            let mut capture = capture.to_vec();
+            for (frame, value) in capture.iter_mut().enumerate() {
+                let t = frame as f64 / RATE - over;
+                if (0.0..1.5).contains(&t) {
+                    let ring = 0.015 * 10.0_f64.powf(-3.0 * t / rt60);
+                    *value += (ring * (std::f64::consts::TAU * 1_000.0 * t).sin()) as f32;
+                }
+            }
+            decode(&capture, RATE).expect("it reads").snr_db
+        };
+        for rt60 in [0.8, 1.2] {
+            let found = snr_db(&silent, rt60);
+            assert!(found >= measure::SNR_LOUDER_DB + 10.0, "{rt60}: {found}");
+        }
+        // Real noise is still heard, as much of it as without the ring.
+        let (still, ringing) = (snr_db(&noisy, 0.01), snr_db(&noisy, 0.8));
+        assert!(still < measure::SNR_LOUDER_DB, "{still}");
+        assert!((still - ringing).abs() < 1.0, "{still} {ringing}");
     }
 
     #[test]
