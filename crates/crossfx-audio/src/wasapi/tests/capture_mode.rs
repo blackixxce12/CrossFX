@@ -7,6 +7,7 @@
 use super::*;
 use crate::wasapi::apo;
 use crate::wasapi::capture_apo;
+use crate::wasapi::endpoints::tests::{mixer_output, software_microphone};
 use crossfx_core::apo::{
     ApoAckState, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CaptureApoHoldOutcome, EchoVerdict,
     MIC_APO,
@@ -2084,6 +2085,51 @@ fn the_effects_microphone_beside_a_cable_is_the_one_the_lanes_rules_choose() {
         direction: IN,
     });
     assert_eq!(selected_id(&h), Some(mic2().id.as_str()));
+}
+
+/// V-B2-1: with VoiceMeeter its output is Windows' default microphone, and no effect can be on it.
+#[test]
+fn a_mixers_output_is_not_the_effects_microphone_beside_a_real_one() {
+    let (mixer, mic) = (mixer_output(), microphone());
+    let [_, cable_out] = cable();
+    let inputs = [mixer.clone(), cable_out.clone(), mic.clone()];
+    for (what, saved, is_cable) in [
+        ("the default", "", false),
+        ("saved", mixer.id.as_str(), false),
+        ("behind a saved cable", cable_out.id.as_str(), true),
+    ] {
+        let mut h = cabled_harness(&inputs, &mixer.id, saved, is_cable);
+        h.start();
+        assert_eq!(selected_id(&h), Some(mic.id.as_str()), "{what}");
+    }
+    let mut h = cabled_harness(&inputs, &mixer.id, "", false);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: mixer.id.clone(),
+        direction: IN,
+    });
+    assert_eq!(selected_id(&h), Some(mic.id.as_str()), "picked");
+    let writes = take_capture_writes(&mut h);
+    assert!(!writes.is_empty(), "the effect works on the microphone");
+    assert!(writes.iter().all(|(id, _)| *id == mic.id), "{writes:?}");
+    // Alone it leaves no microphone, as a cable does.
+    let mut h = cabled_harness(std::slice::from_ref(&mixer), &mixer.id, "", false);
+    h.start();
+    assert_eq!(selected_id(&h), None);
+    assert!(take_capture_writes(&mut h).is_empty());
+}
+
+/// A program's microphone CrossFX does not know may be the one the user speaks into: it is named,
+/// with the reason no effect is on it, and not passed over for another.
+#[test]
+fn an_unknown_programs_microphone_is_still_named() {
+    let software = software_microphone();
+    let inputs = [software.clone(), microphone()];
+    for saved in ["", software.id.as_str()] {
+        let mut h = cabled_harness(&inputs, &software.id, saved, false);
+        h.start();
+        assert_eq!(selected_id(&h), Some(software.id.as_str()), "{saved:?}");
+    }
 }
 
 #[test]

@@ -351,9 +351,9 @@ pub struct ModeProbe {
 }
 
 /// The microphone the capture APO is for among `all`: `wanted` where it is listed, else `default`
-/// — and for a virtual device, which no effect can be on, the real one the lane's rules choose,
-/// as the engine has it (`Engine::capture_selected_microphone_id`). Without a run's memory: that
-/// is the engine's own.
+/// — and for a virtual device or a mixer's output, which no effect can be on, the real one the
+/// lane's rules choose, as the engine has it (`Engine::capture_selected_microphone_id`). Without a
+/// run's memory: that is the engine's own.
 fn microphone_of(
     all: &[Endpoint],
     wanted: Option<&str>,
@@ -367,14 +367,12 @@ fn microphone_of(
     let named = wanted
         .and_then(listed)
         .or_else(|| default.and_then(listed))?;
-    if named.virtual_kind().is_none() {
+    if named.may_have_the_effect() {
         return Some(named.id.clone());
     }
     let real: Vec<_> = all
         .iter()
-        .filter(|endpoint| {
-            endpoint.direction == DeviceDirection::Input && endpoint.virtual_kind().is_none()
-        })
+        .filter(|endpoint| endpoint.may_have_the_effect())
         .map(|endpoint| endpoint.to_device_info(0))
         .collect();
     let likeliest = likely::order(all, DeviceDirection::Input, |_| likely::Evidence::default());
@@ -873,9 +871,33 @@ mod tests {
     #[test]
     fn the_self_tests_microphone_is_never_a_cable() {
         use super::microphone_of;
-        use crate::wasapi::endpoints::tests::{cable, microphone};
+        use crate::wasapi::endpoints::tests::{
+            cable, microphone, mixer_output, software_microphone,
+        };
         let [_, cable_out] = cable();
         let mic = microphone();
+        // Nor VoiceMeeter's mix; a program's microphone it does not know is named as it is.
+        let (mixer, software) = (mixer_output(), software_microphone());
+        let all = [mixer.clone(), software.clone(), mic.clone()];
+        for (wanted, default, expected) in [
+            (None, &mixer, Some(&mic)),
+            (Some(&mixer), &mic, Some(&mic)),
+            (None, &software, Some(&software)),
+            (Some(&software), &mixer, Some(&software)),
+        ] {
+            let wanted = wanted.map(|endpoint: &super::Endpoint| endpoint.id.as_str());
+            assert_eq!(
+                microphone_of(&all, wanted, Some(&default.id), vec![mic.id.clone()]),
+                expected.map(|endpoint| endpoint.id.clone()),
+                "{wanted:?} {}",
+                default.id
+            );
+        }
+        let alone = std::slice::from_ref(&mixer);
+        assert_eq!(
+            microphone_of(alone, None, Some(&mixer.id), Vec::new()),
+            None
+        );
         let both = [cable_out.clone(), mic.clone()];
         let (cable_id, mic_id) = (Some(cable_out.id.as_str()), Some(mic.id.as_str()));
         for (wanted, default) in [
