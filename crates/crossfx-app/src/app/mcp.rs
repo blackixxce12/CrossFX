@@ -317,13 +317,35 @@ impl App {
             return None;
         }
         let resolution = self.audio_mode()?;
-        let runs =
-            self.settings.lane_enabled(DeviceDirection::Output) && self.modes_halt().is_none();
+        // Not `modes_halt`, which is of both lanes: a microphone somebody holds in exclusive mode
+        // stops its own lane alone.
+        let [held, _] = self.exclusive_hold();
+        let runs = self.settings.lane_enabled(DeviceDirection::Output)
+            && held.is_none()
+            && self.stands_aside().is_none()
+            && !self.waits_for_the_original();
         Some(match resolution.effective.filter(|_| runs) {
             Some(Entry::Apo) => "apo",
             Some(Entry::Cable) => "cable",
             Some(Entry::FxsoundCrossfx | Entry::FxsoundOther) => "driver",
             None => "none",
+        })
+    }
+
+    /// Why the browser script cannot reach CrossFX, whatever it did before: the server it asks does
+    /// not listen. For the assistant, without the ports' numbers; CrossFX keeps trying by itself.
+    fn script_cannot_connect(&self) -> Option<&'static str> {
+        Some(match self.browser_status().error?.as_str() {
+            "ports_busy" => {
+                "The CrossFX browser script cannot connect, so the mode would change nothing: \
+                 other programs hold every port CrossFX can use for it. CrossFX keeps trying; the \
+                 user can free one by closing such a program."
+            }
+            _ => {
+                "The CrossFX browser script cannot connect, so the mode would change nothing: \
+                 CrossFX could not start its side of the connection. CrossFX keeps trying; its \
+                 log says what went wrong."
+            }
         })
     }
 
@@ -338,7 +360,9 @@ impl App {
             "rate": self.settings.speed_rates().rate(mode),
             "keep_pitch": self.settings.speed_keep_pitch,
             "hidden": self.speed_modes_hidden(),
-            "script_connected": !self.script_never_connected() && !self.script_silent(),
+            "script_connected": !self.script_never_connected()
+                && !self.script_silent()
+                && self.script_cannot_connect().is_none(),
         })
     }
 
@@ -432,7 +456,9 @@ impl App {
     ///
     /// No ceiling of the governor's is concerned: the rate changes no level, and the reverb of
     /// `slowed_reverb` is mixed in at the strength the user set, which no tool changes, to a sound
-    /// the governed levels have shaped already.
+    /// the governed levels have shaped already. It adds some loudness of its own all the same, up
+    /// to about 2 dB at the full strength (the hall's dry gain of -1 dB and a wet sound nearly as
+    /// loud), and the tool's description says so.
     fn mcp_set_speed_mode(
         &mut self,
         mode: McpSpeedMode,
@@ -447,6 +473,9 @@ impl App {
                 "The CrossFX browser script has never connected, so the mode would change nothing. \
                  Ask the user to install it in CrossFX: Settings > Browser.",
             ));
+        }
+        if let Some(why) = (self.script_cannot_connect()).filter(|_| mode.is_rate_mode()) {
+            return Err(McpError::refused(why));
         }
         if let Some(rate) = rate {
             self.check_speed_rate(mode, rate)

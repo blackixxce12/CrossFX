@@ -2003,6 +2003,45 @@ fn the_speed_mode_and_its_rate_are_set_together_or_not_at_all() {
     assert_eq!(result["speed_mode"]["rate"], 4.0);
 }
 
+/// N17-1: a script that has connected before cannot now, with every port held by other programs:
+/// the assistant hears of it, and no mode is chosen that nothing would play at.
+#[test]
+fn a_speed_mode_is_refused_while_the_browser_script_cannot_connect() {
+    let holder = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let held = holder.local_addr().expect("its address").port();
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    let mut file = crate::browser::secrets::BrowserFile::new().expect("random source");
+    file.script_seen = 1;
+    app.serve_the_browser_for_tests(vec![held], file, std::time::Duration::ZERO);
+    assert!(app.browser_status().error.is_some());
+    assert!(!app.script_never_connected() && !app.script_silent());
+    assert_eq!(
+        ok(app, McpOp::GetStatus)["speed_mode"]["script_connected"],
+        false
+    );
+    let before = app.settings.clone();
+    for (mode, rate) in [
+        (McpSpeedMode::Slowed, None),
+        (McpSpeedMode::Speed, Some(1.2)),
+        (McpSpeedMode::SlowedReverb, None),
+    ] {
+        let err = error(app, speed_mode(mode, rate));
+        assert_eq!(err.code, McpErrorCode::Refused);
+        assert!(err.message.contains("cannot connect"), "{}", err.message);
+        assert!(
+            !err.message.contains(|c: char| c.is_ascii_digit()),
+            "no port's number: {}",
+            err.message
+        );
+    }
+    assert_eq!(app.settings, before, "nothing was chosen, no rate saved");
+    // Normal asks nothing of the script.
+    let result = ok(app, speed_mode(McpSpeedMode::Normal, None));
+    assert_eq!(result["speed_mode"]["script_connected"], false);
+    app.stop_the_browser_server();
+}
+
 #[test]
 fn a_speed_mode_with_the_power_off_is_chosen_and_says_that_it_is_not_in_effect() {
     let mut fixture = fresh_fixture();
@@ -2132,5 +2171,37 @@ fn the_sound_mode_names_what_carries_the_output() {
         app.settings
             .set_lane_enabled(DeviceDirection::Output, false);
         assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "none");
+    }
+}
+
+/// N17-2: a microphone held in exclusive mode stops the microphone's lane alone.
+#[test]
+fn the_sound_mode_is_of_the_output_whatever_holds_the_microphone() {
+    use crossfx_audio::AudioError;
+    use crossfx_core::audio_mode::{Entry, ModeFacts, resolve};
+    if !crossfx_core::PLATFORM.audio_modes {
+        return;
+    }
+    let trouble = |app: &mut App, direction, error: &AudioError| {
+        assert!(app.lane_trouble_heard(Some(direction), &error.to_string()));
+    };
+    let mut resolution = resolve(&crossfx_core::AudioMode::Auto, &ModeFacts::default());
+    resolution.effective = Some(Entry::Apo);
+    let mut fixture = fresh_fixture();
+    let app = &mut fixture.app;
+    app.audio_mode = Some(resolution);
+    let held = AudioError::VirtualDeviceInExclusiveUse;
+    trouble(app, DeviceDirection::Input, &held);
+    assert!(app.exclusive_hold()[1].is_some() && app.modes_halt().is_some());
+    assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "apo");
+    for error in [
+        held,
+        AudioError::SteppedAsideForAnotherSession,
+        AudioError::SteppedAsideForAnotherProgram,
+    ] {
+        trouble(app, DeviceDirection::Output, &error);
+        assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "none", "{error}");
+        app.lane_processes(DeviceDirection::Output);
+        assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "apo");
     }
 }
