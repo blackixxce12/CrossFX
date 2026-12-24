@@ -1118,7 +1118,11 @@ pub fn forget_in_the_settings_file(commands: &[Command], path: &Path) -> Outcome
                 settings
             }
             Err(err) => {
-                return Outcome::refused(format!("{} does not load: {err}", path.display()));
+                return Outcome::refused(format!(
+                    "{} does not load: {}",
+                    path.display(),
+                    crossfx_core::settings::parse_error(&text, &err)
+                ));
             }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => crossfx_core::Settings::default(),
@@ -7653,6 +7657,24 @@ mod tests {
             !crossfx_core::Settings::bad_path(&path).exists(),
             "not moved aside"
         );
+    }
+
+    /// N10-2: what is printed ends in scripts' logs, and the hearing check's numbers in none.
+    #[test]
+    fn forget_device_names_the_line_that_does_not_load_and_does_not_quote_it() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let path = dir.path().join("settings.toml");
+        let text = "[[output_calibrations]]\nhearing_left_at = [-52.0, -55.0,, ]\n";
+        std::fs::write(&path, text).expect("write");
+        let answer = forget_without_an_instance(&["--forget-device=USB Dock"], &path)
+            .expect("answered, nothing started");
+        assert!(answer.failed);
+        assert!(
+            answer.stderr.contains("does not load: line 2: "),
+            "{}",
+            answer.stderr
+        );
+        assert!(!answer.stderr.contains("-52"), "{}", answer.stderr);
     }
 
     #[test]
