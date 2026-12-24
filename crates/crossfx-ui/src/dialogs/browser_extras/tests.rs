@@ -748,6 +748,30 @@ fn a_key_box_records_a_key_by_its_place_and_takes_the_keyboard_meanwhile() {
 }
 
 #[test]
+fn a_box_that_records_says_what_becomes_of_the_numeric_pads_keys() {
+    let state = state(ADDITIONS_SCRIPT_REV);
+    for refused in [None, Some(KeyRefusal::Unusable)] {
+        let editing = Editing {
+            draft: None,
+            recording: Some(Recording {
+                action: PageAction::Faster,
+                refused,
+            }),
+        };
+        let items = browser_items_with(&english, &state, &editing);
+        assert!(
+            texts(&items)
+                .iter()
+                .any(|line| line.contains("numeric pad is saved as the same key of the main part")),
+            "{refused:?}"
+        );
+    }
+    // The + is itself on either.
+    assert_eq!(page_code(Key::Plus).as_deref(), Some("NumpadAdd"));
+    assert_eq!(page_code(Key::Equals).as_deref(), Some("Equal"));
+}
+
+#[test]
 fn escape_backspace_and_a_click_elsewhere_end_the_recording_and_not_the_window() {
     let state = state(ADDITIONS_SCRIPT_REV);
     let mut window = Window::new();

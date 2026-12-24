@@ -123,10 +123,12 @@ pub const LOOP_NOTE: &str = "A–B repeat: the first press marks the start, the 
 pub const KEY_NAMES: &str = "Keys are named as on a US keyboard and work in any layout.";
 /// The box that records.
 pub const PRESS_A_KEY: &str = "Press a key";
-/// While it records, and why a key was not taken. The numeric pad is left out because egui tells
-/// its digits from the others' by nothing, and to a page they are other keys.
-pub const KEY_RULE: &str = "Only a letter, digit or sign of the keyboard's main part, alone or \
-                            with Shift";
+/// While it records, and why a key was not taken. The numeric pad is spoken of because egui names
+/// its digits, its - and its / as the main part's, while to a page they are other keys: pressed
+/// here, one stands for a key that it is not.
+pub const KEY_RULE: &str = "Only a letter, digit or sign, alone or with Shift. A digit, - or / of \
+                            the numeric pad is saved as the same key of the main part and works \
+                            only there.";
 /// A key two actions would have; the first `%s` is the key.
 pub const KEY_TAKEN: &str = "%s is already used: %s";
 /// Their two buttons.
@@ -724,7 +726,8 @@ enum Heard {
 }
 
 /// The `KeyboardEvent.code` of a key egui names by its place; `None` for every key a page tool
-/// cannot have. The numeric pad's + is the only one of its keys egui tells from the main part's.
+/// cannot have. Of the numeric pad's keys egui tells only the + from the main part's: its digits,
+/// - and / come out as the main part's here, as [`KEY_RULE`] says.
 fn page_code(key: Key) -> Option<String> {
     let sign = match key {
         Key::Backtick => "Backquote",
