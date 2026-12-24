@@ -303,6 +303,13 @@ function Get-ApoHelperVersionProblem([string]$said, [string]$treeVersion) {
     return $null
 }
 
+# The DLLs among an image's static imports (lower case) that an elevated helper may not have:
+# neither a KnownDLL, an API set nor on the allowed list.
+function Get-StrayImports([string[]]$static, [string[]]$AlsoAllowed = @()) {
+    $allowed = @($KnownDlls + $AllowedStaticImports + @($AlsoAllowed | ForEach-Object { $_.ToLowerInvariant() }))
+    return @($static | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and $allowed -notcontains $_ })
+}
+
 # T-B6 for an image that runs elevated or inside msiexec: no C runtime DLL; DependentLoadFlags
 # 0x800 (crossfx_hardening::dll::DEPENDENT_LOAD_FLAG); with -DelayLoaded, those DLLs delay-loaded
 # and not imported statically, and every static import a KnownDLL, an API set or on the allowed
@@ -319,8 +326,7 @@ function Assert-HardenedImage([string]$path, [string[]]$DelayLoaded = @(), [stri
     }
     $static = @(Get-ImportedDlls $path | ForEach-Object { $_.ToLowerInvariant() })
     $delayed = @(Get-DelayLoadedDlls $path | ForEach-Object { $_.ToLowerInvariant() })
-    $allowed = @($KnownDlls + $AllowedStaticImports + @($AlsoAllowed | ForEach-Object { $_.ToLowerInvariant() }))
-    $stray = @($static | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and $allowed -notcontains $_ })
+    $stray = @(Get-StrayImports $static $AlsoAllowed)
     if ($stray.Count -gt 0) {
         throw "T-B6: $name imports $($stray -join ', ') statically: neither a KnownDLL, an API set nor on the allowed list"
     }
