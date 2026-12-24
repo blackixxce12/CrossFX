@@ -3351,7 +3351,7 @@ enum MenuChoice {
 /// The Lite menu's speed rows under its «Режим скорости» heading (item 3.10, design §5.2): the
 /// four modes, the selected one ticked; then, for a rate mode, a separator (`None`) and its quick
 /// values, the current one ticked and a rate that is no quick value one extra ticked row
-/// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row,
+/// ([`crossfx_ui::speed::quick_rows_in`]) — the trays' submenu ([`tray::speed_rows`]), row for row,
 /// but for the install row, which comes first: the menu shows about four rows without scrolling,
 /// and it says what the greyed modes need.
 fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<SpeedMenuRow> {
@@ -3362,6 +3362,7 @@ fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<SpeedMenuRow> {
             .speed_rates
             .rate(state.speed_mode)
             .map(crossfx_ui::speed::hundredths),
+        wide: state.speed_wide_range,
         effective: state.speed_effective,
         remember: state.speed_mode_remember,
         script_missing: state.browser.script_missing(),

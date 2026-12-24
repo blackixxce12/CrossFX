@@ -20,6 +20,7 @@ use super::managers::{self, ManagerStatus};
 use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
 use super::script::{self, SiteLists};
 use super::secrets::{Secrets, constant_time_eq};
+use super::site_print::{self, PrintKey};
 
 /// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
 pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
@@ -320,6 +321,15 @@ struct Frame {
 }
 
 impl Frame {
+    /// All of it but the rate.
+    const fn state(&self) -> FrameState {
+        FrameState {
+            mode: self.mode,
+            reverb_on: self.reverb_on,
+            rule: self.rule,
+        }
+    }
+
     /// The rate as a script of `revision` takes it.
     fn rate_for(&self, revision: u16) -> Option<f64> {
         let (min, max) = if revision < FIRST_WIDE_REV {
@@ -369,6 +379,15 @@ pub struct Heard {
     pub current: u64,
 }
 
+/// What a frame does, but for its speed: one that goes on with it goes on holding the reverb gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrameState {
+    mode: SpeedMode,
+    reverb_on: bool,
+    /// Whether it is the state a rule gives.
+    rule: bool,
+}
+
 /// One frame's last report (design §2.3, the clients table).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Client {
@@ -388,14 +407,21 @@ struct Client {
     s: u16,
     k: u64,
     v: u64,
-    /// Whether this frame's players were to get the reverb when it reported.
-    reverb_on: bool,
+    /// What this frame was to do when it reported: its mode, and whether its players get the
+    /// reverb, by a rule for its site or as every other frame.
+    state: FrameState,
+    /// The version at which that began, as far as this frame's reports tell: a report from before
+    /// it asks for no reverb.
+    since: u64,
     /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
     /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
     need: Option<(u64, u64)>,
     /// How many times the sound CrossFX's reverb plays for has ended or moved in this frame, as a
     /// counter modulo 1000 (`z`; a script before revision 5 sends none).
     z: Option<u16>,
+    /// The speeds the script did not hear although `playbackRate` had them (`f`; only once there is
+    /// one, and never from a script before 1.3.0): written again, cured by that, given up.
+    f: [u16; 3],
     /// Its players went out of the status's counts when the frame fell silent
     /// ([`PLAYERS_LIFE_MS`]), and the app was told: told again if it comes back.
     lapsed: bool,
@@ -416,14 +442,21 @@ impl Client {
     /// Whether this report asks for CrossFX's reverb: this frame is to have it, and an audible
     /// element the script controls is neither reverbed in the page nor pending.
     fn asks_reverb(&self) -> bool {
-        self.reverb_on && u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
+        self.state.reverb_on && u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
     }
 
     /// Whether this frame holds the gate at `now_ms`: a report asked for the reverb within the
-    /// last 1.5 s, at a version the current mode began at or after.
-    fn holds_gate(&self, now_ms: u64, mode_since: u64) -> bool {
+    /// last 1.5 s, at the version its state began at or a later one. `gate_since` is when the
+    /// common state last began ([`Core::gate_since`]), which ends what every frame without a rule
+    /// asked for at once; a frame with one goes by its own reports.
+    fn holds_gate(&self, now_ms: u64, gate_since: u64) -> bool {
+        let since = if self.state.rule {
+            self.since
+        } else {
+            self.since.max(gate_since)
+        };
         self.need.is_some_and(|(at, version)| {
-            now_ms.saturating_sub(at) < GATE_HOLD_MS && version >= mode_since
+            now_ms.saturating_sub(at) < GATE_HOLD_MS && version >= since
         })
     }
 
@@ -536,7 +569,7 @@ pub struct BrowserStatus {
     pub reverb_in_page: u32,
     /// Of those, still pending in the page.
     pub pending_in_page: u32,
-    /// Playing elements the script does not control.
+    /// Playing elements the script does not control, or whose speed it could not get.
     pub uncontrolled: u32,
     /// Frames whose script started late.
     pub late: u32,
@@ -554,6 +587,14 @@ pub struct BrowserStatus {
     pub worlds: Worlds,
     /// Frames whose hooks failed their self-check.
     pub hook_misses: u32,
+    /// How often the script wrote the mode's speed again because an element was heard at another
+    /// one although its `playbackRate` was right, over the frames above and since each was loaded.
+    pub rate_retries: u32,
+    /// How many times that helped.
+    pub rate_cured: u32,
+    /// How many times it did not, after three tries: that element is among the `uncontrolled` for
+    /// as long as it plays so.
+    pub rate_failed: u32,
     /// The revision served.
     pub script: u32,
     /// The oldest revision among the frames, if any polls.
@@ -657,6 +698,16 @@ fn count(request: &Request, name: &str) -> u16 {
         })
 }
 
+/// Counts run together by dots, as `f`'s; what is absent or no number is 0.
+fn counts<const N: usize>(request: &Request, name: &str) -> [u16; N] {
+    let mut counts = [0; N];
+    let parts = request.param(name).unwrap_or_default().split('.');
+    for (count, part) in counts.iter_mut().zip(parts) {
+        *count = part.parse().unwrap_or(0).min(COUNT_MAX);
+    }
+    counts
+}
+
 /// A flag from the query: `1` is true.
 fn flag(request: &Request, name: &str) -> bool {
     request.param(name) == Some("1")
@@ -695,7 +746,15 @@ pub struct Core {
     sites: SiteLists,
     version: u64,
     mode_since: u64,
+    /// The version at which the common mode, or whether it has the reverb, last changed. A change
+    /// of the rules begins the frames anew (`mode_since`), but the reverb of a frame it does not
+    /// concern goes on (review finding N9-3).
+    gate_since: u64,
     served: Snapshot,
+    /// The fingerprints of the served rules' sites, in the rules' order ([`site_print`]), worked
+    /// out once for each snapshot; and what they are made with.
+    rule_prints: Vec<u64>,
+    print_key: Option<PrintKey>,
     pending: Option<Snapshot>,
     last_bump_ms: Option<u64>,
     engaged: bool,
@@ -722,7 +781,8 @@ pub struct Core {
 
 impl std::fmt::Debug for Core {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the secrets or a nonce.
+        // Never the secrets, a nonce or a site: the snapshot says how many rules there are, and
+        // [`ResolvedRule`] keeps its site to itself.
         f.debug_struct("Core")
             .field("port", &self.port)
             .field("version", &self.version)
@@ -762,6 +822,8 @@ impl Core {
     pub fn new(setup: CoreSetup) -> Self {
         Self {
             instance: setup.instance,
+            print_key: PrintKey::new(setup.secrets.proof()),
+            rule_prints: Vec::new(),
             secrets: setup.secrets,
             port: setup.port,
             ports: setup.ports,
@@ -769,6 +831,7 @@ impl Core {
             sites: setup.sites,
             version: 1,
             mode_since: 1,
+            gate_since: 1,
             served: Snapshot::normal(),
             pending: None,
             last_bump_ms: None,
@@ -850,11 +913,20 @@ impl Core {
     }
 
     fn apply(&mut self, snapshot: Snapshot, new_mode: bool, now_ms: u64) {
+        let common_anew =
+            snapshot.mode != self.served.mode || snapshot.reverb_on != self.served.reverb_on;
         self.served = snapshot;
+        self.rule_prints = self.print_key.map_or_else(Vec::new, |key| {
+            let rules = self.served.rules.iter();
+            rules.map(|rule| key.print(&rule.host)).collect()
+        });
         self.pending = None;
         self.version += 1;
         if new_mode {
             self.mode_since = self.version;
+        }
+        if common_anew {
+            self.gate_since = self.version;
         }
         self.last_bump_ms = Some(now_ms);
         // Within the same version: the gate's state follows the new snapshot.
@@ -869,7 +941,7 @@ impl Core {
     fn gate(&self, now_ms: u64) -> bool {
         self.clients
             .values()
-            .any(|client| client.holds_gate(now_ms, self.mode_since))
+            .any(|client| client.holds_gate(now_ms, self.gate_since))
     }
 
     /// Whether some frame asks for CrossFX's own reverb now (the mode or a site's rule has the
@@ -1203,13 +1275,14 @@ impl Core {
 
     /// The rule for the site of the frame that asks, if there is one: the first of the
     /// fingerprints it sends (`u`, then `y`: the most exact name first,
-    /// [`crossfx_core::site_rules::site_tails`]) that is one of a rule's.
-    ///
-    /// Not matched yet: the fingerprint (`browser::site_print`) comes with R-6. A script sends
-    /// none before it either, so every frame has the common state.
-    #[allow(clippy::unused_self, clippy::missing_const_for_fn)] // until then
-    fn rule_for(&self, _request: &Request) -> Option<&ResolvedRule> {
-        None
+    /// [`crossfx_core::site_rules::site_tails`]) that is one of a rule's. The fingerprints live no
+    /// longer than this call: no log, status or client entry has them.
+    fn rule_for(&self, request: &Request) -> Option<&ResolvedRule> {
+        if self.rule_prints.is_empty() {
+            return None;
+        }
+        let at = site_print::matching(&site_print::sent(request), &self.rule_prints)?;
+        self.served.rules.get(at)
     }
 
     fn state(&mut self, request: &Request, cx: &Context<'_>) -> Response {
@@ -1217,6 +1290,12 @@ impl Core {
         let revision = count(request, "s");
         let frame = self.served.frame(self.rule_for(request));
         if let Some(id) = request.param("c").filter(|id| !id.is_empty()) {
+            let state = frame.state();
+            let since = self
+                .clients
+                .get(id)
+                .filter(|old| old.state == state)
+                .map_or(self.mode_since, |old| old.since);
             let mut report = Client {
                 seen_ms: now,
                 d: flag(request, "d"),
@@ -1234,9 +1313,11 @@ impl Core {
                 s: revision,
                 k: number(request, "k").unwrap_or(0),
                 v: number(request, "v").unwrap_or(0),
-                reverb_on: frame.reverb_on,
+                state,
+                since,
                 need: None,
                 z: request.param("z").map(|_| count(request, "z")),
+                f: counts(request, "f"),
                 lapsed: false,
             };
             // A version means something only from this instance: a frame still on the last
@@ -1266,7 +1347,7 @@ impl Core {
                 && !self
                     .clients
                     .iter()
-                    .any(|(other, client)| other != id && client.holds_gate(now, self.mode_since));
+                    .any(|(other, client)| other != id && client.holds_gate(now, self.gate_since));
             self.note_script(report.s, cx);
             match self.clients.get(id) {
                 Some(old) if old.same_counts(&report) => {}
@@ -1439,6 +1520,10 @@ impl Core {
             status.late += u32::from(client.j);
             status.duplicates += u32::from(client.d);
             status.hook_misses += u32::from(client.o);
+            let [retries, cured, failed] = client.f.map(u32::from);
+            status.rate_retries += retries;
+            status.rate_cured += cured;
+            status.rate_failed += failed;
             if managers::is_unsupported(&client.h, self.scriptcat) {
                 status.unsupported_handlers += 1;
             }

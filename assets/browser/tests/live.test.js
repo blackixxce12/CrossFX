@@ -2,7 +2,8 @@
 // Eligibility and live detection (design §2.1.3, §2.1.3.1): MediaStream, short and unknown
 // durations, each live rule (Infinity, over a day, YouTube's class, the Twitch paths, growth
 // for 30 s near the end), the VODs that must not be read as live, the per-site rules re-read
-// at each loadstart, and the stall guard. Live, given-up and stalled elements count as x.
+// at each loadstart, and the stall guard (above normal speed only, and for a time, since 1.3.0).
+// Live, given-up and stalled elements count as x.
 
 function slowedOn(url, props) {
   var t = boot({ url: url });
@@ -227,31 +228,184 @@ test('live: the growth rules run only while a rate is in force (no sweep in Norm
   assert.equal(el._writes.length, 0);
 });
 
-test('stall guard: three waits in 30 s while ours restore the element for this source', function () {
-  var t = boot();
-  var el = playingMedia(t, { duration: 600, rate: 1 });
+// A mode at `rate`; the stall guard is for the speeds above 1x.
+function atRate(rate, props) {
+  var t = boot({ server: new FakeServer({ mode: 'speed', rate: rate }) });
+  props = props || {};
+  if (props.duration === undefined) props.duration = 7200;
+  var el = withPlayhead(t, playingMedia(t, props));
+  t.clock.advance(20);
+  assert.equal(el.playbackRate, rate);
+  return { t: t, el: el, rec: t.cf.debug().record(el) };
+}
+// One buffer stop: `waiting`, then `playing` after 300 ms, then 2 s of playing.
+function stop(f, times) {
+  for (var i = 0; i < (times || 1); i++) {
+    f.el.fire('waiting');
+    f.t.clock.advance(300);
+    f.el.fire('playing');
+    f.t.clock.advance(2000);
+  }
+}
+// Plays on until the element's speed changes: the seconds it took, rounded; -1 after `limit` s.
+function secondsToChange(f, limit) {
+  var from = f.t.clock.t;
+  var rate = f.el.playbackRate;
+  while (f.t.clock.t - from < limit * 1000) {
+    f.t.clock.advance(50);
+    if (f.el.playbackRate !== rate) return Math.round((f.t.clock.t - from) / 1000);
+  }
+  return -1;
+}
+
+test('stall guard: at 1x and below no wait counts: Slowed + Reverb stays through a bad network', function () {
+  [0.85, 1].forEach(function (rate) {
+    var t = reverbBoot({ state: { rate: rate } });
+    var el = playRouted(t, { rate: 1.1, duration: 600 });
+    t.clock.advance(1000);
+    var f = { t: t, el: el };
+    el._writes = [];
+    stop(f, 20);
+    assert.equal(el._writes.length, 0, 'at ' + rate);
+    assert.equal(t.cf.debug().record(el).stalled, false);
+    assert.equal(t.cf.debug().record(el).route.state, 'reverb');
+    assert.equal(stateX(t), '0');
+  });
+});
+
+test('stall guard: above 1x given back, and tried again after 30 s of smooth playing, then 60, 120 ... 480 s', function () {
+  var f = atRate(1.5);
+  [30, 60, 120, 240, 480, 480].forEach(function (rest) {
+    stop(f, 3);
+    assert.equal(f.el.playbackRate, 1, 'given back');
+    assert.equal(stateX(f.t), '1');
+    var took = secondsToChange(f, 1000);
+    // 2 s of it went by in stop(), 0.6 s in stateX().
+    assert(took >= rest - 4 && took <= rest, rest + ' s of smooth playing: ' + took);
+    assert.equal(f.el.playbackRate, 1.5, 'and taken again by itself');
+    assert.equal(stateX(f.t), '0');
+    f.t.clock.advance(60000);
+    assert.equal(f.el.playbackRate, 1.5, 'to stay');
+  });
+  // A new source knows nothing of it.
+  stop(f, 3);
+  f.el.fire('loadstart');
+  f.el.fire('loadedmetadata');
+  assert.equal(f.el.playbackRate, 1.5);
+  stop(f, 3);
+  assert.equal(f.el.playbackRate, 1);
+  assert(secondsToChange(f, 40) >= 26, '30 s again');
+});
+
+test('stall guard: only smooth playing counts: a wait, a pause or an empty buffer begins the 30 s anew', function () {
+  var f = atRate(1.5);
+  stop(f, 3);
+  f.t.clock.advance(20000);
+  f.el.fire('waiting');
+  f.t.clock.advance(5000);
+  f.el.fire('playing');
+  f.t.clock.advance(29000);
+  assert.equal(f.el.playbackRate, 1, 'after a wait');
+  f.el.fire('waiting');            // and no `playing` yet
+  f.t.clock.advance(20000);
+  assert.equal(f.el.playbackRate, 1, 'in one');
+  f.el.pause();
+  f.t.clock.advance(300000);
+  assert.equal(f.el.playbackRate, 1, 'a pause is no playing');
+  f.el.play();
+  f.t.clock.advance(29000);
+  assert.equal(f.el.playbackRate, 1);
+  f.el.readyState = 2;
+  f.t.clock.advance(60000);
+  assert.equal(f.el.playbackRate, 1, 'nothing in the buffer');
+  f.el.readyState = 4;
+  assert(secondsToChange(f, 40) >= 29);
+  assert.equal(f.el.playbackRate, 1.5);
+});
+
+test('stall guard: a seek gives the speed a new chance at once; a jump of the A-B repeat does not', function () {
+  var f = atRate(1.5);
+  stop(f, 3);
+  f.t.clock.advance(5000);
+  assert.equal(f.el.playbackRate, 1);
+  f.el.fire('seeking');
+  assert.equal(f.el.playbackRate, 1.5, 'without a new source');
+  f.el.fire('waiting');
+  f.el.fire('seeked');
+  f.el.fire('playing');
+  assert.equal(stateX(f.t), '0');
+  f.t.clock.advance(2000);
+  stop(f, 2);
+  assert.equal(f.el.playbackRate, 1.5, 'three new waits are needed');
+  stop(f, 1);
+  assert.equal(f.el.playbackRate, 1);
+  assert(secondsToChange(f, 70) >= 56, 'and the second rest is the longer one');
+  var t = boot({ server: new FakeServer({ mode: 'speed', rate: 1.5,
+    page: { badge: false, hold_rate: 2, keep_pitch: true, keys: [{ a: 'loop', c: 'KeyB', s: false }] } }) });
+  var el = playingMedia(t, { duration: 600 });
+  withPlayhead(t, el);
+  t.clock.advance(1000);
+  t.cf.debug().tools.loopNext();
+  t.clock.advance(6000);
+  t.cf.debug().tools.loopNext();
+  t.clock.advance(1100);             // at B it went back to A at once
+  for (var i = 0; i < 3; i++) el.fire('waiting');
+  assert.equal(el.playbackRate, 1);
+  var jumps = el.seeks.length;
+  t.clock.advance(20000);
+  assert(el.seeks.length > jumps, 'it went back to A');
+  assert.equal(el.playbackRate, 1, 'by itself: no new chance');
+});
+
+test('stall guard: a lower speed is taken at once, the same or a higher one waits', function () {
+  var f = atRate(1.5);
+  stop(f, 3);
+  serve(f.t, { mode: 'speed', rate: 1.6 });
+  f.t.clock.advance(600);
+  assert.equal(f.el.playbackRate, 1, 'higher');
+  serve(f.t, { mode: 'speed', rate: 1.25 });
+  f.t.clock.advance(600);
+  assert.equal(f.el.playbackRate, 1.25);
+  assert.equal(stateX(f.t), '0');
+  serve(f.t, { mode: 'slowed', rate: 0.85 });
+  f.t.clock.advance(600);
+  assert.equal(f.el.playbackRate, 0.85);
+  serve(f.t, { mode: 'speed', rate: 1.5 });
+  f.t.clock.advance(600);
+  assert.equal(f.el.playbackRate, 1, 'back at the speed that stalled');
+  // The time in Normal counts as well.
+  serve(f.t, { mode: 'original', rate: null });
+  f.t.clock.advance(31000);
+  serve(f.t, { mode: 'speed', rate: 1.5 });
+  f.t.clock.advance(600);
+  assert.equal(f.el.playbackRate, 1.5);
+});
+
+test('stall guard: three waits in 30 s while ours give the element back, whatever the mode', function () {
+  var t = boot({ server: new FakeServer({ mode: 'speed', rate: 1.25 }) });
+  var el = withPlayhead(t, playingMedia(t, { duration: 600, rate: 1 }));
   t.clock.advance(20);
   el.fire('waiting');
   t.clock.advance(10000);
   el.fire('waiting');
   t.clock.advance(10000);
-  assert.equal(el.playbackRate, 0.85, 'two waits are not enough');
+  assert.equal(el.playbackRate, 1.25, 'two waits are not enough');
   el.fire('waiting');
   assert.equal(el.playbackRate, 1, 'the third within 30 s gives up');
   assert.equal(t.cf.debug().record(el).stalled, true);
   assert.equal(stateX(t), '1');
-  t.server.state.rate = 0.8;
+  t.server.state.rate = 1.3;
   t.server.state.version++;
   t.server.state.mode_since = t.server.state.version;
   t.clock.advance(600);
   assert.equal(el.playbackRate, 1, 'a mode change does not re-arm a stalled source');
   el.fire('loadstart');
   el.fire('loadedmetadata');
-  assert.equal(el.playbackRate, 0.8, 'a new source does');
+  assert.equal(el.playbackRate, 1.3, 'a new source does');
 });
 
 test('stall guard: waits spread over more than 30 s, or within 1 s after a seek, do not count', function () {
-  var t = boot();
+  var t = boot({ server: new FakeServer({ mode: 'speed', rate: 1.25 }) });
   var el = playingMedia(t, { duration: 600 });
   t.clock.advance(20);
   for (var i = 0; i < 6; i++) {

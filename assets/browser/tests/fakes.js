@@ -102,6 +102,7 @@ function makeTarget(object) {
       if (phase === 'capture' && !l.capture) continue;
       if (l.once) this.removeEventListener(l.type, l.fn, l.capture);
       l.fn.call(this, event);
+      if (event.stopped) return;
     }
   };
   object.dispatchEvent = function (event) {
@@ -155,6 +156,7 @@ function timeRanges(list) {
 function makeElement(localName, attributes) {
   var el = {
     localName: localName,
+    nodeType: 1,
     _attributes: {},
     setAttribute: function (name, value) {
       this._attributes[name] = String(value);
@@ -241,6 +243,12 @@ function makePage(options) {
   function Element() {}
   Element.prototype.attachShadow = function (init) {
     var root = makeContainer(makeTarget({ nodeType: 11, host: this, mode: init && init.mode }));
+    root.children = [];
+    root.appendChild = function (child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    };
     this._shadowRootForTests = root;
     if (init && init.mode === 'open') this.shadowRoot = root;
     return root;
@@ -315,6 +323,69 @@ function makePage(options) {
   };
   win.HTMLMediaElement = HTMLMediaElement;
   win.Element = Element;
+  win.innerWidth = 1280;
+  win.innerHeight = 720;
+  // The nodes a script may add to the page (the badge): a small tree with attributes, inline
+  // style by setProperty alone, popovers, focus, and events that go up to the shadow root.
+  // `win.noPopover`: an engine without them. `doc.created` has every node made.
+  doc.created = [];
+  doc.createElement = function (name) {
+    var node = makeTarget(Object.create(Element.prototype));
+    var plain = makeElement(name);
+    for (var key in plain) node[key] = plain[key];
+    node.children = [];
+    node.parentNode = null;
+    node.textContent = '';
+    node.disabled = false;
+    node.styles = {};
+    node.style = { setProperty: function (property, value, priority) {
+      if (property === 'all') node.styles = {};
+      node.styles[property] = value + (priority ? ' !' + priority : '');
+    } };
+    node.removeAttribute = function (attribute) {
+      delete this._attributes[attribute];
+      if (attribute === 'popover') this.shown = false;
+    };
+    node.appendChild = appendChild;
+    node.remove = function () {
+      if (this.parentNode === null) return;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+      this.shown = false;
+    };
+    Object.defineProperty(node, 'isConnected', { get: function () {
+      var up = this;
+      while (up.parentNode || up.host) up = up.parentNode || up.host;
+      return up === doc.documentElement;
+    } });
+    node.focus = function () { doc.focused = this; };
+    node.box = { width: 80, height: 28 };
+    node.getBoundingClientRect = function () {
+      var left = parseFloat(this.styles.left);
+      var bottom = win.innerHeight - parseFloat(this.styles.bottom);
+      return { left: left, bottom: bottom, right: left + this.box.width, top: bottom - this.box.height,
+        width: this.box.width, height: this.box.height };
+    };
+    if (!win.noPopover) {
+      node.showPopover = function () {
+        if (!this.hasAttribute('popover') || !this.isConnected || this.shown) throw new Error('InvalidStateError');
+        this.shown = true;
+        doc.lifted = (doc.lifted || 0) + 1;
+      };
+    }
+    doc.created.push(node);
+    return node;
+  };
+  function appendChild(child) {
+    if (child.parentNode) child.remove();
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  if (doc.documentElement !== null) {
+    doc.documentElement.children = [];
+    doc.documentElement.appendChild = appendChild;
+  }
 
   // Event path of a media event: the open shadow root it lives in (media events are not
   // composed and stop there), else the window when the element is in the document, else none;
@@ -387,12 +458,56 @@ function makePage(options) {
       return frameDoc;
     },
     // A composed gesture: `path` is what composedPath() gives, from the target outwards.
-    gesture: function (type, path) {
+    gesture: function (type, path, trusted) {
       var event = new FakeEvent(type);
+      event.isTrusted = trusted === true;
       event.target = path && path.length ? path[0] : win;
       event.composedPath = function () {
         return (path || []).slice();
       };
+      win._fire(event, 'capture');
+    },
+    // The user's own key on `target` (default: the body, i.e. nothing in particular), which has the
+    // focus. `props`: code, key, shiftKey, repeat and the like, and `path` for composedPath().
+    // Returns the event: `prevented`, and `stopped` once nobody after the listener got it.
+    key: function (type, props, target) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.shiftKey = event.ctrlKey = event.altKey = event.metaKey = event.repeat = false;
+      event.prevented = event.stopped = false;
+      event.preventDefault = function () { this.prevented = true; };
+      event.stopImmediatePropagation = function () { this.stopped = true; };
+      event.target = target || makeElement('body');
+      doc.activeElement = event.target;
+      event.composedPath = function () {
+        return this.path || [this.target, doc, win];
+      };
+      for (var name in props || {}) event[name] = props[name];
+      win._fire(event, 'capture');
+      return event;
+    },
+    // The user's own event on a node of the badge, up to its shadow root and out of it to the page
+    // unless something stops it; `isTrusted: false` in `props` is the page's. Returns the event.
+    press: function (node, type, props) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.detail = 1;
+      event.button = 0;
+      event.left = true;         // it left the shadow tree
+      event.prevented = false;
+      event.stopPropagation = function () { this.left = false; };
+      event.preventDefault = function () { this.prevented = true; };
+      event.target = node;
+      for (var name in props || {}) event[name] = props[name];
+      if (node.disabled && type === 'click') return event;
+      for (var at = node; at && event.left; at = at.parentNode) at._fire(event, 'target');
+      return event;
+    },
+    // An event of the window itself, or of a node in it seen on its way down: blur, pagehide.
+    windowEvent: function (type, target) {
+      var event = new FakeEvent(type);
+      event.isTrusted = true;
+      event.target = target || win;
       win._fire(event, 'capture');
     },
     // The tab becomes visible (or hidden): a visibilitychange from the document.
@@ -465,7 +580,18 @@ function FakeServer(state) {
   this.queries = [];
   this.status = 'up';   // 'up', 'busy' (503), 'noproof', 'notfound'
   this.latency = 1;
+  // The site rules of 1.3.0: a site's fingerprint -> what the frame's answer then says instead.
+  this.siteRules = {};
 }
+// The rule of the first fingerprint of `u`, then `y`, that has one; null without one.
+FakeServer.prototype.ruleFor = function (query) {
+  var prints = (query.u || '') + (query.y || '');
+  for (var i = 0; i < prints.length; i += 16) {
+    var rule = this.siteRules[prints.slice(i, i + 16)];
+    if (rule) return rule;
+  }
+  return null;
+};
 FakeServer.prototype.answer = function (parsed, headers) {
   this.queries.push({ path: parsed.path, query: parsed.query });
   if (this.status === 'busy') return { status: 503, responseHeaders: 'retry-after: 1\r\n', responseText: '' };
@@ -485,6 +611,9 @@ FakeServer.prototype.answer = function (parsed, headers) {
   }
   var body = { app: 'CrossFX', api: 1 };
   for (var name in this.state) if (name !== 'sites') body[name] = this.state[name];
+  var rule = this.state.rules ? this.ruleFor(q) : null;
+  for (var changed in rule || {}) body[changed] = rule[changed];
+  if (rule) body.rule = true;
   if (this.state.sites && q.k !== String(rev)) body.sites = this.state.sites;
   return { status: 200, responseHeaders: proof, responseText: JSON.stringify(body) };
 };
@@ -1079,4 +1208,68 @@ function refusingWindow(win) {
     };
   });
   return wrapper;
+}
+
+// ----------------------------------------------------------------------- a playhead that moves
+// Gives a media element a `currentTime` that runs with the clock at its rate while it plays, a
+// `timeupdate` every 250 ms, `ended` at its end, and seeks that take `el.seekMs` (0) with their
+// events. `el.onSeek(from, to)` may answer where the player goes instead. `el.engine`, when a test
+// sets it, is an engine with a speed of its own: { rate, takes(value, before) }, where `takes` says
+// whether a write of `value` to a `playbackRate` of `before` reaches it. `el.rounding`, in seconds:
+// what the browser rounds `currentTime` down to.
+function withPlayhead(t, el) {
+  var clock = t.clock;
+  var at = el.currentTime;
+  var since = clock.t;
+  var rate = el._rate;
+  var paused = el.paused;
+  var tick = function () {
+    var speed = el.engine ? el.engine.rate : rate;
+    if (!paused && !el.seeking && !el.ended) at = Math.min(el.duration, at + (clock.t - since) / 1000 * speed);
+    since = clock.t;
+  };
+  el.seekMs = 0;
+  el.seeking = false;
+  el.seeks = [];
+  Object.defineProperty(el, '_rate', { get: function () { return rate; },
+    set: function (value) {
+      tick();
+      if (el.engine && el.engine.takes(value, rate)) el.engine.rate = value;
+      rate = value;
+    } });
+  Object.defineProperty(el, 'paused', { get: function () { return paused; },
+    set: function (value) { tick(); paused = value; } });
+  Object.defineProperty(el, 'currentTime', {
+    get: function () { tick(); return el.rounding ? Math.floor(at / el.rounding) * el.rounding : at; },
+    set: function (value) {
+      tick();
+      var to = el.onSeek ? el.onSeek(at, value) : value;
+      el.seeks.push([at, value]);
+      if (to === null) return;
+      at = Math.max(0, Math.min(el.duration, to));
+      el.ended = false;
+      el.seeking = true;
+      clock.setTimer(function () { el.fire('seeking'); }, 0);
+      clock.setTimer(function () {
+        tick();
+        el.seeking = false;
+        el.fire('seeked');
+      }, el.seekMs);
+    },
+  });
+  var beat = function () {
+    tick();
+    if (!paused && !el.seeking && !el.ended) {
+      el.fire('timeupdate');
+      if (at >= el.duration) {
+        el.ended = true;
+        el.paused = true;
+        el.fire('pause');
+        el.fire('ended');
+      }
+    }
+    clock.setTimer(beat, 250);
+  };
+  clock.setTimer(beat, 250);
+  return el;
 }

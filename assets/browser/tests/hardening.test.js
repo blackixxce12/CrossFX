@@ -171,6 +171,35 @@ test('hardening: a page that replaces Reflect.apply after the start gets none of
   }
 });
 
+test('hardening: setters on Array.prototype after the start see no fingerprint and change no name (N12-3)', function () {
+  var slowed = { mode: 'slowed', rate: 0.7 };
+  var other = { mode: 'speed', rate: 1.5 };
+  // [the site, its rule, what the page would like to pass for]
+  [['https://www.example.com/', { 'example.com': slowed, 'c.d.example.com': other }, 'c.d.example.com'],
+    ['https://a.b.c.d.example.com/', { 'd.example.com': slowed, 'example.com': other }, 'example.com']].forEach(function (c) {
+    var t = rulesBoot(c[1], { url: c[0] });
+    var seen = '';               // no array: its writes would come here too
+    var el;
+    try {
+      [0, 1, 2, 3].forEach(function (index) {
+        Object.defineProperty(Array.prototype, String(index), { configurable: true, set: function (value) {
+          if (typeof value === 'string') seen += '|' + value;
+          var given = typeof value === 'string' && /example\.com$/.test(value) ? c[2] : value;
+          Object.defineProperty(this, String(index), { value: given, writable: true, enumerable: true, configurable: true });
+        } });
+      });
+      el = playingMedia(t);
+      t.clock.advance(20);
+    } finally {
+      [0, 1, 2, 3].forEach(function (index) { delete Array.prototype[index]; });
+    }
+    assert.equal(/[0-9a-f]{16}/.test(seen), false, 'no fingerprint: ' + seen);
+    assert.equal(seen.indexOf('example'), -1, 'nor the name: ' + seen);
+    assert.equal(el.playbackRate, 0.7, 'the site\'s own rule');
+    assert.equal(t.cf.debug().inert, '');
+  });
+});
+
 test('hardening: in Gecko\'s content world (an Xray window), the natives take the window itself as receiver (fix R1)', function () {
   // The factory: the probe finds that undefined throws and the Xray works, and uses it.
   var t = makeEnv({});

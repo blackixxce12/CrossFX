@@ -1251,6 +1251,7 @@ mod tests {
                 hidden: false,
                 mode: crossfx_core::SpeedMode::Slowed,
                 rate: Some(83),
+                wide: false,
                 effective: crossfx_core::SpeedMode::Slowed,
                 remember,
                 script_missing: false,

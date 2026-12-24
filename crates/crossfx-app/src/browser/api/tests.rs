@@ -1019,6 +1019,38 @@ fn the_script_is_served_as_text_under_a_live_link_and_counted_under_a_dead_one()
 
 // ------------------------------------------------------------------------------- clients
 
+/// `f` (1.3.0): the speeds that were not heard. Absent from an older script and from every frame
+/// that never met one; whatever a page may put there is a number or nothing.
+#[test]
+fn the_status_adds_up_the_speeds_written_again() {
+    let mut rig = rig();
+    let said = |rig: &Rig, now: u64| {
+        let status = rig.core.status(now, DAY);
+        (status.rate_retries, status.rate_cured, status.rate_failed)
+    };
+    rig.api(0, "/v1/state?c=old&v=0&m=1&p=1");
+    assert_eq!(said(&rig, 0), (0, 0, 0));
+    rig.api(0, "/v1/state?c=f1&v=0&m=1&p=1&f=2.1.0");
+    rig.api(0, "/v1/state?c=f2&v=0&m=1&p=0&x=1&f=3.0.1");
+    assert_eq!(said(&rig, 0), (5, 1, 1));
+    // The frame's own counters: the last report has them, not their sum.
+    rig.api(500, "/v1/state?c=f1&v=0&m=1&p=1&f=3.2.0");
+    assert_eq!(said(&rig, 500), (6, 2, 1));
+    // They count after a pause too, for as long as the frame is there.
+    assert_eq!(said(&rig, 60_000), (6, 2, 1));
+    assert_eq!(said(&rig, 100_000), (0, 0, 0));
+    for (value, counts) in [
+        ("", (0, 0, 0)),
+        ("7", (7, 0, 0)),
+        ("1.2.3.4", (1, 2, 3)),
+        ("99999999999.5000.x", (0, 999, 0)),
+        ("-1..2", (0, 0, 2)),
+    ] {
+        rig.api(200_000, &format!("/v1/state?c=f3&v=0&f={value}"));
+        assert_eq!(said(&rig, 200_000), counts, "{value:?}");
+    }
+}
+
 #[test]
 fn the_status_counts_frames_managers_engines_worlds_and_warnings() {
     let mut rig = rig_with(ManagerStatus::Unchecked);
@@ -1599,6 +1631,178 @@ fn a_frame_with_a_rule_has_the_rules_state_and_the_others_the_common_one() {
     assert_eq!(plain(SpeedMode::Slowed).normalised().reverb, None);
 }
 
+impl Rig {
+    /// The answer to a frame of `host` whose script is of the eighth revision: `query` besides the
+    /// fingerprints of its site.
+    fn site_poll(&mut self, now: u64, frame: &str, host: &str, query: &str) -> Response {
+        let prints = site_print::query(self.secrets.proof(), host);
+        self.api(now, &format!("/v1/state?c={frame}&s=8{prints}{query}"))
+    }
+
+    /// One frame's poll at version `v`, with the reverb left to CrossFX by one player.
+    fn reverb_poll(&mut self, now: u64, frame: &str, host: &str, v: u64) -> Response {
+        let instance = self.core.instance().to_owned();
+        self.site_poll(
+            now,
+            frame,
+            host,
+            &format!("&i={instance}&v={v}&k=1&m=1&p=1&r=0&q=0&x=0"),
+        )
+    }
+}
+
+#[test]
+fn two_frames_with_rules_of_their_own_are_told_different_things_at_one_version() {
+    let mut rig = rig();
+    rig.core.publish(
+        Snapshot {
+            rules: vec![
+                a_rule("youtube.com", SpeedMode::Original, None, false),
+                a_rule(
+                    "music.youtube.com",
+                    SpeedMode::SlowedReverb,
+                    Some(0.7),
+                    true,
+                ),
+                a_rule("coursera.org", SpeedMode::Speed, Some(3.0), false),
+            ]
+            .into(),
+            ..plain(SpeedMode::Slowed)
+        },
+        0,
+    );
+    let mut told = |host: &str| {
+        let body = json(&rig.site_poll(10, "f", host, ""));
+        assert_eq!(body["version"], 2, "{host}");
+        assert_eq!(body["rules"], true, "{host}");
+        (
+            body["mode"].as_str().expect("a mode").to_owned(),
+            body["rate"].as_f64(),
+            body.get("rule").is_some(),
+            body["reverb"].is_object(),
+        )
+    };
+    let normal = || ("original".to_owned(), None, true, false);
+    let common = || ("slowed".to_owned(), Some(0.85), false, false);
+    assert_eq!(told("youtube.com"), normal());
+    assert_eq!(told("www.youtube.com"), normal());
+    assert_eq!(told("a.b.c.d.youtube.com"), normal());
+    let music = ("slowed_reverb".to_owned(), Some(0.7), true, true);
+    assert_eq!(told("music.youtube.com"), music, "the more exact one");
+    assert_eq!(told("x.music.youtube.com"), music);
+    let speed = ("speed".to_owned(), Some(3.0), true, false);
+    assert_eq!(told("coursera.org"), speed);
+    assert_eq!(told("notyoutube.com"), common());
+    assert_eq!(told("youtube.com.example"), common());
+    // Nothing changed: 204, and with a rule as without one.
+    let instance = rig.core.instance().to_owned();
+    let same = format!("&i={instance}&v=2&k=1");
+    for host in ["youtube.com", "a.example"] {
+        assert_eq!(rig.site_poll(20, "f", host, &same).status, 204);
+    }
+}
+
+#[test]
+fn fingerprints_that_are_none_get_the_common_state_and_no_error() {
+    let mut rig = rig();
+    let rules = |rules: Vec<ResolvedRule>| Snapshot {
+        rules: rules.into(),
+        ..plain(SpeedMode::Slowed)
+    };
+    let rule = a_rule("a.example", SpeedMode::Original, None, false);
+    rig.core.publish(rules(vec![rule]), 0);
+    let good = site_print::query(rig.secrets.proof(), "a.example");
+    assert_eq!(good.len(), "&u=".len() + 16);
+    for bad in [
+        String::new(),
+        "&u=".to_owned(),
+        good[..good.len() - 1].to_owned(),
+        good.to_uppercase().replace("&U", "&u"),
+        format!("{good}0"),
+        format!("{good}&y=z"),
+        good.replace("&u", "&y"),
+    ] {
+        // Upper-case digits are refused only where there is a letter among them.
+        if bad == good {
+            continue;
+        }
+        let body = json(&rig.api(0, &format!("/v1/state?c=f&s=8{bad}")));
+        assert_eq!(body["mode"], "slowed", "{bad}");
+        assert!(body.get("rule").is_none(), "{bad}");
+    }
+    // Another CrossFX's fingerprint, made with another proof, is nobody's here.
+    let other = site_print::query(Secrets::generate().unwrap().proof(), "a.example");
+    let body = json(&rig.api(0, &format!("/v1/state?c=f&s=8{other}")));
+    assert_eq!(body["mode"], "slowed");
+    // The rules gone (the power off, among others): a fingerprint still sent changes nothing.
+    rig.core.publish(Snapshot::normal(), 10);
+    let with = json(&rig.api(10, &format!("/v1/state?c=f&s=8{good}")));
+    assert_eq!(with, json(&rig.api(10, "/v1/state?c=f&s=8")));
+    assert!(with.get("rules").is_none() && with.get("rule").is_none());
+}
+
+#[test]
+fn neither_a_rules_site_nor_a_frames_fingerprint_is_kept_or_told() {
+    let mut rig = rig();
+    let rule = a_rule("secret-site.example", SpeedMode::SlowedReverb, None, true);
+    let snapshot = Snapshot {
+        rules: vec![rule].into(),
+        ..plain(SpeedMode::Slowed)
+    };
+    assert!(!format!("{snapshot:?}").contains("secret-site"));
+    rig.core.publish(snapshot, 0);
+    let mut said = Vec::new();
+    for host in ["secret-site.example", "a.b.other.example"] {
+        let response = rig.reverb_poll(10, host.split('.').next().unwrap(), host, 2);
+        said.push(String::from_utf8_lossy(&response.body).into_owned());
+    }
+    said.push(format!("{:?}", rig.core));
+    said.push(format!("{:?}", rig.core.clients));
+    said.push(format!("{:?}", rig.core.take_events()));
+    let status = rig.core.status(20, DAY);
+    assert_eq!(status.frames, 2);
+    said.push(format!("{status:?}"));
+    said.push(serde_json::to_string(&status).unwrap());
+    let key = PrintKey::new(rig.secrets.proof()).unwrap();
+    for name in ["secret-site.example", "a.b.other.example", "other.example"] {
+        let print = key.print(name);
+        for text in &said {
+            // The client table's keys are the frames' own ids, not sites.
+            assert!(!text.contains(name), "{name} in {text}");
+            assert!(!text.contains(&format!("{print:016x}")), "{text}");
+            assert!(!text.contains(&print.to_string()), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_page_orders_nothing() {
+    let mut rig = rig();
+    rig.core.publish(plain(SpeedMode::Slowed), 0);
+    let before = rig.core.served().clone();
+    let version = rig.core.version();
+    let instance = rig.core.instance().to_owned();
+    let polled = rig.api(
+        10,
+        &format!(
+            "/v1/state?c=f&s=8&i={instance}&v={version}&k=1&mode=speed&rate=4&rule=1&reverb_on=1\
+             &hold=1&loop=1&page=1&keep_pitch=1"
+        ),
+    );
+    assert_eq!(polled.status, 204);
+    for path in [
+        "/v1/mode",
+        "/v1/rate",
+        "/v1/rules",
+        "/v1/page",
+        "/v1/state/set",
+    ] {
+        assert_eq!(rig.api(10, path).status, 404, "{path}");
+    }
+    assert_eq!(*rig.core.served(), before);
+    assert_eq!(rig.core.version(), version);
+}
+
 #[test]
 fn a_frame_that_is_to_have_no_reverb_never_raises_the_gate() {
     let mut rig = rig();
@@ -1663,4 +1867,129 @@ fn the_page_tools_are_served_in_the_interface_language_to_a_script_that_has_them
     let body = json(&rig.api(2000, "/v1/state?c=f&s=8"));
     let word = body["page"]["text"]["live"].as_str().expect("a word");
     assert_eq!(word.chars().count(), PAGE_TEXT_MAX);
+}
+
+// ------------------------------------------------------- the rules and the reverb gate (N9-3)
+
+/// Slowed + Reverb as every frame's mode, with these rules.
+fn reverb_with(rules: Vec<ResolvedRule>) -> Snapshot {
+    Snapshot {
+        rules: rules.into(),
+        ..plain(SpeedMode::SlowedReverb)
+    }
+}
+
+fn engagements(rig: &mut Rig) -> Vec<bool> {
+    let events = rig.core.take_events().into_iter();
+    events
+        .filter_map(|event| match event {
+            BrowserEvent::Engaged(engaged) => Some(engaged),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_rule_for_another_site_leaves_the_reverb_of_a_frame_alone() {
+    let mut rig = rig();
+    rig.core.publish(reverb_with(Vec::new()), 0);
+    let version = rig.core.version();
+    rig.reverb_poll(10, "f1", "a.example", version);
+    assert!(rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [true]);
+    let other = a_rule("b.example", SpeedMode::Original, None, false);
+    rig.core.publish(reverb_with(vec![other]), 20);
+    assert_eq!(rig.core.mode_since(), rig.core.version(), "begun anew");
+    assert!(rig.core.engaged());
+    // Still the version before the rule, then the new one.
+    rig.reverb_poll(30, "f1", "a.example", version);
+    assert!(rig.core.engaged());
+    rig.reverb_poll(500, "f1", "a.example", rig.core.version());
+    rig.core.publish(reverb_with(Vec::new()), 600);
+    rig.core.housekeep(700);
+    assert!(rig.core.engaged());
+    assert!(engagements(&mut rig).is_empty(), "never let go");
+    // The common mode left: at once, as ever.
+    rig.core.publish(plain(SpeedMode::Slowed), 800);
+    assert!(!rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [false]);
+}
+
+#[test]
+fn an_old_report_never_raises_the_gate_for_a_rule_that_is_new_to_the_frame() {
+    let mut rig = rig();
+    rig.core.publish(plain(SpeedMode::Slowed), 0);
+    let version = rig.core.version();
+    rig.reverb_poll(10, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    let rule = |mode, reverb_on| a_rule("a.example", mode, None, reverb_on);
+    let with = |rule: ResolvedRule| Snapshot {
+        rules: vec![rule].into(),
+        ..plain(SpeedMode::Slowed)
+    };
+    rig.core
+        .publish(with(rule(SpeedMode::SlowedReverb, true)), 20);
+    // Its player still plays without the reverb, at the version before the rule.
+    let body = json(&rig.reverb_poll(30, "f1", "a.example", version));
+    assert_eq!(body["mode"], "slowed_reverb");
+    assert!(!rig.core.engaged());
+    rig.reverb_poll(40, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged(), "the page left it to CrossFX");
+    // Another mode with the reverb is new to it as well.
+    let version = rig.core.version();
+    rig.core.publish(with(rule(SpeedMode::Speed, true)), 50);
+    rig.reverb_poll(60, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    rig.reverb_poll(70, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged());
+}
+
+#[test]
+fn a_frame_with_a_rule_keeps_its_reverb_whatever_the_common_mode_does() {
+    let mut rig = rig();
+    let rules = vec![
+        a_rule("a.example", SpeedMode::SlowedReverb, None, true),
+        a_rule("b.example", SpeedMode::SlowedReverb, None, true),
+    ];
+    let with = |mode, rules: &[ResolvedRule]| Snapshot {
+        rules: rules.into(),
+        ..plain(mode)
+    };
+    rig.core.publish(with(SpeedMode::Original, &rules), 0);
+    let version = rig.core.version();
+    rig.reverb_poll(10, "f1", "a.example", version);
+    assert_eq!(engagements(&mut rig), [true]);
+    for (at, mode) in [(20, SpeedMode::Slowed), (30, SpeedMode::SlowedReverb)] {
+        rig.core.publish(with(mode, &rules), at);
+        rig.reverb_poll(at + 5, "f1", "a.example", version);
+        assert!(rig.core.engaged(), "{mode:?}");
+    }
+    rig.core.publish(with(SpeedMode::Original, &rules), 40);
+    assert!(engagements(&mut rig).is_empty());
+    // Its own rule gone while another keeps the reverb served: with its next report.
+    rig.core.publish(with(SpeedMode::Original, &rules[1..]), 50);
+    rig.reverb_poll(60, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [false]);
+    // Back, and the power off: at once.
+    rig.core.publish(with(SpeedMode::Original, &rules), 70);
+    rig.reverb_poll(80, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged());
+    rig.core.publish(Snapshot::normal(), 90);
+    assert!(!rig.core.engaged());
+}
+
+#[test]
+fn a_frame_silent_since_before_its_rule_lets_the_gate_go_in_time() {
+    let mut rig = rig();
+    rig.core.publish(reverb_with(Vec::new()), 0);
+    let version = rig.core.version();
+    rig.reverb_poll(10, "f1", "a.example", version);
+    // Its site is to be Normal now, and it never asks again (a closed tab).
+    let rule = a_rule("a.example", SpeedMode::Original, None, false);
+    rig.core.publish(reverb_with(vec![rule]), 20);
+    rig.core.housekeep(10 + GATE_HOLD_MS - 1);
+    assert!(rig.core.engaged());
+    rig.core.housekeep(10 + GATE_HOLD_MS);
+    assert!(!rig.core.engaged());
 }

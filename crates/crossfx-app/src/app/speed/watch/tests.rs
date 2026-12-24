@@ -17,8 +17,8 @@ struct Bench {
 }
 
 impl Bench {
-    /// A script that was seen before, half a minute after the start; `rate_mode` is in effect.
-    fn new(rate_mode: bool) -> Self {
+    /// A script that was seen before, half a minute after the start; `needs_script` is in effect.
+    fn new(needs_script: bool) -> Self {
         let now = Instant::now() + Duration::from_secs(1000);
         let mut bench = Self {
             watch: ScriptWatch::default(),
@@ -29,7 +29,7 @@ impl Bench {
                 questions: 0,
                 last: Duration::ZERO,
                 seen: true,
-                rate_mode,
+                needs_script,
             },
             told: 0,
             engine: false,
@@ -202,7 +202,7 @@ fn without_a_listening_server_nothing_is_judged_and_a_new_one_waits_for_the_firs
 }
 
 #[test]
-fn nobody_is_looked_for_without_a_script_seen_or_a_rate_mode() {
+fn nobody_is_looked_for_without_a_script_seen_or_a_need_of_one() {
     let mut bench = Bench::new(false);
     bench.facts.seen = false;
     bench.sound = true;
@@ -211,7 +211,7 @@ fn nobody_is_looked_for_without_a_script_seen_or_a_rate_mode() {
     assert_eq!(bench.watch.deadline(bench.facts, bench.now), None);
     // A mode chosen on the command line, and no script ever: the user is told, and nothing is
     // said to have gone silent.
-    bench.facts.rate_mode = true;
+    bench.facts.needs_script = true;
     bench.watch.mode_chosen();
     bench.run(60, None);
     assert_eq!((bench.watch.silent(), bench.told), (false, 1));
