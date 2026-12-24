@@ -128,12 +128,32 @@ pub fn is_our_label(label: &str) -> bool {
     is_our_name(name)
 }
 
-fn is_our_name(name: &str) -> bool {
+/// Whether an endpoint's own name is one CrossFX gives.
+#[must_use]
+pub fn is_our_name(name: &str) -> bool {
     [OUTPUT, OUTPUT_16CH, INPUT].contains(&name.trim())
 }
 
 fn is_16ch(name: &str) -> bool {
     name.to_ascii_lowercase().contains("16ch")
+}
+
+/// What VB-CABLE's own driver calls the endpoint of `direction` that carries CrossFX's name with
+/// no record of what it had, `others` being the names the cable's other playback endpoints had.
+///
+/// The way in CrossFX names is the one its lane stands on, and that is "CABLE In 16ch" wherever
+/// the cable has one: the first by name, as in 1.2. So a cable with another way in that is not
+/// that one has lost that one's name; a cable with a single way in never had it.
+#[must_use]
+pub fn factory_name<'a>(
+    direction: DeviceDirection,
+    others: impl IntoIterator<Item = &'a str>,
+) -> &'static str {
+    match direction {
+        DeviceDirection::Input => FACTORY[2],
+        DeviceDirection::Output if others.into_iter().any(|name| !is_16ch(name)) => FACTORY[1],
+        DeviceDirection::Output => FACTORY[0],
+    }
 }
 
 /// `name (adapter)`, as Windows shows an endpoint.
@@ -282,6 +302,15 @@ impl Journal {
     #[must_use]
     pub fn adapter_of(&self, id: &str) -> Option<&str> {
         self.entry(id, What::Adapter)
+            .map(|entry| entry.before.as_str())
+    }
+
+    /// The name the endpoint `id` had before CrossFX's, whatever it is called now: what the lanes
+    /// choose their cable by, so that neither CrossFX's names nor one the user gives in place of
+    /// them moves a lane.
+    #[must_use]
+    pub fn name_of(&self, id: &str) -> Option<&str> {
+        self.entry(id, What::Name)
             .map(|entry| entry.before.as_str())
     }
 }

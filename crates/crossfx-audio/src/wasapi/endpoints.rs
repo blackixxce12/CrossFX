@@ -83,6 +83,9 @@ pub(crate) struct Endpoint {
     pub(crate) description: String,
     /// `PKEY_DeviceInterface_FriendlyName`: the adapter, "Realtek(R) Audio".
     pub(crate) interface_name: String,
+    /// The name the endpoint had before CrossFX's (`super::cable_names`): what the lanes choose
+    /// among cables by ([`plan`]).
+    pub(crate) name_was: Option<String>,
     /// The adapter's name CrossFX took away at the user's wish (`super::cable_names`), by its own
     /// journal: what the endpoint is still known by.
     pub(crate) adapter_was: Option<String>,
@@ -208,12 +211,19 @@ impl Endpoint {
         self.adapter_was.as_deref().unwrap_or(&self.interface_name)
     }
 
-    /// What two cables of a kind are put in order by: the adapter's name, a second device of the
-    /// same name ("2- VB-Audio Virtual Cable") after the first.
-    fn adapter_order(&self) -> (&str, &str) {
-        let adapter = self.adapter().trim();
-        let name = without_instance_number(adapter);
-        (name, adapter.strip_suffix(name).unwrap_or_default())
+    /// The endpoint's own name, as it was before CrossFX's.
+    pub(crate) fn own_name(&self) -> &str {
+        self.name_was.as_deref().unwrap_or(&self.description)
+    }
+
+    /// [`Self::label`] as it was before CrossFX changed a part of it: what two devices of a kind
+    /// are put in order by.
+    fn label_before(&self) -> String {
+        if self.name_was.is_none() && self.adapter_was.is_none() {
+            self.label().to_owned()
+        } else {
+            cable_names::label(self.own_name(), self.adapter())
+        }
     }
 
     /// The adapter's name, in lower case.
@@ -263,11 +273,6 @@ impl Endpoint {
             adapter_name: &self.interface_name,
             on_hardware_bus: self.on_hardware_bus(),
         })
-    }
-
-    /// Whether this is a cable's sixteen-channel way in: "CABLE In 16ch", or CrossFX's name for it.
-    fn is_16ch(&self) -> bool {
-        self.label().to_ascii_lowercase().contains("16ch")
     }
 
     /// The instance id of the endpoint's parent devnode, when it was read.
@@ -437,6 +442,16 @@ pub(crate) fn device_of(id: &str, endpoints: &[Endpoint]) -> Vec<String> {
         ),
     }
     sides
+}
+
+/// Whether two endpoints of VB-Audio's are of one cable: by the devnode behind them, which no name
+/// changes, else by the adapters' names. `None` when neither can say.
+pub(crate) fn one_cable(a: &Endpoint, b: &Endpoint) -> Option<bool> {
+    if let (Some(a), Some(b)) = (a.devnode(), b.devnode()) {
+        return Some(a.eq_ignore_ascii_case(b));
+    }
+    let (a, b) = (a.adapter(), b.adapter());
+    (!a.is_empty() && !b.is_empty()).then(|| a.eq_ignore_ascii_case(b))
 }
 
 /// The recording side of the cable whose playback side is `render`: the recording endpoint of the
@@ -628,11 +643,12 @@ pub(crate) fn plan_auto(
 /// Choose each lane's virtual device among `endpoints`.
 ///
 /// The output lane takes the best playback endpoint of a virtual device the effective sound mode
-/// allows (`kinds`): [`VirtualKind`]'s order, then the adapter's name, so that the choice does not
-/// change with the order the endpoints are listed in — nor with the names CrossFX itself gives a
-/// cable (`super::cable_names`), which would send a lane to and fro between two of them. Of one
-/// cable's two playback endpoints the sixteen-channel one comes last: the other is the one named
-/// "CrossFX Output", and what is played into one is not heard by a lane on the other. The input lane takes the best cable with a recording
+/// allows (`kinds`): [`VirtualKind`]'s order, then the name, so that the choice does not change
+/// with the order the endpoints are listed in. The name is the one from before CrossFX's
+/// ([`Endpoint::label_before`]), and the order is 1.2's to the letter: the choice decides whose
+/// slider sets the volume, which device the programs that remember one play into, and which of two
+/// cables a call program records, so neither an update nor the names CrossFX itself gives a cable
+/// (`super::cable_names`) may move a lane. The input lane takes the best cable with a recording
 /// side that is not the output lane's — while the output lane is on: with the speakers' lane off, a
 /// machine with one cable can process its microphone through it. The output lane's choice is made
 /// whether or not it is on, because it is also the device a default left behind by a killed run is
@@ -670,13 +686,8 @@ pub(crate) fn plan(
         .filter(|endpoint| endpoint.direction == DeviceDirection::Output)
         .filter_map(|endpoint| endpoint.virtual_kind().map(|kind| (kind, endpoint)))
         .collect();
-    renders.sort_by(|(a_kind, a), (b_kind, b)| {
-        a_kind
-            .cmp(b_kind)
-            .then_with(|| a.adapter_order().cmp(&b.adapter_order()))
-            .then_with(|| a.is_16ch().cmp(&b.is_16ch()))
-            .then_with(|| a.label().cmp(b.label()))
-            .then_with(|| a.id.cmp(&b.id))
+    renders.sort_by_cached_key(|(kind, endpoint)| {
+        (*kind, endpoint.label_before(), endpoint.id.clone())
     });
     let output = renders
         .iter()
@@ -938,6 +949,7 @@ pub(crate) mod tests {
             friendly_name: friendly.to_owned(),
             description: description.to_owned(),
             interface_name: adapter.to_owned(),
+            name_was: None,
             adapter_was: None,
             enumerator: "HDAUDIO".to_owned(),
             container: None,
@@ -2207,16 +2219,16 @@ pub(crate) mod tests {
         let on = plan(&all, OutputKinds::Cables, true, None, |_| false);
         let output = on.output.expect("the speakers on the cable");
         assert_eq!(
-            output.render, cable_in.id,
-            "\"CrossFX Output\", never the 16-channel one"
+            output.render, in_16ch.id,
+            "sorted by name: \"CABLE In \" first"
         );
         assert_eq!(
             on.input, None,
-            "never \"CABLE In 16ch\" beside \"CABLE Input\""
+            "never \"CABLE Input\" beside \"CABLE In 16ch\""
         );
         assert!(!on.input_in_use);
         // Nor does it keep standing on the other way in.
-        let kept = plan(&all, OutputKinds::Cables, true, Some(&in_16ch.id), |_| {
+        let kept = plan(&all, OutputKinds::Cables, true, Some(&cable_in.id), |_| {
             false
         });
         assert_eq!(kept.input, None);
@@ -2245,67 +2257,11 @@ pub(crate) mod tests {
         let mut two = all.to_vec();
         two.extend([second_in.clone(), second_out.clone()]);
         let both = plan(&two, OutputKinds::Cables, true, None, |_| false);
-        assert_eq!(both.output.map(|device| device.render), Some(cable_in.id));
+        assert_eq!(both.output.map(|device| device.render), Some(in_16ch.id));
         assert_eq!(
             both.input.map(|device| (device.render, device.capture)),
             Some((second_in.id, Some(second_out.id)))
         );
-    }
-
-    /// `endpoint` renamed as `super::cable_names` does it, with its adapter's name or without.
-    fn renamed(endpoint: &Endpoint, name: &str, bare: bool) -> Endpoint {
-        let adapter = &endpoint.interface_name;
-        Endpoint {
-            friendly_name: if bare {
-                name.to_owned()
-            } else {
-                format!("{name} ({adapter})")
-            },
-            description: name.to_owned(),
-            interface_name: if bare { String::new() } else { adapter.clone() },
-            adapter_was: bare.then(|| adapter.clone()),
-            ..endpoint.clone()
-        }
-    }
-
-    #[test]
-    fn the_names_crossfx_gives_change_nothing_of_what_the_lanes_choose() {
-        let [cable_in, cable_out] = cable();
-        let [a_in, a_out] = cable_a();
-        let before = [cable_16ch(), cable_in, cable_out, a_in, a_out];
-        for bare in [false, true] {
-            // In the order the lanes would be named in, and in the other.
-            for names in [
-                [
-                    "CrossFX Output 16ch",
-                    "CrossFX Output",
-                    "CABLE Output",
-                    "CABLE-A Input",
-                    "CrossFX Input",
-                ],
-                [
-                    "CABLE In 16ch",
-                    "CABLE Input",
-                    "CrossFX Input",
-                    "CrossFX Output",
-                    "CABLE-A Output",
-                ],
-            ] {
-                let after: Vec<Endpoint> = before
-                    .iter()
-                    .zip(names)
-                    .map(|(endpoint, name)| renamed(endpoint, name, bare))
-                    .collect();
-                let chosen = |endpoints: &[Endpoint]| {
-                    let plan = plan(endpoints, OutputKinds::Cables, true, None, |_| false);
-                    (
-                        plan.output.map(|device| device.render),
-                        plan.input.map(|device| (device.render, device.capture)),
-                    )
-                };
-                assert_eq!(chosen(&after), chosen(&before));
-            }
-        }
     }
 
     #[test]

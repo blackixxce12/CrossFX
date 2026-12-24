@@ -550,3 +550,13 @@ fn a_journal_of_a_later_version_or_none_reads() {
     assert!(Journal::parse("entries = 3").is_err());
     assert_eq!(Journal::default().render(), None);
 }
+
+#[test]
+fn a_name_nobody_recorded_is_the_one_its_cable_lacks() {
+    use DeviceDirection::{Input, Output};
+    assert_eq!(factory_name(Input, []), "CABLE Output");
+    assert_eq!(factory_name(Output, []), "CABLE Input");
+    assert_eq!(factory_name(Output, ["CABLE In 16ch"]), "CABLE Input");
+    assert_eq!(factory_name(Output, ["CABLE Input"]), "CABLE In 16ch");
+    assert_eq!(factory_name(Output, ["Games"]), "CABLE In 16ch");
+}
