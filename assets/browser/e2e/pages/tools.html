@@ -9,17 +9,22 @@
 <body>
 <audio id="player" src="/tone.wav" preload="auto" controls></audio>
 <button id="play" type="button">Play</button>
+<button id="alone" type="button">The video alone</button>
 <input id="field" type="text" aria-label="A field">
 <div id="editor" contenteditable="true">text</div>
-<div id="stage"><button id="full" type="button">Full screen</button></div>
+<div id="stage"><video id="film" width="160" height="90"></video><button id="full" type="button">Full screen</button></div>
 <script>
   window.e2e = { keys: [] };
   document.getElementById('play').addEventListener('click', function () {
     document.getElementById('player').play();
   });
-  document.getElementById('full').addEventListener('click', function () {
-    document.getElementById('stage').requestFullscreen().catch(function (error) {
-      window.e2e.fullError = String(error);
+  // A site's player, its video in a box of its own; and the video alone, as the browser's own
+  // controls take it.
+  [['full', 'stage'], ['alone', 'film']].forEach(function (pair) {
+    document.getElementById(pair[0]).addEventListener('click', function () {
+      document.getElementById(pair[1]).requestFullscreen().catch(function (error) {
+        window.e2e.fullError = String(error);
+      });
     });
   });
   // What the page's own handlers get to hear of the keyboard.

@@ -292,31 +292,69 @@ test('badge: dragged, it stays inside the frame, and the click that ends the dra
   assert.equal(parseFloat(n.host.styles.left) <= 320, true, n.host.styles.left);
 });
 
-test('badge: in full screen it goes to the top layer, and out of it again', function () {
+test('badge: in full screen it goes into that element and its top layer, and back into the page', function () {
   var t = withBadge();
   var host = badgeOf(t).host;
+  var root = t.doc.documentElement;
+  var over = function (el) {
+    t.doc.fullscreenElement = el;
+    t.page.windowEvent('fullscreenchange', el || t.el);
+  };
+  var stage = root.appendChild(t.doc.createElement('div'));
   assert.equal(host.hasAttribute('popover'), false);
-  t.doc.fullscreenElement = t.el;
-  t.page.windowEvent('fullscreenchange', t.el);
+  // Outside the element in full screen everything is inert: the badge has to be in it.
+  over(stage);
+  assert.equal(host.parentNode === stage, true);
   assert.equal(host.getAttribute('popover'), 'manual');
   assert.equal(host.shown, true);
-  // Another element goes full screen over the first: above it again.
-  t.page.windowEvent('fullscreenchange', t.el);
+  // Another element goes full screen over the first: into that one, above it.
+  var inner = stage.appendChild(t.doc.createElement('div'));
+  over(inner);
+  assert.equal(host.parentNode === inner, true);
+  assert.equal(host.shown, true);
   assert.equal(t.doc.lifted, 2);
   // Taken out and put back while in full screen.
   host.remove();
   t.clock.advance(600);
+  assert.equal(host.parentNode === inner, true);
   assert.equal(host.shown, true);
-  t.doc.fullscreenElement = null;
-  t.page.windowEvent('fullscreenchange', t.el);
+  over(null);
+  assert.equal(host.parentNode === root, true);
   assert.equal(host.hasAttribute('popover'), false);
+  // The page takes its player away while it is in full screen, and the badge with it.
+  over(stage);
+  stage.remove();
+  over(null);
+  assert.equal(host.parentNode === root, true);
+  // The whole page in full screen: the badge is in it as it is.
+  over(root);
+  assert.equal(host.parentNode === root, true);
+  assert.equal(host.hasAttribute('popover'), false);
+  over(null);
+  assert.equal(t.cf.debug().inert, '');
+});
+
+test('badge: a video alone in full screen shows no child: no badge over it, and it is there afterwards', function () {
+  var t = withBadge();
+  var host = badgeOf(t).host;
+  [t.el, null].forEach(function (full) {
+    t.doc.fullscreenElement = full;
+    t.page.windowEvent('fullscreenchange', t.el);
+    assert.equal(host.parentNode === t.doc.documentElement, true);
+    assert.equal(host.hasAttribute('popover'), false);
+    assert.equal(host.shown, false);
+    t.clock.advance(600);
+    assert.equal(badgeOf(t).host === host, true);
+  });
   // An engine without popovers: no badge there, and no fault.
   var old = badgeBoot();
   old.win.noPopover = true;
-  var el = playingMedia(old);
+  playingMedia(old);
   old.clock.advance(20);
-  old.doc.fullscreenElement = el;
-  old.page.windowEvent('fullscreenchange', el);
+  var stage = old.doc.documentElement.appendChild(old.doc.createElement('div'));
+  old.doc.fullscreenElement = stage;
+  old.page.windowEvent('fullscreenchange', stage);
+  assert.equal(badgeOf(old).host.parentNode === old.doc.documentElement, true);
   assert.equal(badgeOf(old).host.hasAttribute('popover'), false);
   assert.equal(old.cf.debug().inert, '');
 });

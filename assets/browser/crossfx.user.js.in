@@ -653,7 +653,7 @@ function createCrossfx(env) {
   const gestureListener = guard(onGesture);
   const loopListener = guard(onLoopEvent);
   const keyListener = guard(onKeyEvent);
-  const fullscreenListener = guard(liftBadge);
+  const fullscreenListener = guard(followFullscreen);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
 
@@ -4171,22 +4171,36 @@ function createCrossfx(env) {
     // The focus stays where it was, on the player: the site's own keys go on working.
     if (safeRead(event, 'type') === 'mousedown') event.preventDefault();
   }
+  // In the page, or over what is in full screen. The engines make everything outside the element in
+  // full screen inert, the top layer included: a popover of the page itself would be seen there and
+  // not pressed. So the badge goes into that element, and as a popover, which nothing in it covers or
+  // cuts off. An element that shows none of its children (a <video>, a frame) has no badge over it,
+  // and neither has any without popovers in the engine.
   function attachBadge() {
-    win.document.documentElement.appendChild(badge.nodes.host);
-    liftBadge();
-  }
-  // Over an element in full screen, which covers everything but the top layer. Without popovers in
-  // the engine there is no badge in full screen.
-  function liftBadge() {
-    if (badge.nodes === null) return;
     const host = badge.nodes.host;
+    const root = win.document.documentElement;
+    const full = safeRead(win.document, 'fullscreenElement');
     try {
       // Out of the top layer first, so that it goes back in above what came since.
       if (host.hasAttribute('popover')) host.removeAttribute('popover');
-      if (safeRead(win.document, 'fullscreenElement') == null || typeof host.showPopover !== 'function') return;
-      host.setAttribute('popover', 'manual');
-      host.showPopover();
+      if (full != null && full !== root && typeof host.showPopover === 'function') {
+        full.appendChild(host);
+        host.setAttribute('popover', 'manual');
+        host.showPopover();
+        if (host.getBoundingClientRect().width > 0) return;
+      }
     } catch (e) { /* it stays under the full screen */ }
+    if (host.hasAttribute('popover')) host.removeAttribute('popover');
+    if (host.parentNode !== root) root.appendChild(host);
+  }
+  function followFullscreen() {
+    if (badge.nodes === null) return;
+    try {
+      attachBadge();
+    } catch (e) {
+      badge.gone = true;
+      removeBadge();
+    }
   }
   function placeBadge() {
     const box = badge.nodes.host.getBoundingClientRect();

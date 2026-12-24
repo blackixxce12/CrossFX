@@ -361,6 +361,8 @@ function makePage(options) {
     node.focus = function () { doc.focused = this; };
     node.box = { width: 80, height: 28 };
     node.getBoundingClientRect = function () {
+      // A media element shows none of its children.
+      if (this.parentNode instanceof HTMLMediaElement) return { left: 0, bottom: 0, right: 0, top: 0, width: 0, height: 0 };
       var left = parseFloat(this.styles.left);
       var bottom = win.innerHeight - parseFloat(this.styles.bottom);
       return { left: left, bottom: bottom, right: left + this.box.width, top: bottom - this.box.height,
@@ -433,6 +435,9 @@ function makePage(options) {
       el.autoplay = !!props.autoplay;
       el.controls = !!props.controls;
       el.fire = fire;
+      el.children = [];
+      el.parentNode = el._attached ? doc.documentElement : null;
+      el.appendChild = appendChild;
       var skip = { tag: 1, attached: 1, root: 1, duration: 1, paused: 1, muted: 1, volume: 1, rate: 1,
         defaultRate: 1, pitch: 1, srcObject: 1, autoplay: 1, controls: 1, ancestorClasses: 1, currentTime: 1 };
       for (var name in props) if (!skip[name]) el[name] = props[name];
