@@ -6603,7 +6603,9 @@ fn browser_status_items(tr: Translate<'_>, state: &SettingsState) -> Vec<Browser
             BrowserTone::Status,
         ));
     }
-    for line in crate::speed::status_lines_for(tr, state.settings.speed_mode, browser) {
+    let settings = &state.settings;
+    let reverb = settings.mode_has_reverb(settings.speed_mode);
+    for line in crate::speed::status_lines_for(tr, reverb, browser) {
         items.push(text(line, BrowserTone::Status));
     }
     let list = managers(tr, browser);

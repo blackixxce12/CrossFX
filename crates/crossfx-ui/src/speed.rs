@@ -175,9 +175,23 @@ pub fn status_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
     }
 }
 
+/// The slider of `mode`'s speed on `value`, in the ordinary range or the `wide` one; `None` for
+/// Normal, which has no speed to set. Speed's wide range runs to four times its start, so there
+/// the slider is logarithmic: the everyday speeds keep a good part of it.
+#[must_use]
+pub fn rate_slider(value: &mut f64, mode: SpeedMode, wide: bool) -> Option<egui::Slider<'_>> {
+    let range = mode.rate_range_in(wide)?;
+    Some(
+        egui::Slider::new(value, range)
+            .step_by(crossfx_core::speed::RATE_STEP)
+            .logarithmic(wide && mode == SpeedMode::Speed)
+            .show_value(false),
+    )
+}
+
 /// Why CrossFX cannot add the reverb, as one line (design §3.3), while that matters: the
-/// selected mode is Slowed + Reverb, the page plays no reverb of its own, and CrossFX's cannot
-/// sound.
+/// selected mode has the reverb ([`UiState::mode_has_reverb`]), the page plays none of its own,
+/// and CrossFX's cannot sound.
 #[must_use]
 pub fn reverb_line(state: &UiState) -> Option<String> {
     reverb_line_in(&tr, state)
@@ -186,18 +200,18 @@ pub fn reverb_line(state: &UiState) -> Option<String> {
 /// [`reverb_line`] in the translation `tr`.
 #[must_use]
 pub fn reverb_line_in(tr: Translate<'_>, state: &UiState) -> Option<String> {
-    reverb_line_for(tr, state.speed_mode, &state.browser)
+    reverb_line_for(tr, state.mode_has_reverb(state.speed_mode), &state.browser)
 }
 
-/// [`reverb_line_in`] for the selected mode `mode` and what is known of the browser: what
-/// Settings ▸ Browser shows, which has no [`UiState`].
+/// [`reverb_line_in`] where the browser's players are to get the `reverb`, or not, from what is
+/// known of the browser: what Settings ▸ Browser shows, which has no [`UiState`].
 #[must_use]
 pub fn reverb_line_for(
     tr: Translate<'_>,
-    mode: SpeedMode,
+    reverb: bool,
     browser: &BrowserSummary,
 ) -> Option<String> {
-    if mode != SpeedMode::SlowedReverb || browser.reverb_in_page > 0 {
+    if !reverb || browser.reverb_in_page > 0 {
         return None;
     }
     Some(match browser.reverb_trouble? {
@@ -225,19 +239,15 @@ pub fn status_lines(state: &UiState) -> Vec<String> {
 /// [`status_lines`] in the translation `tr`.
 #[must_use]
 pub fn status_lines_in(tr: Translate<'_>, state: &UiState) -> Vec<String> {
-    status_lines_for(tr, state.speed_mode, &state.browser)
+    status_lines_for(tr, state.mode_has_reverb(state.speed_mode), &state.browser)
 }
 
-/// [`status_lines_in`] for the selected mode `mode` and what is known of the browser: what
-/// Settings ▸ Browser shows, which has no [`UiState`].
+/// [`status_lines_in`] where the browser's players are to get the `reverb`, or not, from what is
+/// known of the browser: what Settings ▸ Browser shows, which has no [`UiState`].
 #[must_use]
-pub fn status_lines_for(
-    tr: Translate<'_>,
-    mode: SpeedMode,
-    browser: &BrowserSummary,
-) -> Vec<String> {
+pub fn status_lines_for(tr: Translate<'_>, reverb: bool, browser: &BrowserSummary) -> Vec<String> {
     let mut lines = vec![status_line_in(tr, browser)];
-    lines.extend(reverb_line_for(tr, mode, browser));
+    lines.extend(reverb_line_for(tr, reverb, browser));
     if browser.duplicates > 0 {
         lines.push(tr(
             "The script is installed in more than one manager: keep it in one.",
@@ -248,7 +258,7 @@ pub fn status_lines_for(
 }
 
 /// The selector's tooltip on `mode`'s segment (design §5.2): the mode and its rate (and, for
-/// Slowed + Reverb, the strength), the status lines, and on a rate segment the hint that a second
+/// a mode with the reverb, the strength), the status lines, and on a rate segment the hint that a second
 /// click chooses the speed. On a greyed segment, instead of both, what a click on it says
 /// ([`script_needed_text_in`]), and for a script that does not answer the way to the install
 /// button too, for which the notice has no room.
@@ -261,7 +271,7 @@ pub fn segment_tip(state: &UiState, mode: SpeedMode) -> String {
 #[must_use]
 pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> String {
     let mut first = mode_with_rate_in(tr, mode, &state.speed_rates);
-    if mode.has_reverb() {
+    if state.mode_has_reverb(mode) {
         first = format!(
             "{first}, {}",
             fill(
@@ -623,7 +633,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_reverbs_trouble_is_a_line_only_in_slowed_reverb_without_the_pages_own() {
+    fn the_reverbs_trouble_is_a_line_only_in_a_mode_with_the_reverb_without_the_pages_own() {
         let mut state = UiState {
             speed_mode: SpeedMode::SlowedReverb,
             ..UiState::default()
@@ -652,6 +662,16 @@ pub(crate) mod tests {
             None,
             "no reverb asked for"
         );
+        // «Also add the reverb in: Normal, Speed»: each switch counts in its own mode alone.
+        for mode in [SpeedMode::Original, SpeedMode::Speed] {
+            state.speed_mode = mode;
+            state.speed_reverb_in_normal = mode == SpeedMode::Speed;
+            state.speed_reverb_in_speed = mode == SpeedMode::Original;
+            assert_eq!(reverb_line_in(&english, &state), None, "{mode:?}");
+            state.speed_reverb_in_normal = mode == SpeedMode::Original;
+            state.speed_reverb_in_speed = mode == SpeedMode::Speed;
+            assert!(reverb_line_in(&english, &state).is_some(), "{mode:?}");
+        }
         state.speed_mode = SpeedMode::SlowedReverb;
         state.browser.reverb_trouble = None;
         assert_eq!(reverb_line_in(&english, &state), None);
@@ -682,6 +702,12 @@ pub(crate) mod tests {
         let tip = segment_tip_in(&english, &state, SpeedMode::SlowedReverb);
         assert!(
             tip.starts_with("Slowed + Reverb, 0.85×, Reverb strength: 50%\n"),
+            "{tip}"
+        );
+        state.speed_reverb_in_speed = true;
+        let tip = segment_tip_in(&english, &state, SpeedMode::Speed);
+        assert!(
+            tip.starts_with("Speed, 1.25×, Reverb strength: 50%\n"),
             "{tip}"
         );
         let ru = segment_tip_in(&table("ru"), &state, SpeedMode::SlowedReverb);
