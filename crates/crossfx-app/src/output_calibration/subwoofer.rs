@@ -469,13 +469,12 @@ impl Wizard {
             ..SubwooferResult::default()
         };
         if fit.delay_ms.abs() >= 0.1 {
-            let key = if fit.delay_ms < 0.0 {
-                SUB_LATER
-            } else {
-                SUB_EARLIER
-            };
             let ms = format!("{:.1}", fit.delay_ms.abs());
-            result.found.push(tr_args(key, &[&ms]));
+            result.found.push(if fit.delay_ms < 0.0 {
+                tr_args(SUB_LATER, &[&ms])
+            } else {
+                tr_args(SUB_EARLIER, &[&ms])
+            });
         }
         if standing.speakers_free && (alignment.turn_helps() || standing.now.turned) {
             result.turn = Some(found.turn);

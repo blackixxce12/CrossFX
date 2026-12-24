@@ -162,7 +162,7 @@ fn a_file_is_kept_for_its_microphone_as_soon_as_it_is_read() {
         (None, COULD_NOT_READ),
     ] {
         assert!(wizard.import(Some("bad.txt"), bytes).is_empty());
-        assert!(message(&wizard).contains(&tr(why)), "{}", message(&wizard));
+        assert!(message(&wizard).contains(why), "{}", message(&wizard));
         assert_eq!(page(&wizard).file.as_ref(), Some(&turned));
     }
     let commands = act(&mut wizard, MicFileAction::Remove, now);

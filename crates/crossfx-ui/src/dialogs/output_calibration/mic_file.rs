@@ -8,9 +8,9 @@
 //! texts and their places.
 
 use super::{
-    BACK, CHOOSE_FILE, DROP_OR_PASTE, FULL_RANGE, LOUDER, MEASURE, MICROPHONE, OPEN_MIC_FILE,
-    OcAction, PAUSE_OTHER, Page, PlaceRow, REPEAT, STOP, curve, draw_truncated, layout,
-    position_label, small_font,
+    BACK, BASS_HEADING, CHOOSE_FILE, DROP_OR_PASTE, FULL_RANGE, LOUDER, MEASURE, MICROPHONE,
+    OPEN_MIC_FILE, OcAction, PAUSE_OTHER, PLACE_N, Page, PlaceRow, REPEAT, STOP, curve,
+    draw_truncated, layout, position_label, small_font,
 };
 use crate::theme::FxColor;
 use crossfx_core::i18n::{tr, tr_args};
@@ -365,7 +365,7 @@ pub fn fullest(mic: &str) -> [MicFileView; 5] {
     let places = |done: usize, active: Option<usize>| -> Vec<PlaceRow> {
         (0..5)
             .map(|index| PlaceRow {
-                label: tr_args(super::PLACE_N, &[&(index + 1).to_string()]),
+                label: tr_args(PLACE_N, &[&(index + 1).to_string()]),
                 done: index < done,
                 active: active == Some(index),
             })
@@ -391,10 +391,7 @@ pub fn fullest(mic: &str) -> [MicFileView; 5] {
         playing: false,
         can_louder: true,
         result: Some(FullRangeResult {
-            notes: vec![
-                format!("{}: {cuts}", tr(super::BASS_HEADING)),
-                tr(FULL_DIFFER),
-            ],
+            notes: vec![format!("{}: {cuts}", tr(BASS_HEADING)), tr(FULL_DIFFER)],
             curves: [[line(1.0), line(0.4)], [line(-1.0), line(-0.4)]],
             can_save: true,
         }),

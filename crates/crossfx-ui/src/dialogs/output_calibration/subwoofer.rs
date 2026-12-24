@@ -145,15 +145,12 @@ pub(super) fn draw(page: &mut Page<'_, '_>, view: &SubwooferView) {
             ),
         ]);
     }
-    let (back, measure, save) = (
-        tr(BACK),
-        tr(if view.result.is_some() {
-            MEASURE_AGAIN
-        } else {
-            MEASURE
-        }),
-        tr("Save"),
-    );
+    let measure = if view.result.is_some() {
+        tr(MEASURE_AGAIN)
+    } else {
+        tr(MEASURE)
+    };
+    let (back, save) = (tr(BACK), tr("Save"));
     let ready = view.can_measure && !view.playing;
     let leave = (back.as_str(), act(SubwooferAction::Back), true);
     let start = (measure.as_str(), act(SubwooferAction::Measure), ready);

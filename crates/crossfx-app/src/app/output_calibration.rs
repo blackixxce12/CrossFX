@@ -493,7 +493,7 @@ fn card_of(description: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_of, processing_facts};
+    use super::{App, Command, card_of, processing_facts};
     use crossfx_core::enhancers::{Kind, OutputFacts};
 
     #[test]
@@ -503,6 +503,29 @@ mod tests {
             Some("Realtek(R) Audio")
         );
         assert_eq!(card_of("Speakers"), None);
+    }
+
+    #[test]
+    fn a_microphone_s_file_reaches_the_settings_and_leaves_them() {
+        let file = |points: f32| crossfx_core::mic_file::MicCalibration {
+            device: "mic".to_owned(),
+            low_hz: 20.0,
+            high_hz: 20_000.0,
+            points_db: vec![points; crossfx_core::mic_file::grid(20.0, 20_000.0).len()],
+            ..Default::default()
+        };
+        let mut app = App::headless_for_tests();
+        for points in [1.0, 2.0] {
+            app.settings_dirty = false;
+            app.carry_out_output_calibration(vec![Command::KeepMicFile(file(points))]);
+            assert_eq!(app.settings.mic_calibrations, [file(points)]);
+            assert!(app.settings_dirty, "written with the next save");
+            let context = app.output_calibration_context("speakers");
+            assert_eq!(context.mic_files, [file(points)]);
+        }
+        app.settings_dirty = false;
+        app.carry_out_output_calibration(vec![Command::RemoveMicFile("mic".to_owned())]);
+        assert!(app.settings.mic_calibrations.is_empty() && app.settings_dirty);
     }
 
     #[test]

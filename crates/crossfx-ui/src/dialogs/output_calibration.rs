@@ -30,6 +30,7 @@ mod testing;
 pub use catalogue::{CatalogueAction, CatalogueView};
 pub use hearing::{HearingAction, HearingView};
 pub use mic_file::{FullRangeResult, FullRangeView, MicFileAction, MicFileInfo, MicFileView};
+use subwoofer::{SUB_BLUETOOTH, SUB_NO_CHANNEL, SUB_WEAK_BASS};
 pub use subwoofer::{SubwooferAction, SubwooferResult, SubwooferView};
 
 use super::{
@@ -230,8 +231,8 @@ pub fn measure_refusal_text(reason: &crossfx_core::calibration::MeasureRefusal) 
         R::SoundModeUnsupported | R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
         R::OutputMuted => tr(SOUND_MUTED),
         R::AboveFull => tr(ABOVE_FULL),
-        R::NoSubwooferChannel => tr(subwoofer::SUB_NO_CHANNEL),
-        R::BluetoothOutput => tr(subwoofer::SUB_BLUETOOTH),
+        R::NoSubwooferChannel => tr(SUB_NO_CHANNEL),
+        R::BluetoothOutput => tr(SUB_BLUETOOTH),
     }
 }
 
@@ -249,7 +250,7 @@ pub fn measure_fault_text(fault: &crossfx_core::calibration::MeasureFault) -> St
         F::GainMoved => tr(FAULT_GAIN),
         F::RepeatMismatch => tr(FAULT_REPEAT),
         F::Interrupted => tr(FAULT_INTERRUPTED),
-        F::WeakBass => tr(subwoofer::SUB_WEAK_BASS),
+        F::WeakBass => tr(SUB_WEAK_BASS),
     }
 }
 
