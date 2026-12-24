@@ -711,6 +711,87 @@ fn dynamic_boost_behind_bass_does_no_subnormal_arithmetic_in_silence() {
     }
 }
 
+/// Whether `stage` does subnormal arithmetic on a program that keeps its stream open and silent:
+/// two seconds of music, `silent` of digital zeros, and one more of them with the flags watched.
+/// 480-frame blocks, stereo.
+#[cfg(target_arch = "x86_64")]
+fn subnormal_arithmetic_on_a_silent_stream(
+    stage: &mut dyn FnMut(&mut [f32]),
+    silent: usize,
+) -> bool {
+    let music = stereo_fixture(96_000);
+    let mut block = vec![0.0_f32; 960];
+    for chunk in music.as_chunks::<960>().0 {
+        block.copy_from_slice(chunk);
+        stage(&mut block);
+    }
+    for _ in 0..silent * 100 {
+        block.fill(0.0);
+        stage(&mut block);
+    }
+    let slow = subnormal_arithmetic_in(|| {
+        for _ in 0..100 {
+            block.fill(0.0);
+            stage(&mut block);
+        }
+    });
+    std::hint::black_box(&block);
+    slow
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_headphone_profile_does_no_subnormal_arithmetic_on_a_silent_stream() {
+    // The effect in APO mode is handed a silent stream for as long as a program keeps it open, and
+    // the profile is the first stage it meets: ten filters had every state subnormal within ten
+    // seconds, and stayed so.
+    use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+    let filters: Vec<ProfileFilter> = (0..10)
+        .map(|index: u8| ProfileFilter {
+            kind: match index {
+                0 => FilterKind::LowShelf,
+                9 => FilterKind::HighShelf,
+                _ => FilterKind::Peak,
+            },
+            fc: 60.0 * 1.8_f32.powi(i32::from(index)),
+            gain_db: if index % 2 == 0 { 3.0 } else { -3.0 },
+            q: 1.0,
+        })
+        .collect();
+    let profile = ProfileSpec::new(&filters, -6.0).expect("a valid profile");
+    let mut stage = crossfx_dsp::correction::Correction::new(f64::from(FS));
+    stage.set_profile(Some(&profile), false);
+    assert!(stage.runs());
+    assert!(
+        !subnormal_arithmetic_on_a_silent_stream(&mut |block| stage.process(block, 2), 10),
+        "the profile did subnormal arithmetic on a silent stream"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_room_cuts_do_no_subnormal_arithmetic_on_a_silent_stream() {
+    // The same for the last stage. Its cuts are low and narrow, so they take longer to get there:
+    // half a minute.
+    use crossfx_core::calibration::{RoomCut, RoomSpec};
+    use crossfx_dsp::room::{RoomDesigned, RoomEq};
+    let cuts: Vec<RoomCut> = [40.0, 60.0, 90.0, 130.0, 180.0, 250.0]
+        .map(|fc| RoomCut {
+            fc,
+            gain_db: -6.0,
+            q: 4.0,
+        })
+        .to_vec();
+    let room = RoomSpec::new(&cuts).expect("valid cuts");
+    let mut stage = RoomEq::new(f64::from(FS), 2);
+    stage.set_designed(Some(&RoomDesigned::for_rate(&room, f64::from(FS))));
+    assert!(stage.is_active());
+    assert!(
+        !subnormal_arithmetic_on_a_silent_stream(&mut |block| stage.process(block, 2), 60),
+        "the room cuts did subnormal arithmetic on a silent stream"
+    );
+}
+
 /// Whether `stage` does subnormal arithmetic on a muted microphone.
 ///
 /// Two seconds of a talker in a room, then `muted` seconds of digital zeros — a USB microphone

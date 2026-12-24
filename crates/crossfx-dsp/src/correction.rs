@@ -462,6 +462,29 @@ impl Bank {
     fn clear(&mut self) {
         self.state = [[[0.0; 2]; MAX_CHANNELS]; MOST_FILTERS];
     }
+
+    /// Bring the states that have decayed below [`STATE_FLUSH`] to rest.
+    fn flush(&mut self) {
+        flush_decayed(self.state[..self.len].as_flattened_mut().as_flattened_mut());
+    }
+}
+
+/// A filter state smaller than this is read as zero once a block is done: hundreds of dB under the
+/// smallest sample that is heard, and far above the numbers a processor is slow with.
+pub(crate) const STATE_FLUSH: f64 = 1.0e-30;
+
+/// Zero the filter states below [`STATE_FLUSH`].
+///
+/// In digital silence a recursion decays towards zero and never arrives: its state sticks among
+/// the subnormals, and every sample after that is slow arithmetic on many processors for as long as
+/// the silence lasts. The effect in `audiodg` is handed such silence whenever a program keeps its
+/// stream open. Once a block rather than once a sample, as the leveller does it.
+pub(crate) fn flush_decayed(states: &mut [f64]) {
+    for state in states {
+        if state.abs() < STATE_FLUSH {
+            *state = 0.0;
+        }
+    }
 }
 
 fn db_to_gain(db: f64) -> f64 {
@@ -759,6 +782,9 @@ impl Correction {
                 self.extra = (self.extra * self.rise).min(1.0);
             }
             self.recovery_left = self.recovery_left.saturating_sub(1);
+        }
+        for bank in &mut self.banks {
+            bank.flush();
         }
     }
 }
