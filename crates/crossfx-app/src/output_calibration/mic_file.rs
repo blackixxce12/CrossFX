@@ -84,7 +84,11 @@ fn is_saved(entry: &OutputCalibration) -> bool {
     !entry.response_left.is_empty() || !entry.response_right.is_empty()
 }
 
-/// What plays of the full-range response, in the window's words.
+/// What plays of the full-range response, in the window's words: asked of the spec the lane plays,
+/// as for the hearing check. Filters that are each in range and together need too low a preamp
+/// are a spec and do not play; whoever saves a response asks `verify_response` first, which is too
+/// slow for a tooltip.
 pub(super) fn summary(entry: &OutputCalibration) -> Option<String> {
-    (entry.response_on && is_saved(entry)).then(|| tr(FULL_RANGE))
+    let spec = entry.response_spec().ok().flatten();
+    spec.map(|_| tr(FULL_RANGE))
 }
