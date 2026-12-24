@@ -2814,11 +2814,11 @@ pub struct CalibrationStatus {
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
-    /// `low_rate`, `compare` or `refused`; `power_off` too when the other parts are what the power
-    /// rests (Windows, where it ends the lane); `effect_outdated` when nothing of a saved calibration
-    /// plays, because Windows still runs an older version of the APO mode's effect (known
-    /// while sound plays: `null` once that effect has been silent for a few seconds); `null`
-    /// otherwise.
+    /// `low_rate`, `compare` or `refused`; `power_off` too when the hearing check is what
+    /// the power rests, or another part is (Windows, where it ends the lane); `effect_outdated`
+    /// when nothing of a saved calibration plays, because Windows still runs an older version of
+    /// the APO mode's effect (known while sound plays: `null` once that effect has been silent for
+    /// a few seconds); `null` otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
     /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
@@ -2883,11 +2883,12 @@ impl CalibrationStatus {
         let design = spec
             .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
         let reason = if !profile_playing {
-            let rests = lane_off
-                && !original
+            // The hearing check rests with the power on both systems, as the profile does.
+            let desk = playing.speakers || playing.timing || playing.room || playing.response;
+            let rests = !original
                 && !preview
                 && entry.is_some()
-                && (playing.speakers || playing.timing || playing.room || playing.response);
+                && ((playing.hearing && !power) || (desk && lane_off));
             rests.then_some("power_off")
         } else if original {
             Some("original_sound")
@@ -6322,6 +6323,21 @@ mod tests {
         let rests = status_of(both, false);
         assert!(!rests.hearing_active);
         assert_eq!(rests.response_active, !POWER_ENDS_THE_LANE);
+        // The hearing check alone: the power rests it on both systems, and the reason says so
+        // (N10-3).
+        let hearing = Playing {
+            response: false,
+            ..both
+        };
+        assert_eq!(status_of(hearing, false).reason, Some("power_off"));
+        assert_eq!(status_of(hearing, true).reason, None);
+        let original = CalibrationStatus::of(hearing, &table, false, true, 48_000);
+        assert_eq!(original.reason, None);
+        let previewed = Playing {
+            preview: true,
+            ..hearing
+        };
+        assert_eq!(status_of(previewed, false).reason, None);
         let unsaved = Playing {
             entry: None,
             preview: true,
