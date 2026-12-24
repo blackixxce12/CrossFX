@@ -7006,7 +7006,10 @@ impl App {
             A::GetVbCable => {
                 self.open_vb_cable_page();
             }
-            A::PickMicrophone(id) => self.pick_microphone(id),
+            A::PickMicrophone(id) => {
+                self.pick_microphone(id);
+                state.settings.audio_input_mode = self.settings.audio_input_mode.clone();
+            }
             A::MicrophoneNeedsCable => {
                 state.tab = crossfx_ui::dialogs::settings::SettingsTab::Experimental;
                 state.experimental_audio_tab = crossfx_ui::dialogs::settings::AudioTab::Input;
