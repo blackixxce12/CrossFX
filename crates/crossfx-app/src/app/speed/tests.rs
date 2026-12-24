@@ -914,6 +914,13 @@ fn the_status_carries_the_speed_mode_block_in_its_documented_order() {
             "reverb",
             "reverb_reason",
             "reverb_tune",
+            "reverb_in_normal",
+            "reverb_in_speed",
+            "keep_pitch",
+            "wide_range",
+            "site_rules",
+            "site_rules_ignored",
+            "page_tools",
             "browser",
         ],
     );
@@ -972,6 +979,155 @@ fn normal_with_no_script_seen_prints_no_speed_mode_line() {
     assert!(doc["speed_mode"]["rate"].is_null());
     assert_eq!(doc["speed_mode"]["reverb"], "off");
     assert!(doc["speed_mode"]["browser"]["listening"].is_null());
+}
+
+#[test]
+fn the_status_names_the_additions_and_counts_the_rules_without_their_sites() {
+    let settings: Settings = toml::from_str(
+        r#"
+        speed_keep_pitch = true
+        speed_wide_range = true
+        speed_reverb_in_normal = true
+        [[speed_site_rules]]
+        site = "secret-site.example"
+        mode = "speed"
+        [[speed_site_rules]]
+        site = "www.secret-site.example"
+        mode = "original"
+        [[speed_site_rules]]
+        site = "later-site.example"
+        mode = "backwards"
+        [page_tools]
+        badge = true
+        hold_rate = 3.0
+        slower = "Shift+KeyZ"
+        faster = "Ctrl+KeyX"
+        "#,
+    )
+    .unwrap();
+    let (mut app, _engine, _dir) = started_with(settings);
+    let json = commands::status_json(&app);
+    let doc: Value = serde_json::from_str(&json).unwrap();
+    let block = &doc["speed_mode"];
+    for key in ["keep_pitch", "wide_range", "reverb_in_normal"] {
+        assert_eq!(block[key], true, "{key}");
+    }
+    assert_eq!(block["reverb_in_speed"], false);
+    assert_eq!(block["site_rules"], 1);
+    assert_eq!(block["site_rules_ignored"], 2);
+    assert_eq!(
+        block["page_tools"],
+        serde_json::json!({
+            "badge": true,
+            "hold_rate": 3.0,
+            "keys": { "slower": "Shift+KeyZ" },
+        })
+    );
+    let text = commands::run(&mut app, &[Command::Status { json: false }]).stdout;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("speed_mode:"))
+        .expect("the line, with no script seen and in Normal");
+    assert!(line.starts_with("speed_mode: original (reverb "), "{line}");
+    assert!(
+        line.contains(
+            "strength 50%, reverb in normal, pitch kept, wide range, page badge, page keys 1, \
+             site rules 1, site rules ignored 2), browser: "
+        ),
+        "{line}"
+    );
+    for said in [&json, &text] {
+        assert!(!said.contains("-site.example"), "{said}");
+    }
+}
+
+#[test]
+fn normal_needs_the_script_only_for_the_reverb_or_a_rule() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir) = started();
+    let mut pane = app.settings_state();
+    assert!(!app.speed_needs_the_script());
+    app.handle_settings(&A::SetPageBadge(true), &mut pane);
+    assert!(!app.speed_needs_the_script());
+    let reverb = |on| A::SetModeReverb {
+        mode: SpeedMode::Original,
+        on,
+    };
+    app.handle_settings(&reverb(true), &mut pane);
+    assert!(app.speed_needs_the_script());
+    app.handle_settings(&reverb(false), &mut pane);
+    assert!(!app.speed_needs_the_script());
+    app.handle_settings(
+        &A::AddSiteRule {
+            site: "a.example".to_owned(),
+            mode: SpeedMode::Slowed,
+            hundredths: None,
+        },
+        &mut pane,
+    );
+    assert!(app.speed_needs_the_script() && app.script_facts().needs_script);
+    app.handle(&[UiAction::TogglePower]);
+    assert!(!app.speed_needs_the_script(), "no rule applies");
+    app.handle(&[UiAction::TogglePower]);
+    app.set_speed_modes_off(true);
+    assert!(!app.speed_needs_the_script());
+    app.stop_the_browser_server();
+}
+
+/// The whole way of a rule, from the settings to two frames of different sites, and back out of
+/// everything CrossFX says.
+#[test]
+fn a_rule_reaches_its_sites_frames_only_and_no_event_or_status_names_it() {
+    let mut settings = Settings::default();
+    let site = crossfx_core::site_rules::normalise_site("secret-site.example").unwrap();
+    let rule = crossfx_core::SiteRule::new(&site, SpeedMode::Speed, Some(1.4));
+    settings.speed_site_rules.add(rule).unwrap();
+    let (mut app, _engine, _dir) = started_with(settings);
+    let file = BrowserFile::new().unwrap();
+    let (key, proof) = (
+        file.secrets().key().to_owned(),
+        file.secrets().proof().to_owned(),
+    );
+    app.serve_the_browser_for_tests(vec![0], file, Duration::from_millis(100));
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    let addr = app.browser_address().unwrap();
+    let ask = |host: &str| -> Value {
+        let prints = crate::browser::site_print::query(&proof, host);
+        let (status, body) = get(
+            addr,
+            &format!("/v1/state?c={}&s=8{prints}", host.len()),
+            &key,
+        );
+        assert_eq!(status, 200);
+        serde_json::from_slice(&body).unwrap()
+    };
+    let ruled = ask("www.secret-site.example");
+    assert_eq!(
+        (&ruled["mode"], &ruled["rate"]),
+        (&"speed".into(), &1.4.into())
+    );
+    let other = ask("other-site.example");
+    assert_eq!(other["mode"], "slowed");
+    assert_eq!(other["rules"], true);
+    app.poll_browser(Instant::now() + Duration::from_secs(5));
+    let mut said = vec![
+        ruled.to_string(),
+        other.to_string(),
+        commands::status_json(&app),
+        commands::run(&mut app, &[Command::Status { json: false }]).stdout,
+        format!("{:?}", app.browser_status()),
+        format!("{:?}", app.browser_snapshot()),
+    ];
+    said.extend(app.drain_events().iter().map(|event| event.to_json(0)));
+    for text in &said {
+        assert!(!text.contains("-site.example"), "{text}");
+    }
+    // The power off: the fingerprint is still sent, and there is no rule.
+    app.handle(&[UiAction::TogglePower]);
+    let off = ask("www.secret-site.example");
+    assert_eq!(off["mode"], "original");
+    assert!(off.get("rules").is_none() && off.get("rule").is_none());
+    app.stop_the_browser_server();
 }
 
 #[test]
@@ -2586,6 +2742,21 @@ fn the_browser_panes_additions_reach_the_settings_the_pane_and_the_browser() {
     assert!(pane.settings.speed_site_rules.is_empty());
     assert_eq!(pane.settings.page_tools.keys().count(), 0);
     app.stop_the_browser_server();
+}
+
+#[test]
+fn the_trays_quick_values_follow_the_wide_range_at_once() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir) = started();
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    let _ = app.take_tray_refresh();
+    let mut pane = app.settings_state();
+    for wide in [true, false] {
+        // The rate stays as it was, so no event tells the tray.
+        app.handle_settings(&A::SetSpeedWideRange(wide), &mut pane);
+        assert_eq!(app.tray_speed().wide, wide);
+        assert!(app.take_tray_refresh(), "{wide}");
+    }
 }
 
 #[test]

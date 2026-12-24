@@ -2333,7 +2333,7 @@ pub struct SpeedModeStatus {
     /// The selected mode's rate; `null` for Normal.
     pub rate: Option<f64>,
     pub rates: SpeedRatesStatus,
-    /// Slowed + Reverb's reverb strength, per cent.
+    /// The reverb's strength, per cent, in every mode that has it.
     pub reverb_strength: u8,
     /// `off`, `waiting`, `on`, `in_page` or `unavailable`.
     pub reverb: &'static str,
@@ -2341,7 +2341,45 @@ pub struct SpeedModeStatus {
     pub reverb_reason: Option<&'static str>,
     /// `env` while `CROSSFX_HALL_TUNE` overrides the Hall's tuning; `null` otherwise.
     pub reverb_tune: Option<&'static str>,
+    /// Normal and Speed have the reverb too (1.3.0, as everything down to `page_tools`).
+    pub reverb_in_normal: bool,
+    pub reverb_in_speed: bool,
+    /// «Keep the original pitch».
+    pub keep_pitch: bool,
+    /// «Wider speed range (0.25×–4×)».
+    pub wide_range: bool,
+    /// How many rules for sites act while the power is on, and how many more the settings file has
+    /// that do not (not supported by this version, a second one for a site, beyond the limit).
+    /// Never their sites: a status goes into bug reports.
+    pub site_rules: usize,
+    pub site_rules_ignored: usize,
+    pub page_tools: PageToolsStatus,
     pub browser: crate::browser::BrowserStatus,
+}
+
+/// The `speed_mode.page_tools` object of the status: what the browser script adds to a page with a
+/// player.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PageToolsStatus {
+    /// The CFX badge.
+    pub badge: bool,
+    /// The speed while the Hold key is down.
+    pub hold_rate: f64,
+    /// The keys that work, by what they do: `slower`, `faster`, `reset`, `hold`, `loop`.
+    pub keys: std::collections::BTreeMap<&'static str, String>,
+}
+
+impl PageToolsStatus {
+    fn of(tools: &crossfx_core::PageTools) -> Self {
+        Self {
+            badge: tools.badge(),
+            hold_rate: tools.hold_rate(),
+            keys: tools
+                .keys()
+                .map(|(action, key)| (action.key(), key.to_string()))
+                .collect(),
+        }
+    }
 }
 
 impl SpeedModeStatus {
@@ -2351,6 +2389,7 @@ impl SpeedModeStatus {
         let settings = app.settings();
         let rates = settings.speed_rates();
         let (reverb, reason) = app.reverb_state();
+        let site_rules = settings.speed_site_rules.active().count();
         Self {
             mode: app.speed_mode().key(),
             effective: app.effective_speed_mode().key(),
@@ -2366,21 +2405,62 @@ impl SpeedModeStatus {
             reverb: reverb.key(),
             reverb_reason: reason.map(crate::app::ReverbReason::key),
             reverb_tune: crossfx_core::reverb::HallTuning::from_env().map(|_| "env"),
+            reverb_in_normal: settings.speed_reverb_in_normal,
+            reverb_in_speed: settings.speed_reverb_in_speed,
+            keep_pitch: settings.speed_keep_pitch,
+            wide_range: settings.speed_wide_range,
+            site_rules,
+            site_rules_ignored: settings.speed_site_rules.as_slice().len() - site_rules,
+            page_tools: PageToolsStatus::of(&settings.page_tools),
             browser: app.browser_status(),
         }
     }
 
-    /// The text `--status` line (design §5.4), when the mode is not Normal or a script was seen.
+    /// The additions of 1.3.0 that are on, as the text line names them.
+    fn additions(&self) -> Vec<String> {
+        let mut said = Vec::new();
+        for (on, name) in [
+            (self.reverb_in_normal, "reverb in normal"),
+            (self.reverb_in_speed, "reverb in speed"),
+            (self.keep_pitch, "pitch kept"),
+            (self.wide_range, "wide range"),
+            (self.page_tools.badge, "page badge"),
+        ] {
+            if on {
+                said.push(name.to_owned());
+            }
+        }
+        for (count, name) in [
+            (self.page_tools.keys.len(), "page keys"),
+            (self.site_rules, "site rules"),
+            (self.site_rules_ignored, "site rules ignored"),
+        ] {
+            if count > 0 {
+                said.push(format!("{name} {count}"));
+            }
+        }
+        said
+    }
+
+    /// The text `--status` line (design §5.4), when the mode is not Normal, a script was seen or
+    /// any of the additions is on.
     #[must_use]
     pub fn line(&self) -> Option<String> {
-        if self.mode == crossfx_core::SpeedMode::Original.key() && self.browser.script_seen == 0 {
+        let additions = self.additions();
+        if self.mode == crossfx_core::SpeedMode::Original.key()
+            && self.browser.script_seen == 0
+            && additions.is_empty()
+        {
             return None;
         }
         let mut detail = Vec::new();
         if let Some(rate) = self.rate {
             detail.push(format!("{rate:.2}x"));
         }
-        if self.mode == crossfx_core::SpeedMode::SlowedReverb.key() {
+        // Any other mode has the reverb only where the user asked for it, in it or by a rule.
+        if self.mode == crossfx_core::SpeedMode::SlowedReverb.key()
+            || self.reverb != crate::app::ReverbState::Off.key()
+        {
             let reason = self
                 .reverb_reason
                 .map_or_else(String::new, |reason| format!(": {reason}"));
@@ -2390,6 +2470,7 @@ impl SpeedModeStatus {
         if self.effective != self.mode {
             detail.push(format!("in effect {}", self.effective));
         }
+        detail.extend(additions);
         let detail = if detail.is_empty() {
             String::new()
         } else {

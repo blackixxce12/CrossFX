@@ -218,7 +218,7 @@ pub fn resolve<'a>(rules: &'a [ResolvedRule], host: &str) -> Option<&'a Resolved
 
 /// A rule that acts, with everything the server needs of the settings worked out
 /// ([`crate::Settings::resolved_site_rules`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ResolvedRule {
     /// The site, as the browser spells it ([`Site::host`]).
     pub host: String,
@@ -228,6 +228,18 @@ pub struct ResolvedRule {
     pub rate: Option<f64>,
     /// Whether the players on it get the reverb.
     pub reverb_on: bool,
+}
+
+impl std::fmt::Debug for ResolvedRule {
+    /// Without the site: the server's state is printed with its rules, and which sites a user has
+    /// rules for is nobody's business in a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedRule")
+            .field("mode", &self.mode)
+            .field("rate", &self.rate)
+            .field("reverb_on", &self.reverb_on)
+            .finish_non_exhaustive()
+    }
 }
 
 const SITE_KEY: &str = "site";
