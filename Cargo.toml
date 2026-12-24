@@ -61,8 +61,8 @@ libspa = "0.10.1"
 # module uses them, for the one call the safe crate does not wrap (`pw_context_load_module`).
 pipewire-sys = "0.10.1"
 
-resvg = "0.50.0"
-usvg = "0.50.0"
+resvg = "0.51.0"
+usvg = "0.51.0"
 tiny-skia = "0.12.0"
 # The name table and the character map of a font the user hands CrossFX: whether a file is a
 # Gilroy, which of its faces, and whether it has the letters of the language in force
@@ -126,7 +126,7 @@ trash = { version = "5.4.0", default-features = false, features = ["coinit_apart
 windows = "0.101.0"
 windows-core = "0.101.0"
 # Windows only. The notification-area icon and its menu, in place of the StatusNotifierItem tray.
-tray-icon = { version = "0.28.0", default-features = false }
+tray-icon = { version = "0.29.0", default-features = false }
 # Windows only, a build-dependency of crossfx-app: compiles crossfx.exe's icon, version
 # information and manifest with the SDK's rc.exe (crates/crossfx-app/build.rs). Without its
 # default `toml` feature, which reads the strings from [package.metadata]: build.rs sets them.
