@@ -735,6 +735,9 @@ mod tests {
         process.wait().expect("the child half ended");
         // What is left is the kernel's `setpriv` signal and the watchdog — on Windows the
         // watchdog alone: no destructor ran.
-        assert_eq!(still_sleeping_after(&pids, Duration::from_secs(10)), [0_u32; 0]);
+        assert_eq!(
+            still_sleeping_after(&pids, Duration::from_secs(10)),
+            [0_u32; 0]
+        );
     }
 }

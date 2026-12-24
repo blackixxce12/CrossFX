@@ -8,7 +8,6 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
@@ -234,7 +233,7 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use crate::updates::{ACCEPT, SIZE_LIMIT, Server};
     use windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY;
