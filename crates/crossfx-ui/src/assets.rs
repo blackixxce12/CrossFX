@@ -185,11 +185,11 @@ fn rasterise_area(svg: &[u8], width_px: u32, height_px: u32, ink: bool) -> Optio
         return None;
     }
     let options = usvg::Options::default();
-    let tree = usvg::Tree::from_data(svg, &options).ok()?;
+    let tree = usvg::Tree::from_data(svg, &options, &usvg::Resolvers::default()).ok()?;
 
     let size = tree.size();
     let area = if ink {
-        // resvg 0.50: `None` for a tree with nothing drawn in it.
+        // `None` for a tree with nothing drawn in it.
         let bounds = tree.root().abs_stroke_bounding_box()?;
         (bounds.x(), bounds.y(), bounds.width(), bounds.height())
     } else {
@@ -468,6 +468,20 @@ mod tests {
         }
     }
 
+    /// The renderer is built without its text, embedded-picture and compression features (root
+    /// `Cargo.toml`), and leaves such a part of a drawing out without an error.
+    #[test]
+    fn no_image_needs_a_feature_the_renderer_is_built_without() {
+        for image in ALL {
+            for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                let svg = std::str::from_utf8(svg_bytes(image, theme)).expect("not compressed");
+                for part in ["<text", "<image", "<feImage"] {
+                    assert!(!svg.contains(part), "{image:?} {theme:?} has {part}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_image_rasterises() {
         for image in ALL {
@@ -532,7 +546,12 @@ mod tests {
         // either comes to much the same; the lit thumb's spans a quarter of it both ways.
         let options = usvg::Options::default();
         for image in ALL {
-            let tree = usvg::Tree::from_data(svg_bytes(image, ThemeMode::Dark), &options).unwrap();
+            let tree = usvg::Tree::from_data(
+                svg_bytes(image, ThemeMode::Dark),
+                &options,
+                &usvg::Resolvers::default(),
+            )
+            .unwrap();
             let ink = tree.root().abs_stroke_bounding_box().expect("drawn");
             let size = tree.size();
             let spans = (ink.width() / size.width()).max(ink.height() / size.height());

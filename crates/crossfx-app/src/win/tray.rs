@@ -1654,6 +1654,7 @@ mod tests {
             rect: Rect::default(),
             button: MouseButton::Left,
             button_state,
+            activation_token: None,
         }
     }
 

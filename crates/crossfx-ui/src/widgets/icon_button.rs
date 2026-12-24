@@ -345,8 +345,12 @@ mod tests {
         for image in ALL_IMAGES {
             let expected = art_size(image);
             for theme in [ThemeMode::Dark, ThemeMode::Light] {
-                let tree = usvg::Tree::from_data(svg_bytes(image, theme), &options)
-                    .unwrap_or_else(|e| panic!("{image:?} {theme:?} failed to parse: {e}"));
+                let tree = usvg::Tree::from_data(
+                    svg_bytes(image, theme),
+                    &options,
+                    &usvg::Resolvers::default(),
+                )
+                .unwrap_or_else(|e| panic!("{image:?} {theme:?} failed to parse: {e}"));
                 let (width, height) = if crate::assets::fitted_by_ink(image) {
                     let ink = tree.root().abs_stroke_bounding_box().expect("drawn");
                     (ink.width(), ink.height())
