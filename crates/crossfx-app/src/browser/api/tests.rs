@@ -1836,3 +1836,128 @@ fn the_page_tools_are_served_in_the_interface_language_to_a_script_that_has_them
     let word = body["page"]["text"]["live"].as_str().expect("a word");
     assert_eq!(word.chars().count(), PAGE_TEXT_MAX);
 }
+
+// ------------------------------------------------------- the rules and the reverb gate (N9-3)
+
+/// Slowed + Reverb as every frame's mode, with these rules.
+fn reverb_with(rules: Vec<ResolvedRule>) -> Snapshot {
+    Snapshot {
+        rules: rules.into(),
+        ..plain(SpeedMode::SlowedReverb)
+    }
+}
+
+fn engagements(rig: &mut Rig) -> Vec<bool> {
+    let events = rig.core.take_events().into_iter();
+    events
+        .filter_map(|event| match event {
+            BrowserEvent::Engaged(engaged) => Some(engaged),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_rule_for_another_site_leaves_the_reverb_of_a_frame_alone() {
+    let mut rig = rig();
+    rig.core.publish(reverb_with(Vec::new()), 0);
+    let version = rig.core.version();
+    rig.asks_from_site(10, "f1", "a.example", version);
+    assert!(rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [true]);
+    let other = a_rule("b.example", SpeedMode::Original, None, false);
+    rig.core.publish(reverb_with(vec![other]), 20);
+    assert_eq!(rig.core.mode_since(), rig.core.version(), "begun anew");
+    assert!(rig.core.engaged());
+    // Still the version before the rule, then the new one.
+    rig.asks_from_site(30, "f1", "a.example", version);
+    assert!(rig.core.engaged());
+    rig.asks_from_site(500, "f1", "a.example", rig.core.version());
+    rig.core.publish(reverb_with(Vec::new()), 600);
+    rig.core.housekeep(700);
+    assert!(rig.core.engaged());
+    assert!(engagements(&mut rig).is_empty(), "never let go");
+    // The common mode left: at once, as ever.
+    rig.core.publish(plain(SpeedMode::Slowed), 800);
+    assert!(!rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [false]);
+}
+
+#[test]
+fn an_old_report_never_raises_the_gate_for_a_rule_that_is_new_to_the_frame() {
+    let mut rig = rig();
+    rig.core.publish(plain(SpeedMode::Slowed), 0);
+    let version = rig.core.version();
+    rig.asks_from_site(10, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    let rule = |mode, reverb_on| a_rule("a.example", mode, None, reverb_on);
+    let with = |rule: ResolvedRule| Snapshot {
+        rules: vec![rule].into(),
+        ..plain(SpeedMode::Slowed)
+    };
+    rig.core
+        .publish(with(rule(SpeedMode::SlowedReverb, true)), 20);
+    // Its player still plays without the reverb, at the version before the rule.
+    let body = json(&rig.asks_from_site(30, "f1", "a.example", version));
+    assert_eq!(body["mode"], "slowed_reverb");
+    assert!(!rig.core.engaged());
+    rig.asks_from_site(40, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged(), "the page left it to CrossFX");
+    // Another mode with the reverb is new to it as well.
+    let version = rig.core.version();
+    rig.core.publish(with(rule(SpeedMode::Speed, true)), 50);
+    rig.asks_from_site(60, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    rig.asks_from_site(70, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged());
+}
+
+#[test]
+fn a_frame_with_a_rule_keeps_its_reverb_whatever_the_common_mode_does() {
+    let mut rig = rig();
+    let rules = vec![
+        a_rule("a.example", SpeedMode::SlowedReverb, None, true),
+        a_rule("b.example", SpeedMode::SlowedReverb, None, true),
+    ];
+    let with = |mode, rules: &[ResolvedRule]| Snapshot {
+        rules: rules.into(),
+        ..plain(mode)
+    };
+    rig.core.publish(with(SpeedMode::Original, &rules), 0);
+    let version = rig.core.version();
+    rig.asks_from_site(10, "f1", "a.example", version);
+    assert_eq!(engagements(&mut rig), [true]);
+    for (at, mode) in [(20, SpeedMode::Slowed), (30, SpeedMode::SlowedReverb)] {
+        rig.core.publish(with(mode, &rules), at);
+        rig.asks_from_site(at + 5, "f1", "a.example", version);
+        assert!(rig.core.engaged(), "{mode:?}");
+    }
+    rig.core.publish(with(SpeedMode::Original, &rules), 40);
+    assert!(engagements(&mut rig).is_empty());
+    // Its own rule gone while another keeps the reverb served: with its next report.
+    rig.core.publish(with(SpeedMode::Original, &rules[1..]), 50);
+    rig.asks_from_site(60, "f1", "a.example", version);
+    assert!(!rig.core.engaged());
+    assert_eq!(engagements(&mut rig), [false]);
+    // Back, and the power off: at once.
+    rig.core.publish(with(SpeedMode::Original, &rules), 70);
+    rig.asks_from_site(80, "f1", "a.example", rig.core.version());
+    assert!(rig.core.engaged());
+    rig.core.publish(Snapshot::normal(), 90);
+    assert!(!rig.core.engaged());
+}
+
+#[test]
+fn a_frame_silent_since_before_its_rule_lets_the_gate_go_in_time() {
+    let mut rig = rig();
+    rig.core.publish(reverb_with(Vec::new()), 0);
+    let version = rig.core.version();
+    rig.asks_from_site(10, "f1", "a.example", version);
+    // Its site is to be Normal now, and it never asks again (a closed tab).
+    let rule = a_rule("a.example", SpeedMode::Original, None, false);
+    rig.core.publish(reverb_with(vec![rule]), 20);
+    rig.core.housekeep(10 + GATE_HOLD_MS - 1);
+    assert!(rig.core.engaged());
+    rig.core.housekeep(10 + GATE_HOLD_MS);
+    assert!(!rig.core.engaged());
+}
