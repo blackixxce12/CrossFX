@@ -152,6 +152,7 @@ function createCrossfx(env) {
   const MathCeil = Math.ceil;
   const MathAbs = Math.abs;
   const MathMax = Math.max;
+  const MathMin = Math.min;
   const MathPI = Math.PI;
   const MathLN10 = Math.LN10;
   const NativeFloat32Array = Float32Array;
@@ -255,6 +256,17 @@ function createCrossfx(env) {
   const PAGE_WORD_MAX = 60;
   const HOLD_RATE_MIN = 1.05;
   const HOLD_RATE = 2;
+  // The A-B repeat (R-9): the shortest stretch, how far before the end B may be (a stretch up to
+  // the very end would end the track first), and when a jump back is judged: still not near A
+  // then, the player does not let itself be moved, and the repeat ends.
+  const LOOP_MIN_S = 0.5;
+  const LOOP_END_S = 0.25;
+  const LOOP_JUDGE_MS = 1000;
+  const LOOP_NEAR_S = 1;
+  const LOOP_TICK_MIN_MS = 10;
+  const LOOP_EVENTS = ObjectFreeze([
+    'timeupdate', 'playing', 'pause', 'ended', 'ratechange', 'seeking', 'seeked', 'loadstart', 'emptied',
+  ]);
 
   // The site lists' constants (§2.1.2), used when neither the cache nor the configuration has a
   // valid list. [A: Apple Music's players] The served lists replace them without a reinstall.
@@ -522,6 +534,10 @@ function createCrossfx(env) {
   // What the user set on this very page with the page tools: a speed of its own, and Hold down.
   // Only in this frame, and only until the page tools go or the mode changes (takeState).
   const local = { rate: null, hold: false };
+  // The A-B repeat's timers (the element's record has the rest), and the user's latest click or key.
+  let loopTimer = null;
+  let judgeTimer = null;
+  let gestureAt = -Infinity;
   // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
   const fx = {
     ctx: null,
@@ -570,6 +586,7 @@ function createCrossfx(env) {
   const mediaListener = guard(onMediaEvent);
   const soundListener = guard(onSoundEvent);
   const gestureListener = guard(onGesture);
+  const loopListener = guard(onLoopEvent);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
 
@@ -611,7 +628,7 @@ function createCrossfx(env) {
         } catch (e) { /* the other elements still go back */ }
       });
     };
-    const steps = [restoreEach, stopTimers, stopAudioTimers, keepAllAudible, dropGuard, dropHooks];
+    const steps = [restoreEach, dropPageTools, stopTimers, stopAudioTimers, keepAllAudible, dropGuard, dropHooks];
     for (let i = 0; i < steps.length; i++) {
       try {
         steps[i]();
@@ -853,6 +870,7 @@ function createCrossfx(env) {
   function goQuiet() {
     if (quiet) return;
     restoreAll();
+    dropPageTools();
     quiet = true;
     stopTimers();
     stopAudioTimers();
@@ -1172,6 +1190,7 @@ function createCrossfx(env) {
   // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
   // started by a click or key]. The in-page reverb's gesture rules (§4.6) hang on here too.
   function onGesture(event) {
+    if (safeRead(event, 'isTrusted') === true) gestureAt = now();
     if (quiet || inert) {
       keepRoutedAudible(null);   // a routed element's context, resumed (§4.6, fix sc9)
       return;
@@ -1224,6 +1243,8 @@ function createCrossfx(env) {
       writes: [],
       pitchWritten: null,        // the pitch value we last wrote; another value since is the page's
       playingSince: -1,
+      startedAt: -1,             // when it last started to play; -1: never on this page
+      loop: null,                // the A-B repeat: { a, b, last, jumping, jumpAt }; b < 0 until B
       // Live detection (§2.1.3.1), each for the current source.
       siteLive: false,           // a per-site rule, read at loadstart and on duration changes
       grownLive: false,          // a growth rule fired
@@ -1257,6 +1278,7 @@ function createCrossfx(env) {
     if (safeRead(el, 'paused') === false) {
       rec.playingSince = now();
       rec.playingAt = rec.playingSince;
+      rec.startedAt = rec.playingSince;
     }
     // Registered before its fetch could start (readyState 0): the attribute now is the one the
     // fetch takes [A]. Later on, the next loadstart tells.
@@ -1439,18 +1461,20 @@ function createCrossfx(env) {
   }
 
   // ------------------------------------------------------------------- eligibility (§2.1.3)
+  // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
+  function isStream(el) {
+    try {
+      const stream = el.srcObject;
+      return stream != null && typeof stream.getTracks === 'function';
+    } catch (e) {
+      return true;
+    }
+  }
   // 'yes' (take it), 'no' (hands off, and put back what we changed) or 'wait' (the duration is
   // not known yet: keep what is in place until loadedmetadata or durationchange says more).
   function eligibility(rec) {
     const el = rec.el;
-    // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
-    let mediaStream = false;
-    try {
-      const stream = el.srcObject;
-      mediaStream = stream != null && typeof stream.getTracks === 'function';
-    } catch (e) {
-      mediaStream = true;
-    }
+    const mediaStream = isStream(el);
     const duration = safeRead(el, 'duration');
     const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
     // The stall guard is about our rate: the reverb without one asks nothing more of the buffer.
@@ -1653,7 +1677,10 @@ function createCrossfx(env) {
     switch (type) {
       case 'play':
       case 'playing':
-        if (rec.playingSince < 0) rec.playingSince = now();
+        if (rec.playingSince < 0) {
+          rec.playingSince = now();
+          rec.startedAt = rec.playingSince;
+        }
         if (type === 'playing') rec.playingAt = now();
         applyOne(rec);
         if (type === 'play' && known) kick('play');
@@ -3263,6 +3290,227 @@ function createCrossfx(env) {
     }, next - at > 1 ? next - at : 1);
   }
 
+  // ------------------------------------------------------------------ the page tools (1.3.0)
+  // What the user may do on the page itself, in this frame alone; CrossFX is never told, and takes
+  // no order from a page. All of it is off until the user turns it on in CrossFX: without `page`
+  // in the answer there is no listener, no timer and no node of it.
+  function pageTools() {
+    return stateInForce() ? applied.page : null;
+  }
+  function toolKey(tools, action) {
+    for (let i = 0; i < tools.keys.length; i++) if (tools.keys[i].action === action) return tools.keys[i];
+    return null;
+  }
+  // After every answer, and with nothing in force any more: what is not wanted now goes.
+  function syncPageTools() {
+    const tools = pageTools();
+    if (tools === null || !(tools.badge || toolKey(tools, 'loop') !== null)) dropLoop();
+  }
+  // With the fail-safe, the quiet state and a fault.
+  function dropPageTools() {
+    dropLoop();
+  }
+  // How much of the element is seen in the frame, in CSS pixels squared; 0 for a sound alone.
+  function visibleArea(el) {
+    try {
+      const box = el.getBoundingClientRect();
+      const width = MathMin(box.right, win.innerWidth) - MathMax(box.left, 0);
+      const height = MathMin(box.bottom, win.innerHeight) - MathMax(box.top, 0);
+      return width > 0 && height > 0 ? width * height : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+  // The one element the user means, of those that have played here and that `fits` takes: a
+  // playing one first, then one that is heard (a film before the silent clip behind the page),
+  // then the largest on the screen, then the last started.
+  function pickPlayer(fits) {
+    let best = null;
+    let bestMarks = null;
+    forEachRecord(function (rec) {
+      if (rec.startedAt < 0 || !fits(rec)) return;
+      const marks = [isPlaying(rec.el) ? 1 : 0, isAudible(rec) ? 1 : 0, visibleArea(rec.el), rec.startedAt];
+      let better = best === null;
+      for (let i = 0; !better && i < marks.length; i++) {
+        if (marks[i] < bestMarks[i]) return;
+        better = marks[i] > bestMarks[i];
+      }
+      best = rec;
+      bestMarks = marks;
+    });
+    return best;
+  }
+
+  // The A-B repeat (R-9), of one element a frame: its own events and a timer aimed at B, only
+  // while it plays. It writes `currentTime` and nothing else. The user may leave the stretch at
+  // any time: only playback that itself runs from before B past it goes back to A.
+  function canLoop(rec) {
+    const duration = safeRead(rec.el, 'duration');
+    return typeof duration === 'number' && duration >= MIN_DURATION_S && duration <= LIVE_DURATION_S
+      && !rec.siteLive && !rec.grownLive && !isStream(rec.el);
+  }
+  function positionOf(el) {
+    const at = safeRead(el, 'currentTime');
+    return typeof at === 'number' && NumberIsFinite(at) ? at : NaN;
+  }
+  function loopedRecord() {
+    let found = null;
+    forEachRecord(function (rec) {
+      if (rec.loop !== null) found = rec;
+    });
+    return found;
+  }
+  function hearLoop(el, on) {
+    try {
+      const fn = safeRead(el, on ? 'addEventListener' : 'removeEventListener');
+      if (typeof fn !== 'function') return;
+      for (let i = 0; i < LOOP_EVENTS.length; i++) {
+        ReflectApply(fn, el, [LOOP_EVENTS[i], loopListener, on ? CAPTURE_PASSIVE : true]);
+      }
+    } catch (e) { /* the timer alone then follows it */ }
+  }
+  function stopLoopTimers() {
+    if (loopTimer !== null) clearTimer(loopTimer);
+    if (judgeTimer !== null) clearTimer(judgeTimer);
+    loopTimer = null;
+    judgeTimer = null;
+  }
+  function dropLoop() {
+    stopLoopTimers();
+    forEachRecord(function (rec) {
+      if (rec.loop === null) return;
+      rec.loop = null;
+      hearLoop(rec.el, false);
+    });
+  }
+  // One key or button, in turn: A here, B here, no repeat.
+  function loopNext() {
+    let rec = loopedRecord();
+    const player = pickPlayer(canLoop);
+    // A was set in what does not play any more, and something else does: A is wanted there.
+    if (rec !== null && rec.loop.b < 0 && player !== null && isPlaying(player.el) && !isPlaying(rec.el)) {
+      dropLoop();
+      rec = null;
+    }
+    if (rec === null) {
+      const at = player !== null ? positionOf(player.el) : NaN;
+      if (at !== at) return;
+      player.loop = { a: at, b: -1, last: at, jumping: false, jumpAt: -Infinity };
+      hearLoop(player.el, true);
+    } else if (rec.loop.b < 0) {
+      setLoopEnd(rec);
+    } else {
+      dropLoop();
+    }
+  }
+  // B may be before A: they change places. Too short a stretch is not taken, and B still waits.
+  function setLoopEnd(rec) {
+    const loop = rec.loop;
+    const at = positionOf(rec.el);
+    const duration = safeRead(rec.el, 'duration');
+    if (at !== at || !canLoop(rec)) return;
+    const a = at < loop.a ? at : loop.a;
+    const b = MathMin(at < loop.a ? loop.a : at, duration - LOOP_END_S);
+    if (b - a < LOOP_MIN_S) return;
+    loop.a = a;
+    loop.b = b;
+    loop.last = a;               // as if it had just run from A: standing at B, it goes back
+    checkLoop(rec);
+  }
+  function checkLoop(rec) {
+    const loop = rec.loop;
+    if (loopTimer !== null) clearTimer(loopTimer);
+    loopTimer = null;
+    if (!canLoop(rec)) {
+      dropLoop();
+      return;
+    }
+    const el = rec.el;
+    // Paused, or on its way somewhere: `playing` and `seeked` come back here.
+    if (loop.b < 0 || !isPlaying(el) || safeRead(el, 'seeking') === true) return;
+    const at = positionOf(el);
+    if (at !== at) return;
+    if (at >= loop.b) {
+      if (!loop.jumping && loop.last < loop.b) jumpBack(rec);
+      return;
+    }
+    loop.jumping = false;
+    loop.last = at;
+    const rate = readRateValue(el, 'playbackRate');
+    const speed = typeof rate === 'number' && rate > WRITE_MIN ? rate : WRITE_MIN;
+    loopTimer = later(function () {
+      loopTimer = null;
+      const looped = loopedRecord();
+      if (looped !== null) checkLoop(looped);
+    }, MathMax(MathCeil((loop.b - at) / speed * 1000), LOOP_TICK_MIN_MS));
+  }
+  function jumpBack(rec) {
+    const loop = rec.loop;
+    loop.last = loop.a;
+    loop.jumping = true;
+    loop.jumpAt = now();
+    rec.seekAt = loop.jumpAt;    // the stall guard does not count the wait after it
+    writeValue(rec.el, 'currentTime', loop.a);
+    if (judgeTimer !== null) clearTimer(judgeTimer);
+    judgeTimer = later(judgeJump, LOOP_JUDGE_MS);
+  }
+  // A second after a jump: a player that did not take it, or took it back (some keep the position
+  // themselves), is left alone. A slow network is no refusal, nor is the user's own seek.
+  function judgeJump() {
+    judgeTimer = null;
+    const rec = loopedRecord();
+    if (rec === null) return;
+    const loop = rec.loop;
+    if (safeRead(rec.el, 'seeking') === true) {
+      judgeTimer = later(judgeJump, LOOP_JUDGE_MS);
+      return;
+    }
+    const at = positionOf(rec.el);
+    if (gestureAt > loop.jumpAt || (at >= loop.a - LOOP_NEAR_S && at < loop.b)) {
+      loop.jumping = false;
+      return;
+    }
+    dropLoop();
+  }
+  function onLoopEvent(event) {
+    const el = safeRead(event, 'target');
+    const rec = isMedia(el) ? weakMapGet(records, el) : undefined;
+    if (!rec || rec.loop === null) return;
+    const loop = rec.loop;
+    switch (safeRead(event, 'type')) {
+      case 'loadstart':
+      case 'emptied':
+        // Another source: YouTube plays every video, and the advertisements, in one element.
+        dropLoop();
+        return;
+      case 'seeking': {
+        const at = positionOf(el);
+        if (at === at) loop.last = at;
+        if (loopTimer !== null) clearTimer(loopTimer);
+        loopTimer = null;
+        return;
+      }
+      case 'ended':
+        // The timer was late (a tab in the background) and the end came first.
+        if (loop.b >= 0 && loop.last < loop.b && !loop.jumping) {
+          jumpBack(rec);
+          playAgain(el);
+        }
+        return;
+      default:
+        checkLoop(rec);
+    }
+  }
+  function playAgain(el) {
+    try {
+      const promise = ReflectApply(el.play, el, []);
+      // Refused: it stays at A, paused, and the page hears of no unhandled rejection.
+      if (promise !== null && typeof promise === 'object' && PromiseThen !== null) {
+        ReflectApply(PromiseThen, promise, [undefined, function () {}]);
+      }
+    } catch (e) { /* it stays at A */ }
+  }
+
   // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
   function hasProof(headers) {
     if (typeof headers !== 'string') return false;
@@ -3457,6 +3705,7 @@ function createCrossfx(env) {
     if (restored) return;
     restored = true;
     restoreAll();
+    dropPageTools();
   }
   // The 3 s rule, for rounds still waiting on a request and for busy rounds: restore 3 s after
   // the later of the last valid answer and the start of the first unanswered round.
@@ -3533,6 +3782,7 @@ function createCrossfx(env) {
     fx.answerSeq++;
     applyAll();
     reverbEvaluate(changed ? 'version' : null, true);
+    syncPageTools();
     if (net.again) {
       startStateRound();
       return;
@@ -3844,6 +4094,13 @@ function createCrossfx(env) {
       lastGoodPort: net.lastGoodPort,
       polling: pollingWanted,
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
+      tools: {
+        loopNext: loopNext,
+        loop: function () {
+          const rec = loopedRecord();
+          return rec !== null ? { el: rec.el, a: rec.loop.a, b: rec.loop.b, timed: loopTimer !== null } : null;
+        },
+      },
       sipHash: sipHash,
       siteNames: siteNames,
       record: function (el) {

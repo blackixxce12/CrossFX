@@ -387,8 +387,9 @@ function makePage(options) {
       return frameDoc;
     },
     // A composed gesture: `path` is what composedPath() gives, from the target outwards.
-    gesture: function (type, path) {
+    gesture: function (type, path, trusted) {
       var event = new FakeEvent(type);
+      event.isTrusted = trusted === true;
       event.target = path && path.length ? path[0] : win;
       event.composedPath = function () {
         return (path || []).slice();
@@ -1093,4 +1094,60 @@ function refusingWindow(win) {
     };
   });
   return wrapper;
+}
+
+// ----------------------------------------------------------------------- a playhead that moves
+// Gives a media element a `currentTime` that runs with the clock at its rate while it plays, a
+// `timeupdate` every 250 ms, `ended` at its end, and seeks that take `el.seekMs` (0) with their
+// events. `el.onSeek(from, to)` may answer where the player goes instead.
+function withPlayhead(t, el) {
+  var clock = t.clock;
+  var at = el.currentTime;
+  var since = clock.t;
+  var rate = el._rate;
+  var paused = el.paused;
+  var tick = function () {
+    if (!paused && !el.seeking && !el.ended) at = Math.min(el.duration, at + (clock.t - since) / 1000 * rate);
+    since = clock.t;
+  };
+  el.seekMs = 0;
+  el.seeking = false;
+  el.seeks = [];
+  Object.defineProperty(el, '_rate', { get: function () { return rate; },
+    set: function (value) { tick(); rate = value; } });
+  Object.defineProperty(el, 'paused', { get: function () { return paused; },
+    set: function (value) { tick(); paused = value; } });
+  Object.defineProperty(el, 'currentTime', {
+    get: function () { tick(); return at; },
+    set: function (value) {
+      tick();
+      var to = el.onSeek ? el.onSeek(at, value) : value;
+      el.seeks.push([at, value]);
+      if (to === null) return;
+      at = Math.max(0, Math.min(el.duration, to));
+      el.ended = false;
+      el.seeking = true;
+      clock.setTimer(function () { el.fire('seeking'); }, 0);
+      clock.setTimer(function () {
+        tick();
+        el.seeking = false;
+        el.fire('seeked');
+      }, el.seekMs);
+    },
+  });
+  var beat = function () {
+    tick();
+    if (!paused && !el.seeking && !el.ended) {
+      el.fire('timeupdate');
+      if (at >= el.duration) {
+        el.ended = true;
+        el.paused = true;
+        el.fire('pause');
+        el.fire('ended');
+      }
+    }
+    clock.setTimer(beat, 250);
+  };
+  clock.setTimer(beat, 250);
+  return el;
 }
