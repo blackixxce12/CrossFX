@@ -1017,7 +1017,12 @@ fn the_packages_driver_steps_are_1_1_0s() {
     assert!(common.contains(exit_texts[1]) && !common.contains(exit_texts[0]));
     for text in &exit_texts {
         assert!(text.contains("https://vb-audio.com/Cable/"));
-        assert!(!text.contains("APO"));
+        // The APO's box was just before it (N6-4). The page cannot say whether the effect was set up.
+        assert!(text.ends_with(
+            " A playback device with CrossFX's audio effect (APO) needs no driver or virtual cable."
+        ));
+        // WixUI's ExitDialog cuts off what is longer (220 by 80 units, measured at 96 to 192 dpi).
+        assert!(text.len() <= 445, "{}", text.len());
     }
     // The licence page's sentence in a build with the driver (section 3.5 item 4), and the
     // helper passed to every build.

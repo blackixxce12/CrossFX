@@ -849,13 +849,15 @@
          properties before the installation runs, and the deferred step, in another process, sets
          none it could read. So it says what holds either way (section 3.5 item 7), and CrossFX's
          first start reports the outcome the helper recorded (N4, N5). Without the driver, 1.0's
-         text. -->
+         text. Nor can it say what became of the APO, hence its condition; the effect is not set up
+         on every device. The dialog has room for eight lines of about 55 characters, which the
+         driver's text fills. -->
 <?ifdef Fxvad?>
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-              Value="If you chose FxSound LLC's driver, CrossFX plays through it; if it could not be installed, CrossFX says why when it starts. Otherwise it plays through the original FxSound's driver, if the original is installed, or a virtual cable such as VB-Audio's VB-CABLE (https://vb-audio.com/Cable/). While the original FxSound runs, CrossFX leaves the speakers to it." />
+              Value="If you chose FxSound LLC's driver, CrossFX plays through it; if it could not be installed, CrossFX says why when it starts. Otherwise it plays through the original FxSound's driver, if the original is installed, or a virtual cable such as VB-Audio's VB-CABLE (https://vb-audio.com/Cable/). While the original FxSound runs, CrossFX leaves the speakers to it. A playback device with CrossFX's audio effect (APO) needs no driver or virtual cable." />
 <?else?>
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-              Value="CrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it." />
+              Value="CrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it. A playback device with CrossFX's audio effect (APO) needs no driver or virtual cable." />
 <?endif?>
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch CrossFX" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
