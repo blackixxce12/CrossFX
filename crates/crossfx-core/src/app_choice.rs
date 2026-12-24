@@ -69,7 +69,7 @@ pub const FLAP_BLOCK_MS: u64 = 60_000;
 pub struct AppPlay {
     /// Who the application is.
     pub app: AppKey,
-    /// It holds a live (active) stream on the lane's virtual device now; `false` when its streams
+    /// It holds a live (active) stream CrossFX processes now; `false` when its streams
     /// stopped or its process is gone.
     pub active: bool,
     /// It was heard this tick: active and above в€’60 dBFS after its volume and mute are applied
@@ -94,13 +94,13 @@ pub struct ChoiceInput<'a> {
     /// Every output-lane rule the app sent, in the store's order, with whether it names an output
     /// preset that exists and loads.
     pub rules: &'a [ChoiceRule],
-    /// Every application with a session on the lane's virtual device this tick.
+    /// Every application with a session on the lane's virtual device, or the APO's target, this tick.
     pub plays: &'a [AppPlay],
     /// The application whose window is in front, matched by program name; `None` when no window
     /// of a known application is in front (CrossFX's own, the shell, an unreadable window).
     pub front: Option<&'a AppKey>,
     /// The lane is on and processing: false for power off, a detached lane, a lane yielded to the
-    /// original FxSound, or a mode with no virtual device. The choice becomes nobody.
+    /// original FxSound, or a mode with neither a virtual device nor an engaged APO. The choice becomes nobody.
     pub enabled: bool,
     /// The lane waits (asleep, `RETURN_WAIT`, a vanished device, reconnecting): the choice is
     /// frozen exactly as it was and no timer runs.

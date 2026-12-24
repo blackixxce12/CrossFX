@@ -403,8 +403,7 @@ pub const APO_DETAILS: &str = "CrossFX's own effect in Windows' audio engine (AP
                                Windows 11 x64 with an installed copy of CrossFX and works for \
                                applications that play in the ordinary mode without a separate \
                                driver or a virtual cable. It needs CrossFX's setup.exe or .msi; \
-                               Smart App Control may block it. Application presets are not \
-                               available in APO mode; they work in the other sound modes.";
+                               Smart App Control may block it.";
 const APO_DETAILS_SWITCHING: &str = "While it runs, Windows applies CrossFX to the chosen \
                                      playback device for applications that play in the ordinary \
                                      mode and the device stays your default. Calls on devices with \
@@ -841,7 +840,6 @@ pub fn value(entry: Entry, line: Line, _cables: u8) -> String {
     match (entry, line) {
         (Entry::Apo, Line::Needs) => tr(APO_NEEDS),
         (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
-        (Entry::Apo, Line::AppPresets) => tr("No"),
         (Entry::Apo, Line::Unprocessed) => tr(APO_UNPROCESSED),
         (_, Line::Microphone) => tr(OUTPUT_INPUT_CHOSEN),
         (Entry::Apo, Line::DefaultDevice) => tr(APO_DEFAULT_DEVICE),
@@ -856,8 +854,8 @@ pub fn value(entry: Entry, line: Line, _cables: u8) -> String {
         }
         (Entry::FxsoundCrossfx, Line::Original) => tr(DRIVER_ORIGINAL),
         (Entry::FxsoundOther, Line::Original) => tr(DRIVER_OTHER_ORIGINAL),
-        // What the lane modes treat alike: the cable's. Since 1.2 the application presets work
-        // on these lanes too, one preset at a time (item 3.6, W7/W8).
+        // What the lane modes treat alike: the cable's. The application presets work in every mode,
+        // the APO included since 1.3, one preset at a time (item 3.6, W7/W8).
         (_, Line::Windows10) => tr("Yes"),
         (_, Line::AppPresets) => tr(RULE_BY_APP_SHORT),
         (_, Line::Unprocessed) => tr(CABLE_UNPROCESSED),
@@ -2212,7 +2210,7 @@ mod tests {
         let apo = |line| value(Entry::Apo, line, 0);
         assert_eq!(apo(Line::Needs), "CrossFX's setup.exe or .msi");
         assert_eq!(apo(Line::Windows10), "No, Windows 11 only");
-        assert_eq!(apo(Line::AppPresets), "No");
+        assert_eq!(apo(Line::AppPresets), "One at a time");
         assert_eq!(apo(Line::Unprocessed), "Exclusive sound, some devices");
         assert_eq!(apo(Line::DefaultDevice), "Stays your device");
         assert_eq!(apo(Line::Microphone), "Chosen in Audio input");
@@ -2349,16 +2347,10 @@ mod tests {
         assert!(apo.blocks[0].text.contains("Windows 11 x64"));
         assert!(!apo.blocks[0].text.contains("in development"));
         assert!(!apo.blocks[0].text.contains("CrossFX 1.2"));
-        // 1.2: Preset by application exists, so APO's Details no longer say presets are absent
-        // from this version; they are not available in APO mode and work in the other modes.
-        assert!(
-            apo.blocks[0]
-                .text
-                .contains("not available in APO mode; they work in the other sound modes"),
-            "{}",
-            apo.blocks[0].text
-        );
-        assert!(!apo.blocks[0].text.contains("not available in this version"));
+        // 1.3: Preset by application works in APO mode too, so nothing here denies it.
+        for block in &apo.blocks {
+            assert!(!block.text.contains("presets are not"), "{}", block.text);
+        }
         // A15: no absolute "every app"/"for all apps" claim; ordinary mode and the detailed
         // pass-through cases (separate communications mode, RAW/unknown modes, exclusive,
         // protected) are named.

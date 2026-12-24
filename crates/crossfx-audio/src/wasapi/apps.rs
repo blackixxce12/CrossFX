@@ -1,7 +1,8 @@
 //! Presets by application on Windows (item 3.6, design S): engine side.
 //!
 //! The control thread watches the sessions of the output lane's virtual playback endpoint (the
-//! cable or FxSound device), turns them into [`AppPlay`] facts, resolves the window in front and
+//! cable or FxSound device) or, in APO mode, of the real endpoint the effect is engaged on (item
+//! R2, 1.3), turns them into [`AppPlay`] facts, resolves the window in front and
 //! asks the pure [`Chooser`] in `crossfx-core` which application's rule is in force. The app
 //! loads that application's preset into the output lane; this module only reads Windows' sessions
 //! and never writes a session's volume or mute.
@@ -11,9 +12,13 @@
 //! - Who is in force is sent as [`AudioToUi::AppInForce`] when it changes.
 //! - Meters and volumes are read only while at least one rule names an output preset.
 //! - A failed listing holds the last choice for [`LISTING_FAILURE_HOLD`], then nobody.
-//! - The lane's `virtual_device` being absent (APO mode, power off, detached, yielded) means
-//!   nobody and no watch: in APO mode applications play straight to the real endpoint, so there
-//!   are no lane sessions to choose by and the user's own preset stays.
+//! - The output lane not processing (power off, detached, yielded, no virtual device outside APO
+//!   mode, the APO suspended for its removal) means nobody and no watch.
+//! - In APO mode there is no stream of ours between the applications and the device, so whether
+//!   the effect hears them is told by its heartbeat: while it reports no fresh Processing (only
+//!   exclusive-mode or RAW sound plays, an unsupported format), an application's sessions count
+//!   as stopped and cannot put its rule in force. Windows does not say which session is RAW or
+//!   exclusive, so one that plays beside ordinary, processed sound still counts.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -26,6 +31,10 @@ use super::{Engine, SessionSound, System, session_heard};
 
 /// How long a failed listing of the sessions keeps the last choice before it means nobody.
 pub(super) const LISTING_FAILURE_HOLD: Duration = Duration::from_secs(3);
+
+/// How long APO mode without an engaged effect (between two targets, after a wake, a failed
+/// write) keeps the last choice before it means nobody.
+pub(super) const APO_DISENGAGED_HOLD: Duration = Duration::from_secs(3);
 
 /// Shell and desktop processes whose foreground window is not an application of the lane.
 const SHELL_EXES: &[&str] = &[
@@ -43,8 +52,13 @@ const SHELL_EXES: &[&str] = &[
 
 /// What the Windows engine keeps for the chooser and the words it last told the GUI.
 pub(super) struct AppPresets {
-    /// The virtual playback endpoint whose sessions are watched; `None` while none is.
+    /// The playback endpoint whose sessions are watched, the virtual one or the APO's real target;
+    /// `None` while none is.
     pub(super) watched_endpoint: Option<String>,
+    /// [`Self::watched_endpoint`] is the APO's target: a move to the next target keeps the choice.
+    watched_apo: bool,
+    /// Since when APO mode has had no engaged effect while awake.
+    apo_disengaged_since: Option<Instant>,
     /// Every output-lane rule, in the store's order, as the app last sent it, with whether it
     /// names a loadable output preset (item 3.6, design S §3.3): a following rule takes part in
     /// matching so that it masks a more general one for its application.
@@ -81,6 +95,8 @@ impl AppPresets {
     pub(super) fn with_reader(reader: Option<Box<dyn NameReader>>) -> Self {
         Self {
             watched_endpoint: None,
+            watched_apo: false,
+            apo_disengaged_since: None,
             rules: Vec::new(),
             chooser: Chooser::new(),
             origin: None,
@@ -127,6 +143,8 @@ struct LaneState {
     endpoint: Option<String>,
     enabled: bool,
     frozen: bool,
+    /// The endpoint is the real one the APO runs on.
+    apo: bool,
 }
 
 impl<S: System> Engine<S> {
@@ -152,21 +170,21 @@ impl<S: System> Engine<S> {
     }
 
     /// The lane's state for presets by application. Enabled only while the output lane processes
-    /// with a virtual device (not power off, detached, yielded to the original FxSound, another
-    /// user's console, or APO mode with no virtual lane); frozen while it waits (asleep,
-    /// `RETURN_WAIT`, a vanished device, held, reconnecting).
-    fn app_lane_state(&self) -> LaneState {
+    /// with a virtual device (not power off, detached, yielded to the original FxSound or another
+    /// user's console); frozen while it waits (asleep, `RETURN_WAIT`, a vanished device, held,
+    /// reconnecting). APO mode has rules of its own ([`Self::apo_app_lane_state`]).
+    fn app_lane_state(&mut self, now: Instant) -> LaneState {
+        if self.apo_effective() {
+            return self.apo_app_lane_state(now);
+        }
+        self.app_presets.apo_disengaged_since = None;
         let lane = &self.lanes.output;
         let endpoint = lane
             .virtual_device
             .as_ref()
             .map(|device| device.render.clone());
         let yielded = self.original.is_some() || lane.aside.is_some() || !self.console;
-        let enabled = lane.enabled
-            && lane.want_default
-            && !yielded
-            && endpoint.is_some()
-            && !self.apo_effective();
+        let enabled = lane.enabled && lane.want_default && !yielded && endpoint.is_some();
         let reconnecting =
             lane.stream.is_none() && !self.disconnected && self.endpoint_retry.is_none();
         let frozen = enabled
@@ -179,6 +197,47 @@ impl<S: System> Engine<S> {
             endpoint,
             enabled,
             frozen,
+            apo: false,
+        }
+    }
+
+    /// The same in APO mode, where the effect's engagement stands for the stream. The sessions are
+    /// those of the endpoint the effect is engaged on. Asleep, the choice is frozen; disengaged
+    /// for any other reason (between two targets, a failed write), it is frozen for
+    /// [`APO_DISENGAGED_HOLD`] and then nobody. Standing aside for another processor of the
+    /// FxSound device does not count: the effect does not use that device.
+    fn apo_app_lane_state(&mut self, now: Instant) -> LaneState {
+        let lane = &self.lanes.output;
+        let on = lane.enabled
+            && lane.want_default
+            && self.original.is_none()
+            && self.console
+            && !self.apo_suspended;
+        let engaged = self.apo_session.engaged;
+        let asleep = self.asleep_since.is_some();
+        let held = if !on || engaged || asleep {
+            self.app_presets.apo_disengaged_since = None;
+            true
+        } else {
+            let since = *self.app_presets.apo_disengaged_since.get_or_insert(now);
+            now.saturating_duration_since(since) < APO_DISENGAGED_HOLD
+        };
+        let endpoint = if engaged {
+            self.apo_session.active_endpoint.clone()
+        } else {
+            // Nothing to move the watch to until the effect engages again.
+            self.app_presets
+                .watched_endpoint
+                .clone()
+                .filter(|_| self.app_presets.watched_apo)
+                .or_else(|| self.lanes.output.target.clone())
+        };
+        let enabled = on && held;
+        LaneState {
+            endpoint,
+            enabled,
+            frozen: enabled && (asleep || !engaged),
+            apo: true,
         }
     }
 
@@ -231,7 +290,7 @@ impl<S: System> Engine<S> {
     /// endpoint, on new rules, and once at start.
     pub(crate) fn update_app_presets(&mut self, now: Instant) {
         self.app_presets.poll_names();
-        let lane = self.app_lane_state();
+        let lane = self.app_lane_state(now);
         if !lane.enabled {
             self.silence_app_presets();
             return;
@@ -239,22 +298,36 @@ impl<S: System> Engine<S> {
         let Some(endpoint) = lane.endpoint else {
             return;
         };
+        let now_ms = self.app_presets.clock_now(now);
         if self.app_presets.watched_endpoint.as_deref() != Some(endpoint.as_str()) {
+            // The APO moved from one real device to another: applications follow the default there
+            // within moments, so the choice is kept and gives way by its own timers if they do
+            // not. In the lane modes a change of the real device never reaches the choice either.
+            let moved = lane.apo
+                && self.app_presets.watched_apo
+                && self.app_presets.watched_endpoint.is_some();
             self.system.watch_app_sessions(Some(&endpoint));
             self.app_presets.watched_endpoint = Some(endpoint.clone());
-            // A move to another virtual device (a change of sound mode): nobody, observed fresh.
+            self.app_presets.watched_apo = lane.apo;
             self.app_presets.failed_since = None;
             self.app_presets.gave_up = false;
-            self.app_presets.reset_choice();
-            self.report_app_presets(None, Vec::new());
+            if moved {
+                self.hold_choice(now_ms);
+            } else {
+                // A change of sound mode: nobody, observed fresh.
+                self.app_presets.reset_choice();
+                self.report_app_presets(None, Vec::new());
+            }
         }
-        let now_ms = self.app_presets.clock_now(now);
 
         if lane.frozen {
             self.hold_choice(now_ms);
             return;
         }
-        let has_rules = self.app_presets.rules.iter().any(|rule| rule.has_preset);
+        // Whether what plays goes through CrossFX at all (module docs): in the lane modes
+        // everything on the virtual device does.
+        let processed = !lane.apo || self.apo_heartbeat_processing;
+        let has_rules = processed && self.app_presets.rules.iter().any(|rule| rule.has_preset);
         let Some(sessions) = self.system.playback_sessions(&endpoint, has_rules) else {
             // Held for its 3 s, and asked again at every tick meanwhile: one failure that passes
             // costs one tick.
@@ -272,6 +345,14 @@ impl<S: System> Engine<S> {
         self.app_presets.failed_since = None;
         self.app_presets.gave_up = false;
 
+        let own_exe = std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "crossfx.exe".to_owned());
+
         // Group the sessions by application (programs sharing one executable are one).
         let mut plays: Vec<(AppKey, bool, bool)> = Vec::new();
         let mut streams: Vec<AppStream> = Vec::new();
@@ -279,6 +360,12 @@ impl<S: System> Engine<S> {
             let Some(key) = self.app_key_for_pid(session.pid) else {
                 continue;
             };
+            // Another process of CrossFX (a command-line test sound, say) plays to the real device
+            // the APO runs on; it is no more an application here than this process is.
+            if key.binary.eq_ignore_ascii_case(&own_exe) {
+                continue;
+            }
+            let active = session.active && processed;
             let heard = if has_rules {
                 self.session_heard_logged(session)
             } else {
@@ -288,10 +375,10 @@ impl<S: System> Engine<S> {
                 .iter_mut()
                 .find(|(known, ..)| known == &key || known.matches(&key))
             {
-                slot.1 |= session.active;
+                slot.1 |= active;
                 slot.2 |= heard;
             } else {
-                plays.push((key.clone(), session.active, heard));
+                plays.push((key.clone(), active, heard));
             }
             // Who plays is an active session: an open but inactive stream (stopped, or paused by
             // the player) is not a running application in the Applications list, though it is
@@ -314,13 +401,6 @@ impl<S: System> Engine<S> {
 
         // The window in front: matched by program name; CrossFX's own, the shell and unreadable
         // windows leave the previous answer in place.
-        let own_exe = std::env::current_exe()
-            .ok()
-            .and_then(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "crossfx.exe".to_owned());
         if let Some(pid) = self.system.front()
             && let Some(key) = self.app_key_for_pid(pid)
             && !is_shell_exe(&key.binary)
@@ -370,11 +450,12 @@ impl<S: System> Engine<S> {
 
     /// Stop watching the output lane's sessions for presets by application and tell the GUI nobody
     /// is in force and nobody plays (power off, a detached lane, yielded to the original FxSound,
-    /// another user's console, APO mode or no virtual device).
+    /// another user's console, no virtual device, or the APO suspended or not engaged).
     pub(super) fn silence_app_presets(&mut self) {
         if self.app_presets.watched_endpoint.take().is_some() {
             self.system.watch_app_sessions(None);
         }
+        self.app_presets.watched_apo = false;
         self.app_presets.failed_since = None;
         self.app_presets.gave_up = false;
         self.app_presets.reset_choice();
