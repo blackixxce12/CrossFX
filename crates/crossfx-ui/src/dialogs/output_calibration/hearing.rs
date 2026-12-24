@@ -52,7 +52,14 @@ pub const OUTPUT_CHANGED: &str = "The sound output changed, so the check has to 
 pub const HEARD_SILENCE: &str =
     "You answered \"heard\" to silence several times. Try this ear again.";
 pub const ANSWERS_DISAGREE: &str = "The answers for this ear do not agree. Try again.";
+/// Where the device's volume stands behind the tones: the effect.
 pub const NO_SOUND_HEARD: &str = "No sound was heard. Turn the volume up a little and start again.";
+/// Where the volume the user has at hand, CrossFX's device's, stands in front of them: a tone is
+/// only ever turned down to it, and nobody gets here with it that low.
+pub const NO_SOUND_HEARD_HERE: &str = "No sound was heard. CrossFX's volume does not change these \
+                                       sounds: turn up the headphones, speakers or device itself.";
+pub const TURN_BACK: &str = "If you turn the volume up for the check, turn it back down before you \
+                             play music.";
 pub const NOTHING_TO_ADJUST: &str = "Nothing to adjust: your answers are close to even.";
 pub const AT_MOST: &str = "The adjustment is at most 6 dB, and no frequency gets louder than \
                            before; the sound is a little quieter overall.";
@@ -215,6 +222,7 @@ pub(super) fn draw(page: &mut Page<'_, '_>, view: &HearingView) {
         }
         HearingStage::Silent => {
             page.heading(&ear_name(view.ear));
+            page.words(&tr(TURN_BACK), 2.0);
             let skip: &[&str] = if view.can_skip { &[SKIP_EAR] } else { &[] };
             ways_on(page, skip, (START_AGAIN, HearingAction::StartAgain), view);
         }
@@ -631,7 +639,7 @@ pub fn every_stage() -> Vec<(&'static str, HearingView)> {
 
 /// The words of the page and the lines it gives each, for the test over every language.
 #[cfg(test)]
-pub(super) const WORDS: [(&str, usize); 15] = [
+pub(super) const WORDS: [(&str, usize); 16] = [
     (NOT_MEDICAL, 3),
     (NOT_EACH_EAR, 1),
     (SET_VOLUME, 3),
@@ -642,6 +650,7 @@ pub(super) const WORDS: [(&str, usize); 15] = [
     (ANSWER_KEYS, 2),
     (PAUSED, 2),
     (ONE_EAR_DONE, 2),
+    (TURN_BACK, 2),
     (NOTHING_TO_ADJUST, 2),
     (AT_MOST, 3),
     (WITHOUT_PROFILE, 2),
@@ -651,12 +660,13 @@ pub(super) const WORDS: [(&str, usize); 15] = [
 
 /// What the application says over the page's buttons.
 #[cfg(test)]
-pub(super) const MESSAGES: [&str; 6] = [
+pub(super) const MESSAGES: [&str; 7] = [
     VOLUME_CHANGED,
     OUTPUT_CHANGED,
     HEARD_SILENCE,
     ANSWERS_DISAGREE,
     NO_SOUND_HEARD,
+    NO_SOUND_HEARD_HERE,
     NOTHING_LEFT,
 ];
 

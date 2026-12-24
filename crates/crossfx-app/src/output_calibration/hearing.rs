@@ -30,7 +30,8 @@ use crossfx_core::i18n::{tr, tr_args};
 use crossfx_dsp::hearing::{EarTest, Look, Thresholds, Verdict, gains, profile_db, worth_a_look};
 use crossfx_dsp::side_eq::SideDesigned;
 use crossfx_ui::dialogs::output_calibration::hearing::{
-    ANSWERS_DISAGREE, HEARD_SILENCE, NO_SOUND_HEARD, NOTHING_LEFT, OUTPUT_CHANGED, VOLUME_CHANGED,
+    ANSWERS_DISAGREE, HEARD_SILENCE, NO_SOUND_HEARD, NO_SOUND_HEARD_HERE, NOTHING_LEFT,
+    OUTPUT_CHANGED, VOLUME_CHANGED,
 };
 use crossfx_ui::dialogs::output_calibration::{
     HEARING_CHECK, HearingAction, HearingEar, HearingHint, HearingStage, HearingView, Listener,
@@ -577,7 +578,9 @@ impl Wizard {
                 Said::TurnUp => TURN_UP,
                 Said::HeardSilence => HEARD_SILENCE,
                 Said::Disagree => ANSWERS_DISAGREE,
-                Said::NothingHeard => NO_SOUND_HEARD,
+                // Only behind the effect is the volume the user has at hand behind the tones too.
+                Said::NothingHeard if self.context.mode == Some(Entry::Apo) => NO_SOUND_HEARD,
+                Said::NothingHeard => NO_SOUND_HEARD_HERE,
             })
         });
         said.or_else(|| self.message.map(super::message_text))

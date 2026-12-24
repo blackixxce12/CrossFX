@@ -204,12 +204,30 @@ fn who_answers_silence_or_hears_nothing_is_told_and_nothing_is_found() {
         go_through(&mut wizard, again, &mut now, |_, _, _| false);
         let view = page(&wizard);
         assert_eq!((view.stage, view.can_skip), (HearingStage::Silent, left));
-        assert_eq!(wizard.view().message.as_deref(), Some(NO_SOUND_HEARD));
+        assert_eq!(wizard.view().message.as_deref(), Some(NO_SOUND_HEARD_HERE));
         act(&mut wizard, HearingAction::SkipEar, now);
     }
     assert_eq!(page(&wizard).stage, HearingStage::Silent);
     act(&mut wizard, HearingAction::StartAgain, now);
     assert_eq!(page(&wizard).stage, HearingStage::Prepare);
+}
+
+#[test]
+fn who_hears_nothing_is_told_of_the_volume_that_changes_the_tones() {
+    // The effect plays in front of the device's volume. With a driver, a cable or PipeWire the
+    // tones are capped behind CrossFX's own, which would only make the music louder (N14-2).
+    for (mode, message) in [
+        (Some(Entry::Apo), NO_SOUND_HEARD),
+        (Some(Entry::FxsoundCrossfx), NO_SOUND_HEARD_HERE),
+        (Some(Entry::Cable), NO_SOUND_HEARD_HERE),
+        (None, NO_SOUND_HEARD_HERE),
+    ] {
+        let (mut wizard, mut now) = open_with(Context { mode, ..context() });
+        let first = start(&mut wizard, Listener::Headphones, now);
+        go_through(&mut wizard, first, &mut now, |_, _, _| false);
+        assert_eq!(page(&wizard).stage, HearingStage::Silent, "{mode:?}");
+        assert_eq!(wizard.view().message.as_deref(), Some(message), "{mode:?}");
+    }
 }
 
 #[test]
