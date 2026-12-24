@@ -191,6 +191,17 @@ impl Window {
         at.translate(vec2(0.0, -turn))
     }
 
+    /// The button drawn at `at`, whatever its id is made of.
+    fn button_at(&self, at: Pos2) -> Id {
+        self.ctx.viewport(|viewport| {
+            let widgets = &viewport.prev_pass.widgets;
+            let mut all = widgets.layers().flat_map(|(_, widgets)| widgets);
+            all.find(|widget| widget.sense == Sense::click() && widget.rect.contains(at))
+                .expect("a button there")
+                .id
+        })
+    }
+
     fn click(&mut self, state: &SettingsState, at: Pos2) -> Vec<SettingsAction> {
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -440,6 +451,80 @@ fn a_rule_changes_its_mode_its_speed_and_goes() {
         actions,
         [SettingsAction::SetSiteRuleMode(0, SpeedMode::ALL[1])]
     );
+}
+
+/// The state after CrossFX has taken the rule at `index` out.
+fn without(state: &SettingsState, index: usize) -> SettingsState {
+    let mut state = state.clone();
+    assert!(state.settings.speed_site_rules.remove(index));
+    state
+}
+
+#[test]
+fn a_double_click_on_a_rules_cross_removes_that_rule_alone() {
+    let sites = ["a.com", "b.com", "c.com", "d.com"];
+    let four = with_rules(sites.map(|site| rule(site, SpeedMode::Original, None)));
+    let mut window = Window::new();
+    let card = window.bring(&four, |item| matches!(item, ExtraItem::Rule(0, _)));
+    let row = part_rect(card, &rule_parts(&four, 0), &CardPart::Site);
+    let cross = remove_rect(row).center();
+    let first = [SettingsAction::RemoveSiteRule(0)];
+    assert_eq!(window.click(&four, cross), first);
+    // The next card's ✕ is under the pointer now. However many clicks the series has, and though
+    // it is longer than the pause in all.
+    let three = without(&four, 0);
+    for click in 0..4 {
+        assert!(window.click(&three, cross).is_empty(), "click {click}");
+        for _ in 0..12 {
+            window.frame(&three, Vec::new());
+        }
+    }
+    // After a pause a click is one of its own again.
+    for _ in 0..40 {
+        window.frame(&three, Vec::new());
+    }
+    assert_eq!(window.click(&three, cross), first);
+}
+
+#[test]
+fn a_key_held_down_on_a_rules_cross_removes_that_rule_alone() {
+    // Two with one name, as a file written by hand can have them: the second takes the first's id.
+    let mut twins =
+        with_rules(["a.com", "b.com", "c.com"].map(|site| rule(site, SpeedMode::Original, None)));
+    let second = twins.settings.speed_site_rules.get_mut(1);
+    second.expect("a rule").site = "a.com".to_owned();
+    let other =
+        with_rules(["a.com", "b.com", "c.com"].map(|site| rule(site, SpeedMode::Speed, None)));
+    for (state, what) in [(other, "other sites"), (twins, "twins")] {
+        for held in [Key::Enter, Key::Space] {
+            let mut window = Window::new();
+            let card = window.bring(&state, |item| matches!(item, ExtraItem::Rule(0, _)));
+            let row = part_rect(card, &rule_parts(&state, 0), &CardPart::Site);
+            let cross = window.button_at(remove_rect(row).center());
+            window.ctx.memory_mut(|memory| memory.request_focus(cross));
+            window.frame(&state, Vec::new());
+            let down = |repeat| Event::Key {
+                key: held,
+                physical_key: Some(held),
+                pressed: true,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(
+                window.frame(&state, vec![down(false)]),
+                [SettingsAction::RemoveSiteRule(0)],
+                "{what}, {held:?}"
+            );
+            // Held for two seconds: far longer than the pause between two clicks.
+            let left = without(&state, 0);
+            for _ in 0..120 {
+                let actions = window.frame(&left, vec![down(true)]);
+                assert!(actions.is_empty(), "{what}, {held:?}: {actions:?}");
+                let focused = window.ctx.memory(egui::Memory::focused);
+                assert_eq!(focused, None, "{what}, {held:?}");
+            }
+        }
+    }
 }
 
 #[test]

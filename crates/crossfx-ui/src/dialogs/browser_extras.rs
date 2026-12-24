@@ -573,6 +573,9 @@ const CARD_CORNER: u8 = 6;
 const SITE_HEIGHT: f32 = 22.0;
 /// The ✕'s side.
 const REMOVE_SIDE: f32 = 18.0;
+/// Seconds: a click on a ✕ sooner after another belongs to the same double click, as Windows
+/// counts them by default. egui's own 0.3 s would let a slow one through.
+const REMOVE_PAUSE: f64 = 0.5;
 /// The address' field.
 const FIELD_HEIGHT: f32 = 28.0;
 /// The mode's list.
@@ -1185,6 +1188,19 @@ fn mode_part(
     }
 }
 
+/// Whether this click on a rule's ✕ is one of its own, and not the next of a double click whose
+/// first has removed a rule: the card below has come up under the pointer since, and there is
+/// neither a question nor an undo. `last` keeps when a ✕ was last clicked.
+fn first_of_its_series(ui: &Ui, last: Id) -> bool {
+    let now = ui.input(|input| input.time);
+    let before = ui.data_mut(|data| {
+        let before = data.get_temp::<f64>(last);
+        data.insert_temp(last, now);
+        before
+    });
+    before.is_none_or(|before| now - before >= REMOVE_PAUSE)
+}
+
 /// The rule at `index` of the settings' list.
 #[allow(clippy::too_many_arguments)]
 fn rule_card(
@@ -1198,10 +1214,19 @@ fn rule_card(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
-    let Some(rule) = settings.speed_site_rules.as_slice().get(index) else {
+    let rules = settings.speed_site_rules.as_slice();
+    let Some(rule) = rules.get(index) else {
         return;
     };
-    let id = id.with(("site-rule", index));
+    let last_click = id.with("site-rule-removed");
+    // By its site and not by its place, which the next rule takes when this one goes: what the
+    // window knows of a card, the keyboard's focus first, is not to pass to another site's. Only a
+    // file written by hand has a site twice.
+    let twin = rules[..index]
+        .iter()
+        .filter(|other| other.site == rule.site)
+        .count();
+    let id = id.with(("site-rule", rule.site.as_str(), twin));
     card(ui, rect, palette);
     let (rows, _) = card_layout(ui.ctx(), &tr, parts, rect.min, rect.width());
     let plays = SitePlays {
@@ -1220,8 +1245,11 @@ fn rule_card(
                     .show(ui, remove, palette, assets, id.with("remove"));
                 cross.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
                 focus_mark(ui, &cross, remove, palette);
-                if cross.clicked() {
+                if cross.clicked() && first_of_its_series(ui, last_click) {
                     response.push(SettingsAction::RemoveSiteRule(index));
+                    // Else a twin, which takes this card's id, would take the focus with it, and
+                    // a key still held down would remove it too.
+                    cross.surrender_focus();
                 }
                 site_name(
                     ui,
