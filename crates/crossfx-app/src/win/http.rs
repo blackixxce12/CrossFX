@@ -15,9 +15,10 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_ENCODING,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WINHTTP_QUERY_TRANSFER_ENCODING,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -169,14 +170,17 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
             return Ok(answer);
         }
         // WinHTTP may take a connection that closes early for the end of the body, so that something
-        // else has to tell: the length, or the end of what gzip packed. WinHTTP could unpack it
-        // itself, but it does not say what it makes of a packed body that breaks off.
+        // else has to tell: the length, the last chunk, which WinHTTP itself waits for, or the end of
+        // what gzip packed. WinHTTP could unpack it itself, but it does not say what it makes of a
+        // packed body that breaks off.
         let promised = header(raw, WINHTTP_QUERY_CONTENT_LENGTH)
             .and_then(|length| length.trim().parse::<usize>().ok());
         let packed = asked.gzip
             && header(raw, WINHTTP_QUERY_CONTENT_ENCODING)
                 .is_some_and(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"));
-        if asked.gzip && !packed && promised.is_none() {
+        let chunked = header(raw, WINHTTP_QUERY_TRANSFER_ENCODING)
+            .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
+        if asked.gzip && !packed && !chunked && promised.is_none() {
             return Err(Failure::other("the answer does not say where it ends"));
         }
         // What gzip cannot make smaller, it makes a little larger. The limit itself is on what comes
@@ -214,10 +218,11 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
 }
 
 /// What gzip packed into `packed`, no more than `limit` bytes of it. gzip ends with the length and
-/// a checksum of what it packed: without them, or with others, this is a failure.
+/// a checksum of what it packed: without them, or with others, this is a failure. It may pack the
+/// body in several parts, each with an end of its own.
 fn unpack(packed: &[u8], limit: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
-    flate2::read::GzDecoder::new(packed)
+    flate2::read::MultiGzDecoder::new(packed)
         .take(limit as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|e| Failure::other(format!("the answer broke off or is damaged: {e}")))?;
@@ -480,20 +485,51 @@ mod tests {
             let (_, got) = ask_for(Some(to_the_close(&packed[..end])), &list(body.len()));
             assert!(got.is_err(), "cut at {end} of {}", packed.len());
         }
-        // In chunks, as the server sends it: every chunk whole, the closing one missing.
-        let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\
-                            Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            .to_vec();
-        for part in packed[..packed.len() / 2].chunks(1000) {
-            chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
-            chunked.extend_from_slice(part);
-            chunked.extend_from_slice(b"\r\n");
-        }
-        let (_, got) = ask_for(Some(chunked), &list(body.len()));
+        // In chunks, as the server sends it: whole, and with every chunk whole but the closing one
+        // missing.
+        let gzip_says = "Content-Encoding: gzip\r\n";
+        let (_, got) = ask_for(Some(chunked(gzip_says, &packed, true)), &list(body.len()));
+        assert!(got.unwrap().body == body, "the body is not what was packed");
+        let half = &packed[..packed.len() / 2];
+        let (_, got) = ask_for(Some(chunked(gzip_says, half, false)), &list(body.len()));
         assert!(got.is_err(), "{:?}", got.map(|answer| answer.body.len()));
+        // Packed in two parts.
+        let two = [gzip(&body[..30_000]), gzip(&body[30_000..])].concat();
+        let (_, got) = ask_for(Some(to_the_close(&two)), &list(body.len()));
+        assert!(got.unwrap().body == body, "the body is not what was packed");
+        let (_, got) = ask_for(Some(to_the_close(&two)), &list(body.len() - 1));
+        assert_eq!(got, Err(Failure::other("the answer is too large")));
         // Not packed and of no length: nothing would tell.
         let plain = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
         let (_, got) = ask_for(Some(plain.to_vec()), &list(10));
         assert!(got.is_err(), "{got:?}");
+    }
+
+    /// `body` in chunks, each of them whole, with the closing one where `closed`.
+    fn chunked(headers: &str, body: &[u8], closed: bool) -> Vec<u8> {
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\n{headers}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        for part in body.chunks(1000) {
+            answer.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            answer.extend_from_slice(part);
+            answer.extend_from_slice(b"\r\n");
+        }
+        if closed {
+            answer.extend_from_slice(b"0\r\n\r\n");
+        }
+        answer
+    }
+
+    /// A server that stops packing the list sends it in chunks and announces no length: the last
+    /// chunk tells whether it came whole.
+    #[test]
+    fn an_answer_in_chunks_that_is_not_packed_is_known_by_its_last_chunk() {
+        let body = [b'x'; 5000];
+        let (_, got) = ask_for(Some(chunked("", &body, true)), &list(body.len()));
+        assert_eq!(got.unwrap().body, body);
+        let (_, got) = ask_for(Some(chunked("", &body, false)), &list(body.len()));
+        assert!(got.is_err(), "{:?}", got.map(|answer| answer.body.len()));
     }
 }
