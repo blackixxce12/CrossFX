@@ -267,7 +267,7 @@ impl App {
 
     /// The power is off where that ends the output lane: neither a calibration nor a test sound
     /// plays.
-    fn power_ends_the_lane(&self) -> bool {
+    pub(super) fn power_ends_the_lane(&self) -> bool {
         crate::commands::POWER_ENDS_THE_LANE && !self.played_params().power
     }
 

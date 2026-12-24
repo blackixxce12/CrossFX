@@ -2168,6 +2168,13 @@ fn the_sound_mode_names_what_carries_the_output() {
     if crossfx_core::PLATFORM.audio_modes {
         resolution.effective = Some(Entry::Apo);
         app.audio_mode = Some(resolution);
+        // VH-3: without the power the sound goes straight to the device.
+        app.handle(&[UiAction::TogglePower]);
+        let status = ok(app, McpOp::GetStatus);
+        assert_eq!(status["power"], false);
+        assert_eq!(status["sound_mode"], "none");
+        app.handle(&[UiAction::TogglePower]);
+        assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "apo");
         app.settings
             .set_lane_enabled(DeviceDirection::Output, false);
         assert_eq!(ok(app, McpOp::GetStatus)["sound_mode"], "none");

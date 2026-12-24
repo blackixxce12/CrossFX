@@ -309,8 +309,8 @@ impl App {
     }
 
     /// What carries the output lane now: `apo`, `cable`, `driver` (the FxSound driver, whoever
-    /// installed it), or `none` while nothing does — no entry can run, the lane is off, or it
-    /// stands aside for another program. `None` on Linux and before the engine has said.
+    /// installed it), or `none` while nothing does — no entry can run, the power or the lane is off,
+    /// or it stands aside for another program. `None` on Linux and before the engine has said.
     fn mcp_sound_mode(&self) -> Option<&'static str> {
         use crossfx_core::audio_mode::Entry;
         if !crossfx_core::PLATFORM.audio_modes {
@@ -321,6 +321,7 @@ impl App {
         // stops its own lane alone.
         let [held, _] = self.exclusive_hold();
         let runs = self.settings.lane_enabled(DeviceDirection::Output)
+            && !self.power_ends_the_lane()
             && held.is_none()
             && self.stands_aside().is_none()
             && !self.waits_for_the_original();
