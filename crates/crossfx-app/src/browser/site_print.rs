@@ -65,16 +65,13 @@ impl PrintKey {
             rounds(&mut state, 2);
             state[0] ^= word;
         };
-        let chunks = message.chunks_exact(8);
+        let (words, rest) = message.as_chunks::<8>();
         // The last word: what is left of the message, and its length modulo 256 on top.
         let mut last = [0_u8; 8];
-        let rest = chunks.remainder();
         last[..rest.len()].copy_from_slice(rest);
         last[7] = message.len().to_le_bytes()[0];
-        for chunk in chunks {
-            let mut word = [0_u8; 8];
-            word.copy_from_slice(chunk);
-            absorb(u64::from_le_bytes(word));
+        for word in words {
+            absorb(u64::from_le_bytes(*word));
         }
         absorb(u64::from_le_bytes(last));
         state[2] ^= 0xff;
