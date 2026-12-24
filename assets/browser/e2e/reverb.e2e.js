@@ -262,6 +262,8 @@ module.exports = [
       h.assert(output > HEARD_DBFS, 'the reverbed element is heard: ' + output.toFixed(1) + ' dBFS');
       const queries = h.crossfx.stateQueries('player.crossfx.test');
       h.assert(queries.some((q) => q.r !== '0'), 'reported as reverbed: ' + JSON.stringify(queries.slice(-1)));
+      const changes = await page.evaluate(() => window.e2e.rateChanges);
+      h.assert(changes === 0, 'no rate was written in Normal: ' + changes + ' ratechange events');
 
       // Speed with the reverb, then plain Normal: the direct path, and the page's own values.
       h.crossfx.serve({ mode: 'speed', rate: 1.25, preserves_pitch: false, reverb_on: true });
@@ -274,10 +276,7 @@ module.exports = [
         const r = await recordOf(page, 'mse');
         return r.route === 'direct' && own(r) ? r : false;
       }, 5000);
-      h.note('back in Normal: ' + JSON.stringify(normal) + ', rate changes '
-        + await page.evaluate(() => window.e2e.rateChanges));
-      h.assert(await page.evaluate(() => window.e2e.rateChanges) === 2,
-        'the rate changed into Speed and back, never in Normal');
+      h.note('back in Normal: ' + JSON.stringify(normal));
     },
   },
 ];

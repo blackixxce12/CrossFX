@@ -33,8 +33,8 @@ test('additions: an older CrossFX sends none of the fields, and nothing of them 
   assert.equal(reverb.audio.sources.length, 1);
 });
 
-test('additions: no request carries more than revision 7 sent, whatever is served', function () {
-  var t = boot({ server: new FakeServer({ rules: true, rule: true, reverb_on: false, page: SOME_PAGE }) });
+test('additions: no request carries more than revision 7 sent while CrossFX has no site rules', function () {
+  var t = boot({ server: new FakeServer({ rules: false, reverb_on: false, page: SOME_PAGE }) });
   playingMedia(t);
   t.clock.advance(3000);
   assert(t.server.queries.length > 3);
@@ -187,9 +187,7 @@ test('additions: a rule answered under the same version is taken', function () {
   assert.equal(el.playbackRate, 0.85);
   assert.equal(t.cf.debug().applied.rules, true);
   // The same version, but another list revision makes it a 200.
-  t.server.state.rule = true;
-  t.server.state.mode = 'original';
-  t.server.state.rate = null;
+  t.server.siteRules['555a4747931f284c'] = { mode: 'original', rate: null };
   t.server.state.sites = { rev: 2, hook: [], guard: [], skip: [] };
   t.clock.advance(600);
   assert.equal(t.cf.debug().applied.rule, true);

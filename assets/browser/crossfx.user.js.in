@@ -235,6 +235,7 @@ function createCrossfx(env) {
   const VERSION_MAX = 999999999999;
   const SITES_REV_MAX = 999999999;
   const LIST_MAX = 32;
+  const SITE_TAIL_MAX = 4;               // parts of the longest tail of a site's name (R-6)
   const HOOK_MISSES_TO_DROP = 2;
   const KNOWN_HANDLERS = ObjectFreeze(['tampermonkey', 'violentmonkey', 'scriptcat']);
   const PITCH_NAMES = ObjectFreeze(['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']);
@@ -547,6 +548,10 @@ function createCrossfx(env) {
     ends: 0,                     // z: ends of the sound CrossFX's reverb plays for, modulo 1000
     pendingTimer: null,
   };
+  // The site rules (R-6): CrossFX has some, so the state queries carry this frame's fingerprints;
+  // and those, once worked out (sitePrints).
+  let asksSite = false;
+  let prints = null;
   // Talking to CrossFX (§2.1.6).
   const net = {
     lastGoodPort: 0,
@@ -1757,6 +1762,143 @@ function createCrossfx(env) {
     return pair('t', '' + topFrame) + pair('h', handler) + pair('e', engine) + pair('j', late ? '1' : '0')
       + pair('w', world) + pair('o', '' + hookMiss) + pair('s', '' + cfg.rev) + pair('d', answeredProbe ? '1' : '0');
   }
+  // The site rules (R-6). The rules never come to a page, nor does the site's name leave it:
+  // CrossFX gets keyed fingerprints of the name and can only tell whether it is one of those in
+  // its rules. A program without S, on CrossFX's port, cannot try names against them.
+  //
+  // SipHash-2-4 of `text`'s ASCII codes under the 16 bytes that 32 hex digits spell, as 16 hex
+  // digits, the highest first. On 32-bit halves (`h`igh and `l`ow) and with no library call but
+  // the captured ones, so that nothing of the page's runs in it.
+  function sipHash(keyHex, text) {
+    const nibble = function (i) {
+      const c = charCodeAt(keyHex, i);
+      return c < 58 ? c - 48 : c - 87;
+    };
+    // The key's four 32-bit words, little-endian.
+    const word = function (n) {
+      let value = 0;
+      for (let i = 3; i >= 0; i--) value = value << 8 | nibble(8 * n + 2 * i) << 4 | nibble(8 * n + 2 * i + 1);
+      return value;
+    };
+    let h0 = word(1) ^ 0x736f6d65;
+    let l0 = word(0) ^ 0x70736575;
+    let h1 = word(3) ^ 0x646f7261;
+    let l1 = word(2) ^ 0x6e646f6d;
+    let h2 = word(1) ^ 0x6c796765;
+    let l2 = word(0) ^ 0x6e657261;
+    let h3 = word(3) ^ 0x74656462;
+    let l3 = word(2) ^ 0x79746573;
+    const rounds = function (count) {
+      for (let i = 0; i < count; i++) {
+        let sum;
+        let t;
+        sum = (l0 >>> 0) + (l1 >>> 0);
+        h0 = h0 + h1 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l0 = sum | 0;
+        t = h1 << 13 | l1 >>> 19;
+        l1 = (l1 << 13 | h1 >>> 19) ^ l0;
+        h1 = t ^ h0;
+        t = h0;
+        h0 = l0;
+        l0 = t;
+        sum = (l2 >>> 0) + (l3 >>> 0);
+        h2 = h2 + h3 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l2 = sum | 0;
+        t = h3 << 16 | l3 >>> 16;
+        l3 = (l3 << 16 | h3 >>> 16) ^ l2;
+        h3 = t ^ h2;
+        sum = (l0 >>> 0) + (l3 >>> 0);
+        h0 = h0 + h3 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l0 = sum | 0;
+        t = h3 << 21 | l3 >>> 11;
+        l3 = (l3 << 21 | h3 >>> 11) ^ l0;
+        h3 = t ^ h0;
+        sum = (l2 >>> 0) + (l1 >>> 0);
+        h2 = h2 + h1 + (sum > 0xffffffff ? 1 : 0) | 0;
+        l2 = sum | 0;
+        t = h1 << 17 | l1 >>> 15;
+        l1 = (l1 << 17 | h1 >>> 15) ^ l2;
+        h1 = t ^ h2;
+        t = h2;
+        h2 = l2;
+        l2 = t;
+      }
+    };
+    // Eight bytes a block, little-endian; the last block ends with the length's low byte.
+    const length = text.length;
+    const byteAt = function (i) {
+      return i < length ? charCodeAt(text, i) & 255 : 0;
+    };
+    for (let at = 0; at <= length; at += 8) {
+      let high = 0;
+      let low = 0;
+      for (let i = 3; i >= 0; i--) {
+        high = high << 8 | byteAt(at + 4 + i);
+        low = low << 8 | byteAt(at + i);
+      }
+      if (length - at < 8) high = high & 0xffffff | (length & 255) << 24;
+      h3 ^= high;
+      l3 ^= low;
+      rounds(2);
+      h0 ^= high;
+      l0 ^= low;
+    }
+    l2 ^= 0xff;
+    rounds(4);
+    const halves = [h0 ^ h1 ^ h2 ^ h3, l0 ^ l1 ^ l2 ^ l3];
+    let out = '';
+    for (let n = 0; n < 2; n++) {
+      for (let shift = 28; shift >= 0; shift -= 4) out += '0123456789abcdef'[halves[n] >>> shift & 15];
+    }
+    return out;
+  }
+  // The names a rule for this frame's site may stand under, the most exact first: the name itself,
+  // then its last four, three and two parts (as crossfx_core::site_rules::site_tails). None for
+  // what no rule can name: an address, a name of one part, a frame without a name.
+  function siteNames(name) {
+    const names = [];
+    const starts = [0];          // where each part begins
+    let numeric = true;          // the last part is all digits: an address
+    if (name.length < 1 || name.length > 253) return names;
+    for (let i = 0; i < name.length; i++) {
+      const c = charCodeAt(name, i);
+      if (c === 46) {
+        if (i === starts[starts.length - 1]) return names;
+        starts[starts.length] = i + 1;
+        numeric = true;
+      } else if (c <= 32 || c >= 127 || c === 58 || c === 91) {
+        return names;            // not ASCII, or an IPv6 address
+      } else if (c < 48 || c > 57) {
+        numeric = false;
+      }
+    }
+    const parts = starts.length;
+    if (parts < 2 || numeric) return names;
+    names[0] = name;
+    for (let tail = SITE_TAIL_MAX; tail >= 2; tail--) {
+      if (tail < parts) names[names.length] = strSlice(name, starts[parts - tail]);
+    }
+    return names;
+  }
+  function sitePrints() {
+    if (prints === null) {
+      const names = siteNames(host);
+      prints = [];
+      for (let i = 0; i < names.length; i++) prints[i] = sipHash(cfg.proof, names[i]);
+    }
+    return prints;
+  }
+  // `u`: the first one or two of them, run together; `y`: the others, when there are any.
+  function siteQuery() {
+    const list = sitePrints();
+    let u = '';
+    let y = '';
+    for (let i = 0; i < list.length; i++) {
+      if (i < 2) u += list[i];
+      else y += list[i];
+    }
+    return (u !== '' ? pair('u', u) : '') + (y !== '' ? pair('y', y) : '');
+  }
   function helloQuery() {
     let query = '?c=' + frameId + commonQuery();
     if (landing !== null) query += pair('l', '1') + pair('n', landing);
@@ -1764,17 +1906,19 @@ function createCrossfx(env) {
   }
   // `whole` asks for the whole state, a 200 even when nothing changed (b11): no instance. Not a
   // version of 0, which beside this instance's `i` would end the reverb gate's hold in CrossFX:
-  // a report without `i` leaves the hold of the frame's last report as it was.
+  // a report without `i` leaves the hold of the frame's last report as it was. The first one with
+  // the site's fingerprints asks for the whole state too: what is in force came without them.
   function stateQuery(whole) {
     const c = counts();
     const r = c.r > c.p ? c.p : c.r;
     const q = c.q > c.p - r ? c.p - r : c.q;
     let query = '?c=' + frameId;
     query += pair('v', applied !== null ? '' + applied.version : '0');
-    if (applied !== null && !whole) query += pair('i', applied.instance);
+    if (applied !== null && !whole && !(asksSite && !applied.rules)) query += pair('i', applied.instance);
     query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
       + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev)
       + pair('z', '' + fx.ends);
+    if (asksSite) query += siteQuery();
     return query;
   }
   // The last line of defence of §2.1.6: the URL as a whole must match
@@ -3342,12 +3486,29 @@ function createCrossfx(env) {
     net.lastRoundAt = startedAt;
     if (net.failStreak === 0) net.streakStartAt = startedAt;
     if (applied !== null) armWatchdog();
+    const asked = asksSite;
     runRound(PATH_STATE, stateQuery, function (result) {
       net.inFlight = false;
       if (inert || quiet) return;
-      if (result.ok) onValidState(result);
+      if (result.ok && !asked && mustAskSite(result)) startStateRound();
+      else if (result.ok) onValidState(result);
       else onFailedRound(result);
     });
+  }
+  // CrossFX has rules, and this answer came to a query without the site's fingerprints: it is the
+  // general mode's, perhaps not this site's. It is not applied, so that no other mode flashes up;
+  // what is in force stays, and the same question goes out again with them, once. A site no rule
+  // can name takes the answer as it is.
+  function mustAskSite(result) {
+    const body = result.body;
+    if (body === null || own(body, 'rules') !== true || !stateIsSound(body) || sitePrints().length === 0) return false;
+    asksSite = true;
+    net.lastGoodPort = result.port;
+    net.lastValidAt = now();
+    net.failStreak = 0;
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    return true;
   }
   function onValidState(result) {
     // A 200 with the state already in force (a bare 204 asked again, b11) counts as a 204.
@@ -3488,16 +3649,20 @@ function createCrossfx(env) {
   // answer to its fingerprints.
   function inForce(body) {
     return applied !== null && own(body, 'instance') === applied.instance
-      && own(body, 'version') === applied.version && (own(body, 'rule') === true) === applied.rule;
+      && own(body, 'version') === applied.version && (own(body, 'rule') === true) === applied.rule
+      && (own(body, 'rules') === true) === applied.rules;
   }
   function takeSitesOf(body) {
     const served = own(body, 'sites');
     if (served !== undefined) takeServedSites(served);
   }
+  function stateIsSound(body) {
+    return isToken(own(body, 'instance'), 1, 32) && isIntIn(own(body, 'version'), 0, VERSION_MAX);
+  }
   function takeState(body) {
+    if (!stateIsSound(body)) return false;
     const instance = own(body, 'instance');
     const version = own(body, 'version');
-    if (!isToken(instance, 1, 32) || !isIntIn(version, 0, VERSION_MAX)) return false;
     const modeSince = own(body, 'mode_since');
     const mode = own(body, 'mode');
     const poll = own(body, 'poll_ms');
@@ -3521,6 +3686,7 @@ function createCrossfx(env) {
       page: readPage(own(body, 'page')),
     });
     applied = next;
+    asksSite = next.rules && sitePrints().length > 0;
     if (previous === null || previous.modeSince !== next.modeSince || next.page === null) {
       local.rate = null;
       local.hold = false;
@@ -3678,6 +3844,8 @@ function createCrossfx(env) {
       lastGoodPort: net.lastGoodPort,
       polling: pollingWanted,
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
+      sipHash: sipHash,
+      siteNames: siteNames,
       record: function (el) {
         return weakMapGet(records, el) || null;
       },

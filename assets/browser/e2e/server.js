@@ -73,6 +73,43 @@ function makeWav() {
   return Buffer.concat([header, data]);
 }
 
+// SipHash-2-4 of a site's name under PROOF's 16 bytes, as the script sends it (R-6): the plain
+// 64-bit form, so that the script's 32-bit one is checked against another.
+function sitePrint(name) {
+  const mask = 0xffffffffffffffffn;
+  const rot = (x, n) => ((x << n) | (x >> (64n - n))) & mask;
+  const key = Buffer.from(PROOF, 'hex');
+  const k0 = key.readBigUInt64LE(0);
+  const k1 = key.readBigUInt64LE(8);
+  const v = [k0 ^ 0x736f6d6570736575n, k1 ^ 0x646f72616e646f6dn, k0 ^ 0x6c7967656e657261n, k1 ^ 0x7465646279746573n];
+  const round = () => {
+    v[0] = (v[0] + v[1]) & mask;
+    v[1] = rot(v[1], 13n) ^ v[0];
+    v[0] = rot(v[0], 32n);
+    v[2] = (v[2] + v[3]) & mask;
+    v[3] = rot(v[3], 16n) ^ v[2];
+    v[0] = (v[0] + v[3]) & mask;
+    v[3] = rot(v[3], 21n) ^ v[0];
+    v[2] = (v[2] + v[1]) & mask;
+    v[1] = rot(v[1], 17n) ^ v[2];
+    v[2] = rot(v[2], 32n);
+  };
+  const text = Buffer.from(name, 'ascii');
+  const data = Buffer.alloc((Math.floor(text.length / 8) + 1) * 8);
+  text.copy(data);
+  data[data.length - 1] = text.length & 255;
+  for (let at = 0; at < data.length; at += 8) {
+    const block = data.readBigUInt64LE(at);
+    v[3] ^= block;
+    round();
+    round();
+    v[0] ^= block;
+  }
+  v[2] ^= 0xffn;
+  for (let i = 0; i < 4; i++) round();
+  return (v[0] ^ v[1] ^ v[2] ^ v[3]).toString(16).padStart(16, '0');
+}
+
 // The fake CrossFX's state, as `/v1/state` serves it (design §2.3). `serve()` changes it the way
 // the application does: every change is a new version, a new mode also a new `mode_since`.
 function FakeCrossfx() {
@@ -90,6 +127,23 @@ FakeCrossfx.prototype.reset = function () {
     poll_ms: 250,
   };
   this.queries = [];
+  this.siteRules = [];
+};
+// The site rules (R-6): `{ 'cdn.crossfx.test': { mode: 'speed', rate: 1.5 }, ... }`; none of them
+// ends `rules`.
+FakeCrossfx.prototype.serveRules = function (rules) {
+  this.siteRules = Object.keys(rules).map((site) => ({ print: sitePrint(site), answer: rules[site] }));
+  if (this.siteRules.length > 0) this.state.rules = true;
+  else delete this.state.rules;
+  this.state.version++;
+  this.state.mode_since = this.state.version;
+};
+FakeCrossfx.prototype.ruleFor = function (query) {
+  for (const print of ((query.u || '') + (query.y || '')).match(/.{16}/g) || []) {
+    const rule = this.siteRules.find((r) => r.print === print);
+    if (rule) return Object.assign({ rule: true }, rule.answer);
+  }
+  return {};
 };
 // `changes`: mode, rate, preserves_pitch, poll_ms, and `reverb` (an object merged into the
 // served one, starting from the 50 % values; null drops it).
@@ -133,7 +187,7 @@ FakeCrossfx.prototype.answer = function (host, port, apiPath, query, key) {
   if (parsed.i === this.state.instance && parsed.v === String(this.state.version) && parsed.k === '0') {
     return { status: 204, headers: proof, body: '' };
   }
-  const body = Object.assign({ app: 'CrossFX', api: 1 }, this.state);
+  const body = Object.assign({ app: 'CrossFX', api: 1 }, this.state, this.ruleFor(parsed));
   return { status: 200, headers: Object.assign({ 'Content-Type': 'application/json' }, proof), body: JSON.stringify(body) };
 };
 // The state queries one frame sent, by host (`player.crossfx.test` or `cdn.crossfx.test`).
@@ -241,4 +295,4 @@ function startServer() {
   });
 }
 
-module.exports = { startServer, KEY, PROOF, EVENTS, PORTS, LIVE_PORT, REVERB_AT };
+module.exports = { startServer, sitePrint, KEY, PROOF, EVENTS, PORTS, LIVE_PORT, REVERB_AT };

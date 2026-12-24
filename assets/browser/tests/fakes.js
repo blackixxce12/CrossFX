@@ -465,7 +465,18 @@ function FakeServer(state) {
   this.queries = [];
   this.status = 'up';   // 'up', 'busy' (503), 'noproof', 'notfound'
   this.latency = 1;
+  // The site rules of 1.3.0: a site's fingerprint -> what the frame's answer then says instead.
+  this.siteRules = {};
 }
+// The rule of the first fingerprint of `u`, then `y`, that has one; null without one.
+FakeServer.prototype.ruleFor = function (query) {
+  var prints = (query.u || '') + (query.y || '');
+  for (var i = 0; i < prints.length; i += 16) {
+    var rule = this.siteRules[prints.slice(i, i + 16)];
+    if (rule) return rule;
+  }
+  return null;
+};
 FakeServer.prototype.answer = function (parsed, headers) {
   this.queries.push({ path: parsed.path, query: parsed.query });
   if (this.status === 'busy') return { status: 503, responseHeaders: 'retry-after: 1\r\n', responseText: '' };
@@ -485,6 +496,9 @@ FakeServer.prototype.answer = function (parsed, headers) {
   }
   var body = { app: 'CrossFX', api: 1 };
   for (var name in this.state) if (name !== 'sites') body[name] = this.state[name];
+  var rule = this.state.rules ? this.ruleFor(q) : null;
+  for (var changed in rule || {}) body[changed] = rule[changed];
+  if (rule) body.rule = true;
   if (this.state.sites && q.k !== String(rev)) body.sites = this.state.sites;
   return { status: 200, responseHeaders: proof, responseText: JSON.stringify(body) };
 };
