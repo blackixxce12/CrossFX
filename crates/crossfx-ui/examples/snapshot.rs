@@ -25,8 +25,9 @@
 //! The files are named `<window>-<lang>-<face>.png`: `pro`, `lite` and `settings-<tab>` for each
 //! tab, `settings-audio-no-cable`, `settings-microphone-no-cable`, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
 //! Windows also `device-effects` and `device-effects-findings`, the dialog without and with both of
-//! its notices, and each notice about the devices in `pro-` and `lite-`.
+//! its notices, `cable-names` and `settings-audio-cable`, the button of that dialog, and each notice about the devices in `pro-` and `lite-`.
 
+use crossfx_core::cable_names::{self, CableNames, Named, Refusal, Wish};
 use crossfx_core::enhancers::{
     DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
     Spatial, VoiceClarity, findings,
@@ -37,6 +38,7 @@ use crossfx_core::{
     AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, ThemeMode, ViewMode,
     WindowsParity,
 };
+use crossfx_ui::dialogs::cable_names::CableNamesPane;
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::{
     AppLane, AppRow, DevicePriority, FontPane, GilroyFound, NavIcons, QuietOutputRow,
@@ -212,6 +214,11 @@ impl Shots<'_> {
         }
         if platform.device_effects {
             written += self.device_effects(platform, parity);
+            let mut settings = demo_settings(platform, SettingsTab::Audio, parity);
+            settings.cable_names = demo_cable_names();
+            written += self.settings("settings-audio-cable", &settings);
+            settings.cable_names_open = true;
+            written += self.settings("cable-names", &settings);
         }
         written
     }
@@ -642,6 +649,40 @@ fn demo_state() -> UiState {
         input_active: true,
         spectrum: [0.62, 0.71, 0.55, 0.48, 0.66, 0.52, 0.4, 0.33, 0.24, 0.15],
         ..UiState::default()
+    }
+}
+
+/// The virtual cable renamed, with Windows asking for an administrator to change more.
+fn demo_cable_names() -> CableNamesPane {
+    let side = |direction, now: &str, before: &str| Named {
+        id: String::new(),
+        name: now.to_owned(),
+        adapter: cable_names::ADAPTER.to_owned(),
+        direction,
+        now: cable_names::label(now, cable_names::ADAPTER),
+        before: cable_names::label(before, cable_names::ADAPTER),
+        users: false,
+    };
+    CableNamesPane {
+        wish: Wish {
+            names: true,
+            bare: true,
+        },
+        names: CableNames {
+            sides: vec![
+                side(DeviceDirection::Output, cable_names::OUTPUT, "CABLE Input"),
+                side(
+                    DeviceDirection::Output,
+                    cable_names::OUTPUT_16CH,
+                    "CABLE In 16ch",
+                ),
+                side(DeviceDirection::Input, cable_names::INPUT, "CABLE Output"),
+            ],
+            refused: Some(Refusal::AccessDenied),
+            microphone: Some(cable_names::label(cable_names::INPUT, cable_names::ADAPTER)),
+            ..CableNames::default()
+        },
+        ..CableNamesPane::default()
     }
 }
 

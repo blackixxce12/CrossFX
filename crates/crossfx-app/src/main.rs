@@ -1886,6 +1886,15 @@ impl<'a> Shell<'a> {
         }
     }
 
+    /// Settings ▸ Audio with the dialog "Cable names" open: the button of the notice about them.
+    fn open_cable_names(&mut self) {
+        self.open_settings();
+        if let Some(state) = &mut self.settings {
+            state.tab = dialogs::SettingsTab::Audio;
+            state.cable_names_open = true;
+        }
+    }
+
     /// Settings > Experimental > Audio input: the button of a microphone notice (1.2.1).
     fn open_audio_input(&mut self) {
         self.open_settings();
@@ -3032,6 +3041,9 @@ impl eframe::App for Shell<'_> {
                 UiAction::OpenSettings => self.open_settings(),
                 UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) if !self.pane_open() => {
                     self.open_device_effects();
+                }
+                UiAction::OpenNoticeLink(NoticeLink::CableNames) if !self.pane_open() => {
+                    self.open_cable_names();
                 }
                 UiAction::OpenNoticeLink(NoticeLink::AudioInput) if !self.pane_open() => {
                     self.open_audio_input();
@@ -6226,6 +6238,17 @@ mod popup_tests {
         shell.settings = None;
         shell.open_settings();
         assert!(!shell.settings.as_ref().expect("open").device_effects_open);
+    }
+
+    #[test]
+    fn the_notice_about_the_cable_s_names_opens_their_dialog() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_cable_names();
+        let state = shell.settings.as_ref().expect("Settings is open");
+        assert_eq!(state.tab, dialogs::SettingsTab::Audio);
+        assert!(state.cable_names_open);
     }
 
     #[test]

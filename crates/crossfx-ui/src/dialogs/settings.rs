@@ -57,6 +57,7 @@
 //! `CrossFX` Run value.
 
 use super::browser_extras::{self, Editing, ExtraItem, SITES};
+use super::cable_names::CableNamesPane;
 use super::device_effects::DeviceEffectsPane;
 use super::effect_setup::{OPTIONS, PORT_TICK};
 use super::output_calibration::CALIBRATE;
@@ -68,11 +69,11 @@ use crate::assets::{AssetCache, FxImage, rasterise};
 use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane};
 use crate::speed::Translate;
 use crate::state::{
-    BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
-    PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, RULE_BY_APP_FRONT, RULE_BY_APP_HEADING,
-    RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
-    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    BrowserSummary, CABLE_NAMES_BUTTON, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble,
+    GET_VB_CABLE, LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE,
+    OPEN_WINDOWS_SETTINGS, PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, RULE_BY_APP_FRONT,
+    RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET, SCRIPT_FETCHED_NOTICE,
+    STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1121,6 +1122,10 @@ pub struct SettingsState {
     /// [`SettingsAction::ShowDeviceEffects`] and [`SettingsAction::CloseDeviceEffects`], and set by
     /// the notice that leads to it.
     pub device_effects_open: bool,
+    /// The dialog "Cable names" (Windows, [`super::cable_names`]): what it says, live, and whether
+    /// it is open, as with "Device effects".
+    pub cable_names: CableNamesPane,
+    pub cable_names_open: bool,
     /// Settings ▸ General ▸ "Keyboard shortcuts".
     pub hotkeys: HotkeyPane,
     /// Settings ▸ Help: what the update check says.
@@ -1530,6 +1535,8 @@ impl SettingsState {
             effect_setup: None,
             device_effects: DeviceEffectsPane::default(),
             device_effects_open: false,
+            cable_names: CableNamesPane::default(),
+            cable_names_open: false,
             hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
             updates: UpdatesPane::default(),
             diagnostics: DiagnosticsPane::default(),
@@ -1920,6 +1927,16 @@ pub enum SettingsAction {
     /// "Open Windows settings": the page of the device with this endpoint ID there.
     OpenWindowsSettings(String, DeviceDirection),
 
+    // ---- the dialog "Cable names" ([`super::cable_names`]; Windows) ----------------------------
+    /// Settings ▸ Audio ▸ "Cable names…": open the dialog over the window.
+    ShowCableNames,
+    /// The dialog's ✕ or Escape.
+    CloseCableNames,
+    /// Its two switches, as they are to be.
+    SetCableNames(crossfx_core::cable_names::Wish),
+    /// "Change as administrator…": the elevated helper does what Windows refused CrossFX.
+    ChangeCableNamesAsAdministrator,
+
     /// A click on a greyed microphone, with no virtual cable installed.
     MicrophoneNeedsCable,
     /// Settings ▸ Audio ▸ "Level", for the real output with this endpoint ID
@@ -2058,7 +2075,9 @@ impl<'a> SettingsDialog<'a> {
         let input_details = self.state.input_mode_details;
         let effects = self.state.device_effects_open;
         let setup = self.state.effect_setup.as_ref();
-        let covered = details.is_some() || input_details.is_some() || effects || setup.is_some();
+        let cable = self.state.cable_names_open;
+        let covered =
+            details.is_some() || input_details.is_some() || effects || cable || setup.is_some();
 
         // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
         // disabled, at full strength, since the dialog's own backdrop dims it.
@@ -2085,6 +2104,17 @@ impl<'a> SettingsDialog<'a> {
         if effects {
             let shown = super::device_effects::DeviceEffectsDialog::new(&self.state.device_effects)
                 .show(ui, outer, palette, assets, id.with("device-effects"));
+            for action in shown.actions {
+                response.push(action);
+            }
+        } else if cable {
+            let shown = super::cable_names::CableNamesDialog::new(&self.state.cable_names).show(
+                ui,
+                outer,
+                palette,
+                assets,
+                id.with("cable-names"),
+            );
             for action in shown.actions {
                 response.push(action);
             }
@@ -2610,6 +2640,31 @@ pub fn title_row_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rect {
     )
 }
 
+/// "Cable names…": at the left of `button`, the title row's own, as wide as its `label` needs and
+/// the title of the pane, "Audio", leaves.
+#[must_use]
+pub fn beside_title_row_button_rect(ctx: &Context, pane: Rect, button: Rect, label: &str) -> Rect {
+    let (text, title) = ctx.fonts_mut(|fonts| {
+        let mut width = |text: String, font| {
+            fonts
+                .layout_no_wrap(text, font, Color32::PLACEHOLDER)
+                .size()
+                .x
+        };
+        (
+            width(label.to_owned(), normal_font()),
+            width(tr("Audio"), title_font()),
+        )
+    });
+    let right = button.left() - 10.0;
+    let room = right - pane_title_rect(pane).left() - title - 10.0;
+    let width = (text + TITLE_HEIGHT).min(room.max(0.0));
+    Rect::from_min_max(
+        pos2(right - width, button.top()),
+        pos2(right, button.bottom()),
+    )
+}
+
 /// The label of the button under what is said of the real output's volume.
 fn level_label(quiet: &QuietOutputRow) -> String {
     if quiet.kept {
@@ -2684,6 +2739,16 @@ fn audio_pane(
             .clicked()
         {
             response.push(SettingsAction::ShowDeviceEffects);
+        }
+        if state.cable_names.offered() {
+            let label = tr(CABLE_NAMES_BUTTON);
+            let rect = beside_title_row_button_rect(ui.ctx(), pane, rect, &label);
+            if TextButton::new(&label)
+                .show(ui, rect, palette, id.with("cable-names-button"))
+                .clicked()
+            {
+                response.push(SettingsAction::ShowCableNames);
+            }
         }
     }
     ui.painter().rect_filled(

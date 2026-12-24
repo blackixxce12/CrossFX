@@ -247,6 +247,8 @@ pub(super) enum OnShown {
     /// The driver offer reached the window (`Settings::driver_offer_done = true`): a hidden start
     /// that exits before the window ever shows it leaves the offer pending for the next run.
     DriverOffer,
+    /// The notice of the virtual cable's new names (`Settings::cable_names_told = true`).
+    CableNamed,
 }
 
 /// A notice raised while the window was out of sight, for the first time it is in sight.
@@ -992,6 +994,7 @@ impl App {
             OnShown::RestartSeen(mark) => self.settings.fxvad_restart_seen = Some(mark),
             OnShown::UpgradeShown => self.settings.audio_mode_notice = Some(UpgradeNotice::Shown),
             OnShown::DriverOffer => self.settings.driver_offer_done = true,
+            OnShown::CableNamed => self.settings.cable_names_told = true,
         }
         self.persist_settings();
     }

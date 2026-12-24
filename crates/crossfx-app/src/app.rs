@@ -54,6 +54,7 @@ use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod alerts;
 pub(crate) mod apo;
+mod cable_names;
 mod device_notices;
 mod driver;
 pub mod driver_setup;
@@ -592,6 +593,8 @@ pub struct App {
     input_device_facts: Vec<crossfx_core::messages::InputDeviceFacts>,
     /// What is known of the devices' effects (Windows, `AudioToUi::DeviceEffects`).
     device_effects: crossfx_core::enhancers::DeviceEffects,
+    /// The virtual cable's names ([`cable_names`]).
+    cable_naming: cable_names::CableNaming,
     /// What the user is told of both ([`device_notices`]).
     device_notices: device_notices::DeviceNotices,
     /// The stage ordering the selected voice preset names, as last told to the audio thread.
@@ -945,6 +948,7 @@ impl App {
             microphone_facts: None,
             input_device_facts: Vec::new(),
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
+            cable_naming: cable_names::CableNaming::default(),
             device_notices: device_notices::DeviceNotices::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets,
@@ -1225,6 +1229,7 @@ impl App {
         self.poll_apo_helper();
         self.poll_effect_setup();
         self.poll_driver_setup(now);
+        self.poll_cable_helper();
 
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
@@ -1658,6 +1663,7 @@ impl App {
                 self.levelled(label, outcome, Instant::now());
             }
             AudioToUi::DeviceEffects(effects) => self.device_effects_heard(effects, Instant::now()),
+            AudioToUi::CableNames(names) => self.cable_names_heard(names),
         }
     }
 
@@ -2198,7 +2204,7 @@ impl App {
                 self.open_windows_settings(&device, DeviceDirection::Output);
             }
             // The window opens the dialog.
-            UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) => {
+            UiAction::OpenNoticeLink(NoticeLink::DeviceEffects | NoticeLink::CableNames) => {
                 self.state.dismiss_notification();
             }
             // The window opens Settings > Experimental > Audio input.
@@ -4317,6 +4323,7 @@ impl App {
             microphone_facts: None,
             input_device_facts: Vec::new(),
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
+            cable_naming: cable_names::CableNaming::for_tests(),
             device_notices: device_notices::DeviceNotices::for_tests(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets: InputPresetStore::with_dirs(
@@ -5797,6 +5804,9 @@ fn startup_messages(settings: &Settings) -> Vec<UiToAudio> {
     if settings.pc_sound_in_mic {
         messages.push(UiToAudio::SetPcSoundInMic(true));
     }
+    if crossfx_core::PLATFORM == crossfx_core::Platform::WINDOWS {
+        messages.push(UiToAudio::SetCableNames(settings.cable_names_wish()));
+    }
     messages
 }
 
@@ -7206,6 +7216,19 @@ impl App {
             // The dialog "Device effects": a state of the pane, and nothing of Windows is changed.
             A::ShowDeviceEffects => state.device_effects_open = true,
             A::CloseDeviceEffects => state.device_effects_open = false,
+            // The dialog "Cable names".
+            A::ShowCableNames => state.cable_names_open = true,
+            A::CloseCableNames => state.cable_names_open = false,
+            A::SetCableNames(wish) => {
+                self.set_cable_names(*wish);
+                state.settings.cable_names = wish.names;
+                state.settings.cable_names_bare = wish.bare;
+                state.cable_names = self.cable_names_pane();
+            }
+            A::ChangeCableNamesAsAdministrator => {
+                self.change_cable_names_as_administrator();
+                state.cable_names = self.cable_names_pane();
+            }
             A::KeepDeviceEffect(finding) => {
                 self.keep_device_effect(finding);
                 state.device_effects = self.device_effects_pane();
@@ -7414,6 +7437,7 @@ impl App {
         if state.device_effects_open {
             state.device_effects = self.device_effects_pane();
         }
+        state.cable_names = self.cable_names_pane();
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state
@@ -11556,6 +11580,12 @@ mod tests {
                 },
                 UiToAudio::SetEchoCancel(true),
             ]
+            .into_iter()
+            .chain(
+                (crossfx_core::PLATFORM == crossfx_core::Platform::WINDOWS)
+                    .then(|| UiToAudio::SetCableNames(settings.cable_names_wish())),
+            )
+            .collect::<Vec<_>>()
         );
     }
 
