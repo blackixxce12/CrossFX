@@ -2461,3 +2461,132 @@ fn the_room_to_level_and_a_bypassed_lane_are_told() {
     let told = quiet(&mut desk).expect("told");
     assert!(told.1);
 }
+
+// ---- the APO mode ------------------------------------------------------------------------------
+
+/// The effect set up on the speakers.
+fn effect_on_the_speakers() -> crate::wasapi::apo::ApoProbe {
+    super::apo_mode::usable_probe(&[speakers().id.as_str()])
+}
+
+/// The output mode, as the user chooses it.
+fn choose(desk: &mut Desk, mode: AudioMode) {
+    desk.h.send(UiToAudio::SetAudioMode(mode));
+}
+
+#[test]
+fn a_levelled_device_is_as_loud_in_apo_mode_and_back_from_it() {
+    // The slider the lane is left at, music or silence around the changes, and where the user
+    // turns the speakers in APO mode.
+    for (percent, peak, turned) in [
+        (100.0, 0.3, None),
+        (100.0, 0.0, None),
+        (60.0, 0.3, Some(30.0)),
+        (8.0, 0.3, None),
+        (60.0, 0.0, Some(80.0)),
+    ] {
+        let case = format!("{percent}, {peak}, {turned:?}");
+        let (mut desk, _) = levelled();
+        desk.slide(percent);
+        desk.play(1.2, peak);
+        let before = desk.music();
+        desk.loudest();
+        let writes = desk.written().len();
+        desk.h.fake().apo_probe = effect_on_the_speakers();
+
+        choose(&mut desk, AudioMode::Apo);
+        desk.play(4.0, peak);
+        let mode = desk.h.engine.mode.as_ref().and_then(|mode| mode.effective);
+        assert_eq!(mode, Some(Entry::Apo), "{case}");
+        assert_eq!(desk.h.defaults(OUT), all_roles(&speakers().id), "{case}");
+        // No lane is left to make up for the level: the device itself is at what was heard.
+        assert!(desk.h.engine.lanes.output.stream.is_none());
+        let real = desk.level(&speakers().id).master;
+        assert!(near(real, before), "{case}: {real} for {before}");
+        assert!(
+            desk.written()[writes..]
+                .iter()
+                .all(|id| *id == speakers().id),
+            "{case}: only the device itself is moved"
+        );
+        assert!(desk.loudest() <= before + TOLERANCE, "{case}: louder");
+        assert!(near(desk.music(), before), "{case}");
+
+        let mut expected = before;
+        if let Some(turned) = turned {
+            desk.move_real(turned);
+            desk.play(1.0, peak);
+            expected = desk.level(&speakers().id).master;
+            assert!(near(desk.music(), expected), "{case}: the user's own");
+            desk.loudest();
+        }
+        choose(&mut desk, AudioMode::Auto);
+        desk.play(6.0, peak);
+        assert!(desk.h.engine.lanes.output.stream.is_some(), "{case}");
+        let (heard, loudest) = (desk.music(), desk.loudest());
+        assert!(near(heard, expected), "{case}: {heard} for {expected}");
+        assert!(loudest <= expected + TOLERANCE, "{case}: {loudest}");
+    }
+}
+
+#[test]
+fn a_device_a_killed_run_left_up_is_lowered_as_the_next_one_starts_in_apo_mode() {
+    let (mut desk, _) = levelled();
+    let before = desk.music();
+    assert!(desk.level(&speakers().id).master > before + TOLERANCE);
+    // Killed in the lane, and on its way into APO mode: every step of that.
+    let devices = desk.mixer().devices.clone();
+    let up = (devices, desk.h.fake().levels.clone());
+    desk.h.fake().apo_probe = effect_on_the_speakers();
+    choose(&mut desk, AudioMode::Apo);
+    desk.play(4.0, 0.3);
+    let mut moments = std::mem::take(&mut desk.mixer().moments);
+    moments.push(up);
+    for (devices, levels) in moments {
+        // Windows' default as the killed run left it, or moved to the speakers since.
+        for default in [fxsound(), speakers()] {
+            let mut h = harness_recorded(
+                vec![speakers(), headphones(), fxsound(), microphone()],
+                all_roles(&default.id),
+                all_roles(&microphone().id),
+                &StartOptions {
+                    audio_mode: AudioMode::Apo,
+                    ..StartOptions::default()
+                },
+                PerDirection {
+                    output: Some(fxsound().id),
+                    input: None,
+                },
+            );
+            h.fake().gain = None;
+            h.fake().apo_probe = effect_on_the_speakers();
+            h.fake().levels = levels.clone();
+            h.engine.levels = level::parse(&level::render(&levels));
+            let mixer = Arc::clone(&h.fake().mixer);
+            {
+                let mut mixer = mixer.lock().expect("the mixer");
+                mixer.devices.clone_from(&devices);
+                mixer.default.clone_from(&default.id);
+                mixer.loudest = f32::NEG_INFINITY;
+            }
+            let mut after = Desk { h, mixer };
+            after.h.start();
+            // The device the settings keep, which the application names at its start.
+            after.h.send(UiToAudio::SelectDevice {
+                node_name: speakers().id,
+                direction: OUT,
+            });
+            // Past the engine's patience with a default left on a virtual device: the calls' one.
+            after.play(4.0, 0.3);
+            let mode = after.h.engine.mode.as_ref().and_then(|mode| mode.effective);
+            assert_eq!(mode, Some(Entry::Apo));
+            assert_eq!(after.h.defaults(OUT), all_roles(&speakers().id));
+            let (heard, loudest) = (after.music(), after.loudest());
+            assert!(near(heard, before), "{heard} for {before}, {levels:?}");
+            // Between the kill and the start nobody was there to lower it: not CrossFX's sound.
+            if default == fxsound() {
+                assert!(loudest <= before + TOLERANCE, "{loudest} for {before}");
+            }
+        }
+    }
+}
