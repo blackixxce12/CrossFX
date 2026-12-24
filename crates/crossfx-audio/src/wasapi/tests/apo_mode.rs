@@ -1875,7 +1875,7 @@ fn an_effect_that_passes_the_sound_through_and_the_original_fxsound_claim_no_cal
     h.tick(Duration::from_millis(250));
     assert!(!claims_nothing(&h), "set up anew in a format it plays");
 
-    h.fake().original = Some(r"C:\Program Files\FxSound LLC\FxSound\FxSound.exe".to_owned());
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
     h.tick(ORIGINAL_EVERY);
     h.tick(Duration::from_millis(250));
     assert!(claims_nothing(&h));
