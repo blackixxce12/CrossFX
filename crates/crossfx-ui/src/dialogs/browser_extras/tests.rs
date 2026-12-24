@@ -348,6 +348,27 @@ fn what_needs_the_newer_script_says_so_while_an_older_one_polls_above_the_update
 }
 
 #[test]
+fn the_reverb_and_the_site_rules_say_that_live_streams_are_left_alone() {
+    let state = state(ADDITIONS_SCRIPT_REV);
+    let items = browser_items(&english, &state);
+    let lines = texts(&items);
+    let from = |caption: &str| {
+        let at = lines.iter().position(|line| *line == caption);
+        at.expect("the caption")
+    };
+    // The reverb's switches stand above the sites, and the sites above the keys.
+    let (reverb, sites, keys) = (from(REVERB_ALSO_IN), from(SITES), from(PAGE_KEYS));
+    for group in [&lines[reverb..sites], &lines[sites..keys]] {
+        assert!(
+            group
+                .iter()
+                .any(|line| line.to_lowercase().contains("live streams")),
+            "{group:?}"
+        );
+    }
+}
+
+#[test]
 fn hidden_modes_hide_the_additions_and_the_power_off_is_said() {
     let mut state = with_rules([rule("youtube.com", SpeedMode::Original, None)]);
     state.settings.power = false;

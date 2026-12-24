@@ -62,9 +62,9 @@ pub const KEEP_PITCH_NOTE: &str = "The speed changes without making voices and m
 /// The caption over R-11's two switches, which are named as their modes are.
 pub const REVERB_ALSO_IN: &str = "Also add the reverb in:";
 /// The line under them.
-pub const REVERB_ALSO_IN_NOTE: &str = "Every video and track in the browser then gets the \
-                                       reverb, speech too. Where the browser cannot add it \
-                                       itself, CrossFX adds it to everything it plays.";
+pub const REVERB_ALSO_IN_NOTE: &str = "Videos and tracks in the browser then get the reverb, \
+                                       speech too; live streams do not. Where the browser cannot \
+                                       add it itself, CrossFX adds it to everything it plays.";
 /// While an older script polls: it knows the reverb with a speed only.
 pub const REVERB_NEEDS_SCRIPT: &str =
     "The reverb in Normal needs the newer browser script. Update it below.";
@@ -73,9 +73,9 @@ pub const REVERB_ALSO_MODES: [SpeedMode; 2] = [SpeedMode::Original, SpeedMode::S
 
 /// R-6's heading.
 pub const SITES: &str = "Sites";
-/// What the list is for.
-pub const SITES_NOTE: &str =
-    "A site added here has a speed mode of its own, whatever mode CrossFX is in.";
+/// What the list is for, and what no rule changes: the script leaves live streams alone.
+pub const SITES_NOTE: &str = "A site added here has a speed mode of its own, whatever mode CrossFX \
+                              is in. Live streams play as they are.";
 /// How far a rule reaches.
 pub const SITES_REACH: &str = "A rule also covers the site's subdomains and its players embedded \
                                in other pages. With the power off no rule applies.";
