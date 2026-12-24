@@ -379,9 +379,8 @@ impl App {
                 );
                 self.apo_helper = None;
                 self.apo_busy = false;
-                self.apo_completion_pending = false;
+                self.await_apo_completion(run.input, false);
                 self.apo_input_setup = false;
-                self.apo_input_completion = false;
                 self.apo_run = None;
                 if run.input {
                     self.end_microphone_run(None);
@@ -501,6 +500,16 @@ impl App {
         }
     }
 
+    /// Whether the engine still has to see the end of a run that has just ended. The end of an
+    /// earlier microphone's run is waited for on: an output's run is no word on that one, and
+    /// without the wait nothing would ever take [`Self::microphone_run`] off the record.
+    fn await_apo_completion(&mut self, input: bool, completing: bool) {
+        if input || self.microphone_run.is_none() {
+            self.apo_completion_pending = completing;
+            self.apo_input_completion = completing && input;
+        }
+    }
+
     /// Take a finished helper run's result, when its thread has finished: notices, `RefreshApo`
     /// and the choice that follows (called from [`App::poll_audio_at`]). Returns whether a run
     /// finished this tick.
@@ -517,11 +526,11 @@ impl App {
                 // `apo_suspended` is never left behind.
                 self.apo_helper = None;
                 self.apo_busy = false;
-                self.apo_completion_pending = false;
                 self.apo_input_setup = false;
-                self.apo_input_completion = false;
                 let run = self.apo_run.take();
-                if run.as_ref().is_some_and(|run| run.input) {
+                let input = run.as_ref().is_some_and(|run| run.input);
+                self.await_apo_completion(input, false);
+                if input {
                     self.end_microphone_run(None);
                 }
                 self.hold_microphone_as_needed();
@@ -545,8 +554,7 @@ impl App {
                 finished.run.command,
                 ApoCommand::Register | ApoCommand::Repair
             );
-        self.apo_completion_pending = completing;
-        self.apo_input_completion = completing && finished.run.input;
+        self.await_apo_completion(finished.run.input, completing);
         self.apo_input_setup = false;
         self.apo_run = None;
         // The engine may still have to see the end of an earlier microphone's run: how the output's

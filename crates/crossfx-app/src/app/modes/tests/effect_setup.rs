@@ -977,3 +977,39 @@ fn the_meters_let_go_of_the_microphone_while_the_helper_runs() {
     wait_for_helper(&mut a);
     assert!(a.microphone_held, "and take it again afterwards");
 }
+
+#[test]
+fn an_outputs_run_does_not_leave_the_microphones_run_on_the_record_for_good() {
+    let _guards = alone();
+    for result in [
+        ApoHelperResult::Cancelled,
+        ApoHelperResult::Changed,
+        ApoHelperResult::Failed(1),
+    ] {
+        next_result(ApoHelperResult::Changed);
+        set_plan(vec![microphone(OTHER_GUID, false)], Vec::new());
+        let mut a = with_microphone("engaged", true, MIC_GUID, &[THIRD_GUID]);
+        select(&mut a, OTHER, "not_set_up", false);
+        open(&mut a, Side::Microphone);
+        a.apply_effect_setup();
+        wait_for_helper(&mut a);
+        // The engine has not seen the microphone's effect yet when the output's run ends.
+        let speakers = plug_speakers_in(&mut a, true);
+        set_plan(Vec::new(), vec![speakers]);
+        open(&mut a, Side::Output);
+        a.tick_effect_setup(BLOCK_EXCLUSIVE);
+        next_result(result.clone());
+        a.apply_effect_setup();
+        wait_for_helper(&mut a);
+        for _ in 0..3 {
+            select(&mut a, OTHER, "engaged", true);
+        }
+        // Another microphone, set up as well, is recorded once the user picks it.
+        a.users_microphone = Some(MIC.to_owned());
+        for _ in 0..3 {
+            select(&mut a, MIC, "engaged", true);
+        }
+        assert!(a.microphone_run.is_none(), "{result:?}");
+        assert_eq!(due(&a), MIC_GUID, "{result:?}");
+    }
+}
