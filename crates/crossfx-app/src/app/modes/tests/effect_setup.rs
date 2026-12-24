@@ -527,6 +527,44 @@ fn another_microphone_in_use_takes_the_ticks_away_before_anything_is_asked() {
 }
 
 #[test]
+fn with_microphone_processing_off_the_button_says_so_and_asks_for_nothing() {
+    let _guards = alone();
+    next_result(ApoHelperResult::Changed);
+    let device = with_vendor(microphone(MIC_GUID, false), None);
+    set_plan(vec![device], Vec::new());
+    for ticked in [INSTEAD, Consent::default()] {
+        let mut a = with_microphone("vendor_effects", false, "", &[]);
+        open(&mut a, Side::Microphone);
+        a.tick_effect_setup(ticked);
+        // Switched off while the options are open.
+        a.settings.input_enabled = false;
+        let _ = a.drain_events();
+        a.apply_effect_setup();
+        assert!(!a.apo_busy());
+        assert_eq!(
+            note(&a),
+            Some(SetupNote::Said("Microphone processing is off".to_owned()))
+        );
+        let said = notices(&a.drain_events());
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(due(&a), "");
+        // What was ticked is still there for when it is on again.
+        assert_eq!(a.effect_setup_view().map(|view| view.ticked), Some(ticked));
+    }
+    // The output has nothing to do with it.
+    let mut a = with_microphone("vendor_effects", false, "", &[]);
+    a.settings.input_enabled = false;
+    let speakers = plug_speakers_in(&mut a, true);
+    set_plan(Vec::new(), vec![speakers]);
+    assert!(runs().is_empty());
+    open(&mut a, Side::Output);
+    a.tick_effect_setup(BLOCK_EXCLUSIVE);
+    a.apply_effect_setup();
+    wait_for_helper(&mut a);
+    assert_eq!(runs().len(), 1);
+}
+
+#[test]
 fn an_old_or_missing_helper_is_never_run_with_choices() {
     let _guards = alone();
     next_result(ApoHelperResult::Changed);

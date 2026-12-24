@@ -402,6 +402,12 @@ impl App {
             return;
         };
         let side = open.view.side;
+        // With the microphone's processing off none is due, so the helper would be asked about no
+        // microphone at all. The options can be open all the same, from Details or from before.
+        if side == Side::Microphone && !self.settings.input_enabled {
+            self.note_in_effect_setup(tr("Microphone processing is off"));
+            return;
+        }
         // Consent is about one device: where another took its place since the last tick, the
         // dialog turns to that one, unticked.
         if self.effect_device(side).map(|(endpoint, _)| endpoint) != open.endpoint {
