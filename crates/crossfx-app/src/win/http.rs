@@ -14,11 +14,11 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
     WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_ETAG,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -177,6 +177,11 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
         if answer.status != 200 {
             return Ok(answer);
         }
+        // WinHTTP takes a connection that closes early for the end of the body. A packed body comes
+        // out longer than the length on the wire, so that less than it is a broken answer either way.
+        let promised = header(raw, WINHTTP_QUERY_CONTENT_LENGTH)
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         let mut chunk = vec![0_u8; 16 * 1024];
         loop {
             let mut read = 0_u32;
@@ -188,6 +193,9 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
             )
             .map_err(|e| failed(&e))?;
             if read == 0 {
+                if answer.body.len() < promised {
+                    return Err(Failure::other("the answer broke off"));
+                }
                 return Ok(answer);
             }
             answer.body.extend_from_slice(&chunk[..read as usize]);

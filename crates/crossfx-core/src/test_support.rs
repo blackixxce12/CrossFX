@@ -587,7 +587,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(all_sleeping_within(&pids, Duration::ZERO), "{pids:?}");
         drop((through_setpriv, watched));
-        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), []);
+        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), [0_u32; 0]);
     }
 
     #[test]
@@ -603,7 +603,7 @@ mod tests {
         .join();
         assert!(unwound.is_err());
         let pids = receiver.recv().expect("the ids");
-        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), []);
+        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), [0_u32; 0]);
     }
 
     #[test]
@@ -721,7 +721,7 @@ mod tests {
         let (mut process, pids) = child_half("panic");
         let status = process.wait().expect("the child half ended");
         assert!(!status.success(), "its test panicked, so it failed");
-        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), []);
+        assert_eq!(still_sleeping_after(&pids, Duration::ZERO), [0_u32; 0]);
     }
 
     #[test]
@@ -735,6 +735,6 @@ mod tests {
         process.wait().expect("the child half ended");
         // What is left is the kernel's `setpriv` signal and the watchdog — on Windows the
         // watchdog alone: no destructor ran.
-        assert_eq!(still_sleeping_after(&pids, Duration::from_secs(10)), []);
+        assert_eq!(still_sleeping_after(&pids, Duration::from_secs(10)), [0_u32; 0]);
     }
 }

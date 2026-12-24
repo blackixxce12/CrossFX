@@ -916,7 +916,7 @@ mod tests {
         for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let height = (LOGO_HEIGHT * scale).round() as usize;
             let small = shape(LOGO, height).expect("drawn");
-            let [width, high] = small.size();
+            let [width, high] = small.resolution();
             assert_eq!(high, height);
             let proportions = width as f32 / height as f32;
             assert!((proportions - 1590.0 / 628.0).abs() < 0.5 / height as f32 + 1e-3);

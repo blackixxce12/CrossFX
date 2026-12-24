@@ -922,15 +922,18 @@ fn a_file_that_cannot_be_used_is_refused_whole_with_its_sentence_and_changes_not
 /// does nothing either.
 #[test]
 fn the_pages_still_to_come_are_not_offered() {
-    use crossfx_ui::dialogs::output_calibration::{
-        CatalogueAction, HearingAction, MicFileAction, SubwooferAction,
-    };
+    use crossfx_ui::dialogs::output_calibration::{HearingAction, MicFileAction, SubwooferAction};
     let (mut wizard, now) = open(stereo());
-    assert_eq!(wizard.view().offers, Offers::default());
+    assert_eq!(
+        wizard.view().offers,
+        Offers {
+            catalogue: true,
+            ..Offers::default()
+        }
+    );
     for action in [
         OcAction::Hearing(HearingAction::Open),
         OcAction::MicFile(MicFileAction::Open),
-        OcAction::Catalogue(CatalogueAction::Open),
         OcAction::Subwoofer(SubwooferAction::Open),
     ] {
         assert!(wizard.act(action, now).is_empty(), "{action:?}");

@@ -254,7 +254,11 @@ impl Shelf {
             if let Some((list, problem)) = outcome {
                 self.job = None;
                 self.state.busy = None;
-                self.state.problem = problem;
+                // A list read after a failed download does not unsay the failure; reading that was
+                // asked for began by clearing it.
+                if problem.is_some() || busy == Busy::Downloading {
+                    self.state.problem = problem;
+                }
                 changed = true;
                 if list.is_some() {
                     self.state.list = list;

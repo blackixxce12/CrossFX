@@ -34,6 +34,9 @@ pub const LINE_LIMIT: usize = 64 * 1024;
 pub const FEWEST_PROFILES: usize = 1000;
 /// The most models a search finds.
 pub const MOST_FOUND: usize = 50;
+/// How many profiles of one model are kept: several times what the real list has for any, so that
+/// a bad list cannot fill the window's page without end.
+const MOST_PROFILES: usize = 60;
 
 /// The longest texts kept, in characters.
 const MOST_NAME_CHARS: usize = 100;
@@ -232,6 +235,7 @@ impl Catalogue {
                     let details = profile.details.to_lowercase();
                     (author != FIRST_AUTHOR, author, details)
                 });
+                profiles.truncate(MOST_PROFILES);
                 let name_key = letters(&name);
                 let full_key = letters(&vendor) + &name_key;
                 Some(Model {
@@ -686,6 +690,27 @@ mod tests {
                 ("zed", ""),
             ]
         );
+    }
+
+    #[test]
+    fn a_model_keeps_no_more_profiles_than_a_page_can_hold() {
+        let mut lines = filler();
+        lines.push(vendor("many", "Many"));
+        lines.push(product("many::one", "many", "One"));
+        for index in 0..=MOST_PROFILES {
+            lines.push(eq(
+                &format!("many::one::{index}"),
+                "many::one",
+                &format!("Author {index:03}"),
+                "",
+            ));
+        }
+        lines.push(eq("many::one::first", "many::one", "oratory1990", ""));
+        let list = read(lines);
+        let found = list.search("many one");
+        let profiles = &list.model(found.models[0]).unwrap().profiles;
+        assert_eq!(profiles.len(), MOST_PROFILES);
+        assert_eq!(profiles[0].author, "oratory1990");
     }
 
     #[test]
