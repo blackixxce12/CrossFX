@@ -774,6 +774,20 @@ fn a_tone_is_not_played_again_by_the_channel_check() {
     assert_eq!(louder.sound, ProbeSound::Channel(0));
 }
 
+/// The channel check left halfway still plays what it was trying: the tones must not.
+#[test]
+fn the_tones_pass_through_what_is_saved_alone() {
+    let (mut wizard, now) = open_with(context());
+    wizard.act(OcAction::Begin, now);
+    wizard.act(OcAction::Listen(Listener::SeparateSpeakers), now);
+    wizard.act(OcAction::Level(0, -6.0), now);
+    wizard.act(OcAction::Back, now);
+    wizard.act(OcAction::Back, now);
+    assert_eq!(wizard.page(), OcPage::Start);
+    let commands = act(&mut wizard, HearingAction::Open, now);
+    assert!(commands.contains(&Command::Preview(None)), "{commands:?}");
+}
+
 #[test]
 fn a_saved_check_is_removed_alone_and_the_entry_with_it_when_nothing_else_is_in_it() {
     let mut both = saved_profile();

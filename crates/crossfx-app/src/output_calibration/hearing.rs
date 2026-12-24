@@ -192,6 +192,9 @@ impl Wizard {
                     ..State::default()
                 };
                 self.go(OcPage::Hearing, &mut commands);
+                // A channel check left halfway still plays what it was trying: the tones are heard
+                // through what is saved, which is what the gains are added to.
+                commands.push(Command::Preview(None));
             }
             return commands;
         }
