@@ -204,7 +204,9 @@ function createCrossfx(env) {
   const SEEN_WRITE_EVERY_MS = 3600 * 1000;
   const SEEN_FUTURE_SLACK_MS = 24 * 3600 * 1000;
   const BUSY_RECENT_MS = 5000;
-  const FAILSAFE_MS = 3000;
+  const FAILSAFE_MS = 3000;              // no valid answer this long: the page's own speed again,
+  const LATE_FAILSAFE_MS = 10000;        // or this long when CrossFX's port is only late or busy
+  const HELD_MS = 2000;                  // a timer this late was held up: the PC slept, the tab was frozen
   const DEFAULT_POLL_MS = 500;
   const MIN_POLL_MS = 250;
   const MAX_POLL_MS = 5000;
@@ -613,8 +615,11 @@ function createCrossfx(env) {
   const net = {
     lastGoodPort: 0,
     lastValidAt: -Infinity,
-    failStreak: 0,               // consecutive rounds without a valid answer
-    streakStartAt: 0,            // when the first of them started
+    failStreak: 0,               // consecutive rounds without a valid answer that asked every port
+    lates: 0,                    // the others: the last good port was late or busy, a state in force
+    refused: false,              // that port refused the connection in the round before
+    held: false,                 // the fail-safe's time began anew after its timer was held up
+    streakStartAt: 0,            // when the first round without an answer started
     inFlight: false,
     again: false,                // a kick arrived while a round was in flight
     lastRoundAt: -Infinity,
@@ -4012,10 +4017,11 @@ function createCrossfx(env) {
   }
   // One answer: 'valid' (with its body, or null for a 204), 'busy' (a 503), 'refused' (a
   // connection error), 'bare' (no header text at all: ScriptCat in Firefox hands over many a 204
-  // that way, b11; it proves nothing and nothing in it is believed), or 'miss' (a 404, no proof,
-  // not CrossFX, unparsable, a timeout).
+  // that way, b11; it proves nothing and nothing in it is believed), 'late' (a timeout: nothing at
+  // all in 1.5 s), or 'miss' (a 404, no proof, not CrossFX, unparsable).
   function classify(kind, response) {
     if (kind === 'error') return { kind: 'refused' };
+    if (kind === 'timeout') return { kind: 'late' };
     if (kind !== 'load') return { kind: 'miss' };
     const status = safeRead(response, 'status');
     if (status === 503) return { kind: 'busy' };
@@ -4111,15 +4117,21 @@ function createCrossfx(env) {
   // before the other candidates: on Windows a closed port takes the whole request timeout, and
   // three of them outlast the fail-safe. BARE_RETRIES a round, whatever the ports; a bare answer
   // after that is a miss.
+  // For the same reason a round does not go on through the others when the port that last answered
+  // is late or busy while a state is in force: a browser or an extension that hangs for a moment is
+  // far more likely than a CrossFX that moved, and the search would keep the script from hearing
+  // CrossFX for another 4.5 s. The first such round ends there and that port is asked again; each
+  // later one tries one of the others, in turn, so that a CrossFX that did move is found too.
   function runRound(path, makeQuery, done) {
     const order = searchOrder();
     const lastGood = net.lastGoodPort;
-    const result = { ok: false, port: 0, body: null, saw503: false, lastGoodRefused: false };
+    const result = { ok: false, port: 0, body: null, saw503: false, lastGoodRefused: false, lastGoodLate: false };
     let query = makeQuery(false);
     let index = 0;
+    let end = order.length;
     let bare = 0;
     const next = function () {
-      if (index >= order.length) {
+      if (index >= end) {
         done(result);
         return;
       }
@@ -4136,6 +4148,13 @@ function createCrossfx(env) {
         }
         if (outcome.kind === 'busy') result.saw503 = true;
         if (outcome.kind === 'refused' && port === lastGood) result.lastGoodRefused = true;
+        if ((outcome.kind === 'late' || outcome.kind === 'busy') && port === lastGood && stateInForce()) {
+          result.lastGoodLate = true;
+          net.lates++;
+          const others = order.length - 1;
+          index = net.lates > 1 && others > 0 ? 1 + (net.lates - 2) % others : end;
+          if (index < end) end = index + 1;
+        }
         if (outcome.kind === 'bare' && bare < BARE_RETRIES) {
           bare++;
           if (bare === 1) {
@@ -4185,16 +4204,47 @@ function createCrossfx(env) {
     restoreAll();
     dropPageTools();
   }
-  // The 3 s rule, for rounds still waiting on a request and for busy rounds: restore 3 s after
-  // the later of the last valid answer and the start of the first unanswered round.
+  // The rule for rounds still waiting on a request and for busy rounds: restore 3 s after the
+  // later of the last valid answer and the start of the first unanswered round, or 10 s while the
+  // port that last answered is only late or busy. CrossFX says goodbye itself when it quits, so
+  // this is for one that crashed; and on Windows, where a closed port refuses after 2 s and so is
+  // late too, nothing else tells such a crash from a browser that hangs for some seconds.
+  function silentSince() {
+    return net.lastValidAt > net.streakStartAt ? net.lastValidAt : net.streakStartAt;
+  }
+  function silenceAllowed() {
+    return net.lates > 0 ? LATE_FAILSAFE_MS : FAILSAFE_MS;
+  }
   function armWatchdog() {
     if (net.watchdog !== null || restored) return;
-    const from = net.lastValidAt > net.streakStartAt ? net.lastValidAt : net.streakStartAt;
-    const wait = from + FAILSAFE_MS - now();
-    net.watchdog = later(function () {
-      net.watchdog = null;
+    net.watchdog = later(onWatchdog, clamp(silentSince() + silenceAllowed() - now(), 0, LATE_FAILSAFE_MS));
+  }
+  function onWatchdog() {
+    net.watchdog = null;
+    const at = now();
+    const silent = at - silentSince();     // below 0: the clock was set back, and the timer is right
+    if (silent >= 0 && silent < silenceAllowed()) {
+      armWatchdog();                       // armed for 3 s, and the port was late since
+    } else if (silent > silenceAllowed() + HELD_MS && !net.held) {
+      // The time went by while nothing ran here: the PC slept, or the browser held the tab's
+      // timers. It says nothing about CrossFX, so it begins anew, once.
+      net.held = true;
+      net.streakStartAt = at;
+      armWatchdog();
+    } else {
       failSafe();
-    }, wait > 0 ? wait : 0);
+    }
+  }
+  // A valid answer from `port`: nothing is missed any more.
+  function answeredBy(port, at) {
+    net.lastGoodPort = port;
+    net.lastValidAt = at;
+    net.failStreak = 0;
+    net.lates = 0;
+    net.refused = false;
+    net.held = false;
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
   }
   function startStateRound() {
     if (inert || quiet || dormant || !pollingWanted) return;
@@ -4211,7 +4261,7 @@ function createCrossfx(env) {
     net.rounds++;
     const startedAt = now();
     net.lastRoundAt = startedAt;
-    if (net.failStreak === 0) net.streakStartAt = startedAt;
+    if (net.failStreak === 0 && net.lates === 0) net.streakStartAt = startedAt;
     if (applied !== null) armWatchdog();
     const asked = asksSite;
     runRound(PATH_STATE, stateQuery, function (result) {
@@ -4230,11 +4280,7 @@ function createCrossfx(env) {
     const body = result.body;
     if (body === null || own(body, 'rules') !== true || !stateIsSound(body) || sitePrints().length === 0) return false;
     asksSite = true;
-    net.lastGoodPort = result.port;
-    net.lastValidAt = now();
-    net.failStreak = 0;
-    if (net.watchdog !== null) clearTimer(net.watchdog);
-    net.watchdog = null;
+    answeredBy(result.port, now());
     return true;
   }
   function onValidState(result) {
@@ -4242,17 +4288,13 @@ function createCrossfx(env) {
     const changed = result.body !== null && !inForce(result.body);
     if (changed && !takeState(result.body)) {
       // A proof but a broken state: no rate from it, a miss like any other.
-      onFailedRound({ ok: false, saw503: false, lastGoodRefused: false });
+      onFailedRound({ ok: false, saw503: false, lastGoodRefused: false, lastGoodLate: false });
       return;
     }
     if (result.body !== null) takeSitesOf(result.body);
     if (quiet) return;   // the served skip list named this host
     const at = now();
-    net.lastGoodPort = result.port;
-    net.lastValidAt = at;
-    net.failStreak = 0;
-    if (net.watchdog !== null) clearTimer(net.watchdog);
-    net.watchdog = null;
+    answeredBy(result.port, at);
     noteSeen(at);
     restored = false;
     // Every valid answer, a 204 too, ends the hold of elements routed before it (V2-3); a new
@@ -4268,20 +4310,28 @@ function createCrossfx(env) {
     if (!anyRegistered()) return;   // every element is gone: nothing to ask about until a new one
     schedulePoll(anyPlaying() ? (applied !== null ? applied.pollMs : DEFAULT_POLL_MS) : PAUSED_POLL_MS);
   }
-  // Busy (V2-2): a 503 in the round, or the last good port refusing in the first failed round
-  // while its valid answer is under 5 s old. A busy round waits for the 3 s rule; any other
-  // round without a valid answer restores at once, since all its requests have completed.
+  // Busy (V2-2): a 503 in the round, the last good port late, or that port refusing for the first
+  // time while its valid answer is under 5 s old or it was only late since. A busy round waits for
+  // the watchdog; any other round without a valid answer restores at once, since all its requests
+  // have completed.
   function onFailedRound(result) {
     const at = now();
-    const busy = result.saw503
-      || (result.lastGoodRefused && net.failStreak === 0 && at - net.lastValidAt < BUSY_RECENT_MS);
-    net.failStreak++;
+    const late = result.lastGoodLate && stateInForce();
+    const busy = late || result.saw503
+      || (result.lastGoodRefused && !net.refused && (net.lates > 0 || at - net.lastValidAt < BUSY_RECENT_MS));
+    net.refused = result.lastGoodRefused;
+    if (!late) net.failStreak++;
     if (busy) armWatchdog();
     else failSafe();
     net.again = false;
-    if (anyPlaying()) {
-      schedulePoll(RETRY_MS[net.failStreak - 1 < RETRY_MS.length ? net.failStreak - 1 : RETRY_MS.length - 1]);
+    // A late port is asked again at once, its 1.5 s being the pause (not when the manager gave up
+    // sooner), and with everything paused too: the element must not start at the page's speed for
+    // an answer that got lost. Where a state is in force, the watchdog ends that.
+    if (late && !result.saw503 && at - net.lastRoundAt >= REQUEST_TIMEOUT_MS / 2) {
+      startStateRound();
+      return;
     }
+    if (late || anyPlaying()) schedulePoll(RETRY_MS[clamp(net.failStreak - 1, 0, RETRY_MS.length - 1)]);
   }
   // An event that wants an answer now (§2.1.6 cadence). While CrossFX is absent the retries of
   // onFailedRound (1, 2, 4, 8, 15 s while media plays) are the only rounds, plus one try at a
@@ -4290,7 +4340,7 @@ function createCrossfx(env) {
   // makes no extra rounds.
   function kick(reason) {
     if (inert || quiet || dormant || !pollingWanted) return;
-    if (net.failStreak > 0) {
+    if (net.failStreak > 0 || net.lates > 0) {
       if (reason !== 'play' && reason !== 'new') return;
       if (net.pollTimer !== null || net.inFlight || !anyPlaying()) return;
     }
@@ -4569,6 +4619,7 @@ function createCrossfx(env) {
       rate: effectiveRate(),
       local: local,
       failStreak: net.failStreak,
+      lates: net.lates,
       rounds: net.rounds,
       lastGoodPort: net.lastGoodPort,
       polling: pollingWanted,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The per-round fail-safe (design §2.1.6, G5, V2-2): a round without a valid answer is a miss
-// and restores at once when all its requests have completed; a busy round (a 503, or the last
-// good port refusing in the first failed round while its answer is under 5 s old) waits for the
-// 3 s rule, as does a round with a request still pending.
+// and restores at once when all its requests have completed; a busy round (a 503, the last good
+// port silent, or refusing for the first time while its answer is under 5 s old) waits, as does a
+// round with a request still pending: 3 s, or 10 s while that port is only late or busy (1.3.0;
+// late.test.js has the cases).
 
 // A frame playing at the served 0.85x, its page values 1.0x and pitch on.
 function slowedFrame(options) {
@@ -61,14 +62,26 @@ test('fail-safe: a fast 404 or a proof-less answer plus refusals restores at onc
   });
 });
 
-test('fail-safe (busy): a 503 plus refusals: no restore before 3 s, restore at 3 s', function () {
+test('fail-safe (busy): a 503 plus refusals: no restore before 10 s, restore at 10 s', function () {
   var f = slowedFrame();
   f.t.server.status = 'busy';
   var at = untilNextRequest(f.t);
-  f.t.clock.advance(2900);
-  assert.equal(f.el.playbackRate, 0.85, 'still slowed at 2.9 s');
+  f.t.clock.advance(9900);
+  assert.equal(f.el.playbackRate, 0.85, 'still slowed at 9.9 s');
   f.t.clock.advance(150);
-  assert(isRestored(f.el), 'restored by 3.05 s after the first busy round');
+  assert(isRestored(f.el), 'restored by 10.05 s after the first busy round');
+  assert(f.t.clock.t - at < 10100);
+});
+
+test('fail-safe (busy): a 503 of another port only, the last good one refusing: 3 s', function () {
+  var busy = function () { return { status: 503, responseHeaders: '', responseText: '' }; };
+  var f = slowedFrame({ ports: { 21463: busy } });
+  f.t.server.status = 'down';
+  var at = untilNextRequest(f.t);
+  f.t.clock.advance(2900);
+  assert.equal(f.el.playbackRate, 0.85);
+  f.t.clock.advance(150);
+  assert(isRestored(f.el));
   assert(f.t.clock.t - at < 3100);
 });
 
@@ -107,26 +120,29 @@ test('fail-safe: the same refusal with a valid answer over 5 s old restores at o
   assert(isRestored(g.el), 'the retry is a miss');
 });
 
-test('fail-safe: 3 s while requests hang (every port silent), never sooner', function () {
-  var f = slowedFrame({ ports: { 21463: 'hang', 23463: 'hang', 25463: 'hang' } });
-  f.t.server.status = 'hang';
-  var at = untilNextRequest(f.t);
-  f.t.clock.advance(2950);
-  assert.equal(f.el.playbackRate, 0.85, 'still slowed while the round is pending');
-  f.t.clock.advance(100);
-  assert(isRestored(f.el), 'restored at 3 s');
-  assert(f.t.clock.t - at <= 3060);
+test('fail-safe: 10 s while the last good port is silent, whatever the others do, never sooner', function () {
+  ['hang', 'refuse'].forEach(function (others) {
+    var f = slowedFrame({ ports: { 21463: others, 23463: others, 25463: others } });
+    f.t.server.status = 'hang';
+    var at = untilNextRequest(f.t);
+    f.t.clock.advance(9950);
+    assert.equal(f.el.playbackRate, 0.85, 'still slowed: ' + others);
+    f.t.clock.advance(100);
+    assert(isRestored(f.el), 'restored at 10 s: ' + others);
+    assert(f.t.clock.t - at <= 10060);
+  });
 });
 
-test('fail-safe: one hung port and refusals: the round completes after 1.5 s and restores', function () {
-  var f = slowedFrame();
-  f.t.server.status = 'hang';
-  var at = untilNextRequest(f.t);
-  f.t.clock.advance(1490);
-  assert.equal(f.el.playbackRate, 0.85);
-  f.t.clock.advance(30);
-  assert(isRestored(f.el));
-  assert(f.t.clock.t - at <= 1520);
+test('fail-safe: 3 s, not 10, once the last good port has said it is no CrossFX and the others hang', function () {
+  ['notfound', 'noproof'].forEach(function (status) {
+    var f = slowedFrame({ ports: { 21463: 'hang', 23463: 'hang', 25463: 'hang' } });
+    f.t.server.status = status;
+    untilNextRequest(f.t);
+    f.t.clock.advance(2950);
+    assert.equal(f.el.playbackRate, 0.85, 'the round is pending: ' + status);
+    f.t.clock.advance(100);
+    assert(isRestored(f.el), 'restored at 3 s: ' + status);
+  });
 });
 
 test('fail-safe: the rate comes back at the first valid answer of a later round', function () {
