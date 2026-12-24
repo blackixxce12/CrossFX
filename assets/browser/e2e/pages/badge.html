@@ -14,6 +14,8 @@
 <script nonce="e2e">
   var violations = [];
   document.addEventListener('securitypolicyviolation', function (event) {
+    // Firefox asks for the site's icon by itself, with no script in the page too.
+    if (event.effectiveDirective === 'img-src' && event.blockedURI === location.origin + '/favicon.ico') return;
     violations.push(event.effectiveDirective + ' ' + event.blockedURI + ' ' + (event.sample || ''));
   });
   document.getElementById('play').addEventListener('click', function () {
