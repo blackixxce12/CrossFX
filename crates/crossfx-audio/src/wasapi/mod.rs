@@ -2213,9 +2213,9 @@ pub(crate) struct Engine<S: System> {
     /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are
     /// its own (K8).
     fxsound_listed: HashSet<String>,
-    /// The recording endpoints known this run to be a virtual device's, there or not any more: a
-    /// cable uninstalled is still no microphone that will be plugged in again
-    /// ([`Self::capture_selected_microphone_id`]).
+    /// The recording endpoints known this run to be a virtual device's or a mixer's
+    /// ([`Endpoint::may_have_the_effect`]), there or not any more: a cable uninstalled is still no
+    /// microphone that will be plugged in again ([`Self::capture_selected_microphone_id`]).
     virtual_inputs: HashSet<String>,
     /// The FxSound driver's devnodes and the install's facts as last read
     /// ([`System::driver_scan`]).
@@ -2725,7 +2725,7 @@ impl<S: System> Engine<S> {
                         .iter()
                         .filter(|endpoint| {
                             endpoint.direction == DeviceDirection::Input
-                                && endpoint.virtual_kind().is_some()
+                                && !endpoint.may_have_the_effect()
                         })
                         .map(|endpoint| endpoint.id.clone()),
                 );

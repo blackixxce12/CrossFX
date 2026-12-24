@@ -22,6 +22,7 @@ use crossfx_core::messages::{AudioToUi, InputDspParams};
 use super::capture_apo::{
     self, CAPTURE_DISENGAGE_BOUND, CAPTURE_LOAD_TIMEOUT, CaptureHeartbeatView, CaptureProbe,
 };
+use super::endpoints::Endpoint;
 use super::{Engine, System};
 use crate::devices;
 
@@ -53,11 +54,12 @@ impl<S: System> Engine<S> {
     /// The microphone the effect is for: the one the user picked, the settings' remembered one,
     /// or the followed default, if it is listed now.
     ///
-    /// Never a virtual cable or a device of CrossFX's own, by whichever of the three it is named:
-    /// the default is CrossFX's own cable while the input lane stands on it, and the settings may
-    /// have kept a cable picked before there was an effect. No effect can be on one, so it says
-    /// nothing about which microphone the user speaks into, and that is the lane's to say
-    /// ([`Self::lanes_microphone`]).
+    /// Never a virtual cable, a mixer's output or a device of CrossFX's own
+    /// ([`Endpoint::may_have_the_effect`]), by whichever of the three it is named: the default is
+    /// CrossFX's own cable while the input lane stands on it, and VoiceMeeter's output where that
+    /// is in use, and the settings may have kept a cable picked before there was an effect. No
+    /// effect can be on one, so it says nothing about which microphone the user speaks into, and
+    /// that is the lane's to say ([`Self::lanes_microphone`]).
     fn capture_selected_microphone_id(&self) -> Option<String> {
         let picked = match self
             .memory
@@ -87,9 +89,7 @@ impl<S: System> Engine<S> {
     /// ([`devices::choose_device`]) were there no virtual device to choose; `None` with no real
     /// microphone.
     fn lanes_microphone(&self) -> Option<String> {
-        let real = self.offered_infos(|endpoint| {
-            endpoint.direction == DeviceDirection::Input && endpoint.virtual_kind().is_none()
-        });
+        let real = self.offered_infos(Endpoint::may_have_the_effect);
         let lane = &self.lanes.input;
         let processed = lane.target.as_ref().filter(|target| {
             lane.stream

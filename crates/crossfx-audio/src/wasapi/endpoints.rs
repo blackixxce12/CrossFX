@@ -202,15 +202,41 @@ impl Endpoint {
         if self.on_hardware_bus() {
             return None;
         }
-        let friendly = self.friendly_name.to_lowercase();
+        cable_adapter(&self.adapter_in_lower_case())
+    }
+
+    /// The adapter's name, in lower case.
+    fn adapter_in_lower_case(&self) -> String {
         let adapter = self.interface_name.to_lowercase();
-        let adapter = if adapter.is_empty() {
+        if adapter.is_empty() {
             // An endpoint whose adapter says nothing is named after it in brackets.
-            adapter_in_brackets(&friendly).to_owned()
+            adapter_in_brackets(&self.friendly_name.to_lowercase()).to_owned()
         } else {
             adapter
-        };
-        cable_adapter(&adapter)
+        }
+    }
+
+    /// Whether this is what programs record from VoiceMeeter: its mix, not a microphone.
+    ///
+    /// A lane through a cable takes it for a device like any other, and so does
+    /// [`Self::virtual_kind`]: the user mixes there what they want processed. But no effect of
+    /// Windows can be on it, and with VoiceMeeter in use it is the default recording device,
+    /// beside the real microphone the effect is for. Known by its name alone: another program's
+    /// microphone that is on no hardware bus may be the only one its user speaks into, and is
+    /// said to be one no effect can be on, not passed over.
+    pub(crate) fn is_mixer_output(&self) -> bool {
+        self.direction == DeviceDirection::Input
+            && !self.on_hardware_bus()
+            && without_instance_number(self.adapter_in_lower_case().trim())
+                .starts_with("vb-audio voicemeeter")
+    }
+
+    /// Whether the microphone's effect may be meant for this endpoint: a recording device that is
+    /// no virtual device's and no mixer's.
+    pub(crate) fn may_have_the_effect(&self) -> bool {
+        self.direction == DeviceDirection::Input
+            && self.virtual_kind().is_none()
+            && !self.is_mixer_output()
     }
 
     /// Whether this endpoint is one of FxSound LLC's drivers', and on what fact
@@ -961,6 +987,28 @@ pub(crate) mod tests {
         )
     }
 
+    /// What programs record from VoiceMeeter.
+    pub(crate) fn mixer_output() -> Endpoint {
+        virtual_endpoint(
+            "{0.0.1.00000000}.{voicemeeter-out}",
+            IN,
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            "VoiceMeeter Output",
+            "VB-Audio VoiceMeeter VAIO",
+        )
+    }
+
+    /// A microphone some program makes, which CrossFX knows nothing of.
+    pub(crate) fn software_microphone() -> Endpoint {
+        virtual_endpoint(
+            "{0.0.1.00000000}.{phone-microphone}",
+            IN,
+            "Microphone (Phone Microphone)",
+            "Microphone",
+            "Phone Microphone",
+        )
+    }
+
     pub(crate) fn cable() -> [Endpoint; 2] {
         [
             virtual_endpoint(
@@ -1119,6 +1167,49 @@ pub(crate) mod tests {
             let other = virtual_endpoint("x", OUT, friendly, "", adapter);
             assert_eq!(other.virtual_kind(), None, "{friendly}");
             assert!(offered_alone(&other));
+        }
+    }
+
+    #[test]
+    fn only_a_real_microphone_and_one_unknown_may_have_the_effect() {
+        for endpoint in [microphone(), software_microphone()] {
+            assert!(!endpoint.is_mixer_output() && endpoint.may_have_the_effect());
+        }
+        let [cable_in, cable_out] = cable();
+        for endpoint in [cable_in, cable_out, speakers()] {
+            assert!(!endpoint.is_mixer_output() && !endpoint.may_have_the_effect());
+        }
+        for (friendly, adapter) in [
+            (
+                "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+                "VB-Audio VoiceMeeter VAIO",
+            ),
+            (
+                "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)",
+                "VB-Audio Voicemeeter VAIO",
+            ),
+            (
+                "VoiceMeeter Aux Output (2- VB-Audio VoiceMeeter AUX VAIO)",
+                "2- VB-Audio VoiceMeeter AUX VAIO",
+            ),
+            ("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)", ""),
+        ] {
+            let mixer = virtual_endpoint("x", IN, friendly, "", adapter);
+            assert!(mixer.is_mixer_output(), "{friendly}");
+            assert!(!mixer.may_have_the_effect(), "{friendly}");
+            // For a lane through a cable it stays a device like any other.
+            assert_eq!(mixer.virtual_kind(), None, "{friendly}");
+            // A device on a hardware bus may call itself anything.
+            let device = Endpoint {
+                enumerator: "USB".to_owned(),
+                ..mixer.clone()
+            };
+            assert!(device.may_have_the_effect(), "{friendly}");
+            let playback = Endpoint {
+                direction: OUT,
+                ..mixer
+            };
+            assert!(!playback.is_mixer_output(), "{friendly}");
         }
     }
 
