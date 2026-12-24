@@ -86,6 +86,7 @@ impl Rig {
                 rate: Some(0.85),
                 reverb: Some(ReverbParams::new(50, &tuning)),
                 crossfx_available: available,
+                ..Snapshot::normal()
             },
             now,
         );
@@ -367,6 +368,7 @@ fn a_mode_is_served_with_its_rate_and_the_reverb_only_in_slowed_reverb() {
                     &crossfx_core::reverb::HallTuning::DEFAULT,
                 )),
                 crossfx_available: true,
+                ..Snapshot::normal()
             },
             0,
         );
@@ -403,6 +405,7 @@ fn a_mode_is_served_with_its_rate_and_the_reverb_only_in_slowed_reverb() {
                 &crossfx_core::reverb::HallTuning::DEFAULT,
             )),
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         2000,
     );
@@ -444,16 +447,19 @@ fn the_served_rate_is_clamped_and_the_strength_follows_the_mapping() {
             rate: Some(7.0),
             reverb: None,
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         0,
     );
     assert_eq!(json(&rig.api(0, "/v1/state?c=f"))["rate"], 2.0);
+    assert_eq!(json(&rig.api(0, "/v1/state?c=f&s=8"))["rate"], 4.0);
     rig.core.publish(
         Snapshot {
             mode: SpeedMode::Slowed,
             rate: Some(f64::NAN),
             reverb: None,
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         0,
     );
@@ -485,6 +491,7 @@ fn a_rate_or_strength_change_bumps_the_version_but_not_mode_since_four_times_a_s
                 rate: Some(0.85),
                 reverb: Some(ReverbParams::new(last_strength, &tuning)),
                 crossfx_available: true,
+                ..Snapshot::normal()
             },
             now,
         );
@@ -508,13 +515,14 @@ fn a_rate_or_strength_change_bumps_the_version_but_not_mode_since_four_times_a_s
             rate: Some(0.8),
             reverb: Some(ReverbParams::new(last_strength, &tuning)),
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         3000,
     );
     assert_eq!(rig.core.version(), before + 1);
     assert_eq!(rig.core.mode_since(), since);
     // The same snapshot again changes nothing.
-    rig.core.publish(rig.core.served(), 4000);
+    rig.core.publish(rig.core.served().clone(), 4000);
     assert_eq!(rig.core.version(), before + 1);
     // A new mode moves both at once, coalescing or not.
     rig.core.publish(
@@ -523,6 +531,7 @@ fn a_rate_or_strength_change_bumps_the_version_but_not_mode_since_four_times_a_s
             rate: Some(1.25),
             reverb: None,
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         4001,
     );
@@ -712,6 +721,7 @@ fn a_drag_of_rate_bumps_never_drops_the_gate() {
                 rate: Some(0.6 + 0.005 * f64::from(u32::try_from(step).unwrap())),
                 reverb: Some(ReverbParams::new(50, &tuning)),
                 crossfx_available: true,
+                ..Snapshot::normal()
             },
             now,
         );
@@ -737,6 +747,7 @@ fn the_gate_needs_slowed_reverb_and_an_available_hall() {
             rate: Some(0.85),
             reverb: None,
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         0,
     );
@@ -1235,6 +1246,7 @@ fn a_change_of_availability_is_never_held_by_the_coalescing() {
         rate: Some(0.85),
         reverb: Some(ReverbParams::new(strength, &tuning)),
         crossfx_available: available,
+        ..Snapshot::normal()
     };
     rig.core.publish(at(60, true), 300);
     let version = rig.core.version();
@@ -1338,4 +1350,317 @@ fn asking_for_the_whole_state_again_leaves_the_gate_alone() {
     assert!(rig.core.engaged());
     rig.poll(4010, "f1", 0, 1, 0, 0);
     assert!(!rig.core.engaged());
+}
+
+// ------------------------------------------------------------------- the additions of 1.3.0
+
+fn hall_params() -> ReverbParams {
+    ReverbParams::new(50, &crossfx_core::reverb::HallTuning::DEFAULT)
+}
+
+/// `mode` at its default speed, as the app publishes it with nothing of 1.3.0 set.
+fn plain(mode: SpeedMode) -> Snapshot {
+    Snapshot {
+        mode,
+        rate: mode.default_rate(),
+        reverb: Some(hall_params()),
+        reverb_on: mode.has_reverb(),
+        ..Snapshot::normal()
+    }
+}
+
+fn a_rule(host: &str, mode: SpeedMode, rate: Option<f64>, reverb_on: bool) -> ResolvedRule {
+    ResolvedRule {
+        host: host.to_owned(),
+        mode,
+        rate,
+        reverb_on,
+    }
+}
+
+fn keys_of(body: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<_> = body
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn with_nothing_set_the_answer_is_the_one_1_2_gave_to_every_script() {
+    for mode in SpeedMode::ALL {
+        for revision in [0, 7, 8] {
+            let mut rig = rig();
+            rig.core.publish(plain(mode), 0);
+            let body = json(&rig.api(0, &format!("/v1/state?c=f&k=1&s={revision}")));
+            let mut keys = vec![
+                "api",
+                "app",
+                "instance",
+                "mode",
+                "mode_since",
+                "poll_ms",
+                "preserves_pitch",
+                "rate",
+                "version",
+            ];
+            if mode == SpeedMode::SlowedReverb {
+                keys.push("reverb");
+                keys.sort_unstable();
+            }
+            assert_eq!(keys_of(&body), keys, "{mode:?} to revision {revision}");
+            assert_eq!(body["preserves_pitch"], mode == SpeedMode::Original);
+            assert_eq!(body["rate"].as_f64(), mode.default_rate());
+        }
+    }
+}
+
+#[test]
+fn the_pitch_is_kept_in_every_mode_when_asked_and_is_no_new_mode() {
+    let mut rig = rig();
+    let mut now = 0;
+    for mode in SpeedMode::ALL {
+        for keep_pitch in [false, true] {
+            now += 1000;
+            rig.core.publish(plain(mode), now);
+            let (version, since) = (rig.core.version(), rig.core.mode_since());
+            now += 1000;
+            rig.core.publish(
+                Snapshot {
+                    keep_pitch,
+                    ..plain(mode)
+                },
+                now,
+            );
+            assert_eq!(rig.core.version(), version + u64::from(keep_pitch));
+            assert_eq!(rig.core.mode_since(), since);
+            // The seventh revision reads the field as well.
+            for revision in [7, 8] {
+                let body = json(&rig.api(now, &format!("/v1/state?c=f&s={revision}")));
+                assert_eq!(
+                    body["preserves_pitch"],
+                    keep_pitch || mode == SpeedMode::Original,
+                    "{mode:?}, {keep_pitch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_script_before_the_eighth_revision_gets_the_nearest_speed_it_takes() {
+    // The window asks for an update by the same number.
+    let window = crossfx_ui::state::ADDITIONS_SCRIPT_REV;
+    assert_eq!(u32::from(FIRST_WIDE_REV), window);
+    let summary = |oldest_script| crossfx_ui::state::BrowserSummary {
+        oldest_script,
+        ..Default::default()
+    };
+    assert!(summary(Some(window - 1)).script_lacks_additions());
+    assert!(!summary(Some(window)).script_lacks_additions());
+    assert!(!summary(None).script_lacks_additions());
+    let mut rig = rig();
+    for (mode, rate, old) in [
+        (SpeedMode::Speed, 3.0, 2.0),
+        (SpeedMode::Slowed, 0.25, 0.5),
+        (SpeedMode::Speed, 1.5, 1.5),
+    ] {
+        rig.core.publish(
+            Snapshot {
+                rate: Some(rate),
+                ..plain(mode)
+            },
+            0,
+        );
+        for (revision, wanted) in [("", old), ("&s=7", old), ("&s=8", rate), ("&s=9", rate)] {
+            let body = json(&rig.api(0, &format!("/v1/state?c=f{revision}")));
+            assert_eq!(body["rate"], wanted, "{rate} to {revision:?}");
+        }
+    }
+}
+
+#[test]
+fn the_reverb_joins_a_mode_with_a_new_mode_since_and_an_old_report_never_raises_the_gate() {
+    let mut rig = rig();
+    rig.core.publish(plain(SpeedMode::Speed), 0);
+    let version = rig.core.version();
+    // Plays in Speed, no reverb wanted: nothing is asked for.
+    rig.poll(10, "f1", version, 1, 0, 0);
+    let with = Snapshot {
+        reverb_on: true,
+        ..plain(SpeedMode::Speed)
+    };
+    rig.core.publish(with.clone(), 20);
+    assert_eq!(rig.core.version(), version + 1, "at once");
+    assert_eq!(rig.core.mode_since(), version + 1);
+    assert!(!rig.core.engaged());
+    // Its next report still speaks of the version before.
+    let body = json(&rig.poll(30, "f1", version, 1, 0, 0));
+    assert!(!rig.core.engaged());
+    assert_eq!(body["mode"], "speed");
+    assert_eq!(body["reverb_on"], true);
+    assert_eq!(body["reverb"]["algorithm"], "hall");
+    // Then the page decides, or a script that cannot (the seventh revision) leaves it to CrossFX.
+    let version = rig.core.version();
+    rig.poll(40, "f1", version, 1, 0, 1);
+    assert!(!rig.core.engaged());
+    rig.poll(50, "f1", version, 1, 0, 0);
+    assert!(rig.core.engaged());
+    // Off again: at once.
+    rig.core.publish(plain(SpeedMode::Speed), 60);
+    assert!(!rig.core.engaged());
+    let body = json(&rig.api(60, "/v1/state?c=f2"));
+    assert!(body.get("reverb").is_none() && body.get("reverb_on").is_none());
+    // In Normal as well.
+    rig.core.publish(
+        Snapshot {
+            reverb_on: true,
+            ..plain(SpeedMode::Original)
+        },
+        70,
+    );
+    let body = json(&rig.api(70, "/v1/state?c=f2"));
+    assert!(body["rate"].is_null());
+    assert_eq!(body["preserves_pitch"], true);
+    assert_eq!(body["reverb_on"], true);
+    assert!(body["reverb"].is_object());
+}
+
+#[test]
+fn the_rules_are_told_of_and_never_told() {
+    let mut rig = rig();
+    let with = |rules: Vec<ResolvedRule>| Snapshot {
+        rules: rules.into(),
+        ..plain(SpeedMode::Slowed)
+    };
+    rig.core.publish(plain(SpeedMode::Slowed), 0);
+    let start = rig.core.version();
+    let normal = a_rule("secret-site.example", SpeedMode::Original, None, false);
+    rig.core.publish(with(vec![normal.clone()]), 10);
+    assert_eq!(rig.core.mode_since(), start + 1, "a new list begins anew");
+    let response = rig.api(10, "/v1/state?c=f&s=8");
+    let body = json(&response);
+    assert_eq!(body["rules"], true);
+    assert!(body.get("rule").is_none());
+    assert_eq!(body["mode"], "slowed");
+    assert!(!String::from_utf8_lossy(&response.body).contains("secret-site"));
+    // A rule's speed is a slider like the mode's: a new version, coalesced, the same beginning.
+    let fast = a_rule("b.example", SpeedMode::Speed, Some(1.5), false);
+    rig.core
+        .publish(with(vec![normal.clone(), fast.clone()]), 2000);
+    let since = rig.core.mode_since();
+    let faster = ResolvedRule {
+        rate: Some(9.0),
+        ..fast
+    };
+    rig.core.publish(with(vec![normal, faster]), 3000);
+    assert_eq!(rig.core.mode_since(), since);
+    assert_eq!(rig.core.version(), since + 1);
+    assert_eq!(rig.core.served().rules[1].rate, Some(4.0));
+    rig.core.publish(with(Vec::new()), 4000);
+    assert_eq!(rig.core.mode_since(), rig.core.version());
+    assert!(
+        json(&rig.api(4000, "/v1/state?c=f&s=8"))
+            .get("rules")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_frame_with_a_rule_has_the_rules_state_and_the_others_the_common_one() {
+    let snapshot = Snapshot {
+        rules: vec![
+            a_rule("a.example", SpeedMode::Original, Some(1.5), false),
+            a_rule("b.example", SpeedMode::Speed, None, true),
+        ]
+        .into(),
+        ..plain(SpeedMode::Slowed)
+    }
+    .normalised();
+    assert!(!snapshot.reverb_on);
+    assert!(snapshot.reverb.is_some(), "a rule needs it");
+    let common = snapshot.frame(None);
+    assert_eq!((common.mode, common.rule), (SpeedMode::Slowed, false));
+    let a = snapshot.frame(Some(&snapshot.rules[0]));
+    assert_eq!((a.mode, a.rate, a.rule), (SpeedMode::Original, None, true));
+    let b = snapshot.frame(Some(&snapshot.rules[1]));
+    assert_eq!((b.rate, b.reverb_on), (Some(1.25), true));
+    // No parameters, no reverb anywhere.
+    let none = Snapshot {
+        reverb: None,
+        ..snapshot
+    }
+    .normalised();
+    assert!(!none.rules[1].reverb_on);
+    // And without a rule or a mode that has it, no parameters are kept.
+    assert_eq!(plain(SpeedMode::Slowed).normalised().reverb, None);
+}
+
+#[test]
+fn a_frame_that_is_to_have_no_reverb_never_raises_the_gate() {
+    let mut rig = rig();
+    // Some other site's rule has the reverb; this frame has the common state, which has none.
+    rig.core.publish(
+        Snapshot {
+            rules: vec![a_rule("a.example", SpeedMode::SlowedReverb, None, true)].into(),
+            ..plain(SpeedMode::Slowed)
+        },
+        0,
+    );
+    let version = rig.core.version();
+    let body = json(&rig.poll(10, "f1", version - 1, 1, 0, 0));
+    assert!(body.get("reverb").is_none() && body.get("reverb_on").is_none());
+    rig.poll(20, "f1", version, 1, 0, 0);
+    assert!(!rig.core.wants_reverb(20));
+    assert!(!rig.core.engaged());
+}
+
+#[test]
+fn the_page_tools_are_served_in_the_interface_language_to_a_script_that_has_them() {
+    let mut tools = PageTools::default();
+    assert_eq!(ServedPage::new(&tools, true, &english), None);
+    tools.set_key(
+        crossfx_core::PageAction::Slower,
+        crossfx_core::PageKey::parse("Shift+KeyZ"),
+    );
+    let page = |tools: &PageTools, tr: &dyn Fn(&str) -> String| Snapshot {
+        page: ServedPage::new(tools, false, tr).map(Arc::new),
+        ..plain(SpeedMode::Original)
+    };
+    let mut rig = rig();
+    rig.core.publish(page(&tools, &english), 0);
+    let since = rig.core.mode_since();
+    let body = json(&rig.api(0, "/v1/state?c=f&s=8"));
+    assert_eq!(
+        body["page"],
+        serde_json::json!({
+            "badge": false,
+            "hold_rate": 2.0,
+            "keep_pitch": false,
+            "keys": [{ "a": "slower", "c": "KeyZ", "s": true }],
+            "text": {},
+        })
+    );
+    assert!(json(&rig.api(0, "/v1/state?c=f&s=7")).get("page").is_none());
+
+    // The badge brings the words; another language is another version, and no new mode.
+    tools.set_badge(true);
+    rig.core.publish(page(&tools, &english), 1000);
+    let version = rig.core.version();
+    let body = json(&rig.api(1000, "/v1/state?c=f&s=8"));
+    assert_eq!(body["page"]["text"]["mode"], "Speed mode of CrossFX");
+    assert_eq!(
+        body["page"]["text"].as_object().map(serde_json::Map::len),
+        Some(PAGE_TEXT.len())
+    );
+    let long = |_: &str| "\u{44f}".repeat(100);
+    rig.core.publish(page(&tools, &long), 2000);
+    assert_eq!(rig.core.version(), version + 1);
+    assert_eq!(rig.core.mode_since(), since);
+    let body = json(&rig.api(2000, "/v1/state?c=f&s=8"));
+    let word = body["page"]["text"]["live"].as_str().expect("a word");
+    assert_eq!(word.chars().count(), PAGE_TEXT_MAX);
 }

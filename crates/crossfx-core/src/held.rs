@@ -220,7 +220,8 @@ pub fn merged(path: &Path, ours: &str) {
 /// the three is not a TOML document.
 ///
 /// A key whose value `ours` changed takes that value, a key `ours` dropped goes, and every other
-/// key keeps the value `theirs` gives it. Tables are merged key by key.
+/// key keeps the value `theirs` gives it. Tables are merged key by key: one `ours` no longer has at
+/// all is one whose keys all went, and it stays while `theirs` has others in it.
 ///
 /// An array `keyed` names is a list of entries, each told apart by its key, and is merged entry
 /// by entry, in the order `theirs` has them: an entry `ours` changed or added takes the keys
@@ -256,6 +257,16 @@ fn merge_tables(base: &toml::Table, ours: &toml::Table, theirs: &mut toml::Table
             let left = merge_entries(was, &[], other, keyed.key);
             if !left.is_empty() {
                 theirs.insert(key.clone(), toml::Value::Array(left));
+                continue;
+            }
+        }
+        // The same for a table: the session on a held file never saw the other keys in it, so
+        // taking its last shortcut out says nothing of the user's.
+        if let (toml::Value::Table(was), Some(toml::Value::Table(other))) =
+            (was, theirs.get_mut(key))
+        {
+            merge_tables(was, &toml::Table::new(), other, &[]);
+            if !other.is_empty() {
                 continue;
             }
         }
@@ -577,6 +588,28 @@ window = \"F15\"
         )
         .unwrap();
         assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn a_table_the_session_emptied_loses_what_the_session_knew_and_nothing_else() {
+        let left = |base: &str, theirs: &str| -> toml::Table {
+            merge(base, "a = 1\n", theirs, &[])
+                .expect("TOML")
+                .parse()
+                .expect("TOML")
+        };
+        let base = "a = 1\n[t]\nx = 1\n[t.in]\ny = 1\n";
+        // The user's own keys stay, at any depth.
+        assert_eq!(
+            left(base, "a = 1\n[t]\nx = 1\nz = 2\n[t.in]\ny = 1\nw = 3\n"),
+            "a = 1\n[t]\nz = 2\n[t.in]\nw = 3\n".parse().unwrap()
+        );
+        // With none of them the table goes, and so does the one inside it.
+        let without: toml::Table = "a = 1\n".parse().unwrap();
+        assert_eq!(left(base, base), without);
+        assert_eq!(left(base, "a = 1\n"), without);
+        // A value that is no table in the file is one value, and goes whole.
+        assert_eq!(left(base, "a = 1\nt = 5\n"), without);
     }
 
     #[test]

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{RecvTimeoutError, TrySendError};
 
-pub use api::{BrowserEvent, BrowserStatus, Heard, ReverbParams, Snapshot};
+pub use api::{BrowserEvent, BrowserStatus, Heard, ReverbParams, ServedPage, Snapshot};
 use api::{Context, Core, CoreSetup};
 use http::{ReadError, Response, TokenBucket};
 use managers::ManagerStatus;

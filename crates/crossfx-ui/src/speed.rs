@@ -105,11 +105,19 @@ pub fn mode_with_rate_in(tr: Translate<'_>, mode: SpeedMode, rates: &SpeedRates)
 /// its place among them (design §5.2: «0,83×»). Empty for Normal.
 #[must_use]
 pub fn quick_rows(mode: SpeedMode, rate: Option<f64>) -> Vec<(f64, bool)> {
-    let quick = mode.quick_values();
+    quick_rows_in(mode, rate, false)
+}
+
+/// [`quick_rows`], or those of the wide speed range.
+#[must_use]
+pub fn quick_rows_in(mode: SpeedMode, rate: Option<f64>, wide: bool) -> Vec<(f64, bool)> {
+    let quick = mode.quick_values_in(wide);
     if quick.is_empty() {
         return Vec::new();
     }
-    let current = rate.and_then(|rate| mode.snap_rate(rate)).map(hundredths);
+    let current = rate
+        .and_then(|rate| mode.snap_rate_in(rate, wide))
+        .map(hundredths);
     let mut rows: Vec<(f64, bool)> = quick
         .iter()
         .map(|&value| (value, current == Some(hundredths(value))))
@@ -522,6 +530,17 @@ pub(crate) mod tests {
         assert_eq!(quick_rows(SpeedMode::Speed, Some(1.25)).len(), 5);
         // Normal has none.
         assert!(quick_rows(SpeedMode::Original, None).is_empty());
+        assert_eq!(
+            quick_rows_in(SpeedMode::Speed, Some(2.5), true),
+            [
+                (1.25, false),
+                (1.5, false),
+                (2.0, false),
+                (2.5, true),
+                (3.0, false),
+                (4.0, false)
+            ]
+        );
         // Exactly one row is checked whatever the rate, and the rows stay in order.
         for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
             let range = mode.rate_range().unwrap();

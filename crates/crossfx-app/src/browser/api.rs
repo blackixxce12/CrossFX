@@ -8,10 +8,11 @@
 //! [`Core::housekeep`] at most every 250 ms.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde::Serialize;
 
-use crossfx_core::{SpeedMode, TailEnd};
+use crossfx_core::{PageTools, ResolvedRule, SpeedMode, TailEnd};
 
 use super::NonceKind;
 use super::http::{Request, Response};
@@ -50,8 +51,16 @@ pub const COALESCE_MS: u64 = 250;
 pub const HOUSEKEEPING_MS: u64 = 250;
 /// The shortest spacing of the "clients changed" event to the app.
 pub const COUNTS_EVENT_MS: u64 = 1000;
-/// The fastest and slowest rate the server ever serves.
-pub const RATE_LIMITS: (f64, f64) = (0.5, 2.0);
+/// The slowest and fastest rate the server ever serves.
+pub const RATE_LIMITS: (f64, f64) = crossfx_core::speed::WIDE_RATE_LIMITS;
+/// The slowest and fastest rate served to a script before [`FIRST_WIDE_REV`]: it takes anything
+/// outside them for no rate at all and would switch the mode off.
+pub const OLD_RATE_LIMITS: (f64, f64) = (0.5, 2.0);
+/// The first script revision that takes [`RATE_LIMITS`], the reverb outside Slowed + Reverb, the
+/// rules for sites and the page tools (CrossFX 1.3.0).
+pub const FIRST_WIDE_REV: u16 = 8;
+/// The longest line of [`ServedPage::text`], in characters; the script refuses a longer one.
+pub const PAGE_TEXT_MAX: usize = 60;
 /// The poll interval the scripts are told while playing.
 pub const POLL_MS: u32 = 500;
 /// The largest count a report may carry; larger values are clamped (versions are not).
@@ -123,60 +132,202 @@ impl ReverbParams {
     }
 }
 
+/// The words of the panel the CFX badge opens: the name each has in `page.text`, and its English,
+/// the key of the translation tables.
+pub const PAGE_TEXT: [(&str, &str); 11] = [
+    ("mode", "Speed mode of CrossFX"),
+    ("rule", "Rule for this site"),
+    ("tab", "This tab only"),
+    ("slower", "Slower"),
+    ("faster", "Faster"),
+    ("reset", "Normal speed"),
+    ("set_a", "Set A"),
+    ("set_b", "Set B"),
+    ("stop", "Stop repeat"),
+    ("hide", "Hide until reload"),
+    ("live", "Live stream: the speed stays normal"),
+];
+
+/// One key of [`ServedPage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ServedKey {
+    /// What it does ([`crossfx_core::PageAction::key`]).
+    pub a: &'static str,
+    /// Its `KeyboardEvent.code`.
+    pub c: &'static str,
+    /// Whether Shift is held with it.
+    pub s: bool,
+}
+
+/// The page tools as served, `page` of `/v1/state`: the settings' own, and the badge's words in
+/// the interface language, so that another language in the window is another snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ServedPage {
+    /// Whether pages with a player show the CFX badge.
+    pub badge: bool,
+    /// The speed while the Hold key is down.
+    pub hold_rate: f64,
+    /// «Keep the original pitch», for a speed the user sets on the page: in Normal the frame's
+    /// own `preserves_pitch` says nothing of it.
+    pub keep_pitch: bool,
+    /// The keys.
+    pub keys: Vec<ServedKey>,
+    /// [`PAGE_TEXT`], translated; empty without the badge, which alone shows words.
+    pub text: BTreeMap<&'static str, String>,
+}
+
+impl ServedPage {
+    /// `tools` as served; `None` when nothing in them is on.
+    #[must_use]
+    pub fn new(tools: &PageTools, keep_pitch: bool, tr: &dyn Fn(&str) -> String) -> Option<Self> {
+        let words = if tools.badge() { &PAGE_TEXT[..] } else { &[] };
+        tools.is_active().then(|| Self {
+            badge: tools.badge(),
+            hold_rate: tools.hold_rate(),
+            keep_pitch,
+            keys: tools
+                .keys()
+                .map(|(action, key)| ServedKey {
+                    a: action.key(),
+                    c: key.code(),
+                    s: key.shift(),
+                })
+                .collect(),
+            text: words
+                .iter()
+                .map(|&(name, page_word)| {
+                    (name, tr(page_word).chars().take(PAGE_TEXT_MAX).collect())
+                })
+                .collect(),
+        })
+    }
+}
+
 /// What the app hands the server: the effective state (design §2.3). `mode` and `rate` are the
 /// effective ones: Normal (no rate) with the power off, at «Like the original» = Everything, or
-/// with Normal selected.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// with Normal selected. With the power off or the speed modes hidden there is no rule, no page
+/// tool and no reverb either.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     /// The effective mode.
     pub mode: SpeedMode,
     /// The selected mode's rate; ignored in Normal.
     pub rate: Option<f64>,
-    /// The reverb parameters; served only in Slowed + Reverb.
+    /// The reverb parameters; served only to a frame whose players get the reverb.
     pub reverb: Option<ReverbParams>,
     /// Whether CrossFX's own reverb can sound: false with `reverb_reason` `original_fxsound`,
     /// `no_output_lane` or `browser_not_on_lane` (design §2.3, §5.4).
     pub crossfx_available: bool,
+    /// «Keep the original pitch»: a rate leaves the pitch where it is.
+    pub keep_pitch: bool,
+    /// Whether the players get the reverb in `mode` ([`crossfx_core::Settings::mode_has_reverb`]);
+    /// in Slowed + Reverb they do whatever this says.
+    pub reverb_on: bool,
+    /// The rules for sites that act. They never leave CrossFX: a frame is told its own state.
+    pub rules: Arc<[ResolvedRule]>,
+    /// The page tools, when any is on.
+    pub page: Option<Arc<ServedPage>>,
 }
 
 impl Snapshot {
     /// Normal speed, nothing else: what the server serves before the app's first snapshot and
     /// while it stops.
     #[must_use]
-    pub const fn normal() -> Self {
+    pub fn normal() -> Self {
         Self {
             mode: SpeedMode::Original,
             rate: None,
             reverb: None,
             crossfx_available: true,
+            keep_pitch: false,
+            reverb_on: false,
+            rules: Arc::default(),
+            page: None,
         }
     }
 
-    /// The snapshot as served: no rate or reverb in Normal, the rate clamped to
-    /// [`RATE_LIMITS`] and rounded to the setting's step, the reverb only in Slowed + Reverb.
+    /// The snapshot as served: no rate in Normal, the rates clamped to [`RATE_LIMITS`] and rounded
+    /// to the setting's step, the reverb only when some frame may get it.
     #[must_use]
     pub fn normalised(self) -> Self {
-        if self.mode == SpeedMode::Original {
-            return Self {
-                rate: None,
-                reverb: None,
-                ..self
-            };
-        }
-        let rate = self
-            .rate
-            .filter(|rate| rate.is_finite())
-            .or_else(|| self.mode.default_rate())
-            .map(|rate| (rate.clamp(RATE_LIMITS.0, RATE_LIMITS.1) * 100.0).round() / 100.0);
+        let clean = |mode: SpeedMode, rate: Option<f64>| {
+            let default = mode.default_rate()?;
+            let rate = rate.filter(|rate| rate.is_finite()).unwrap_or(default);
+            Some((rate.clamp(RATE_LIMITS.0, RATE_LIMITS.1) * 100.0).round() / 100.0)
+        };
+        let reverb_on = (self.reverb_on || self.mode.has_reverb()) && self.reverb.is_some();
+        let reverb = self
+            .reverb
+            .filter(|_| reverb_on || self.rules.iter().any(|rule| rule.reverb_on));
+        let rules = self
+            .rules
+            .iter()
+            .map(|rule| ResolvedRule {
+                host: rule.host.clone(),
+                mode: rule.mode,
+                rate: clean(rule.mode, rule.rate),
+                reverb_on: rule.reverb_on && reverb.is_some(),
+            })
+            .collect();
         Self {
-            rate,
-            reverb: if self.mode == SpeedMode::SlowedReverb {
-                self.reverb
-            } else {
-                None
-            },
+            rate: clean(self.mode, self.rate),
+            reverb,
+            reverb_on,
+            rules,
             ..self
         }
+    }
+
+    /// Whether what some frame does — not how fast or how loud — differs from `old`: the frames
+    /// begin anew then (`mode_since`), and a report from before it asks for no reverb. A rule's
+    /// speed is left out, as a mode's own is: a slider drag moves it.
+    fn begins_anew(&self, old: &Self) -> bool {
+        self.mode != old.mode
+            || self.reverb_on != old.reverb_on
+            || self.rules.len() != old.rules.len()
+            || self.rules.iter().zip(old.rules.iter()).any(|(new, old)| {
+                new.host != old.host || new.mode != old.mode || new.reverb_on != old.reverb_on
+            })
+    }
+
+    /// What the frame that `rule` stands for, or none does, is served.
+    fn frame(&self, rule: Option<&ResolvedRule>) -> Frame {
+        rule.map_or(
+            Frame {
+                mode: self.mode,
+                rate: self.rate,
+                reverb_on: self.reverb_on,
+                rule: false,
+            },
+            |rule| Frame {
+                mode: rule.mode,
+                rate: rule.rate,
+                reverb_on: rule.reverb_on,
+                rule: true,
+            },
+        )
+    }
+}
+
+/// One frame's own state: its site's rule, or what every other frame has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Frame {
+    mode: SpeedMode,
+    rate: Option<f64>,
+    reverb_on: bool,
+    /// Whether it is a rule's.
+    rule: bool,
+}
+
+impl Frame {
+    /// The rate as a script of `revision` takes it.
+    fn rate_for(&self, revision: u16) -> Option<f64> {
+        let (min, max) = if revision < FIRST_WIDE_REV {
+            OLD_RATE_LIMITS
+        } else {
+            RATE_LIMITS
+        };
+        self.rate.map(|rate| rate.clamp(min, max))
     }
 }
 
@@ -237,6 +388,8 @@ struct Client {
     s: u16,
     k: u64,
     v: u64,
+    /// Whether this frame's players were to get the reverb when it reported.
+    reverb_on: bool,
     /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
     /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
     need: Option<(u64, u64)>,
@@ -260,10 +413,10 @@ impl Client {
         self.p > 0 || self.x > 0
     }
 
-    /// Whether this report asks for CrossFX's reverb: an audible element at our rate that is
-    /// neither reverbed in the page nor pending.
+    /// Whether this report asks for CrossFX's reverb: this frame is to have it, and an audible
+    /// element the script controls is neither reverbed in the page nor pending.
     fn asks_reverb(&self) -> bool {
-        u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
+        self.reverb_on && u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
     }
 
     /// Whether this frame holds the gate at `now_ms`: a report asked for the reverb within the
@@ -661,8 +814,8 @@ impl Core {
 
     /// The snapshot served now (a coalesced change not yet applied is not in it).
     #[must_use]
-    pub const fn served(&self) -> Snapshot {
-        self.served
+    pub const fn served(&self) -> &Snapshot {
+        &self.served
     }
 
     /// The instance id.
@@ -671,13 +824,14 @@ impl Core {
         &self.instance
     }
 
-    /// Take a new snapshot from the app. A change of the effective mode is served at once, with
-    /// a new `mode_since`, and so is a change of `crossfx_available` (without one); any other
-    /// change (a rate, the strength, the reverb parameters: a slider drag) bumps `version` at most
-    /// every 250 ms, the last value served once the changes stop ([`Core::housekeep`]).
+    /// Take a new snapshot from the app. A change of the effective mode, of whether it has the
+    /// reverb or of the rules for sites is served at once, with a new `mode_since`, and so is a
+    /// change of `crossfx_available` (without one); any other change (a rate, the strength, the
+    /// reverb parameters: a slider drag; the pitch, the page tools) bumps `version` at most every
+    /// 250 ms, the last value served once the changes stop ([`Core::housekeep`]).
     pub fn publish(&mut self, snapshot: Snapshot, now_ms: u64) {
         let snapshot = snapshot.normalised();
-        if snapshot.mode != self.served.mode {
+        if snapshot.begins_anew(&self.served) {
             self.apply(snapshot, true, now_ms);
         } else if snapshot.crossfx_available != self.served.crossfx_available {
             // Not a slider drag: the frames learn at their next poll whether CrossFX's reverb can
@@ -718,16 +872,16 @@ impl Core {
             .any(|client| client.holds_gate(now_ms, self.mode_since))
     }
 
-    /// Whether some frame asks for CrossFX's own reverb now (the mode is Slowed + Reverb and
-    /// the raw gate is up), whatever `crossfx_available` says. The app's APO capability
+    /// Whether some frame asks for CrossFX's own reverb now (the mode or a site's rule has the
+    /// reverb and the raw gate is up), whatever `crossfx_available` says. The app's APO capability
     /// handshake still sends the selected Custom blob while availability is unproved, so a new
     /// DLL can apply it and report `applied_minor >= 1`; without this the gate would deadlock.
     #[must_use]
     pub fn wants_reverb(&self, now_ms: u64) -> bool {
-        self.served.mode == SpeedMode::SlowedReverb && self.gate(now_ms)
+        self.served.reverb.is_some() && self.gate(now_ms)
     }
 
-    /// Whether the Hall should be engaged: the gate is up, the mode is Slowed + Reverb and
+    /// Whether the Hall should be engaged: some frame asks for it ([`Core::wants_reverb`]) and
     /// CrossFX's reverb can sound (with it unavailable, `crossfx_engaged` stays false, §4.6).
     fn wants_engaged(&self, now_ms: u64) -> bool {
         self.wants_reverb(now_ms) && self.served.crossfx_available
@@ -749,7 +903,7 @@ impl Core {
                 {
                     self.events.push(BrowserEvent::Tail(TailEnd::Moved));
                 }
-            } else if self.served.mode == SpeedMode::SlowedReverb
+            } else if self.served.reverb.is_some()
                 && self.served.crossfx_available
                 && !self.clients.values().any(|client| client.plays_on(now_ms))
             {
@@ -765,10 +919,10 @@ impl Core {
     /// One housekeeping round: a coalesced change whose time has come, the gate's falling edge,
     /// clients and nonces that expired, the install tab's 10 s fallback, and the counts event.
     pub fn housekeep(&mut self, now_ms: u64) {
-        if let Some(pending) = self.pending
-            && self
-                .last_bump_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= COALESCE_MS)
+        if self
+            .last_bump_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= COALESCE_MS)
+            && let Some(pending) = self.pending.take()
         {
             self.apply(pending, false, now_ms);
         }
@@ -1047,8 +1201,21 @@ impl Core {
         ))
     }
 
+    /// The rule for the site of the frame that asks, if there is one: the first of the
+    /// fingerprints it sends (`u`, then `y`: the most exact name first,
+    /// [`crossfx_core::site_rules::site_tails`]) that is one of a rule's.
+    ///
+    /// Not matched yet: the fingerprint (`browser::site_print`) comes with R-6. A script sends
+    /// none before it either, so every frame has the common state.
+    #[allow(clippy::unused_self, clippy::missing_const_for_fn)] // until then
+    fn rule_for(&self, _request: &Request) -> Option<&ResolvedRule> {
+        None
+    }
+
     fn state(&mut self, request: &Request, cx: &Context<'_>) -> Response {
         let now = cx.now_ms;
+        let revision = count(request, "s");
+        let frame = self.served.frame(self.rule_for(request));
         if let Some(id) = request.param("c").filter(|id| !id.is_empty()) {
             let mut report = Client {
                 seen_ms: now,
@@ -1064,9 +1231,10 @@ impl Core {
                 j: flag(request, "j"),
                 w: word(request, "w"),
                 o: flag(request, "o"),
-                s: count(request, "s"),
+                s: revision,
                 k: number(request, "k").unwrap_or(0),
                 v: number(request, "v").unwrap_or(0),
+                reverb_on: frame.reverb_on,
                 need: None,
                 z: request.param("z").map(|_| count(request, "z")),
                 lapsed: false,
@@ -1128,19 +1296,36 @@ impl Core {
         if same_instance && same_version && same_sites {
             return self.proof(Response::empty(204));
         }
-        let served = self.served;
+        let served = &self.served;
+        let rate = frame.rate_for(revision);
         let mut body = serde_json::json!({
             "app": "CrossFX",
             "api": 1,
             "instance": self.instance,
             "version": self.version,
-            "mode": served.mode.key(),
+            "mode": frame.mode.key(),
             "mode_since": self.mode_since,
-            "rate": served.rate,
-            "preserves_pitch": served.rate.is_none(),
+            "rate": rate,
+            "preserves_pitch": rate.is_none() || served.keep_pitch,
             "poll_ms": POLL_MS,
         });
-        if served.mode == SpeedMode::SlowedReverb
+        // What 1.3.0 added goes out only when it says something: with everything at its default
+        // the answer is the one 1.2 gave, and a script reads a field that is absent as that.
+        if frame.reverb_on != frame.mode.has_reverb() {
+            body["reverb_on"] = frame.reverb_on.into();
+        }
+        if !served.rules.is_empty() {
+            body["rules"] = true.into();
+        }
+        if frame.rule {
+            body["rule"] = true.into();
+        }
+        if let Some(page) = &served.page
+            && revision >= FIRST_WIDE_REV
+        {
+            body["page"] = serde_json::to_value(&**page).unwrap_or_default();
+        }
+        if frame.reverb_on
             && let Some(reverb) = served.reverb
         {
             let mut value = serde_json::to_value(reverb).unwrap_or_default();

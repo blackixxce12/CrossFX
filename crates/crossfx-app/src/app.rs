@@ -7052,6 +7052,21 @@ impl App {
                 self.handle(&[UiAction::SetSpeedRemember(*on)]);
                 self.copy_speed_settings(state);
             }
+            A::SetSpeedKeepPitch(..)
+            | A::SetSpeedWideRange(..)
+            | A::SetModeReverb { .. }
+            | A::AddSiteRule { .. }
+            | A::SetSiteRuleMode(..)
+            | A::SetSiteRuleRate(..)
+            | A::RemoveSiteRule(..)
+            | A::SetPageBadge(..)
+            | A::SetPageHoldRate(..)
+            | A::SetPageKey(..)
+            | A::UseSuggestedPageKeys
+            | A::ClearPageKeys => {
+                self.change_speed_extras(action);
+                self.copy_speed_settings(state);
+            }
             A::PickSpeedMode(mode) => state.speed_pick = Some(*mode),
             // The line under the buttons speaks of the connection as the button met it: the pane
             // takes that in now, so that only a later change takes the line down (review ua6).

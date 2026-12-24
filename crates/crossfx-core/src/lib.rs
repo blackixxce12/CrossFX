@@ -31,6 +31,7 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod identity;
 pub mod messages;
+pub mod page_tools;
 pub mod parity;
 pub mod platform;
 pub mod profile_file;
@@ -38,6 +39,7 @@ pub mod quiet_output;
 pub mod reverb;
 pub mod settings;
 pub mod silent_output;
+pub mod site_rules;
 pub mod speed;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -51,10 +53,12 @@ pub use messages::{
     AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TailEnd, TargetVolume,
     UiToAudio,
 };
+pub use page_tools::{PageAction, PageKey, PageTools};
 pub use parity::{LaterFeature, ParityClass, WindowsLook, WindowsParity};
 pub use platform::{PLATFORM, Platform};
 pub use reverb::{ReverbAlgorithm, ReverbConfig, ReverbDspParams};
 pub use settings::{InterfaceFont, Settings, ThemeMode, ViewMode};
+pub use site_rules::{ResolvedRule, Site, SiteRule, SiteRuleError, SiteRules};
 pub use speed::{ReverbStrength, SpeedMode, SpeedRates};
 
 /// The five user-facing effects, in the order the GUI lays them out.

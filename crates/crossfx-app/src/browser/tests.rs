@@ -166,6 +166,7 @@ fn stopping_serves_normal_first_then_closes_the_port() {
         rate: Some(0.85),
         reverb: None,
         crossfx_available: true,
+        ..Snapshot::normal()
     });
     let state = |key: &str| {
         let (status, _, body) = get(addr, "/v1/state?c=f1&v=0", Some(key));
@@ -357,6 +358,7 @@ fn housekeeping_keeps_its_pace_under_continuous_load() {
             rate: Some(0.85),
             reverb: Some(ReverbParams::new(50, &tuning)),
             crossfx_available: true,
+            ..Snapshot::normal()
         },
         0,
     );

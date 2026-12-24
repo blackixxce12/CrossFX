@@ -709,19 +709,21 @@ pub struct Settings {
     /// unknown value is Normal ([`crate::SpeedMode::from_toml`]).
     #[serde(skip_serializing_if = "crate::SpeedMode::is_normal")]
     pub speed_mode: crate::SpeedMode,
-    /// Slowed's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    /// Slowed's rate, 0.50–0.95 in steps of 0.01 (from 0.25 with [`Settings::speed_wide_range`]).
+    /// Written only when not 0.85.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_slowed",
         skip_serializing_if = "crate::speed::serde_fields::is_slowed_default"
     )]
     pub speed_rate_slowed: f64,
-    /// Speed's rate, 1.05–1.50 in steps of 0.01. Written only when not 1.25.
+    /// Speed's rate, 1.05–1.50 in steps of 0.01 (to 4.00 with [`Settings::speed_wide_range`]).
+    /// Written only when not 1.25.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_speed",
         skip_serializing_if = "crate::speed::serde_fields::is_speed_default"
     )]
     pub speed_rate_speed: f64,
-    /// Slowed + Reverb's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    /// Slowed + Reverb's rate, in Slowed's range. Written only when not 0.85.
     #[serde(
         deserialize_with = "crate::speed::serde_fields::rate_slowed_reverb",
         skip_serializing_if = "crate::speed::serde_fields::is_slowed_reverb_default"
@@ -744,6 +746,42 @@ pub struct Settings {
         skip_serializing_if = "crate::ReverbConfig::is_default"
     )]
     pub speed_reverb_config: crate::ReverbConfig,
+    /// «Keep the original pitch» (R-5): the modes change the speed and leave voices and music
+    /// where they are. Off by default. Written only when set, as the three switches after it;
+    /// 1.2 and older keep all of them, and the two tables below, as keys they do not know.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::keep_pitch",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_keep_pitch: bool,
+    /// «Wider speed range (0.25×–4×)» (R-10): [`crate::SpeedMode::rate_range_in`]. With it off a
+    /// load and a save bring the rates back to the ordinary range. (1.2 and older do so whatever
+    /// this says, since they do not know it.)
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::wide_range",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_wide_range: bool,
+    /// «Also add the reverb in: Normal» (R-11, [`Settings::mode_has_reverb`]).
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::reverb_in_normal",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_reverb_in_normal: bool,
+    /// «Also add the reverb in: Speed».
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::reverb_in_speed",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_reverb_in_speed: bool,
+    /// The sites with a speed mode of their own, `[[speed_site_rules]]` ([`crate::site_rules`]).
+    /// Read without ever failing, and written only when there are any.
+    #[serde(skip_serializing_if = "crate::SiteRules::is_empty")]
+    pub speed_site_rules: crate::SiteRules,
+    /// The keys and the badge on pages with a player, `[page_tools]` ([`crate::page_tools`]).
+    /// Nothing is on by default; read without ever failing, and written only when something is.
+    #[serde(skip_serializing_if = "crate::PageTools::is_empty")]
+    pub page_tools: crate::PageTools,
 
     /// The global keyboard shortcuts, `[hotkeys]` ([`crate::hotkeys`]). Nothing is set by default,
     /// and the table is written only when something is. Read without ever failing; 1.1.0 and 1.0
@@ -900,6 +938,12 @@ impl Default for Settings {
             speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             speed_reverb_config: crate::ReverbConfig::default(),
+            speed_keep_pitch: false,
+            speed_wide_range: false,
+            speed_reverb_in_normal: false,
+            speed_reverb_in_speed: false,
+            speed_site_rules: crate::SiteRules::default(),
+            page_tools: crate::PageTools::default(),
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
             seen_external_fxsound: false,
@@ -1206,9 +1250,9 @@ impl Settings {
     }
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
-    /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, and a
-    /// calibrated device and port.
-    const KEYED: [crate::held::Keyed; 5] = [
+    /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, a
+    /// calibrated device and port, and the site of a rule.
+    const KEYED: [crate::held::Keyed; 6] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1246,6 +1290,10 @@ impl Settings {
                     text("port")
                 ))
             },
+        },
+        crate::held::Keyed {
+            array: "speed_site_rules",
+            key: crate::SiteRule::merge_key,
         },
     ];
 
@@ -1334,7 +1382,7 @@ impl Settings {
         // The speed modes: the rates and the strength on their steps and in their ranges, and the
         // mode only while it is remembered. A load therefore starts with Normal unless
         // remembering is on (the owner's answer 9.5), and a save writes no mode then.
-        let rates = self.speed_rates().sanitised();
+        let rates = self.speed_rates().sanitised_in(self.speed_wide_range);
         self.speed_rate_slowed = rates.slowed;
         self.speed_rate_speed = rates.speed;
         self.speed_rate_slowed_reverb = rates.slowed_reverb;
@@ -1515,11 +1563,52 @@ impl Settings {
         }
     }
 
-    /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate`]).
+    /// Switch the wide speed range. Off, the rates outside the ordinary one come back into it at
+    /// once. Whether anything changed.
+    pub fn set_speed_wide_range(&mut self, on: bool) -> bool {
+        let changed = std::mem::replace(&mut self.speed_wide_range, on) != on;
+        let rates = self.speed_rates().sanitised_in(on);
+        self.speed_rate_slowed = rates.slowed;
+        self.speed_rate_speed = rates.speed;
+        self.speed_rate_slowed_reverb = rates.slowed_reverb;
+        changed
+    }
+
+    /// Whether `mode` gives the browser's players the reverb: Slowed + Reverb always
+    /// ([`crate::SpeedMode::has_reverb`]), Normal and Speed when the user asks for it.
+    #[must_use]
+    pub const fn mode_has_reverb(&self, mode: crate::SpeedMode) -> bool {
+        match mode {
+            crate::SpeedMode::Original => self.speed_reverb_in_normal,
+            crate::SpeedMode::Speed => self.speed_reverb_in_speed,
+            crate::SpeedMode::Slowed | crate::SpeedMode::SlowedReverb => mode.has_reverb(),
+        }
+    }
+
+    /// The rules for sites that act, with their speeds and the reverb worked out. Whether the
+    /// power is on and the speed modes shown is the caller's to ask: no rule applies otherwise.
+    #[must_use]
+    pub fn resolved_site_rules(&self) -> Vec<crate::ResolvedRule> {
+        let rates = self.speed_rates();
+        self.speed_site_rules
+            .active()
+            .map(|(host, mode, rule)| crate::ResolvedRule {
+                host,
+                mode,
+                rate: rule
+                    .rate
+                    .and_then(|rate| mode.snap_rate_in(rate, self.speed_wide_range))
+                    .or_else(|| rates.rate(mode)),
+                reverb_on: self.mode_has_reverb(mode),
+            })
+            .collect()
+    }
+
+    /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate_in`]).
     /// Whether anything changed: never for Normal or a rate that is not a finite number.
     pub fn set_speed_rate(&mut self, mode: crate::SpeedMode, rate: f64) -> bool {
         let mut rates = self.speed_rates();
-        if !rates.set_rate(mode, rate) {
+        if !rates.set_rate_in(mode, rate, self.speed_wide_range) {
             return false;
         }
         self.speed_rate_slowed = rates.slowed;
@@ -3653,6 +3742,141 @@ future_key = 7
         assert!(entry.room_on);
         assert_eq!(entry.room_cuts, ["PK 63 -4.5 5.2"]);
         assert_eq!(entry.extra.get("future_key"), Some(&toml::Value::from(7)));
+    }
+
+    /// A file with `theirs` in it that a load found held, after a session on it made each of
+    /// `changes` and saved after each.
+    fn after_a_held_session(theirs: &str, changes: &[&dyn Fn(&mut Settings)]) -> Settings {
+        let tmp = tempfile::tempdir().expect("a directory");
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, theirs).expect("write");
+        let mut session = Settings::unread();
+        crate::held::left_unread(&path, &toml::to_string_pretty(&session).expect("serialise"));
+        for change in changes {
+            change(&mut session);
+            session.save_to(&path).expect("save");
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        crate::held::read_after_all(&path);
+        toml::from_str(&text).expect("settings")
+    }
+
+    fn site_rule(site: &str, mode: crate::SpeedMode) -> crate::SiteRule {
+        let site = crate::site_rules::normalise_site(site).expect("a site");
+        crate::SiteRule::new(&site, mode, None)
+    }
+
+    #[test]
+    fn a_held_session_keeps_the_site_rules_it_never_saw() {
+        use crate::SpeedMode::{Original, Slowed, Speed};
+        let theirs = "\
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"slowed\"
+
+[[speed_site_rules]]
+site = \"coursera.org\"
+mode = \"speed\"
+";
+        let add = |settings: &mut Settings| {
+            let rule = site_rule("https://www.youtube.com/", Original);
+            settings.speed_site_rules.add(rule).expect("the first");
+        };
+        let remove = |settings: &mut Settings| assert!(settings.speed_site_rules.remove(0));
+        let rules = |settings: &Settings| -> Vec<(String, crate::SpeedMode)> {
+            let rules = settings.speed_site_rules.as_slice().iter();
+            rules
+                .map(|rule| (rule.site.clone(), rule.speed_mode().expect("a mode")))
+                .collect()
+        };
+        let one = |site: &str, mode| (site.to_owned(), mode);
+
+        // One rule per site, the session's mode in the user's place.
+        let added = after_a_held_session(theirs, &[&add]);
+        assert_eq!(
+            rules(&added),
+            [one("youtube.com", Original), one("coursera.org", Speed)]
+        );
+        // Taken out again, it is the only one that goes.
+        let removed = after_a_held_session(theirs, &[&add, &remove]);
+        assert_eq!(rules(&removed), [one("coursera.org", Speed)]);
+        // The last rule of the file does go.
+        let last = "[[speed_site_rules]]\nsite = \"youtube.com\"\nmode = \"slowed\"\n";
+        assert_eq!(
+            rules(&after_a_held_session(last, &[])),
+            [one("youtube.com", Slowed)]
+        );
+        assert!(
+            after_a_held_session(last, &[&add, &remove])
+                .speed_site_rules
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_site_rule_of_a_later_version_never_displaces_the_one_that_acts() {
+        let merged = after_a_held_session(
+            "\
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"warp\"
+
+[[speed_site_rules]]
+site = \"youtube.com\"
+mode = \"speed\"
+",
+            &[&|settings| {
+                let rule = site_rule("coursera.org", crate::SpeedMode::Slowed);
+                settings.speed_site_rules.add(rule).expect("the first");
+            }],
+        );
+        let modes: Vec<_> = merged
+            .speed_site_rules
+            .as_slice()
+            .iter()
+            .map(|rule| (rule.site.as_str(), rule.mode.as_str()))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("coursera.org", "slowed"),
+                ("youtube.com", "warp"),
+                ("youtube.com", "speed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_session_keeps_the_page_keys_and_shortcuts_it_never_saw() {
+        use crate::{HotkeyCommand, PageAction};
+        let page_key = crate::PageKey::parse("KeyZ").expect("a page key");
+        let chord = crate::hotkeys::Chord::parse("F13").expect("a chord");
+        let on = |settings: &mut Settings| {
+            settings.page_tools.set_badge(true);
+            settings
+                .hotkeys
+                .set_chord(HotkeyCommand::ALL[0], Some(chord));
+        };
+        let off = |settings: &mut Settings| {
+            settings.page_tools.set_badge(false);
+            settings.hotkeys.set_chord(HotkeyCommand::ALL[0], None);
+        };
+        let mut users = Settings::default();
+        users.page_tools.set_badge(true);
+        users.hotkeys.set_chord(HotkeyCommand::ALL[0], Some(chord));
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+
+        // Nothing but what the session knew: both tables go with it.
+        let gone = after_a_held_session(&written(&users), &[&on, &off]);
+        assert!(gone.page_tools.is_empty() && gone.hotkeys.is_empty());
+
+        users.page_tools.set_key(PageAction::Slower, Some(page_key));
+        users.hotkeys.set_chord(HotkeyCommand::ALL[1], Some(chord));
+        let left = after_a_held_session(&written(&users), &[&on, &off]);
+        assert!(!left.page_tools.badge());
+        assert_eq!(left.page_tools.key(PageAction::Slower), Some(page_key));
+        assert_eq!(left.hotkeys.chord(HotkeyCommand::ALL[0]), None);
+        assert_eq!(left.hotkeys.chord(HotkeyCommand::ALL[1]), Some(chord));
     }
 
     #[test]
