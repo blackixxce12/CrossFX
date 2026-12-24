@@ -230,6 +230,16 @@ function createCrossfx(env) {
   const SEEK_GRACE_MS = 1000;            // ... not counting a wait within 1 s after a seek
   const STALL_REST_MS = 30000;           // smooth playing this long, and the speed is tried again:
   const STALL_REST_MAX_MS = 480000;      // twice as long after every further time, up to this
+  // The speed as it is heard (1.3.0): `currentTime` against the clock.
+  const PACE_MS = 2500;                  // one measure takes this long at least;
+  const PACE_MAX_MS = 4500;              // over a longer one the tab's timers slept, or the PC
+  const PACE_OFF = 0.05;                 // off by more than this share, twice in a row by as much:
+  const PACE_SLACK_S = 0.12;             // (and by more than a browser may round `currentTime`, 0.1 s)
+  const PACE_TRIES = 3;                  // the speed is written again, this often for one source,
+  const PACE_NUDGE = 0.01;               // by way of a speed this far beside it
+  const STANDS_MS = 5000;                // what stands still this long does not play, whatever it says
+  const SEARCH_MS = 10000;               // the search for players no event told of,
+  const SEARCH_TREES = 200;              // in this many shadow trees and frames at a time
   const GROWTH_WINDOW_MS = 30000;        // the growth rules (§2.1.3.1): 30 s of growth,
   const GROWTH_RISE_S = 15;              // at least 15 s over the window,
   const GROWTH_EDGE_S = 30;              // with playback within 30 s of the end throughout;
@@ -547,6 +557,9 @@ function createCrossfx(env) {
   const seenByPlay = new NativeWeakSet();
   const shadowRoots = new NativeWeakSet();
   const frameDocs = new NativeWeakSet();   // same-origin about:blank / srcdoc documents we listen on
+  const trees = new NativeSet();           // both of them, held weakly, for the search (searchPlaying)
+  let searchedAt = -Infinity;
+  let searchedTrees = 0;                   // how many of them this round has been through
   let sweepTimer = null;
   // The guard (§2.1.5): the page's native rate accessors, captured when the guard is installed;
   // the script's own reads and writes of the rates then go through them.
@@ -613,6 +626,9 @@ function createCrossfx(env) {
   // and those, once worked out (sitePrints).
   let asksSite = false;
   let prints = null;
+  // What became of the speeds that were not heard (checkPace), in this frame so far: written again,
+  // heard after that, and given up after PACE_TRIES. Reported (`f`) once there is any.
+  const paces = { tries: 0, cured: 0, failed: 0 };
   // Talking to CrossFX (§2.1.6).
   const net = {
     lastGoodPort: 0,
@@ -1167,8 +1183,12 @@ function createCrossfx(env) {
   function onShadowRoot(root) {
     if (!isShadowRoot(root) || weakSetHas(shadowRoots, root)) return false;
     weakSetAdd(shadowRoots, root);
+    rememberTree(root);
     addMediaListenersTo(root);
     return true;
+  }
+  function rememberTree(root) {
+    if (NativeWeakRef) setAdd(trees, new NativeWeakRef(root));
   }
   function addMediaListenersTo(target) {
     try {
@@ -1229,6 +1249,7 @@ function createCrossfx(env) {
     if (url !== 'about:blank' && url !== 'about:srcdoc') return;
     if (!weakSetHas(frameDocs, doc)) {
       weakSetAdd(frameDocs, doc);
+      rememberTree(doc);
       addMediaListenersTo(doc);
     }
     scanRoot(doc, depth, 0, visited);
@@ -1239,6 +1260,35 @@ function createCrossfx(env) {
   function scanAll() {
     const doc = safeRead(win, 'document');
     if (doc !== null && typeof doc === 'object') scanFrom(doc);
+  }
+  // An element that plays although no event of it came here (a page can stop them on the window
+  // before the script hears them, or play an element before it puts it into the document): looked
+  // for now and then in the document and the trees already known. No walk through every node, which
+  // scanAll makes when the tab is shown.
+  function searchPlaying() {
+    const look = function (root) {
+      const media = queryAll(root, 'video, audio');
+      const count = lengthOf(media);
+      for (let i = 0; i < count; i++) {
+        const el = safeRead(media, i);
+        if (isMedia(el) && !weakMapGet(records, el) && isPlaying(el)) register(el);
+      }
+    };
+    const doc = safeRead(win, 'document');
+    if (doc !== null && typeof doc === 'object') look(doc);
+    let skip = searchedTrees;
+    let left = SEARCH_TREES;
+    setForEach(trees, function (ref) {
+      if (skip > 0) {
+        skip--;
+      } else if (left > 0) {
+        left--;
+        const root = weakRefDeref(ref);
+        if (root) look(root);
+        else setDelete(trees, ref);
+      }
+    });
+    searchedTrees = left > 0 ? 0 : searchedTrees + SEARCH_TREES;
   }
   // A click or key inside a shadow tree: its composed path names each open shadow root on the
   // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
@@ -1312,6 +1362,18 @@ function createCrossfx(env) {
       seekAt: -Infinity,
       // Not ours to control: a MediaStream, live, given up or stalled (x, §2.1.7).
       uncontrolled: false,
+      // The speed as it is heard (checkPace), for the current source.
+      fresh: true,               // not written yet since it began to play
+      paceAt: -1,                // the measure under way: when it began, -1: none,
+      pacePos: 0,                // and where
+      paceWrong: 0,              // the speed the last one found, when it was not the mode's
+      paceTries: 0,
+      paceTrying: false,         // written again, and not heard at its speed since
+      paceLost: false,           // PACE_TRIES did not help: it does not play at the mode's speed
+      // Whether its position moves (checkStanding): how long it has not, as the sweeps saw it.
+      standsAt: 0,
+      standsPos: NaN,
+      stood: 0,
       // The in-page reverb (§4.6).
       reverbed: false,           // r: routed, and wanting the reverb now
       pending: false,            // q: wanting it, not routed yet, within the 1 s window
@@ -1370,6 +1432,23 @@ function createCrossfx(env) {
       if (!found && isPlaying(rec.el)) found = true;
     });
     return found;
+  }
+  // Whether it only says that it plays: its position has stood still for 5 s. The site left it behind,
+  // or its buffer is empty: nothing of it is heard.
+  function stands(rec) {
+    return rec.stood >= STANDS_MS;
+  }
+  // Called from the sweep. A second a sweep at most, so that the rare timers of a hidden tab and a PC
+  // that slept say nothing.
+  function checkStanding(rec, at) {
+    const pos = positionOf(rec.el);
+    if (pos !== rec.standsPos || !isPlaying(rec.el)) {   // NaN too: what cannot be read tells nothing
+      rec.standsPos = pos;
+      rec.stood = 0;
+    } else {
+      rec.stood += clamp(at - rec.standsAt, 0, SWEEP_MS);
+    }
+    rec.standsAt = at;
   }
   function anyRegistered() {
     let found = false;
@@ -1494,6 +1573,11 @@ function createCrossfx(env) {
     rec.grownLive = false;
     rec.growth = [newGrowth(), newGrowth()];
     rec.siteLive = siteSaysLive(rec.el);
+    rec.fresh = true;
+    rec.paceTries = 0;
+    rec.paceTrying = false;
+    rec.paceLost = false;
+    unsteady(rec);
     // The in-page reverb's lasting conditions are per source, and so is its pending window.
     rec.reverbNo = false;
     rec.needKey = '';
@@ -1581,17 +1665,18 @@ function createCrossfx(env) {
     rec.writes[rec.writes.length] = at;
     return true;
   }
-  // Each rate write only when its value at three decimals differs, clamped to 0.0625-16.
-  function writeRate(rec, name, rate) {
+  // Each rate write only when its value at three decimals differs (or `again`), clamped to 0.0625-16.
+  function writeRate(rec, name, rate, again) {
     const el = rec.el;
     const value = clamp(rate, WRITE_MIN, WRITE_MAX);
     const current = readRateValue(el, name);
-    if (typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return true;
+    if (!again && typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return true;
     if (!spendWrite(rec)) return false;
     writeRateValue(el, name, value);
     return true;
   }
-  function takeAndWrite(rec, rate) {
+  // `again`: the pitch flag and the rate are written even where the element has them already.
+  function takeAndWrite(rec, rate, again) {
     const el = rec.el;
     const pitch = keepsPitch();
     if (!rec.ours) {
@@ -1612,14 +1697,75 @@ function createCrossfx(env) {
     for (let i = 0; i < PITCH_NAMES.length; i++) {
       if (rec.pagePitch[i] === undefined) continue;
       const current = safeRead(el, PITCH_NAMES[i]);
-      if (current === pitch) continue;
-      if (typeof current === 'boolean' && rec.pitchWritten !== null && current !== rec.pitchWritten) rec.pagePitch[i] = current;
+      if (current === pitch) {
+        if (!again) continue;
+      } else if (typeof current === 'boolean' && rec.pitchWritten !== null && current !== rec.pitchWritten) {
+        rec.pagePitch[i] = current;
+      }
       if (!spendWrite(rec)) return;
       writeValue(el, PITCH_NAMES[i], pitch);
     }
     rec.pitchWritten = pitch;
-    if (!writeRate(rec, 'defaultPlaybackRate', rate)) return;
-    writeRate(rec, 'playbackRate', rate);
+    if (!writeRate(rec, 'defaultPlaybackRate', rate, false)) return;
+    writeRate(rec, 'playbackRate', rate, again);
+  }
+  // The speed as it is heard. An owner's track went on at normal speed with the script's 0.85 in
+  // `playbackRate` after a playlist had moved on to it (2026-12-24, YouTube in Brave; a seek or the
+  // next track cured it, the cause is not known). So the property is not believed alone: while the
+  // element plays steadily, its position is measured against the clock, and one that is off by over
+  // 5 % and is the same twice in a row makes the script write its speed again, by way of one beside
+  // it, since an engine may pass over the value it has. Nothing is written to an element that plays
+  // as it should.
+  function unsteady(rec) {
+    rec.paceAt = -1;
+    rec.paceWrong = 0;
+  }
+  // Called from the sweep, after applyOne.
+  function checkPace(rec, at) {
+    const el = rec.el;
+    const pos = positionOf(el);
+    const ready = safeRead(el, 'readyState');
+    if (!rec.ours || !isPlaying(el) || pos !== pos || safeRead(el, 'seeking') === true
+      || (typeof ready === 'number' && ready < 3)) {
+      unsteady(rec);
+      return;
+    }
+    const begun = rec.paceAt >= 0;
+    const span = at - rec.paceAt;
+    if (begun && span >= 0 && span < PACE_MS) return;
+    const moved = pos - rec.pacePos;
+    rec.paceAt = at;
+    rec.pacePos = pos;
+    if (!begun) return;
+    const wrong = rec.paceWrong;
+    rec.paceWrong = 0;
+    // Standing still is no speed (stands tells of that). A leap that no event told of is no other
+    // speed twice, since the next measure does not agree with it.
+    const speed = moved * 1000 / span;
+    if (span > PACE_MAX_MS || !(speed >= WRITE_MIN)) return;
+    const differs = function (from) {
+      return MathAbs(speed - from) * span / 1000 > MathMax(PACE_OFF * from * span / 1000, PACE_SLACK_S);
+    };
+    if (!differs(rec.expected)) {
+      if (rec.paceTrying && !rec.paceLost) paces.cured++;
+      rec.paceTrying = false;
+      rec.paceLost = false;
+      return;
+    }
+    if (wrong === 0 || differs(wrong)) {
+      rec.paceWrong = speed;
+      return;
+    }
+    if (rec.paceTries < PACE_TRIES) {
+      rec.paceTries++;
+      rec.paceTrying = true;
+      paces.tries++;
+      writeRate(rec, 'playbackRate', rec.expected + (rec.expected + PACE_NUDGE > RATE_MAX ? -PACE_NUDGE : PACE_NUDGE), true);
+      if (rec.ours) writeRate(rec, 'playbackRate', rec.expected, true);
+    } else if (!rec.paceLost) {
+      rec.paceLost = true;
+      paces.failed++;
+    }
   }
   // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
   // 1.0, never an element we did not take.
@@ -1655,6 +1801,9 @@ function createCrossfx(env) {
     }
   }
   function applyOne(rec) {
+    applyTo(rec, false);
+  }
+  function applyTo(rec, again) {
     easeStall(rec);
     const rate = effectiveRate();
     // Decided in Normal too: it keeps `uncontrolled` (x, §2.1.7) true to the current source,
@@ -1666,7 +1815,7 @@ function createCrossfx(env) {
     }
     if (verdict === 'yes') rec.mine = true;
     if (rate === null) giveRateBack(rec);
-    else if (verdict === 'yes') takeAndWrite(rec, rate);
+    else if (verdict === 'yes') takeAndWrite(rec, rate, again);
     syncRoute(rec);
   }
   function applyAll() {
@@ -1697,8 +1846,14 @@ function createCrossfx(env) {
       const before = rec.uncontrolled;
       checkGrowth(rec, at);
       applyOne(rec);
+      checkPace(rec, at);
+      checkStanding(rec, at);
       if (rec.uncontrolled !== before) changed = true;
     });
+    if (at - searchedAt >= SEARCH_MS || at < searchedAt) {
+      searchedAt = at;
+      searchPlaying();
+    }
     updateSweep();
     if (changed) kick('live');
   }
@@ -1754,6 +1909,7 @@ function createCrossfx(env) {
     const known = isMedia(el) ? weakMapGet(records, el) : undefined;
     const rec = known || register(el);
     if (!rec) return;
+    if (type !== 'timeupdate' && type !== 'volumechange' && type !== 'durationchange') unsteady(rec);
     switch (type) {
       case 'play':
       case 'playing':
@@ -1765,7 +1921,16 @@ function createCrossfx(env) {
           rec.playingAt = now();
           rec.smoothSince = rec.playingAt;
         }
-        applyOne(rec);
+        // A new source has just begun to play: the speed is written once whatever `playbackRate`
+        // says. What was written while it loaded may have come before there was anything to play.
+        applyTo(rec, type === 'playing' && rec.fresh);
+        if (type === 'playing') {
+          rec.fresh = false;
+          if (stands(rec)) {
+            rec.stood = 0;
+            kick('play');
+          }
+        }
         if (type === 'play' && known) kick('play');
         break;
       case 'pause':
@@ -1861,14 +2026,15 @@ function createCrossfx(env) {
     const at = now();
     forEachRecord(function (rec) {
       c.m++;
-      if (!isPlaying(rec.el)) return;
-      if (rec.mine) {
+      if (!isPlaying(rec.el) || stands(rec)) return;
+      const lost = rec.ours && rec.paceLost;
+      if (rec.mine && !lost) {
         if (!isAudible(rec)) return;
         refreshFlags(rec, at);
         c.p++;
         if (rec.reverbed) c.r++;
         else if (rec.pending) c.q++;
-      } else if (rec.uncontrolled) {
+      } else if (rec.uncontrolled || lost) {
         c.x++;
       }
     });
@@ -2041,7 +2207,8 @@ function createCrossfx(env) {
     if (applied !== null && !whole && !(asksSite && !applied.rules)) query += pair('i', applied.instance);
     query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
       + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev)
-      + pair('z', '' + fx.ends);
+      + pair('z', '' + fx.ends)
+      + (paces.tries > 0 ? pair('f', countValue(paces.tries) + '.' + countValue(paces.cured) + '.' + countValue(paces.failed)) : '');
     if (asksSite) query += siteQuery();
     return query;
   }
@@ -4671,6 +4838,7 @@ function createCrossfx(env) {
       rounds: net.rounds,
       lastGoodPort: net.lastGoodPort,
       polling: pollingWanted,
+      paces: paces,
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
       tools: {
         keysOn: keysOn,

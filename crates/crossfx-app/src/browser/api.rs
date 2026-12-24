@@ -419,6 +419,9 @@ struct Client {
     /// How many times the sound CrossFX's reverb plays for has ended or moved in this frame, as a
     /// counter modulo 1000 (`z`; a script before revision 5 sends none).
     z: Option<u16>,
+    /// The speeds the script did not hear although `playbackRate` had them (`f`; only once there is
+    /// one, and never from a script before 1.3.0): written again, cured by that, given up.
+    f: [u16; 3],
     /// Its players went out of the status's counts when the frame fell silent
     /// ([`PLAYERS_LIFE_MS`]), and the app was told: told again if it comes back.
     lapsed: bool,
@@ -566,7 +569,7 @@ pub struct BrowserStatus {
     pub reverb_in_page: u32,
     /// Of those, still pending in the page.
     pub pending_in_page: u32,
-    /// Playing elements the script does not control.
+    /// Playing elements the script does not control, or whose speed it could not get.
     pub uncontrolled: u32,
     /// Frames whose script started late.
     pub late: u32,
@@ -584,6 +587,14 @@ pub struct BrowserStatus {
     pub worlds: Worlds,
     /// Frames whose hooks failed their self-check.
     pub hook_misses: u32,
+    /// How often the script wrote the mode's speed again because an element was heard at another
+    /// one although its `playbackRate` was right, over the frames above and since each was loaded.
+    pub rate_retries: u32,
+    /// How many times that helped.
+    pub rate_cured: u32,
+    /// How many times it did not, after three tries: that element is among the `uncontrolled` for
+    /// as long as it plays so.
+    pub rate_failed: u32,
     /// The revision served.
     pub script: u32,
     /// The oldest revision among the frames, if any polls.
@@ -685,6 +696,16 @@ fn count(request: &Request, name: &str) -> u16 {
         .map_or(0, |value| {
             u16::try_from(value.min(u64::from(COUNT_MAX))).unwrap_or(COUNT_MAX)
         })
+}
+
+/// Counts run together by dots, as `f`'s; what is absent or no number is 0.
+fn counts<const N: usize>(request: &Request, name: &str) -> [u16; N] {
+    let mut counts = [0; N];
+    let parts = request.param(name).unwrap_or_default().split('.');
+    for (count, part) in counts.iter_mut().zip(parts) {
+        *count = part.parse().unwrap_or(0).min(COUNT_MAX);
+    }
+    counts
 }
 
 /// A flag from the query: `1` is true.
@@ -1296,6 +1317,7 @@ impl Core {
                 since,
                 need: None,
                 z: request.param("z").map(|_| count(request, "z")),
+                f: counts(request, "f"),
                 lapsed: false,
             };
             // A version means something only from this instance: a frame still on the last
@@ -1498,6 +1520,10 @@ impl Core {
             status.late += u32::from(client.j);
             status.duplicates += u32::from(client.d);
             status.hook_misses += u32::from(client.o);
+            let [retries, cured, failed] = client.f.map(u32::from);
+            status.rate_retries += retries;
+            status.rate_cured += cured;
+            status.rate_failed += failed;
             if managers::is_unsupported(&client.h, self.scriptcat) {
                 status.unsupported_handlers += 1;
             }

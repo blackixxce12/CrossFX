@@ -232,8 +232,8 @@ test('live: the growth rules run only while a rate is in force (no sweep in Norm
 function atRate(rate, props) {
   var t = boot({ server: new FakeServer({ mode: 'speed', rate: rate }) });
   props = props || {};
-  if (props.duration === undefined) props.duration = 600;
-  var el = playingMedia(t, props);
+  if (props.duration === undefined) props.duration = 7200;
+  var el = withPlayhead(t, playingMedia(t, props));
   t.clock.advance(20);
   assert.equal(el.playbackRate, rate);
   return { t: t, el: el, rec: t.cf.debug().record(el) };
@@ -380,7 +380,7 @@ test('stall guard: a lower speed is taken at once, the same or a higher one wait
 
 test('stall guard: three waits in 30 s while ours give the element back, whatever the mode', function () {
   var t = boot({ server: new FakeServer({ mode: 'speed', rate: 1.25 }) });
-  var el = playingMedia(t, { duration: 600, rate: 1 });
+  var el = withPlayhead(t, playingMedia(t, { duration: 600, rate: 1 }));
   t.clock.advance(20);
   el.fire('waiting');
   t.clock.advance(10000);

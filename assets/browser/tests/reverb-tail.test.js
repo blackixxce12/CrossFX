@@ -136,6 +136,7 @@ test('reverb tail: a drag along the seek bar opens at most four rooms a second a
 
 test('reverb tail: while the track plays nothing changes: a stall, a strength change, another mode', function () {
   var r = tailPlaying();
+  withPlayhead(r.t, r.el);
   r.el.fire('waiting');
   r.el.fire('timeupdate');
   r.el.fire('playing');

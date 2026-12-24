@@ -133,7 +133,7 @@ test('additions: Speed with the reverb; the room stays when only the speed chang
 
 test('additions: a source the stall guard gave up still gets the reverb of Normal, and no rate', function () {
   var t = reverbBoot({ state: { mode: 'speed', rate: 1.25, reverb_on: false } });
-  var el = playRouted(t, { rate: 1, duration: 600 });
+  var el = withPlayhead(t, playRouted(t, { rate: 1, duration: 600 }));
   assert.equal(el.playbackRate, 1.25);
   for (var i = 0; i < 3; i++) {
     el.fire('waiting');

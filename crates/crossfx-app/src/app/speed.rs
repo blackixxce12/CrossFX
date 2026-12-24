@@ -217,6 +217,9 @@ pub(crate) struct BrowserSaid {
     script_seen: u32,
     script_silent: bool,
     uncontrolled: u32,
+    rate_retries: u32,
+    rate_cured: u32,
+    rate_failed: u32,
 }
 
 /// The controller's side of the speed modes.
@@ -1675,6 +1678,9 @@ impl App {
             script_seen: status.script_seen,
             script_silent: self.script_silent(),
             uncontrolled: status.uncontrolled,
+            rate_retries: status.rate_retries,
+            rate_cured: status.rate_cured,
+            rate_failed: status.rate_failed,
         }
     }
 
@@ -1749,6 +1755,9 @@ impl App {
                 script_seen: current.script_seen,
                 script_silent: current.script_silent,
                 uncontrolled: current.uncontrolled,
+                rate_retries: current.rate_retries,
+                rate_cured: current.rate_cured,
+                rate_failed: current.rate_failed,
             });
             self.browser.browser_said = current;
         } else if self.browser.browser_due.is_none() {

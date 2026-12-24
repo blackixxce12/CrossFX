@@ -127,8 +127,9 @@ pub enum AppEvent {
     /// (`None` while it does not), why not, the frames polling and the players playing at the
     /// mode's rate, the reverb's state and reason, the newest script revision seen, whether that
     /// script does not answer, and the playing players the script leaves alone (live, a fight lost,
-    /// the buffer running dry: the status's `uncontrolled`), so that a mode that is not heard can be
-    /// told from a pause.
+    /// the buffer running dry, a speed it could not get: the status's `uncontrolled`), so that a
+    /// mode that is not heard can be told from a pause; then how often a speed was written again
+    /// because another one was heard, and how that ended (the status's `rate_retries` and the like).
     Browser {
         listening: Option<String>,
         error: Option<String>,
@@ -139,6 +140,9 @@ pub enum AppEvent {
         script_seen: u32,
         script_silent: bool,
         uncontrolled: u32,
+        rate_retries: u32,
+        rate_cured: u32,
+        rate_failed: u32,
     },
     /// The sound mode on Windows (item 3.5, the selector design §7.8): the `audio_mode` object of
     /// the status, said when the choice, the effective entry, a reason or the original FxSound's
@@ -412,6 +416,9 @@ impl AppEvent {
                 script_seen,
                 script_silent,
                 uncontrolled,
+                rate_retries,
+                rate_cured,
+                rate_failed,
             } => vec![
                 ("listening", Value::from(listening.clone())),
                 ("error", Value::from(error.clone())),
@@ -422,6 +429,9 @@ impl AppEvent {
                 ("script_seen", Value::from(*script_seen)),
                 ("script_silent", Value::from(*script_silent)),
                 ("uncontrolled", Value::from(*uncontrolled)),
+                ("rate_retries", Value::from(*rate_retries)),
+                ("rate_cured", Value::from(*rate_cured)),
+                ("rate_failed", Value::from(*rate_failed)),
             ],
             Self::AudioMode(status) => {
                 // Destructured in full, so a new field has to be given a place here.

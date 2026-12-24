@@ -272,7 +272,7 @@ test('reverb: power off, the fail-safe and the skip list put routed elements on 
 
 test('reverb: an element given up by the stall guard leaves the reverb at once', function () {
   var t = reverbBoot({ state: { mode: 'speed', rate: 1.25, reverb_on: true } });
-  var el = playBlob(t);
+  var el = withPlayhead(t, playBlob(t));
   t.clock.advance(600);
   var route = holdRoute(t, el);
   assert(isIn(route));

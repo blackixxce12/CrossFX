@@ -1019,6 +1019,38 @@ fn the_script_is_served_as_text_under_a_live_link_and_counted_under_a_dead_one()
 
 // ------------------------------------------------------------------------------- clients
 
+/// `f` (1.3.0): the speeds that were not heard. Absent from an older script and from every frame
+/// that never met one; whatever a page may put there is a number or nothing.
+#[test]
+fn the_status_adds_up_the_speeds_written_again() {
+    let mut rig = rig();
+    let said = |rig: &Rig, now: u64| {
+        let status = rig.core.status(now, DAY);
+        (status.rate_retries, status.rate_cured, status.rate_failed)
+    };
+    rig.api(0, "/v1/state?c=old&v=0&m=1&p=1");
+    assert_eq!(said(&rig, 0), (0, 0, 0));
+    rig.api(0, "/v1/state?c=f1&v=0&m=1&p=1&f=2.1.0");
+    rig.api(0, "/v1/state?c=f2&v=0&m=1&p=0&x=1&f=3.0.1");
+    assert_eq!(said(&rig, 0), (5, 1, 1));
+    // The frame's own counters: the last report has them, not their sum.
+    rig.api(500, "/v1/state?c=f1&v=0&m=1&p=1&f=3.2.0");
+    assert_eq!(said(&rig, 500), (6, 2, 1));
+    // They count after a pause too, for as long as the frame is there.
+    assert_eq!(said(&rig, 60_000), (6, 2, 1));
+    assert_eq!(said(&rig, 100_000), (0, 0, 0));
+    for (value, counts) in [
+        ("", (0, 0, 0)),
+        ("7", (7, 0, 0)),
+        ("1.2.3.4", (1, 2, 3)),
+        ("99999999999.5000.x", (0, 999, 0)),
+        ("-1..2", (0, 0, 2)),
+    ] {
+        rig.api(200_000, &format!("/v1/state?c=f3&v=0&f={value}"));
+        assert_eq!(said(&rig, 200_000), counts, "{value:?}");
+    }
+}
+
 #[test]
 fn the_status_counts_frames_managers_engines_worlds_and_warnings() {
     let mut rig = rig_with(ManagerStatus::Unchecked);

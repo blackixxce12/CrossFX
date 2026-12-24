@@ -1214,10 +1214,8 @@ fn the_browser_event_says_the_players_the_script_leaves_alone() {
     let addr = app.browser_address().expect("the server listens");
     let instance = app.browser_instance().expect("the server listens");
     let mut now = Instant::now();
-    let mut said = |app: &mut App, playing: u16, uncontrolled: u16| -> Option<String> {
-        let query = format!(
-            "/v1/state?c=frame&v=1&i={instance}&m=1&p={playing}&r=0&q=0&x={uncontrolled}&t=1"
-        );
+    let mut said = |app: &mut App, counts: &str| -> Option<String> {
+        let query = format!("/v1/state?c=frame&v=1&i={instance}&m=1&t=1{counts}");
         get(addr, &query, &key);
         now += Duration::from_secs(5);
         app.poll_browser(now);
@@ -1227,17 +1225,27 @@ fn the_browser_event_says_the_players_the_script_leaves_alone() {
             .map(|event| event.to_json(0))
     };
     let field = |json: &str, name: &str| serde_json::from_str::<Value>(json).unwrap()[name].clone();
-    let taken = said(&mut app, 1, 0).expect("a new player");
+    let taken = said(&mut app, "&p=1&x=0").expect("a new player");
     assert_eq!(field(&taken, "playing"), 1);
     assert_eq!(field(&taken, "uncontrolled"), 0);
-    let given_back = said(&mut app, 0, 1).expect("it is the page's now");
+    let given_back = said(&mut app, "&p=0&x=1").expect("it is the page's now");
     assert_eq!(field(&given_back, "playing"), 0);
     assert_eq!(field(&given_back, "uncontrolled"), 1);
     in_order(&given_back, &["playing", "script_silent", "uncontrolled"]);
-    let paused = said(&mut app, 0, 0).expect("and paused: that alone is news too");
+    let paused = said(&mut app, "&p=0&x=0").expect("and paused: that alone is news too");
     assert_eq!(field(&paused, "playing"), 0);
     assert_eq!(field(&paused, "uncontrolled"), 0);
-    assert_eq!(said(&mut app, 0, 0), None, "nothing changed");
+    assert_eq!(said(&mut app, "&p=0&x=0"), None, "nothing changed");
+    // A speed written again, and how that ended (`f`).
+    let told = said(&mut app, "&f=3.1.0").expect("told once");
+    for (name, count) in [("rate_retries", 3), ("rate_cured", 1), ("rate_failed", 0)] {
+        assert_eq!(field(&told, name), count, "{name}");
+    }
+    in_order(
+        &told,
+        &["uncontrolled", "rate_retries", "rate_cured", "rate_failed"],
+    );
+    assert_eq!(said(&mut app, "&f=3.1.0"), None);
     app.stop_the_browser_server();
 }
 

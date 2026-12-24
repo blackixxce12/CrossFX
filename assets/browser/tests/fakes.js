@@ -1213,7 +1213,10 @@ function refusingWindow(win) {
 // ----------------------------------------------------------------------- a playhead that moves
 // Gives a media element a `currentTime` that runs with the clock at its rate while it plays, a
 // `timeupdate` every 250 ms, `ended` at its end, and seeks that take `el.seekMs` (0) with their
-// events. `el.onSeek(from, to)` may answer where the player goes instead.
+// events. `el.onSeek(from, to)` may answer where the player goes instead. `el.engine`, when a test
+// sets it, is an engine with a speed of its own: { rate, takes(value, before) }, where `takes` says
+// whether a write of `value` to a `playbackRate` of `before` reaches it. `el.rounding`, in seconds:
+// what the browser rounds `currentTime` down to.
 function withPlayhead(t, el) {
   var clock = t.clock;
   var at = el.currentTime;
@@ -1221,18 +1224,23 @@ function withPlayhead(t, el) {
   var rate = el._rate;
   var paused = el.paused;
   var tick = function () {
-    if (!paused && !el.seeking && !el.ended) at = Math.min(el.duration, at + (clock.t - since) / 1000 * rate);
+    var speed = el.engine ? el.engine.rate : rate;
+    if (!paused && !el.seeking && !el.ended) at = Math.min(el.duration, at + (clock.t - since) / 1000 * speed);
     since = clock.t;
   };
   el.seekMs = 0;
   el.seeking = false;
   el.seeks = [];
   Object.defineProperty(el, '_rate', { get: function () { return rate; },
-    set: function (value) { tick(); rate = value; } });
+    set: function (value) {
+      tick();
+      if (el.engine && el.engine.takes(value, rate)) el.engine.rate = value;
+      rate = value;
+    } });
   Object.defineProperty(el, 'paused', { get: function () { return paused; },
     set: function (value) { tick(); paused = value; } });
   Object.defineProperty(el, 'currentTime', {
-    get: function () { tick(); return at; },
+    get: function () { tick(); return el.rounding ? Math.floor(at / el.rounding) * el.rounding : at; },
     set: function (value) {
       tick();
       var to = el.onSeek ? el.onSeek(at, value) : value;
