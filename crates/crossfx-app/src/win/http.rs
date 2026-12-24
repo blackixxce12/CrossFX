@@ -7,17 +7,17 @@
 //! thread; past the limit a second thread closes the request under them, which ends them.
 
 use std::ffi::c_void;
+use std::io::Read as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
-    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
-    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION,
+    WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_ENCODING,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -126,17 +126,6 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
         )
         .map_err(|e| failed(&e))?;
 
-        if asked.gzip {
-            // It adds its own `Accept-Encoding` and unpacks what is read below, so that the limit
-            // there is on the unpacked size. A Windows without it is asked for the body unpacked.
-            let ways = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-            let _ = WinHttpSetOption(
-                Some(raw.cast_const()),
-                WINHTTP_OPTION_DECOMPRESSION,
-                Some(&ways.to_ne_bytes()),
-            );
-        }
-
         // Ends when `_done` goes with this scope, or closes the request at the limit.
         let (_done, waits) = crossbeam_channel::bounded::<()>(0);
         std::thread::Builder::new()
@@ -151,6 +140,9 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
         let mut headers = format!("{}\r\n", asked.accept);
         if let Some(etag) = asked.etag {
             headers.push_str(&format!("If-None-Match: {etag}\r\n"));
+        }
+        if asked.gzip {
+            headers.push_str("Accept-Encoding: gzip\r\n");
         }
         let headers: Vec<u16> = headers.encode_utf16().collect();
         WinHttpSendRequest(raw, Some(&headers), None, 0, 0, 0).map_err(|e| failed(&e))?;
@@ -176,11 +168,24 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
         if answer.status != 200 {
             return Ok(answer);
         }
-        // WinHTTP takes a connection that closes early for the end of the body. A packed body comes
-        // out longer than the length on the wire, so that less than it is a broken answer either way.
+        // WinHTTP may take a connection that closes early for the end of the body, so that something
+        // else has to tell: the length, or the end of what gzip packed. WinHTTP could unpack it
+        // itself, but it does not say what it makes of a packed body that breaks off.
         let promised = header(raw, WINHTTP_QUERY_CONTENT_LENGTH)
-            .and_then(|length| length.trim().parse::<usize>().ok())
-            .unwrap_or(0);
+            .and_then(|length| length.trim().parse::<usize>().ok());
+        let packed = asked.gzip
+            && header(raw, WINHTTP_QUERY_CONTENT_ENCODING)
+                .is_some_and(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"));
+        if asked.gzip && !packed && promised.is_none() {
+            return Err(Failure::other("the answer does not say where it ends"));
+        }
+        // What gzip cannot make smaller, it makes a little larger. The limit itself is on what comes
+        // out (`unpack`).
+        let most = if packed {
+            asked.limit + asked.limit / 256 + 64
+        } else {
+            asked.limit
+        };
         let mut chunk = vec![0_u8; 16 * 1024];
         loop {
             let mut read = 0_u32;
@@ -192,17 +197,34 @@ fn get(server: &Place, asked: &Request<'_>) -> Result<Answer, Failure> {
             )
             .map_err(|e| failed(&e))?;
             if read == 0 {
-                if answer.body.len() < promised {
+                if promised.is_some_and(|promised| answer.body.len() < promised) {
                     return Err(Failure::other("the answer broke off"));
+                }
+                if packed {
+                    answer.body = unpack(&answer.body, asked.limit)?;
                 }
                 return Ok(answer);
             }
             answer.body.extend_from_slice(&chunk[..read as usize]);
-            if answer.body.len() > asked.limit {
+            if answer.body.len() > most {
                 return Err(Failure::other("the answer is too large"));
             }
         }
     }
+}
+
+/// What gzip packed into `packed`, no more than `limit` bytes of it. gzip ends with the length and
+/// a checksum of what it packed: without them, or with others, this is a failure.
+fn unpack(packed: &[u8], limit: usize) -> Result<Vec<u8>, Failure> {
+    let mut body = Vec::new();
+    flate2::read::GzDecoder::new(packed)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| Failure::other(format!("the answer broke off or is damaged: {e}")))?;
+    if body.len() > limit {
+        return Err(Failure::other("the answer is too large"));
+    }
+    Ok(body)
 }
 
 /// The header `query` of the answer on `request`; `None` where it has none, or a longer one than
@@ -231,7 +253,7 @@ unsafe fn header(request: *mut c_void, query: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -418,7 +440,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "Accept-Encoding: gzip, deflate",
+                "Accept-Encoding: gzip",
                 "Accept: */*",
                 "Connection: Keep-Alive",
                 "User-Agent: CrossFX",
@@ -440,6 +462,38 @@ mod tests {
         assert!(got.is_err(), "{:?}", got.map(|answer| answer.body.len()));
         let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\nConnection: close\r\n\r\nok";
         let (_, got) = ask_for(Some(plain.to_vec()), &list(1000));
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    /// The server of the headphone list announces no length of a packed answer: gzip's own end
+    /// tells whether it came whole, wherever it was cut and however the connection ended.
+    #[test]
+    fn a_packed_answer_without_a_length_is_known_by_its_end() {
+        let body = [b'x'; 100_000];
+        let packed = gzip(&body);
+        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+        let to_the_close = |packed: &[u8]| [head, packed].concat();
+        let (_, got) = ask_for(Some(to_the_close(&packed)), &list(body.len()));
+        assert!(got.unwrap().body == body, "the body is not what was packed");
+        // Cut inside, after the last block, and one byte before the end.
+        for end in [packed.len() / 2, packed.len() - 8, packed.len() - 1] {
+            let (_, got) = ask_for(Some(to_the_close(&packed[..end])), &list(body.len()));
+            assert!(got.is_err(), "cut at {end} of {}", packed.len());
+        }
+        // In chunks, as the server sends it: every chunk whole, the closing one missing.
+        let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\
+                            Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        for part in packed[..packed.len() / 2].chunks(1000) {
+            chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            chunked.extend_from_slice(part);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        let (_, got) = ask_for(Some(chunked), &list(body.len()));
+        assert!(got.is_err(), "{:?}", got.map(|answer| answer.body.len()));
+        // Not packed and of no length: nothing would tell.
+        let plain = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+        let (_, got) = ask_for(Some(plain.to_vec()), &list(10));
         assert!(got.is_err(), "{got:?}");
     }
 }
