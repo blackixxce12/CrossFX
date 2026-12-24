@@ -920,6 +920,7 @@ impl App {
                 garland_animation: settings.garland_active(),
                 rainbow_wordmark: settings.rainbow_wordmark,
                 reduced_motion: settings.reduced_motion,
+                animate_without_sound: settings.animate_without_sound,
                 view: settings.view,
                 filter_q: settings.filter_q,
                 master_gain_db: settings.master_gain,
@@ -6780,6 +6781,12 @@ impl App {
                 state.settings.reduced_motion = *on;
                 self.persist_settings();
             }
+            A::SetAnimateWithoutSound(on) => {
+                self.settings.animate_without_sound = *on;
+                self.state.animate_without_sound = *on;
+                state.settings.animate_without_sound = *on;
+                self.persist_settings();
+            }
 
             A::SetPrioritizeNewOutput(on) => {
                 self.settings.prioritize_new_output = *on;
@@ -8378,6 +8385,13 @@ mod tests {
         app.handle_settings(&SettingsAction::SetRainbowWordmark(true), &mut pane);
         assert!(app.settings.rainbow_wordmark);
         assert!(pane.settings.rainbow_wordmark);
+
+        // Less motion, on since above, is stronger; without it the decorations move in silence.
+        app.handle_settings(&SettingsAction::SetAnimateWithoutSound(true), &mut pane);
+        assert!(app.settings.animate_without_sound && pane.settings.animate_without_sound);
+        assert!(!app.state.ambient_motion_active(false));
+        app.handle_settings(&SettingsAction::SetReducedMotion(false), &mut pane);
+        assert!(app.state.ambient_motion_active(false));
 
         app.handle_settings(&SettingsAction::SetThemeMode(ThemeMode::Light), &mut pane);
         assert_eq!(app.state.theme, ThemeMode::Light);

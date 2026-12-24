@@ -1848,6 +1848,8 @@ pub enum SettingsAction {
     SetRainbowWordmark(bool),
     /// «Меньше движения» / "Less motion".
     SetReducedMotion(bool),
+    /// "Animate without sound too".
+    SetAnimateWithoutSound(bool),
 
     // ---- experimental pane --------------------------------------------------------------------
     /// «Как в оригинальном FxSound LLC» / "Like the original FxSound LLC" moved to this level: a
@@ -8027,6 +8029,14 @@ fn appearance_visualizer_name(style: VisualizerStyle) -> String {
     }
 }
 
+/// Under "Animate without sound too", while there is a decoration for it to move.
+const ANIMATE_WITHOUT_SOUND_NOTE: &str = "Snow, the garland and the rainbow wordmark then move in \
+     silence and with CrossFX switched off too, for as long as the window is on screen. This uses \
+     more of the processor and the battery.";
+/// Under it while there is none, and it is grey.
+const ANIMATE_WITHOUT_SOUND_NOTHING: &str =
+    "Turn on snowfall, the garland or the rainbow wordmark first: there is nothing to animate.";
+
 /// The text of the line disabling the appearance choices under «Like the original FxSound LLC».
 fn appearance_disabled_line() -> String {
     tr("Disabled by «%s»").replacen("%s", &tr("Like the original FxSound LLC"), 1)
@@ -8099,7 +8109,22 @@ fn appearance_pane(
     );
     let christmas_note_h = measure_wrapped_height(ui.ctx(), &christmas_note, small_font(), width);
     let less_note_h = measure_wrapped_height(ui.ctx(), &less_note, small_font(), width);
-    let switches = 4usize;
+    // Under "Animate without sound too": what it costs, or why it is grey. Less motion says why
+    // itself, in its own line.
+    let decorated = state.settings.snow_active()
+        || state.settings.garland_active()
+        || state.settings.rainbow_wordmark;
+    let silent_note = (!reduced).then(|| {
+        if decorated {
+            tr(ANIMATE_WITHOUT_SOUND_NOTE)
+        } else {
+            tr(ANIMATE_WITHOUT_SOUND_NOTHING)
+        }
+    });
+    let silent_note_h = silent_note
+        .as_ref()
+        .map(|note| measure_wrapped_height(ui.ctx(), note, small_font(), width));
+    let switches = 5usize;
     let mut total_h = 20.0 + APPEARANCE_ITEM_GAP; // "Theme" heading
     total_h += theme_rows as f32 * THEME_CARD_HEIGHT
         + (theme_rows.saturating_sub(1)) as f32 * THEME_CARD_GAP;
@@ -8117,6 +8142,9 @@ fn appearance_pane(
     total_h += APPEARANCE_ITEM_GAP + christmas_note_h;
     if reduced {
         total_h += APPEARANCE_ITEM_GAP + less_note_h;
+    }
+    if let Some(note_h) = silent_note_h {
+        total_h += APPEARANCE_ITEM_GAP + note_h;
     }
     total_h += APPEARANCE_ITEM_GAP;
 
@@ -8491,7 +8519,32 @@ fn appearance_pane(
                     ) {
                         response.push(SettingsAction::SetRainbowWordmark(!rainbow_on));
                     }
+                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
+
+                    let silent_offered = decorated && !reduced;
+                    let silent_on = state.settings.animate_without_sound && silent_offered;
+                    if toggle(
+                        ui,
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
+                        &tr("Animate without sound too"),
+                        silent_on,
+                        silent_offered,
+                        palette,
+                        id.with("appearance-without-sound"),
+                    ) {
+                        response.push(SettingsAction::SetAnimateWithoutSound(!silent_on));
+                    }
                     y += BROWSER_SWITCH_HEIGHT + APPEARANCE_ITEM_GAP;
+                    if let (Some(note), Some(note_h)) = (&silent_note, silent_note_h) {
+                        draw_wrapped(
+                            ui.painter(),
+                            note,
+                            small_font(),
+                            palette.color(FxColor::HintText),
+                            Rect::from_min_size(pos2(origin.x, y), vec2(width, note_h)),
+                        );
+                        y += note_h + APPEARANCE_ITEM_GAP;
+                    }
 
                     draw_wrapped(
                         ui.painter(),
@@ -12555,6 +12608,62 @@ mod tests {
             pos2(body.left() + 10.0, body.top() + body.height() - 10.0),
         );
         assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn animating_without_sound_is_offered_with_a_decoration_and_without_less_motion() {
+        let body = browser_body_rect(shown_pane());
+        // The switch and its line are at the bottom of the pane: scrolled to, and clicked there.
+        let click = |state: &SettingsState| {
+            let mut window = Window::new(ThemeMode::Dark);
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::default(),
+            };
+            window.frame(state, vec![egui::Event::PointerMoved(body.center())]);
+            window.frame(state, vec![egui::Event::PointerMoved(body.center()), wheel]);
+            let mut shapes = Vec::new();
+            for _ in 0..90 {
+                shapes = window.frame(state, Vec::new()).1;
+            }
+            let texts = crate::views::testing::texts(&shapes);
+            let switch = texts
+                .iter()
+                .find(|(text, _, _)| text == &tr("Animate without sound too"))
+                .map(|(_, rect, _)| rect.center())
+                .expect("the switch");
+            assert!(body.contains(switch), "{switch:?} is not in {body:?}");
+            let notes = [ANIMATE_WITHOUT_SOUND_NOTE, ANIMATE_WITHOUT_SOUND_NOTHING]
+                .map(|note| texts.iter().any(|(text, _, _)| text == &tr(note)));
+            (window.click(state, switch), notes)
+        };
+
+        let mut state = populated();
+        state.tab = SettingsTab::Appearance;
+        assert_eq!(
+            click(&state),
+            (Vec::new(), [false, true]),
+            "nothing to move"
+        );
+        state.settings.rainbow_wordmark = true;
+        assert_eq!(
+            click(&state),
+            (
+                vec![SettingsAction::SetAnimateWithoutSound(true)],
+                [true, false]
+            )
+        );
+        state.settings.animate_without_sound = true;
+        assert_eq!(
+            click(&state).0,
+            [SettingsAction::SetAnimateWithoutSound(false)]
+        );
+        // Less motion is stronger, and its own line says why the switch is grey.
+        state.settings.reduced_motion = true;
+        assert_eq!(click(&state), (Vec::new(), [false, false]));
     }
 
     #[test]

@@ -815,6 +815,13 @@ fn appearance_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
             state.settings.theme_preset = crossfx_core::ThemePreset::Nord;
             state
         }),
+        ("christmas-without-sound", {
+            let mut state = base();
+            state.settings.theme_preset = crossfx_core::ThemePreset::Christmas;
+            state.settings.rainbow_wordmark = true;
+            state.settings.animate_without_sound = true;
+            state
+        }),
         ("christmas-less-motion", {
             let mut state = base();
             state.settings.theme_preset = crossfx_core::ThemePreset::Christmas;
