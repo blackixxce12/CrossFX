@@ -35,14 +35,14 @@ use crossfx_dsp::correction;
 use crossfx_dsp::measure::{MAX_GAIN_MOVED_DB, MAX_POSITION_MARKER_DB, SNR_LOUDER_DB};
 use crossfx_ui::dialogs::output_calibration::{
     ABOVE_FULL, BALANCE_OFF_CENTRE, CAPPED_TRIM, CHANNEL_CHECK, COULD_NOT_PLAY, COULD_NOT_READ,
-    CUT_ROW, ChannelRow, DO_NOT_MATCH, DelayRow, DelayView, GRAPHIC_EQ, HEADPHONE_PROFILE, Heard,
-    LARGE_DIFFERENCE, LINE_NOT_SUPPORTED, LOWERS_TOO_MUCH, Listener, MEASURING, MeasureStage,
-    MeasureView, MicRow, NO_BOOM, NO_SUBWOOFER, NOT_A_PROFILE, NOTHING_SAVED, ONLY_PEAKS,
-    ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PLACE_N, POLARITY_CORRECTED,
-    PROCESSED_BY, Pick, PlaceRow, ProfileView, REFUSAL_SOUND_MODE, SAVED_OFF, SEEMS_SILENT,
-    SIDES_SWAPPED, SOUND_MUTED, SWAPPED, SWITCH_DELAY, SWITCH_ROOM, TOO_MANY, TOO_MANY_FILTERS,
-    TURN_UP, TimingRow, channel_label, decibels, measure_fault_text, measure_refusal_text,
-    position_label,
+    CUT_ROW, ChannelRow, DO_NOT_MATCH, DelayRow, DelayView, EFFECT_OUTDATED, GRAPHIC_EQ,
+    HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, LINE_NOT_SUPPORTED, LOWERS_TOO_MUCH, Listener,
+    MEASURING, MeasureStage, MeasureView, MicRow, NO_BOOM, NO_SUBWOOFER, NOT_A_PROFILE,
+    NOTHING_SAVED, ONLY_PEAKS, ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PLACE_N,
+    POLARITY_CORRECTED, POWER_OFF, PROCESSED_BY, Pick, PlaceRow, ProfileView, REFUSAL_OUTPUT_BUSY,
+    SAVED_OFF, SEEMS_SILENT, SIDES_SWAPPED, SOUND_MUTED, SWAPPED, SWITCH_DELAY, SWITCH_ROOM,
+    TOO_MANY, TOO_MANY_FILTERS, TURN_UP, TimingRow, channel_label, decibels, measure_fault_text,
+    measure_refusal_text, position_label,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -277,9 +277,15 @@ pub(crate) struct Context {
     pub default_mic: Option<String>,
     /// The output lane is muted: measurement is refused (`OutputMuted`).
     pub muted: bool,
-    /// APO mode (or «Like the original FxSound LLC» with sound): calibration and measurement do
-    /// not run, shown and refused honestly.
-    pub measure_mode_unsupported: bool,
+    /// APO mode with an effect of an older CrossFX still loaded: calibration and measurement do not
+    /// run until Windows loads the new one, shown and refused honestly.
+    pub effect_outdated: bool,
+    /// The power is off and with it the output lane (Windows): no test sound plays. What is saved
+    /// can still be edited.
+    pub power_off: bool,
+    /// The output is not playing through CrossFX now, for another reason than these: no test sound
+    /// plays either.
+    pub output_busy: bool,
 }
 
 /// The test sound asked for last, and how it went.
@@ -303,6 +309,7 @@ enum Message {
     Muted,
     AboveFull,
     CouldNotPlay,
+    EffectOutdated,
     TooMany,
     LargeDifference,
     Profile(ProfileProblem),
@@ -468,10 +475,10 @@ impl Wizard {
         self.context = context;
     }
 
-    /// Timing, room and measurement may be edited and played: not in APO mode and not with «Like
-    /// the original FxSound LLC»'s sound, where the output lane does not run calibration.
+    /// Timing, room and measurement may be edited and played: not with an outdated effect and not
+    /// with «Like the original FxSound LLC»'s sound, where no calibration plays.
     fn timing_editable(&self) -> bool {
-        !self.context.measure_mode_unsupported && !self.context.original_sound
+        !self.context.effect_outdated && !self.context.original_sound
     }
 
     /// A test sound or a measurement is asked for or plays: the window redraws at the frame rate.
@@ -510,18 +517,19 @@ impl Wizard {
     }
 
     /// Why measurement cannot start now, from the window's own facts (design §2.3): the answer is
-    /// not separate speakers, APO mode / the original's sound, a muted output, an active device
+    /// not separate speakers, an outdated effect / the original's sound, a muted output, an active device
     /// effect, or a microphone the policy refuses (Bluetooth, virtual node, built-in for built-in
-    /// speakers, non-RAW). Engine-only refusals (`OutputBusy`, RAW open failures) come later.
+    /// speakers, non-RAW), or the output not playing through CrossFX as far as the app knows; the
+    /// engine's own refusals (another device, RAW open failures) come later.
     fn measure_availability(&self) -> MeasureAvailability {
         let mic = self
             .effective_mic()
             .and_then(|name| self.context.mics.iter().find(|mic| mic.name == name));
         MeasureAvailability {
             separate_speakers: self.listener == Some(Listener::SeparateSpeakers),
-            sound_mode_supported: !self.context.measure_mode_unsupported
-                && !self.context.original_sound,
-            output_busy: false,
+            sound_mode_supported: !self.context.original_sound,
+            effect_outdated: self.context.effect_outdated,
+            output_busy: self.context.power_off || self.context.output_busy,
             muted: self.context.muted,
             processed_by: self.context.processed_by.clone(),
             leveller: self.context.leveller,
@@ -1034,6 +1042,9 @@ impl Wizard {
             if reason == MeasureRefusal::SoundModeUnsupported && self.context.original_sound {
                 return Some(tr(ORIGINAL_SOUND));
             }
+            if reason == MeasureRefusal::OutputBusy && self.context.power_off {
+                return Some(tr(POWER_OFF));
+            }
             return Some(measure_refusal_text(&reason));
         }
         if let Some(reason) = &self.measure_refusal {
@@ -1317,6 +1328,7 @@ impl Wizard {
             self.message = Some(match reason {
                 ProbeRefusal::AboveFull => Message::AboveFull,
                 ProbeRefusal::Elsewhere => Message::CouldNotPlay,
+                ProbeRefusal::EffectOutdated => Message::EffectOutdated,
             });
         }
     }
@@ -1498,10 +1510,7 @@ impl Wizard {
                 }
             }
             OcAction::Begin => {
-                if !self.layout.is_empty()
-                    && !self.context.original_sound
-                    && !self.context.measure_mode_unsupported
-                {
+                if self.can_begin() {
                     self.pending_open_measure = false;
                     self.go(OcPage::Listening, &mut commands);
                 }
@@ -2011,7 +2020,7 @@ impl Wizard {
         let mut commands = self.stop_sound();
         commands.extend(self.stop_measurement(false));
         if !self.timing_editable() {
-            // APO mode and the original's sound do not run calibration: nothing is saved.
+            // An outdated effect and the original's sound play no calibration: nothing is saved.
             return commands;
         }
         if self.context.ask_socket && self.changes_polarity_or_sides() && !self.socket_ticked {
@@ -2272,14 +2281,12 @@ impl Wizard {
         let right = self.level(Position::FrontRight);
         let measure_view = (self.page == OcPage::Measure).then(|| self.measure_view());
         let can_next = match self.page {
-            OcPage::Start => {
-                !self.layout.is_empty()
-                    && !self.context.original_sound
-                    && !self.context.measure_mode_unsupported
-            }
+            OcPage::Start => self.can_begin(),
             OcPage::Sides => self.sides_settled(),
             OcPage::Done => {
-                !(self.context.ask_socket && self.changes_polarity_or_sides()) || self.socket_ticked
+                self.timing_editable()
+                    && (!(self.context.ask_socket && self.changes_polarity_or_sides())
+                        || self.socket_ticked)
             }
             OcPage::Measure => measure_view.as_ref().is_some_and(|view| match view.stage {
                 MeasureStage::Setup => false,
@@ -2294,7 +2301,13 @@ impl Wizard {
         let message = if self.page == OcPage::Measure {
             self.measure_message()
         } else {
-            self.message.map(message_text)
+            // The calibration may have become unavailable after the check began (an effect that was
+            // silent then says it is an older one): the last page says why "Save" is grey.
+            self.message.map(message_text).or_else(|| {
+                (self.page == OcPage::Done)
+                    .then(|| self.blocked_note())
+                    .flatten()
+            })
         };
         let mut notes = self.notes();
         if self.timing_editable()
@@ -2368,13 +2381,7 @@ impl Wizard {
             timing_room: !headphones,
             timing_only_headphones: headphones,
             timing_editable: self.timing_editable(),
-            timing_blocked_note: if self.context.original_sound {
-                Some(tr(ORIGINAL_SOUND))
-            } else if self.context.measure_mode_unsupported {
-                Some(tr(REFUSAL_SOUND_MODE))
-            } else {
-                None
-            },
+            timing_blocked_note: self.blocked_note(),
             delay_switch: self
                 .saved
                 .as_ref()
@@ -2400,7 +2407,7 @@ impl Wizard {
             comparing: self.comparing,
             saved,
             speakers_too: self.context.ask_socket,
-            note: self.context.original_sound.then(|| tr(ORIGINAL_SOUND)),
+            note: self.blocked_note(),
             ..ProfileView::default()
         };
         if let Some(draft) = &self.profile {
@@ -2420,13 +2427,38 @@ impl Wizard {
             .unwrap_or(0.0)
     }
 
-    fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
+    /// Why no calibration plays now, whatever is saved.
+    fn blocked_note(&self) -> Option<String> {
         if self.context.original_sound {
-            notes.push(tr(ORIGINAL_SOUND));
-        } else if self.context.measure_mode_unsupported {
-            notes.push(tr(REFUSAL_SOUND_MODE));
+            Some(tr(ORIGINAL_SOUND))
+        } else if self.context.effect_outdated {
+            Some(tr(EFFECT_OUTDATED))
+        } else {
+            None
         }
+    }
+
+    /// Whether the channel check can start: its sounds would be heard.
+    fn can_begin(&self) -> bool {
+        !self.layout.is_empty() && self.silent_note().is_none()
+    }
+
+    /// Why no test sound plays now: no calibration does ([`Self::blocked_note`]), or the output is
+    /// not CrossFX's for the moment, which leaves what is saved to be edited.
+    fn silent_note(&self) -> Option<String> {
+        self.blocked_note().or_else(|| {
+            if self.context.power_off {
+                Some(tr(POWER_OFF))
+            } else if self.context.output_busy {
+                Some(tr(REFUSAL_OUTPUT_BUSY))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes: Vec<String> = self.silent_note().into_iter().collect();
         if let Some(product) = &self.context.processed_by
             && !product.is_empty()
         {
@@ -2585,6 +2617,7 @@ fn message_text(message: Message) -> String {
         Message::Muted => tr(SOUND_MUTED),
         Message::AboveFull => tr(ABOVE_FULL),
         Message::CouldNotPlay => tr(COULD_NOT_PLAY),
+        Message::EffectOutdated => tr(EFFECT_OUTDATED),
         Message::TooMany => tr(TOO_MANY),
         Message::LargeDifference => tr(LARGE_DIFFERENCE),
         Message::Profile(problem) => match problem {

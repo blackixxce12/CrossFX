@@ -7,6 +7,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use crossfx_core::apo::*;
+use crossfx_core::calibration::{
+    CalibrationSpec, Listening, MOST_FILTERS, MOST_ROOM_CUTS, ProbeSound, ProfileFilter,
+    ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+};
 use crossfx_core::messages::{DspParams, InputDspParams};
 
 thread_local! {
@@ -52,12 +56,31 @@ fn decoding_any_wire_value_allocates_nothing() {
         renewed_at: 134_000_000_000_000_000,
         lease_ms: APO_LEASE_MS,
         params: DspParams::default(),
+        stages: ApoStages {
+            soft_stop: true,
+            calibration: CalibrationSpec {
+                profile: ProfileSpec::new(&[ProfileFilter::NONE; MOST_FILTERS], -3.0),
+                speakers: Some(SpeakerSpec::NEUTRAL),
+                timing: Some(TimingSpec::NEUTRAL),
+                room: RoomSpec::new(&[RoomCut::NONE; MOST_ROOM_CUTS]),
+                compare: true,
+                preview: true,
+            },
+            probe: Some(ApoProbeArm {
+                id: 1,
+                generation: 1,
+                sound: ProbeSound::Front,
+                listening: Listening::Speakers,
+                step: 0,
+                volume_db: 0.0,
+            }),
+        },
         ..ApoControlBlob::default()
     });
     let newer = {
         let mut bytes = blob.clone();
         bytes[6..8].copy_from_slice(&9_u16.to_le_bytes());
-        bytes[8..12].copy_from_slice(&((APO_BLOB_BODY_LEN_V1_0 + 8) as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&((APO_BLOB_BODY_LEN_V1_2 + 8) as u32).to_le_bytes());
         bytes.extend_from_slice(&[0xAA; 8]);
         bytes
     };

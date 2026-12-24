@@ -2728,6 +2728,11 @@ pub struct LaneStatus {
     pub calibration: Option<CalibrationStatus>,
 }
 
+/// Whether the power off ends the output lane: on Windows, where the sound then goes straight to the
+/// device. On Linux the lane stays, and what is still routed to it plays through the calibration's
+/// stages.
+pub(crate) const POWER_ENDS_THE_LANE: bool = cfg!(windows);
+
 /// What the output lane's calibration does: `output.calibration` in `--status --json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CalibrationStatus {
@@ -2754,7 +2759,11 @@ pub struct CalibrationStatus {
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
-    /// `low_rate`, `compare` or `refused`; `null` otherwise.
+    /// `low_rate`, `compare` or `refused`; `power_off` too when the other parts are what the power
+    /// rests (Windows, where it ends the lane); `effect_outdated` when nothing of a saved calibration
+    /// plays, because Windows still runs an older version of the APO mode's effect (known
+    /// while sound plays: `null` once that effect has been silent for a few seconds); `null`
+    /// otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
     /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
@@ -2810,12 +2819,21 @@ impl CalibrationStatus {
             .entry
             .and_then(|index| table.get(usize::from(index)));
         let preview = playing.preview;
+        // The speakers, the delays and the room describe the desk, not an effect: the power rests
+        // them only where it ends the lane that plays them.
+        let lane_off = !power && POWER_ENDS_THE_LANE;
+        let parts_heard = !original && !preview && !lane_off;
         let profile_playing = playing.profile && entry.is_some() && !preview;
         let spec = entry.and_then(|entry| entry.profile_spec().ok().flatten());
         let design = spec
             .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
         let reason = if !profile_playing {
-            None
+            let rests = lane_off
+                && !original
+                && !preview
+                && entry.is_some()
+                && (playing.speakers || playing.timing || playing.room);
+            rests.then_some("power_off")
         } else if original {
             Some("original_sound")
         } else if playing.compare {
@@ -2831,7 +2849,7 @@ impl CalibrationStatus {
         };
         // Delays as the lane applies them: normalised by subtracting the earliest layout
         // position's delay; only positions actually delayed (> 0) are listed.
-        let delays = if playing.timing && !original && !preview {
+        let delays = if playing.timing && parts_heard {
             entry
                 .map(|entry| normalised_delays(&entry.delays_ms, playing.layout))
                 .unwrap_or_default()
@@ -2839,7 +2857,7 @@ impl CalibrationStatus {
             std::collections::BTreeMap::new()
         };
         let timing_active = !delays.is_empty();
-        let room_cuts = if playing.room && !original && !preview {
+        let room_cuts = if playing.room && parts_heard {
             entry
                 .and_then(|entry| entry.room_spec().ok().flatten())
                 .map_or(0, |room| room.cuts().len())
@@ -2854,7 +2872,7 @@ impl CalibrationStatus {
             preamp_db: design
                 .filter(|_| profile_playing)
                 .map(|design| (design.preamp_db * 10.0).round() / 10.0),
-            speakers_active: playing.speakers && !original && !preview && entry.is_some(),
+            speakers_active: playing.speakers && parts_heard && entry.is_some(),
             delays,
             timing_active,
             room_cuts,
@@ -2878,6 +2896,15 @@ impl CalibrationStatus {
         facts: &crossfx_core::calibration::MeasureAvailability,
     ) -> Self {
         self.measurement = MeasurementStatus::of(facts);
+        if facts.effect_outdated && self.saved {
+            // With the original's sound a newer effect would play no calibration either: a restart
+            // of Windows is not the answer then.
+            self.reason = Some(if facts.sound_mode_supported {
+                "effect_outdated"
+            } else {
+                "original_sound"
+            });
+        }
         self
     }
 
@@ -6103,6 +6130,8 @@ mod tests {
             let status = CalibrationStatus::of(playing, &table, power, original, rate);
             assert_eq!(status.reason, Some(reason));
             assert!(!status.profile_active);
+            let parts = !original && (power || !POWER_ENDS_THE_LANE);
+            assert_eq!(status.speakers_active, parts, "{reason}");
         }
         let none = CalibrationStatus::of(Playing::default(), &table, true, false, 48_000);
         assert!(!none.saved);
@@ -6171,6 +6200,16 @@ mod tests {
         assert_eq!(original.room_cuts, 0);
         assert!(original.delays.is_empty());
         assert_eq!(original.line(), "none");
+        // The power off: on Windows it ends the lane, and the parts with it, and says so.
+        let powered_off = CalibrationStatus::of(playing, &table, false, false, 48_000);
+        assert!(powered_off.saved);
+        assert_eq!(powered_off.timing_active, !POWER_ENDS_THE_LANE);
+        assert_eq!(powered_off.room_active, !POWER_ENDS_THE_LANE);
+        assert_eq!(powered_off.delays.is_empty(), POWER_ENDS_THE_LANE);
+        assert_eq!(
+            powered_off.reason,
+            POWER_ENDS_THE_LANE.then_some("power_off")
+        );
         // A saved entry whose parts are off plays nothing and reports nothing.
         let off = CalibrationStatus::of(
             Playing {
@@ -6220,6 +6259,45 @@ mod tests {
         let unavailable = status.with_measurement(&facts);
         assert!(!unavailable.measurement.available);
         assert_eq!(unavailable.measurement.reason, Some("bluetooth_mic"));
+        // Windows still runs an older effect: nothing of the calibration plays, and why.
+        let outdated = CalibrationStatus::of(
+            Playing {
+                entry: Some(0),
+                ..Playing::default()
+            },
+            &table,
+            true,
+            false,
+            48_000,
+        )
+        .with_measurement(&crossfx_core::calibration::MeasureAvailability {
+            effect_outdated: true,
+            ..facts.clone()
+        });
+        assert!(outdated.saved && !outdated.profile_active && !outdated.speakers_active);
+        assert_eq!(outdated.reason, Some("effect_outdated"));
+        assert_eq!(outdated.measurement.reason, Some("effect_outdated"));
+        // The original's sound besides: that is what keeps the calibration from playing.
+        let outdated_original = CalibrationStatus::of(
+            Playing {
+                entry: Some(0),
+                ..Playing::default()
+            },
+            &table,
+            true,
+            true,
+            48_000,
+        )
+        .with_measurement(&crossfx_core::calibration::MeasureAvailability {
+            effect_outdated: true,
+            sound_mode_supported: false,
+            ..facts.clone()
+        });
+        assert_eq!(outdated_original.reason, Some("original_sound"));
+        assert_eq!(
+            outdated_original.measurement.reason,
+            Some("sound_mode_unsupported")
+        );
         assert_eq!(
             unavailable.measurement.line(),
             "unavailable (bluetooth_mic)"

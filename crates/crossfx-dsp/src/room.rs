@@ -23,7 +23,7 @@
 use crossfx_core::calibration::{FilterKind, MOST_ROOM_CUTS, RoomSpec};
 
 use crate::biquad::MAX_CHANNELS;
-use crate::correction::{CHECKED_RATES, Coeffs, HIGHEST_FC_SHARE, SEARCH_TOP_SHARE};
+use crate::correction::{CHECKED_RATES, Coeffs, HIGHEST_FC_SHARE, SEARCH_TOP_SHARE, flush_decayed};
 
 /// How long one set of cuts takes to replace another.
 pub const CROSSFADE_SECONDS: f64 = 0.030;
@@ -402,6 +402,8 @@ impl RoomEq {
                 }
             }
         }
+        flush_decayed(self.current_state.as_flattened_mut());
+        flush_decayed(self.incoming_state.as_flattened_mut());
     }
 }
 

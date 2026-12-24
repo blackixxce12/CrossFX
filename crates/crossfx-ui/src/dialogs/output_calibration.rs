@@ -171,8 +171,12 @@ pub const REFUSAL_NOT_RAW: &str =
     "The microphone does not provide RAW capture without sound processing.";
 pub const REFUSAL_EFFECT: &str =
     "Sound processing is active on this device. Switch it off for the measurement.";
-pub const REFUSAL_SOUND_MODE: &str = "Calibration and measurement are unavailable in the APO \
-                                       sound mode.";
+/// APO mode with an effect that knows no calibration: Windows keeps the one it loaded until its
+/// audio service restarts.
+pub const EFFECT_OUTDATED: &str = "Windows is still running an older CrossFX effect. Restart \
+                                   Windows to use the calibration.";
+/// The power is off, which hands the sound back to Windows: no test sound can play.
+pub const POWER_OFF: &str = "CrossFX is switched off. Switch it on to use the calibration.";
 pub const REFUSAL_OUTPUT_BUSY: &str =
     "The output is not playing through CrossFX on this device now.";
 pub const FAULT_TOO_NOISY: &str = "The recording is too noisy. Move closer or press Louder.";
@@ -200,8 +204,10 @@ pub fn measure_refusal_text(reason: &crossfx_core::calibration::MeasureRefusal) 
         R::MicNotRaw => tr(REFUSAL_NOT_RAW),
         R::DeviceEffectActive(product) if product.is_empty() => tr(REFUSAL_EFFECT),
         R::DeviceEffectActive(product) => tr_args(PROCESSED_BY, &[product]),
-        R::SoundModeUnsupported => tr(REFUSAL_SOUND_MODE),
-        R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
+        R::EffectOutdated => tr(EFFECT_OUTDATED),
+        // The window says «Like the original FxSound LLC» itself; what is left is the original
+        // FxSound in charge of the sound.
+        R::SoundModeUnsupported | R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
         R::OutputMuted => tr(SOUND_MUTED),
         R::AboveFull => tr(ABOVE_FULL),
     }
@@ -382,10 +388,10 @@ pub struct OutputCalibrationView {
     pub timing_room: bool,
     /// The start page hides the block with the line that timing does not apply to headphones.
     pub timing_only_headphones: bool,
-    /// Manual delays and the timing switches can be edited (not in APO or the original sound
-    /// mode, where the lane does not run calibration).
+    /// Manual delays and the timing switches can be edited (not in the original
+    /// sound mode or with an outdated effect, where no calibration plays).
     pub timing_editable: bool,
-    /// Why timing/room editing is disabled: APO mode or the original sound; shown on the delay
+    /// Why timing/room editing is disabled: an outdated effect or the original sound; shown on the delay
     /// page so a mode change never leaves it pretending to be active.
     pub timing_blocked_note: Option<String>,
     /// The switch of a saved delay part, when one is saved; and of a saved room part.
@@ -2446,7 +2452,7 @@ mod tests {
                     say(SIDES_SWAPPED),
                     say("Front left")
                 );
-                let notes: [(&str, String, usize); 31] = [
+                let notes: [(&str, String, usize); 33] = [
                     (NOTHING_SAVED, say(NOTHING_SAVED), 1),
                     (SAVED_OFF, say(SAVED_OFF), 2),
                     (NO_SIDES, say(NO_SIDES), 2),
@@ -2462,6 +2468,8 @@ mod tests {
                         2,
                     ),
                     (ORIGINAL_SOUND, say(ORIGINAL_SOUND), 2),
+                    (POWER_OFF, say(POWER_OFF), 2),
+                    (REFUSAL_OUTPUT_BUSY, say(REFUSAL_OUTPUT_BUSY), 2),
                     (WRONG_WAY_ROUND, say(WRONG_WAY_ROUND), 2),
                     (ONE_SPEAKER, say(ONE_SPEAKER), 2),
                     (SAME_FOR_HEADPHONES, say(SAME_FOR_HEADPHONES), 2),
@@ -2527,7 +2535,8 @@ mod tests {
                     REFUSAL_BUILT_IN,
                     REFUSAL_NOT_RAW,
                     REFUSAL_EFFECT,
-                    REFUSAL_SOUND_MODE,
+                    EFFECT_OUTDATED,
+                    POWER_OFF,
                     REFUSAL_OUTPUT_BUSY,
                     FAULT_TOO_NOISY,
                     FAULT_CLIPPED,

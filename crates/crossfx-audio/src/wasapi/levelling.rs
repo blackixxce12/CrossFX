@@ -313,7 +313,7 @@ pub(crate) struct EndpointLevel {
 
 impl EndpointLevel {
     /// Its loudest channel's level.
-    fn loudest(&self) -> f32 {
+    pub(crate) fn loudest(&self) -> f32 {
         self.channels
             .iter()
             .copied()
@@ -326,7 +326,7 @@ impl EndpointLevel {
         self.channels.iter().any(|level| loudest - level > SAME)
     }
 
-    fn is_known(&self) -> bool {
+    pub(crate) fn is_known(&self) -> bool {
         self.channels
             .iter()
             .chain([&self.scalar, &self.master, &self.lowest, &self.highest])

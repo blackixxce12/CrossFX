@@ -1,4 +1,4 @@
-//! Soft stops: the output lane lets a sound that its program cut off end, and the next one begin,
+//! Soft stops: the output lane, and the render APO in its place, let a sound that its program cut off end, and the next one begin,
 //! without a step.
 //!
 //! A browser whose page is paused, seeked or reloaded stops its sound in the middle of a wave. The
@@ -47,7 +47,7 @@
 //! plain step. One alone shows nothing: it is left out, and the next block decides.
 //!
 //! A lane that stood still starts its next sound with a fade of its own
-//! (`crate::lane_dsp::FADE_IN_SECONDS`); [`SoftStop::forget`] goes with it, and that start is not
+//! (`crossfx-audio`'s `lane_dsp::FADE_IN_SECONDS`); [`SoftStop::forget`] goes with it, and that start is not
 //! touched here.
 //!
 //! # What is left alone, bit for bit
@@ -74,7 +74,7 @@
 //!   next one's first step taken out. An impulse train whose period is longer than that (under about
 //!   16 Hz) is safe only as long as its pulses are shorter.
 //! * On Linux, a cut between two blocks of a sound over −40 dBFS is faded in the ring instead
-//!   (`crate::engine`, "A sound cut off"), and never comes here.
+//!   (`crossfx-audio`'s `engine`, "A sound cut off"), and never comes here.
 //! * A sound cut off less than [`SOUND_SECONDS`] after it began still clicks: someone who drags the
 //!   position back and forth hears those.
 //! * A cut within the last `natural` frames of a block, near a crossing of zero, is taken for one:
@@ -105,7 +105,12 @@
 //! samples and the copy of its last frames. The prediction is made once per stop, in the block that
 //! holds it; `tests::what_it_costs` prints both.
 
-use crate::{LANE_CHANNELS, MAX_SAMPLE_RATE};
+use crossfx_core::calibration::LANE_CHANNELS;
+
+/// The highest rate a stream runs at, in hertz: what the buffers are made for.
+const MAX_SAMPLE_RATE: u32 = crate::effects::MAX_SAMPLE_RATE as u32;
+/// The rate a new stage stands at until it is told one.
+const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
 
 /// How long a sound that was cut off takes to die away, in seconds.
 const FALL_SECONDS: f32 = 0.008;
@@ -257,7 +262,7 @@ struct Crossing {
 }
 
 /// The output lane's soft stops. See the module docs.
-pub(crate) struct SoftStop {
+pub struct SoftStop {
     channels: usize,
     lengths: Lengths,
     /// The last `lengths.look` frames, as a ring of frames; `newest` is the slot after the newest.
@@ -300,9 +305,15 @@ pub(crate) struct SoftStop {
     behind: Vec<f64>,
 }
 
+impl Default for SoftStop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SoftStop {
     /// Room for every format a lane takes. Main loop.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let most = Lengths::at(MAX_SAMPLE_RATE as f32);
         let mut soft = Self {
             channels: 0,
@@ -329,12 +340,12 @@ impl SoftStop {
             ahead: vec![0.0; MOST_LOOK],
             behind: vec![0.0; MOST_LOOK],
         };
-        soft.set_format(crate::DEFAULT_SAMPLE_RATE as f32, 2);
+        soft.set_format(DEFAULT_SAMPLE_RATE, 2);
         soft
     }
 
     /// The lane runs at `rate` with `channels` channels from here on.
-    pub(crate) fn set_format(&mut self, rate: f32, channels: usize) {
+    pub fn set_format(&mut self, rate: f32, channels: usize) {
         let most = MAX_SAMPLE_RATE as f32;
         let rate = if rate.is_finite() { rate } else { most };
         self.lengths = Lengths::at(rate.clamp(1.0, most));
@@ -349,7 +360,7 @@ impl SoftStop {
 
     /// Start afresh, as after a long silence: the lane fades its next sound in itself, or this stage
     /// is not to play.
-    pub(crate) fn forget(&mut self) {
+    pub fn forget(&mut self) {
         self.sounding = 0;
         self.zeros = Zeros::Silence;
         self.run = 0;
@@ -362,7 +373,7 @@ impl SoftStop {
     }
 
     /// One block of interleaved frames on its way into the chain.
-    pub(crate) fn process(&mut self, block: &mut [f32], channels: usize) {
+    pub fn process(&mut self, block: &mut [f32], channels: usize) {
         if channels == 0 || channels > LANE_CHANNELS {
             return;
         }

@@ -188,6 +188,10 @@ struct Fake {
     apo_heartbeats: HashMap<String, crossfx_core::apo::ApoHeartbeat>,
     /// Meters the CAPX `Volatile` store answers per endpoint.
     apo_meters: HashMap<String, crossfx_core::apo::ApoMeters>,
+    /// The effect's word on a test sound, per endpoint.
+    apo_probes: HashMap<String, crossfx_core::apo::ApoProbeStatus>,
+    /// The shared format of an endpoint, where a test says one.
+    shared_formats: HashMap<String, (u32, u32, u32)>,
     /// Path U removals asked of the fake.
     apo_removed_clsid: Vec<String>,
     /// Whether path U removals succeed; false simulates a failed removal (the listing stays).
@@ -865,6 +869,14 @@ impl System for Fake {
         self.apo_meters.get(endpoint_id).copied()
     }
 
+    fn read_apo_probe(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoProbeStatus> {
+        self.apo_probes.get(endpoint_id).copied()
+    }
+
+    fn shared_format(&mut self, endpoint_id: &str) -> Option<(u32, u32, u32)> {
+        self.shared_formats.get(endpoint_id).copied()
+    }
+
     fn probe_capture_apo(
         &mut self,
         _: &[Endpoint],
@@ -1093,6 +1105,8 @@ fn harness_kept(
         apo_writes: Vec::new(),
         apo_heartbeats: HashMap::new(),
         apo_meters: HashMap::new(),
+        apo_probes: HashMap::new(),
+        shared_formats: HashMap::new(),
         apo_removed_clsid: Vec::new(),
         apo_remove_succeeds: true,
         apo_write_error: None,

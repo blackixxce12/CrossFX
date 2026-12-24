@@ -220,12 +220,13 @@ impl App {
             .as_deref()
             .and_then(|name| mics.iter().find(|mic| mic.name == name))
             .or_else(|| mics.first());
-        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
-            == Some(crossfx_core::audio_mode::Entry::Apo);
         MeasureAvailability {
             separate_speakers,
-            sound_mode_supported: !apo && params.compat != DspCompat::Windows,
-            output_busy: self.calibration_place.is_none(),
+            sound_mode_supported: params.compat != DspCompat::Windows,
+            effect_outdated: self.apo_effect_outdated(),
+            output_busy: self.calibration_place.is_none()
+                || self.power_ends_the_lane()
+                || self.apo_plays_no_calibration(false),
             muted: params.mute,
             processed_by,
             leveller,
@@ -238,6 +239,43 @@ impl App {
                 raw_supported: mic.raw_supported,
             }),
         }
+    }
+
+    /// Windows' APO mode with an effect that is too old for the calibration: Windows loaded it
+    /// before this version was installed, and keeps it until its audio service restarts. Only what
+    /// the effect says now counts; one that is not heard is asked by the first sound.
+    pub(crate) fn apo_effect_outdated(&self) -> bool {
+        self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo)
+            && self.apo_status.as_ref().is_some_and(|snapshot| {
+                snapshot.fresh
+                    && snapshot.heartbeat.as_ref().is_some_and(|heartbeat| {
+                        heartbeat.known_minor < crossfx_core::apo::APO_BLOB_MINOR_V1_2
+                    })
+            })
+    }
+
+    /// The power is off where that ends the output lane: neither a calibration nor a test sound
+    /// plays.
+    fn power_ends_the_lane(&self) -> bool {
+        crate::commands::POWER_ENDS_THE_LANE && !self.played_params().power
+    }
+
+    /// Windows' APO mode with nothing playing through the effect: the original FxSound runs, or the
+    /// effect passes the sound through on this device (a format outside its scope, no memory). With
+    /// `now_only`, by what the effect says now: the window lets the first sound ask an effect that
+    /// is silent, since the format may have changed since its last word.
+    fn apo_plays_no_calibration(&self, now_only: bool) -> bool {
+        self.audio_mode.as_ref().and_then(|mode| mode.effective)
+            == Some(crossfx_core::audio_mode::Entry::Apo)
+            && (self.original_fxsound_process_running()
+                || self.apo_status.as_ref().is_some_and(|snapshot| {
+                    (snapshot.fresh || !now_only)
+                        && snapshot
+                            .heartbeat
+                            .as_ref()
+                            .is_some_and(|heartbeat| heartbeat.state.is_terminal())
+                }))
     }
 
     /// What Settings ▸ Audio's "Calibrate…" says in its tooltip; `None` while the output lane
@@ -319,8 +357,6 @@ impl App {
             .and_then(|facts| facts.output(device));
         let (processed_by, leveller) = processing_facts(facts);
         let (mics, default_mic) = self.calibration_mics();
-        let apo = self.audio_mode.as_ref().and_then(|mode| mode.effective)
-            == Some(crossfx_core::audio_mode::Entry::Apo);
         Context {
             table: self.settings.output_calibrations.clone(),
             name,
@@ -335,7 +371,9 @@ impl App {
             mics,
             default_mic,
             muted: params.mute,
-            measure_mode_unsupported: apo,
+            effect_outdated: self.apo_effect_outdated(),
+            power_off: self.power_ends_the_lane(),
+            output_busy: self.apo_plays_no_calibration(true),
         }
     }
 

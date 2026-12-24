@@ -88,10 +88,10 @@ fn boosted(sound: &[f32], packet: usize) -> Vec<f32> {
     );
     let preset = crossfx_preset::load(std::path::Path::new(path)).expect("a shipped preset");
     assert_eq!(preset.name, "Volume Boost");
-    let levels = crossfx_dsp::preset::MusicLevels::default();
+    let levels = crate::preset::MusicLevels::default();
     let ladder = levels.ladder(crossfx_core::eq::DEFAULT_BANDS);
-    let params = crossfx_dsp::preset::preset_params(&preset, &ladder, levels);
-    let mut engine = crossfx_dsp::Engine::new(RATE as f32, crate::MAX_QUANTUM_FRAMES, 2);
+    let params = crate::preset::preset_params(&preset, &ladder, levels);
+    let mut engine = crate::Engine::new(RATE as f32, 2048, 2);
     engine.apply(&params);
     let mut out = sound.to_vec();
     for block in out.chunks_mut(packet * 2) {

@@ -294,7 +294,7 @@
 //! whose last buffer ends partway through a cycle and is padded with silence — is in the block the
 //! application hands over, not in what the ring holds from before, and the ring's fade cannot reach
 //! it. That one, and one too quiet for `CUT_LEVEL`, the music lanes soften in front of the chain
-//! since 1.1.3 (`crate::soft_stop`), as on Windows. Never both: a cut found here starts that stage
+//! since 1.1.3 (`crossfx_dsp::soft_stop`), as on Windows. Never both: a cut found here starts that stage
 //! afresh (`LaneDsp::fade_in`) before it sees the silence.
 //!
 //! Measured in the click test (`graph_churn::clicks`) on the desktop's picks, the speakers' monitors

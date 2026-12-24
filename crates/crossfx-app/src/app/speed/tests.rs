@@ -623,6 +623,8 @@ fn apo_heartbeat(
         applied_generation: 1,
         applied_major: 1,
         applied_minor: minor,
+        known_minor: minor,
+        channel_mask: 3,
         state,
         sample_rate: 48_000,
         channels: 2,
@@ -2395,4 +2397,93 @@ fn a_server_started_again_after_the_fetch_knows_the_first_answer() {
     app.refresh_speed();
     assert!(!app.state.browser.script_fetched);
     app.stop_the_browser_server();
+}
+
+/// The calibration in APO mode (1.3.0): the effect plays it, so it is supported; only an effect
+/// that says now that it is older keeps it off, in the status and in the window.
+#[test]
+fn apo_mode_calibrates_unless_the_running_effect_is_an_older_one() {
+    use crossfx_core::apo::{APO_BLOB_MINOR_V1_1, APO_BLOB_MINOR_V1_2, ApoAckState};
+    let (mut app, engine, _dir, _key) = serving();
+    app.audio_mode = Some(apo_resolution());
+    assert!(!app.apo_effect_outdated(), "nothing is known yet");
+    assert!(
+        app.calibration_measurement_availability()
+            .sound_mode_supported
+    );
+    for (minor, fresh, outdated) in [
+        (APO_BLOB_MINOR_V1_1, true, true),
+        (APO_BLOB_MINOR_V1_1, false, false),
+        (APO_BLOB_MINOR_V1_2, true, false),
+    ] {
+        engine.feed(apo_snapshot(
+            apo_heartbeat(minor, ApoAckState::Processing),
+            fresh,
+            fresh,
+        ));
+        app.poll_audio();
+        assert_eq!(app.apo_effect_outdated(), outdated, "{minor} {fresh}");
+        let facts = app.calibration_measurement_availability();
+        assert!(facts.sound_mode_supported);
+        assert_eq!(facts.effect_outdated, outdated);
+    }
+    engine.feed(apo_snapshot(
+        apo_heartbeat(APO_BLOB_MINOR_V1_1, ApoAckState::Processing),
+        true,
+        true,
+    ));
+    app.poll_audio();
+    app.audio_mode = None;
+    assert!(!app.apo_effect_outdated(), "another sound mode");
+}
+
+/// The measurement is called unavailable while the sound does not go through CrossFX: the power
+/// off, the original FxSound running, or an effect that passes this format through.
+#[cfg(windows)]
+#[test]
+fn a_measurement_is_unavailable_while_the_effect_does_not_play() {
+    use crossfx_core::apo::{APO_BLOB_MINOR_V1_2, ApoAckState};
+    let (mut app, engine, _dir, _key) = serving();
+    app.set_fxsound_process_running_for_tests(false);
+    app.audio_mode = Some(apo_resolution());
+    engine.feed(AudioToUi::CalibrationPlace(Some((
+        "Speakers".to_owned(),
+        String::new(),
+    ))));
+    let says = |app: &mut App, state, fresh| {
+        engine.feed(apo_snapshot(
+            apo_heartbeat(APO_BLOB_MINOR_V1_2, state),
+            fresh,
+            false,
+        ));
+        app.poll_audio();
+    };
+    let busy = |app: &App| app.calibration_measurement_availability().output_busy;
+    says(&mut app, ApoAckState::Processing, true);
+    assert!(!busy(&app));
+    let can_begin = |app: &mut App| {
+        assert!(app.open_output_calibration());
+        app.poll_audio();
+        let view = app.output_calibration_view().expect("open");
+        app.cancel_output_calibration();
+        view.notes.is_empty()
+    };
+    assert!(can_begin(&mut app));
+
+    power(&mut app, false);
+    assert!(busy(&app) && !can_begin(&mut app));
+    power(&mut app, true);
+    assert!(!busy(&app) && can_begin(&mut app));
+
+    app.set_fxsound_process_running_for_tests(true);
+    assert!(busy(&app) && !can_begin(&mut app));
+    app.set_fxsound_process_running_for_tests(false);
+
+    says(&mut app, ApoAckState::UnsupportedFormat, true);
+    assert!(busy(&app) && !can_begin(&mut app));
+    // Silent since: the status keeps to its last word, and the window lets a sound ask it anew.
+    says(&mut app, ApoAckState::UnsupportedFormat, false);
+    assert!(busy(&app) && can_begin(&mut app));
+    app.audio_mode = None;
+    assert!(!busy(&app), "another sound mode");
 }

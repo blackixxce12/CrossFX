@@ -927,6 +927,8 @@ fn hb_with(state: crossfx_core::apo::ApoAckState) -> crossfx_core::apo::ApoHeart
         applied_generation: 10,
         applied_major: 1,
         applied_minor: 0,
+        known_minor: 0,
+        channel_mask: 3,
         state,
         sample_rate: 48_000,
         channels: 2,

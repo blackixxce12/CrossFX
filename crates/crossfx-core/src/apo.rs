@@ -13,7 +13,8 @@
 //! (`algorithm`, reserved, seven `f32` acoustic parameters) used when `mode_reverb` carries
 //! [`ModeReverb::Custom`]. Same major with a higher minor: the known prefix is decoded and the
 //! tail ignored. A v1.0 reader (minor 0) knows no custom reverb tag and so takes tag 2 as
-//! [`ModeReverb::Off`]; unknown tags always decode as `Off`. Any other major, a truncated or
+//! [`ModeReverb::Off`]; unknown tags always decode as `Off`. v1.2 ([`APO_BLOB_BODY_LEN_V1_2`]) adds
+//! the calibration, the soft stop and the test sound behind them (`crate::apo_stages`). Any other major, a truncated or
 //! oversized blob, a bad length or a malformed body decodes to `None`, which the effect treats as
 //! **disengaged** (never as "keep the previous snapshot"). There is no unleased blob:
 //! `renewed_at == 0`, `lease_ms == 0` or a `renewed_at` in the future is stale.
@@ -22,6 +23,7 @@
 //! left from `lease_ms` and `now - renewed_at` at the locked rate and hands them to `APOProcess`,
 //! which only subtracts the frames it processes. The writer renews every 2 s with a 10 s lease.
 
+pub use crate::apo_stages::*;
 use crate::messages::{DspParams, InputDspParams, ModeReverb};
 use crate::{Effect, eq};
 
@@ -365,11 +367,14 @@ pub const APO_BLOB_MAJOR: u16 = 1;
 pub const APO_BLOB_MINOR_V1_0: u16 = 0;
 /// Minor version that adds the 32-byte reverb extension after the v1.0 body.
 pub const APO_BLOB_MINOR_V1_1: u16 = 1;
-/// Highest minor version this build knows and may write (v1.1, with the reverb extension after
-/// the frozen v1.0 body). Every encoded blob carries the minimal minor its body needs
-/// ([`required_blob_minor`]): v1.0 (372 bytes) for Off and Hall, v1.1 (404 bytes) only for a
-/// [`ModeReverb::Custom`] snapshot.
-pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_1;
+/// Minor version that adds the calibration, the soft stop and the test sound after the v1.1 body
+/// ([`ApoStages`]).
+pub const APO_BLOB_MINOR_V1_2: u16 = 2;
+/// Highest minor version this build knows and may write. Every encoded blob carries the minimal
+/// minor its body needs ([`ApoControlBlob::required_minor`]): v1.0 (372 bytes) for Off and Hall,
+/// v1.1 (404 bytes) for a [`ModeReverb::Custom`] snapshot, v1.2 (952 bytes) only with something in
+/// its [`ApoStages`].
+pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_2;
 /// Header bytes: magic (4) + major (2) + minor (2) + length (4) + reserved (4).
 pub const APO_BLOB_HEADER_LEN: usize = 16;
 /// Body bytes of blob v1.0 (the parameters, lease and events of this design).
@@ -389,14 +394,14 @@ pub const APO_LEASE_MIN_MS: u32 = 2_000;
 pub const APO_LEASE_MAX_MS: u32 = 30_000;
 /// How often CrossFX's audio control thread renews the lease: 2 s.
 pub const APO_RENEW_MS: u64 = 2_000;
-/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.1
-/// (`APO_BLOB_MINOR_V1_1`, the custom reverb extension). A blob written with a higher minor is
+/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.2
+/// (`APO_BLOB_MINOR_V1_2`, the calibration, the soft stop and the test sound). A blob written with a higher minor is
 /// decoded as its known prefix and the tail is ignored; the effect's heartbeat reports
 /// `applied_minor = min(blob.minor, APO_BLOB_KNOWN_MINOR)` so writers and the UI know which
 /// minor's fields actually took effect. Fields added for a later minor must be gated on
 /// `APO_BLOB_KNOWN_MINOR >= <that minor>` (both in the decoder and in the UI that offers the
 /// feature) rather than trusted from the writer's header minor.
-pub const APO_BLOB_KNOWN_MINOR: u16 = APO_BLOB_MINOR_V1_1;
+pub const APO_BLOB_KNOWN_MINOR: u16 = APO_BLOB_MINOR_V1_2;
 
 /// The fixed event counter slots of a control blob (each a monotonic counter, 0 = never sent).
 pub const APO_EVENT_SLOTS: usize = 8;
@@ -430,6 +435,8 @@ pub struct ApoControlBlob {
     pub events: [u32; APO_EVENT_SLOTS],
     /// The DSP snapshot.
     pub params: DspParams,
+    /// What plays besides the presets' chain (v1.2): the calibration, the soft stop, a test sound.
+    pub stages: ApoStages,
     /// Header minor version this blob was encoded with / decoded from (0 in v1.0 writers).
     pub minor: u16,
     /// Set by the non-RT side after decoding: frames the RT side may still process under the
@@ -447,6 +454,7 @@ impl Default for ApoControlBlob {
             reset_filter_seq: 0,
             events: [0; APO_EVENT_SLOTS],
             params: DspParams::default(),
+            stages: ApoStages::default(),
             minor: 0,
             budget_frames: 0,
         }
@@ -518,6 +526,24 @@ impl ApoControlBlob {
         self.budget_frames.checked_sub(frames)
     }
 
+    /// Whether the effect has to process under it: engaged, and the power is on, which switches the
+    /// calibration and a test sound with the presets. The lease is not looked at: see
+    /// [`Self::published_at`].
+    #[must_use]
+    pub fn wants_processing(&self) -> bool {
+        self.engaged && self.params.power
+    }
+
+    /// The least minor version that carries it whole.
+    #[must_use]
+    pub fn required_minor(&self) -> u16 {
+        if self.stages.is_empty() {
+            required_blob_minor(&self.params)
+        } else {
+            APO_BLOB_MINOR_V1_2
+        }
+    }
+
     /// Bump one event slot (wrapping to 1 through 0, so 0 always means never sent).
     pub fn bump_event(&mut self, slot: usize) {
         if let Some(counter) = self.events.get_mut(slot) {
@@ -536,7 +562,7 @@ const fn valid_lease_ms(ms: u32) -> bool {
     ms >= APO_LEASE_MIN_MS && ms <= APO_LEASE_MAX_MS
 }
 
-/// The least blob minor version whose body can carry `params`: v1.1 only for a
+/// The least blob minor version whose body can carry `params` alone: v1.1 only for a
 /// [`ModeReverb::Custom`] snapshot (the 32-byte reverb extension), v1.0 for everything else.
 #[must_use]
 pub const fn required_blob_minor(params: &DspParams) -> u16 {
@@ -546,9 +572,10 @@ pub const fn required_blob_minor(params: &DspParams) -> u16 {
     }
 }
 
-/// Encode a control blob with the minimal minor its body needs ([`required_blob_minor`]): v1.0
-/// (header + [`APO_BLOB_BODY_LEN_V1_0`], 372 bytes) for Off and Hall, v1.1 (header +
-/// [`APO_BLOB_BODY_LEN_V1_1`], 404 bytes) for a `Custom` reverb. The blob's `minor` field is
+/// Encode a control blob with the minimal minor its body needs
+/// ([`ApoControlBlob::required_minor`]): v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`], 372 bytes) for
+/// Off and Hall, v1.1 (header + [`APO_BLOB_BODY_LEN_V1_1`], 404 bytes) for a `Custom` reverb, v1.2
+/// (header + [`APO_BLOB_BODY_LEN_V1_2`], 952 bytes) with [`ApoStages`] to carry. The blob's `minor` field is
 /// ignored on encode: a writer cannot accidentally require v1.1 (and an APO build with only the
 /// v1.0 reader) for a snapshot the v1.0 layout already carries. The v1.0 layout stays the frozen
 /// wire table of rev 4 R4-D37 and the v1.1 extension is the explicit reverb slot.
@@ -558,9 +585,12 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
         ModeReverb::Custom(params) => Some(params.sanitised()),
         _ => None,
     };
-    let minor = required_blob_minor(&blob.params);
+    let minor = blob.required_minor();
     let extended = minor >= APO_BLOB_MINOR_V1_1;
-    let body_len = if extended {
+    let staged = minor >= APO_BLOB_MINOR_V1_2;
+    let body_len = if staged {
+        APO_BLOB_BODY_LEN_V1_2
+    } else if extended {
         APO_BLOB_BODY_LEN_V1_1
     } else {
         APO_BLOB_BODY_LEN_V1_0
@@ -634,6 +664,9 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
         } else {
             out.extend_from_slice(&[0_u8; APO_BLOB_REVERB_EXT_LEN]);
         }
+    }
+    if staged {
+        blob.stages.encode(&mut out);
     }
     debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN + body_len);
     out
@@ -826,6 +859,14 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
         mode_reverb,
     };
     params.sanitise();
+    let stages = if minor >= APO_BLOB_MINOR_V1_2 {
+        // A body too short for the extension keeps the presets and plays none of the rest.
+        body.get(APO_BLOB_BODY_LEN_V1_1..)
+            .and_then(ApoStages::decode)
+            .unwrap_or_default()
+    } else {
+        ApoStages::default()
+    };
 
     Some(ApoControlBlob {
         engaged,
@@ -835,6 +876,7 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
         reset_filter_seq,
         events,
         params,
+        stages,
         minor,
         budget_frames: 0,
     })
@@ -888,6 +930,16 @@ impl ApoAckState {
             _ => Self::PassThrough,
         }
     }
+
+    /// Whether the render effect is loaded and passes the sound through on purpose, until Windows
+    /// sets it up anew: a format outside its scope, no memory, or an FxSound endpoint.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedFormat | Self::OutOfMemory | Self::FxSoundEndpoint
+        )
+    }
 }
 
 /// Heartbeat written non-RT into the endpoint's CAPX `Volatile` store and read by CrossFX.
@@ -920,6 +972,13 @@ pub struct ApoHeartbeat {
     pub written_at: u64,
     /// Frames left in the RT lease budget at the last publication.
     pub budget_left_frames: u64,
+    /// The highest blob minor this build of the effect applies ([`APO_BLOB_KNOWN_MINOR`]), whatever
+    /// it was last given: how the engine tells an effect Windows still holds from before an update.
+    /// 0 from an effect older than 1.3.0, which left these bytes zero.
+    pub known_minor: u16,
+    /// The locked format's speaker mask (`WAVEFORMATEXTENSIBLE::dwChannelMask`); 0 when it named
+    /// none, and from an effect older than 1.3.0.
+    pub channel_mask: u32,
 }
 
 /// Live APO status as the engine reports it ([`crate::messages::AudioToUi::ApoStatus`]; rev 4
@@ -1010,8 +1069,9 @@ pub enum CaptureApoHoldOutcome {
 /// Encode a heartbeat into its fixed 80-byte v1.0 layout:
 /// magic (4), schema (4), pid (4), lock_serial (4), mode (4), applied_generation (4),
 /// applied_major (2), applied_minor (2), state (4), sample_rate (4), channels (4),
-/// reserved (4), frames_total (8), processed_frames (8), written_at (8), budget_left_frames (8),
-/// reserved (4). Little-endian.
+/// known_minor (2), reserved (2), frames_total (8), processed_frames (8), written_at (8),
+/// budget_left_frames (8), channel_mask (4). Little-endian. `known_minor` and `channel_mask` were
+/// reserved and zero before 1.3.0, and an older CrossFX does not look at them: the schema stays 1.
 #[must_use]
 pub fn encode_apo_heartbeat(hb: &ApoHeartbeat) -> [u8; APO_HEARTBEAT_LEN] {
     let mut out = [0_u8; APO_HEARTBEAT_LEN];
@@ -1026,12 +1086,13 @@ pub fn encode_apo_heartbeat(hb: &ApoHeartbeat) -> [u8; APO_HEARTBEAT_LEN] {
     out[28..32].copy_from_slice(&(hb.state as u32).to_le_bytes());
     out[32..36].copy_from_slice(&hb.sample_rate.to_le_bytes());
     out[36..40].copy_from_slice(&hb.channels.to_le_bytes());
-    // 40..44 reserved, zero.
+    out[40..42].copy_from_slice(&hb.known_minor.to_le_bytes());
+    // 42..44 reserved, zero.
     out[44..52].copy_from_slice(&hb.frames_total.to_le_bytes());
     out[52..60].copy_from_slice(&hb.processed_frames.to_le_bytes());
     out[60..68].copy_from_slice(&hb.written_at.to_le_bytes());
     out[68..76].copy_from_slice(&hb.budget_left_frames.to_le_bytes());
-    // 76..80 reserved, zero.
+    out[76..80].copy_from_slice(&hb.channel_mask.to_le_bytes());
     out
 }
 
@@ -1059,6 +1120,8 @@ pub fn decode_apo_heartbeat(bytes: &[u8]) -> Option<ApoHeartbeat> {
         processed_frames: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
         written_at: u64::from_le_bytes(bytes[60..68].try_into().ok()?),
         budget_left_frames: u64::from_le_bytes(bytes[68..76].try_into().ok()?),
+        known_minor: u16::from_le_bytes(bytes[40..42].try_into().ok()?),
+        channel_mask: u32::from_le_bytes(bytes[76..80].try_into().ok()?),
     })
 }
 
@@ -1874,6 +1937,7 @@ mod tests {
             reset_filter_seq: 9,
             events,
             params,
+            stages: ApoStages::default(),
             minor: 0,
             budget_frames: 0,
         }
@@ -2277,6 +2341,8 @@ mod tests {
             processed_frames: 480_000,
             written_at: 133_000_000_000_000_000,
             budget_left_frames: 432_000,
+            known_minor: APO_BLOB_KNOWN_MINOR,
+            channel_mask: 0x63F,
         };
         let encoded = encode_apo_heartbeat(&hb);
         assert_eq!(encoded.len(), APO_HEARTBEAT_LEN);

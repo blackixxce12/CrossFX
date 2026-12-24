@@ -15,11 +15,32 @@
 //! - leaving processing resets nothing until the next engagement, and entering processing resets
 //!   the engine and syncs the event counters so a pre-existing reset counter does not fire on a
 //!   fresh lock.
+//!
+//! The processed source is the output lane's chain (`crossfx-audio`, `lane_dsp`), with the same
+//! stages in the same order, so that a device sounds the same in either mode: the soft stop, the
+//! engine (whose first stage is the headphone profile), the mute, the test sound
+//! ([`crate::probe_seat`]), the speakers and the room. What takes long to design comes designed from
+//! the control thread ([`RtControl`]).
 
 use crossfx_core::NUM_SPECTRUM_BARS;
 use crossfx_core::apo::{ApoControlBlob, ApoMeters};
-use crossfx_core::messages::{DspEvent, TailEnd};
+use crossfx_core::calibration::Layout;
+use crossfx_core::messages::{DspCompat, DspEvent, TailEnd};
+use crossfx_dsp::calibrated::StageDesign;
+use crossfx_dsp::room::RoomEq;
+use crossfx_dsp::soft_stop::SoftStop;
+use crossfx_dsp::speakers::Speakers;
 use crossfx_dsp::{ChannelSide, Engine};
+
+use crate::probe_seat::{ProbeSeat, ProbeSnapshot};
+
+/// What the control thread publishes to the audio thread: the blob as it holds now, and its
+/// calibration designed for the locked format.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RtControl {
+    pub(crate) blob: ApoControlBlob,
+    pub(crate) design: StageDesign,
+}
 
 /// Mutable snapshot of one RT block's post-processing meters, transferred to the watcher thread
 /// through a triple buffer (RT writer never blocks).
@@ -31,6 +52,8 @@ pub(crate) struct MetersSnapshot {
     pub(crate) peak_left: f32,
     pub(crate) peak_right: f32,
     pub(crate) spectrum: [f32; NUM_SPECTRUM_BARS],
+    /// Where the test sound stands; not one of the meters, but it travels with them.
+    pub(crate) probe: ProbeSnapshot,
 }
 
 impl MetersSnapshot {
@@ -186,6 +209,17 @@ pub(crate) struct DspShell {
     /// channel slots, only the first `latency_frames * channels` used).
     delay: Vec<f32>,
     delay_read_frame: usize,
+    /// Softens a sound its program cut off, in front of the engine, while `softens`: with the power
+    /// on, and CrossFX's own sound.
+    soft_stop: Box<SoftStop>,
+    softens: bool,
+    probe: ProbeSeat,
+    /// The speakers: swap, polarity, level and delays.
+    speakers: Box<Speakers>,
+    /// The room bass cuts, directly after the speakers.
+    room: Box<RoomEq>,
+    /// The design the stages were last given ([`StageDesign::generation`]); `None` after a lock.
+    designed: Option<u64>,
 }
 
 impl DspShell {
@@ -220,6 +254,12 @@ impl DspShell {
             last_events: [0; crossfx_core::apo::APO_EVENT_SLOTS],
             delay,
             delay_read_frame: 0,
+            soft_stop: Box::new(SoftStop::new()),
+            softens: false,
+            probe: ProbeSeat::try_new(f64::from(sample_rate))?,
+            speakers: Box::new(Speakers::new(f64::from(sample_rate), 2)),
+            room: Box::new(RoomEq::new(f64::from(sample_rate), 2)),
+            designed: None,
         })
     }
 
@@ -252,6 +292,8 @@ impl DspShell {
             slice.fill(0.0);
         }
         self.delay_read_frame = 0;
+        let layout = Layout::of_mask(channel_mask, self.channels);
+        self.probe.set_format(f64::from(sample_rate), layout);
 
         if !rate_ok || !channels_ok {
             self.format_state = FormatState::Unsupported;
@@ -261,6 +303,13 @@ impl DspShell {
         let dsp_channels = channels.min(MAX_DSP_CHANNELS);
         self.engine.set_format(sample_rate, dsp_channels);
         apply_channel_mask(&mut self.engine, dsp_channels, channel_mask);
+        self.soft_stop.set_format(sample_rate, dsp_channels);
+        self.speakers
+            .set_format(f64::from(sample_rate), dsp_channels);
+        self.speakers.set_positions(layout.positions());
+        self.room.set_format(f64::from(sample_rate), dsp_channels);
+        self.rest_stages();
+        self.designed = None;
         let latency = self.engine.latency_frames();
         if latency > MAX_DELAY_FRAMES {
             self.format_state = FormatState::Unsupported;
@@ -302,6 +351,7 @@ impl DspShell {
             return MetersSnapshot {
                 frames_processed: m.processed_samples,
                 sample_rate: self.sample_rate.round().max(0.0) as u32,
+                probe: self.probe.snapshot(),
                 ..MetersSnapshot::default()
             };
         }
@@ -312,12 +362,28 @@ impl DspShell {
             peak_left: m.peak_left,
             peak_right: m.peak_right,
             spectrum: m.spectrum,
+            probe: self.probe.snapshot(),
         }
+    }
+
+    /// The graph goes (non-RT, after the unlock): where that leaves the test sound.
+    pub(crate) fn lose_probe(&mut self) -> ProbeSnapshot {
+        self.probe.lose();
+        self.probe.snapshot()
+    }
+
+    /// Clear what the stages around the engine have under way. RT-safe.
+    fn rest_stages(&mut self) {
+        self.soft_stop.forget();
+        self.probe.lose();
+        self.speakers.reset();
+        self.room.reset();
     }
 
     /// Reset every filter's state (`IAudioProcessingObject::Reset`), non-RT.
     pub(crate) fn reset(&mut self) {
         self.engine.reset();
+        self.rest_stages();
         self.current = Phase::Bypass;
         self.target = Phase::Bypass;
         self.gain = 1.0;
@@ -333,13 +399,16 @@ impl DspShell {
     /// Process one block in place (RT: no allocation, no locks, no syscalls). `dst` already holds
     /// the input (zero-filled for a `BUFFER_SILENT` source). Returns `true` when this block came
     /// from the processed source with the processed phase active, for the heartbeat/meters.
+    /// `open` is the test sound that may start now ([`crate::probe_seat`]).
     pub(crate) fn process_block(
         &mut self,
         dst: &mut [f32],
         frames: usize,
         desired_processing: bool,
-        blob: &ApoControlBlob,
+        control: &RtControl,
+        open: u64,
     ) -> bool {
+        let blob = &control.blob;
         let channels = self.channels.max(1);
         if frames == 0 || self.format_state != FormatState::InScope {
             return false;
@@ -370,20 +439,29 @@ impl DspShell {
             (self.gain, to)
         };
 
-        match block_phase {
-            Phase::Bypass => self.run_bypass(dst, frames, channels),
-            Phase::Processed => self.run_processed(dst, frames, channels, blob),
-        }
         // Mute belongs to the processing path only: a disengaged/power-off pass-through stays
         // raw at device level, never muted by leftover DspParams.
-        self.apply_gains(
-            dst,
-            frames,
-            channels,
-            gain_from,
-            gain_to,
-            blob.params.mute && desired_processing,
-        );
+        let mute = blob.params.mute && desired_processing;
+        match block_phase {
+            Phase::Bypass => {
+                self.run_bypass(dst, frames, channels);
+                if let Some(block) = dst.get_mut(..sample) {
+                    self.apply_mute(block, channels, mute);
+                }
+            }
+            Phase::Processed => {
+                self.take_params(blob);
+                // A blob that switches the effect off is an empty one: what the sound fading out
+                // plays with is not taken from it.
+                if desired_processing {
+                    self.take_stages(control);
+                    let arm = blob.stages.probe.as_ref();
+                    self.probe.tend(frames, arm, open, &self.engine, mute);
+                }
+                self.run_processed(dst, frames, channels, mute);
+            }
+        }
+        apply_fade(dst, frames, channels, gain_from, gain_to);
 
         if self.current != self.target {
             if gain_to <= 1.0e-6 {
@@ -391,6 +469,8 @@ impl DspShell {
                 self.gain = 0.0;
                 if self.current == Phase::Processed {
                     self.begin_processed(blob);
+                } else {
+                    self.rest_stages();
                 }
             } else {
                 self.gain = gain_to;
@@ -405,9 +485,39 @@ impl DspShell {
     /// already seen, so a pre-existing counter does not fire on a fresh engagement.
     fn begin_processed(&mut self, blob: &ApoControlBlob) {
         self.engine.reset();
+        self.rest_stages();
         self.mute_gain = if blob.params.mute { 0.0 } else { 1.0 };
         self.last_reset_seq = blob.reset_filter_seq;
         self.last_events = blob.events;
+    }
+
+    /// Give the stages around the engine what the blob says of them. The calibration, when it
+    /// changed, is banks and frames made ready by the control thread, which the stages change over
+    /// to without a click. "Like the original FxSound LLC" plays none, and is not softened. After
+    /// [`Self::take_params`], as in the lane: a profile that is to rest does not start first.
+    fn take_stages(&mut self, control: &RtControl) {
+        let blob = &control.blob;
+        let original = blob.params.compat == DspCompat::Windows;
+        self.softens = blob.stages.soft_stop && blob.params.power && !original;
+        if !self.softens {
+            self.soft_stop.forget();
+        }
+        self.speakers.set_original(original);
+        self.room.set_original(original);
+        let design = &control.design;
+        if self.designed == Some(design.generation) {
+            return;
+        }
+        let spec = &design.spec;
+        self.engine.set_profile_designed(
+            spec.profile.as_ref(),
+            design.designed.as_ref(),
+            spec.compare,
+        );
+        self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
+        self.speakers.set_delays(design.delays.as_ref());
+        self.room.set_designed(design.room.as_ref());
+        self.designed = Some(design.generation);
     }
 
     /// Bit-exact pass-through delayed by the engine's latency. In place: each frame's input is
@@ -437,16 +547,8 @@ impl DspShell {
         }
     }
 
-    /// Keeps the delay line tracking the input while processing (so a later switch back to
-    /// pass-through continues the same delayed stream), applies events/params, then processes
-    /// each chunk through the engine.
-    fn run_processed(
-        &mut self,
-        dst: &mut [f32],
-        frames: usize,
-        channels: usize,
-        blob: &ApoControlBlob,
-    ) {
+    /// Hand the engine the events and parameters of the block.
+    fn take_params(&mut self, blob: &ApoControlBlob) {
         if blob.reset_filter_seq != self.last_reset_seq {
             // Event slot 0 is authoritative; the legacy reset_filter_seq fires only when slot 0 did
             // not change in the same blob, so one reset event never runs twice.
@@ -466,7 +568,12 @@ impl DspShell {
             }
         }
         self.engine.apply(&blob.params);
+    }
 
+    /// Keeps the delay line tracking the input while processing (so a later switch back to
+    /// pass-through continues the same delayed stream), then processes each chunk through the
+    /// chain.
+    fn run_processed(&mut self, dst: &mut [f32], frames: usize, channels: usize, mute: bool) {
         // Track the dry input in the delay line.
         if self.latency_frames > 0 {
             for chunk_start in (0..frames).step_by(MAX_QUANTUM_FRAMES) {
@@ -481,7 +588,13 @@ impl DspShell {
             let start = offset * channels;
             let end = start + chunk * channels;
             if let Some(slice) = dst.get_mut(start..end) {
+                if self.softens {
+                    self.soft_stop.process(slice, channels);
+                }
                 self.engine.process(slice, channels);
+                self.apply_mute(slice, channels, mute);
+                self.probe
+                    .process(slice, channels, &mut self.speakers, &mut self.room);
             }
             offset += chunk;
         }
@@ -508,43 +621,42 @@ impl DspShell {
         }
     }
 
-    /// Linear fade across the block from `from` to `to` combined with the 20 ms mute ramp
-    /// (`DspParams::mute`; the chain keeps running while the output is ramped to silence).
-    fn apply_gains(
-        &mut self,
-        dst: &mut [f32],
-        frames: usize,
-        channels: usize,
-        from: f32,
-        to: f32,
-        mute: bool,
-    ) {
-        let target_mute = if mute { 0.0_f32 } else { 1.0_f32 };
-        let fade_active = (from - 1.0).abs() > f32::EPSILON || (to - 1.0).abs() > f32::EPSILON;
-        let step = if frames == 0 {
-            0.0
-        } else {
-            (to - from) / (frames as f32)
-        };
-        let mut g = from;
-        for f in 0..frames {
-            g += step;
-            if (self.mute_gain - target_mute).abs() > f32::EPSILON {
-                if self.mute_gain < target_mute {
-                    self.mute_gain = (self.mute_gain + self.mute_step).min(1.0);
+    /// The 20 ms mute ramp (`DspParams::mute`; the chain keeps running while the output is ramped
+    /// to silence).
+    fn apply_mute(&mut self, block: &mut [f32], channels: usize, mute: bool) {
+        let target = if mute { 0.0_f32 } else { 1.0_f32 };
+        if !mute && self.mute_gain >= 1.0 {
+            return;
+        }
+        for frame in block.chunks_exact_mut(channels.max(1)) {
+            if (self.mute_gain - target).abs() > f32::EPSILON {
+                self.mute_gain = if self.mute_gain < target {
+                    (self.mute_gain + self.mute_step).min(1.0)
                 } else {
-                    self.mute_gain = (self.mute_gain - self.mute_step).max(0.0);
+                    (self.mute_gain - self.mute_step).max(0.0)
+                };
+            }
+            if (self.mute_gain - 1.0).abs() > f32::EPSILON {
+                for sample in frame {
+                    *sample *= self.mute_gain;
                 }
             }
-            let gain = if fade_active { g } else { 1.0 } * self.mute_gain;
-            if (gain - 1.0).abs() > f32::EPSILON {
-                let base = f * channels;
-                for c in 0..channels {
-                    if let Some(sample) = dst.get_mut(base + c) {
-                        *sample *= gain;
-                    }
-                }
-            }
+        }
+    }
+}
+
+/// The linear fade of a change of source across the block, from `from` to `to`.
+fn apply_fade(dst: &mut [f32], frames: usize, channels: usize, from: f32, to: f32) {
+    let open = |gain: f32| (gain - 1.0).abs() <= f32::EPSILON;
+    if frames == 0 || (open(from) && open(to)) {
+        return;
+    }
+    let step = (to - from) / (frames as f32);
+    let mut gain = from;
+    for frame in dst.chunks_exact_mut(channels.max(1)).take(frames) {
+        gain += step;
+        for sample in frame {
+            *sample *= gain;
         }
     }
 }
@@ -586,6 +698,23 @@ mod tests {
     use super::*;
     use crossfx_core::messages::{DspParams, ModeReverb};
 
+    impl DspShell {
+        /// [`Self::process_block`] with `blob` and no calibration.
+        fn play(
+            &mut self,
+            dst: &mut [f32],
+            frames: usize,
+            desired: bool,
+            blob: &ApoControlBlob,
+        ) -> bool {
+            let control = RtControl {
+                blob: *blob,
+                design: StageDesign::default(),
+            };
+            self.process_block(dst, frames, desired, &control, 0)
+        }
+    }
+
     #[test]
     fn channel_mask_maps_lfe_front_pair_centre_and_sides_for_surround() {
         let mut shell = DspShell::try_new().expect("shell");
@@ -603,7 +732,7 @@ mod tests {
         // Fade in and let the steady state settle (the dip delays the start of processing).
         for _ in 0..5 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
         }
         assert!(shell.is_processing());
         let last = &buf[(frames - 1) * 6..frames * 6];
@@ -642,7 +771,7 @@ mod tests {
             let mut buf = vec![0.25_f32; frames * channels];
             for _ in 0..6 {
                 buf.fill(0.25);
-                let _ = shell.process_block(&mut buf, frames, true, &blob);
+                let _ = shell.play(&mut buf, frames, true, &blob);
             }
             assert!(buf.iter().all(|sample| sample.is_finite()));
         }
@@ -695,7 +824,7 @@ mod tests {
         while !shell.is_processing() {
             let input = render_input(block);
             let mut out = input.clone();
-            shell.process_block(&mut out, frames, true, &blob);
+            shell.play(&mut out, frames, true, &blob);
             block += 1;
             assert!(block < 64, "the shell must enter processing");
         }
@@ -704,7 +833,7 @@ mod tests {
             let input = render_input(block);
             let mut shell_out = input.clone();
             let mut ref_out = input.clone();
-            shell.process_block(&mut shell_out, frames, true, &blob);
+            shell.play(&mut shell_out, frames, true, &blob);
             reference.apply(&blob.params);
             reference.process(&mut ref_out, 2);
             block += 1;
@@ -714,7 +843,7 @@ mod tests {
             let input = render_input(block);
             let mut shell_out = input.clone();
             let mut ref_out = input.clone();
-            shell.process_block(&mut shell_out, frames, true, &blob);
+            shell.play(&mut shell_out, frames, true, &blob);
             reference.apply(&blob.params);
             reference.process(&mut ref_out, 2);
             assert_eq!(
@@ -732,7 +861,7 @@ mod tests {
             let input = render_input(block);
             let mut shell_out = input.clone();
             let mut ref_out = input.clone();
-            shell.process_block(&mut shell_out, frames, true, &blob);
+            shell.play(&mut shell_out, frames, true, &blob);
             reference.apply(&blob.params);
             reference.process(&mut ref_out, 2);
             assert_eq!(
@@ -747,7 +876,7 @@ mod tests {
         for _ in 0..16 {
             let input = render_input(block);
             let mut out = input.clone();
-            shell.process_block(&mut out, frames, false, &bypass_blob);
+            shell.play(&mut out, frames, false, &bypass_blob);
             if shell.gain < 0.05 {
                 saw_dip = true;
             }
@@ -759,7 +888,7 @@ mod tests {
         while !shell.is_processing() {
             let input = render_input(block);
             let mut out = input.clone();
-            shell.process_block(&mut out, frames, true, &blob);
+            shell.play(&mut out, frames, true, &blob);
             block += 1;
             assert!(block < 128, "the shell must re-enter processing");
         }
@@ -768,7 +897,7 @@ mod tests {
             let input = render_input(block);
             let mut shell_out = input.clone();
             let mut ref_out = input.clone();
-            shell.process_block(&mut shell_out, frames, true, &blob);
+            shell.play(&mut shell_out, frames, true, &blob);
             reference.apply(&blob.params);
             reference.process(&mut ref_out, 2);
             block += 1;
@@ -778,7 +907,7 @@ mod tests {
             let input = render_input(block);
             let mut shell_out = input.clone();
             let mut ref_out = input.clone();
-            shell.process_block(&mut shell_out, frames, true, &blob);
+            shell.play(&mut shell_out, frames, true, &blob);
             reference.apply(&blob.params);
             reference.process(&mut ref_out, 2);
             assert_eq!(shell_out, ref_out, "parity after return at block {block}");
@@ -797,7 +926,7 @@ mod tests {
             let frames = 32;
             let ch = channels.min(MAX_DSP_CHANNELS);
             let mut buf = vec![0.25_f32; frames * ch];
-            assert!(!shell.process_block(&mut buf, frames, true, &blob));
+            assert!(!shell.play(&mut buf, frames, true, &blob));
             assert!(buf.iter().all(|&s| (s - 0.25).abs() < 1e-6));
         }
     }
@@ -812,7 +941,7 @@ mod tests {
         let frames = 256;
         let input: Vec<f32> = (0..frames * 2).map(|i| ((i as f32) * 0.01).sin()).collect();
         let mut buf = input.clone();
-        shell.process_block(&mut buf, frames, false, &blob);
+        shell.play(&mut buf, frames, false, &blob);
         // First `latency` frames are the primed zeros; from then on the output is the input
         // shifted by exactly `latency` frames, sample for sample.
         for (i, &s) in buf.iter().take(latency * 2).enumerate() {
@@ -842,7 +971,7 @@ mod tests {
         let mut previous_last = 0.0_f32;
         for _ in 0..8 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, false, &blob);
+            shell.play(&mut buf, frames, false, &blob);
             previous_last = *buf.last().unwrap_or(&0.0);
         }
         assert!(
@@ -854,7 +983,7 @@ mod tests {
         for block in 0..64 {
             let desired = block >= 8;
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, desired, &blob);
+            shell.play(&mut buf, frames, desired, &blob);
             // No step between consecutive samples bigger than the input's own step.
             let first = buf[0];
             assert!(
@@ -905,7 +1034,7 @@ mod tests {
                 buf[f * 2] = s;
                 buf[f * 2 + 1] = s;
             }
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
         }
         assert!(shell.is_processing());
 
@@ -914,7 +1043,7 @@ mod tests {
         blob.reset_filter_seq = 6;
         blob.events[crossfx_core::apo::APO_EVENT_RESET_FILTER_STATE] = 10;
         buf.fill(0.25);
-        assert!(shell.process_block(&mut buf, frames, true, &blob));
+        assert!(shell.play(&mut buf, frames, true, &blob));
         assert_eq!(shell.last_reset_seq, 6);
         assert_eq!(
             shell.last_events[crossfx_core::apo::APO_EVENT_RESET_FILTER_STATE],
@@ -924,7 +1053,7 @@ mod tests {
         // A tail-stop event through slot 3 is accepted.
         blob.events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED] = 2;
         buf.fill(0.25);
-        assert!(shell.process_block(&mut buf, frames, true, &blob));
+        assert!(shell.play(&mut buf, frames, true, &blob));
         assert_eq!(
             shell.last_events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED],
             2
@@ -947,13 +1076,13 @@ mod tests {
         let mut buf = vec![0.5_f32; frames * 2];
         for _ in 0..10 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, true, &engaged);
+            shell.play(&mut buf, frames, true, &engaged);
         }
         assert!(shell.is_processing());
         let mut previous = *buf.last().unwrap();
         for _ in 0..20 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, false, &disengaged);
+            shell.play(&mut buf, frames, false, &disengaged);
             let first = buf[0];
             assert!(
                 (first - previous).abs() < 0.05,
@@ -967,7 +1096,7 @@ mod tests {
             "pass-through unity: {previous}"
         );
         assert!(!shell.is_processing());
-        assert!(!shell.process_block(&mut buf, frames, false, &disengaged));
+        assert!(!shell.play(&mut buf, frames, false, &disengaged));
     }
 
     #[test]
@@ -979,7 +1108,7 @@ mod tests {
         let mut buf = vec![0.5_f32; frames * 2];
         for _ in 0..8 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
         }
         assert!(shell.is_processing());
         let before = shell.meters().frames_processed;
@@ -989,7 +1118,7 @@ mod tests {
         blob.params.mute = true;
         for _ in 0..4 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
         }
         let peak = buf.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
         assert!(
@@ -1005,7 +1134,7 @@ mod tests {
         blob.params.mute = false;
         for _ in 0..4 {
             buf.fill(0.5);
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
         }
         let peak = buf.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
         assert!(
@@ -1040,7 +1169,7 @@ mod tests {
                     buf[f * 2] = s;
                     buf[f * 2 + 1] = s;
                 }
-                shell.process_block(&mut buf, frames, true, &blob);
+                shell.play(&mut buf, frames, true, &blob);
                 assert!(
                     buf.iter().all(|s| s.is_finite()),
                     "{algorithm:?} block {block}: non-finite output"
@@ -1069,7 +1198,7 @@ mod tests {
                 buf[f * 2] = s;
                 buf[f * 2 + 1] = s;
             }
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
             assert!(buf.iter().all(|s| s.is_finite()));
         }
         // Turning the custom reverb off fades its tail and stops the stage within 0.32 s; the
@@ -1082,7 +1211,7 @@ mod tests {
                 buf[f * 2] = s;
                 buf[f * 2 + 1] = s;
             }
-            shell.process_block(&mut buf, frames, true, &blob);
+            shell.play(&mut buf, frames, true, &blob);
             assert!(buf.iter().all(|s| s.is_finite()), "off block {block}");
         }
         assert!(
@@ -1095,12 +1224,12 @@ mod tests {
         blob.generation += 1;
         for _ in 0..4 {
             buf.fill(0.1);
-            assert!(shell.process_block(&mut buf, frames, true, &blob));
+            assert!(shell.play(&mut buf, frames, true, &blob));
         }
         blob.events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED] = 7;
         let mut stopped = vec![0.0_f32; frames * 2];
         for _ in 0..40 {
-            shell.process_block(&mut stopped, frames, true, &blob);
+            shell.play(&mut stopped, frames, true, &blob);
             assert!(
                 stopped.iter().all(|s| s.is_finite()),
                 "tail-stop blocks stay finite"
@@ -1110,5 +1239,391 @@ mod tests {
             shell.last_events[crossfx_core::apo::APO_EVENT_REVERB_TAIL_STOPPED],
             7
         );
+    }
+
+    // ---- the calibration, the soft stop and the test sound (blob v1.2) ----
+
+    use crossfx_core::apo::ApoProbeArm;
+    use crossfx_core::calibration::{
+        CalibrationSpec, FilterKind, Listening, MeasureKind, Position, ProbePhase, ProbeSound,
+        ProfileFilter, ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    const RATE: f32 = 48_000.0;
+    const FRAMES: usize = 480;
+
+    fn calibration() -> CalibrationSpec {
+        let mut speakers = SpeakerSpec::NEUTRAL;
+        speakers.levels_db[Position::FrontRight.index()] = -3.0;
+        speakers.invert[Position::FrontLeft.index()] = true;
+        speakers.swap_front = true;
+        let mut timing = TimingSpec::NEUTRAL;
+        timing.delays_ms[Position::FrontRight.index()] = 2.5;
+        CalibrationSpec {
+            profile: ProfileSpec::new(
+                &[ProfileFilter {
+                    kind: FilterKind::Peak,
+                    fc: 2_000.0,
+                    gain_db: 5.0,
+                    q: 1.2,
+                }],
+                -5.0,
+            ),
+            speakers: Some(speakers),
+            timing: Some(timing),
+            room: RoomSpec::new(&[RoomCut {
+                fc: 63.0,
+                gain_db: -6.0,
+                q: 4.0,
+            }]),
+            ..CalibrationSpec::default()
+        }
+    }
+
+    fn control(params: DspParams, soft_stop: bool, spec: CalibrationSpec) -> RtControl {
+        let mut blob = test_blob(true, params);
+        blob.stages.soft_stop = soft_stop;
+        blob.stages.calibration = spec;
+        RtControl {
+            blob,
+            design: StageDesign::default()
+                .next(spec, Some(f64::from(RATE)), Layout::of_mask(0x3, 2))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A shell locked in stereo, claiming its test sounds from a cell of its own.
+    fn stereo() -> (DspShell, &'static AtomicU64) {
+        let mut shell = DspShell::try_new().expect("shell");
+        shell.lock_format(RATE, 2, 0x3);
+        let claimed: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        shell.probe.claim_from(claimed);
+        (shell, claimed)
+    }
+
+    fn music(block: usize) -> Vec<f32> {
+        (0..FRAMES)
+            .flat_map(|frame| {
+                let t = (block * FRAMES + frame) as f32 / RATE;
+                let left = 0.3 * (t * 440.0 * std::f32::consts::TAU).sin();
+                let right = 0.2 * (t * 70.0 * std::f32::consts::TAU).sin();
+                [left, right]
+            })
+            .collect()
+    }
+
+    /// Run `shell` until it processes at full gain.
+    fn settle(shell: &mut DspShell, control: &RtControl) {
+        for _ in 0..6 {
+            let mut silence = vec![0.0; FRAMES * 2];
+            shell.process_block(&mut silence, FRAMES, true, control, 0);
+        }
+        assert!(shell.is_processing());
+        assert_eq!(shell.gain, 1.0);
+    }
+
+    /// The output lane's chain by hand (`crossfx-audio`, `lane_dsp`, `OutputDsp::process_bytes`):
+    /// the shell plays the same samples to the bit, with the stages in the same order.
+    #[test]
+    fn the_calibrated_chain_is_the_output_lane_s_to_the_bit() {
+        for power in [true, false] {
+            let params = DspParams {
+                power,
+                master_gain_db: -2.0,
+                ..DspParams::default()
+            };
+            let control = control(params, true, calibration());
+            let (mut shell, _) = stereo();
+            settle(&mut shell, &control);
+
+            let mut engine = Engine::new(RATE, MAX_QUANTUM_FRAMES, 2);
+            apply_channel_mask(&mut engine, 2, 0x3);
+            let mut soft_stop = SoftStop::new();
+            soft_stop.set_format(RATE, 2);
+            let layout = Layout::of_mask(0x3, 2);
+            let mut speakers = Speakers::new(f64::from(RATE), 2);
+            speakers.set_positions(layout.positions());
+            let mut room = RoomEq::new(f64::from(RATE), 2);
+            let spec = control.blob.stages.calibration;
+            let design = &control.design;
+            engine.reset();
+            engine.apply(&control.blob.params);
+            engine.set_profile_designed(spec.profile.as_ref(), design.designed.as_ref(), false);
+            speakers.set_spec(spec.speakers.as_ref(), false);
+            speakers.set_delays(design.delays.as_ref());
+            room.set_designed(design.room.as_ref());
+            let mut lane = |block: &mut [f32]| {
+                engine.apply(&control.blob.params);
+                if power {
+                    soft_stop.process(block, 2);
+                }
+                engine.process(block, 2);
+                speakers.process(block, 2);
+                room.process(block, 2);
+            };
+            // The shell's blocks from the switch to the processed source on: 1 to fade out.
+            for _ in 0..5 {
+                lane(&mut vec![0.0; FRAMES * 2]);
+            }
+            let mut heard = 0.0_f32;
+            for block in 0..200 {
+                // A cut in the middle: the soft stop has its work to do.
+                let input = if (80..100).contains(&block) {
+                    vec![0.0; FRAMES * 2]
+                } else {
+                    music(block)
+                };
+                let (mut ours, mut theirs) = (input.clone(), input);
+                shell.process_block(&mut ours, FRAMES, true, &control, 0);
+                lane(&mut theirs);
+                assert_eq!(ours, theirs, "power {power}, block {block}");
+                heard = ours
+                    .iter()
+                    .fold(heard, |peak, sample| peak.max(sample.abs()));
+            }
+            assert!(heard > 0.05, "{heard}");
+        }
+    }
+
+    #[test]
+    fn a_calibration_that_changes_under_the_music_does_not_click() {
+        let plain = control(DspParams::default(), false, CalibrationSpec::default());
+        let (mut shell, _) = stereo();
+        settle(&mut shell, &plain);
+        let mut calibrated = control(DspParams::default(), false, calibration());
+        calibrated.design.generation = 7;
+        let mut last = 0.0_f32;
+        let mut steepest = 0.0_f32;
+        for block in 0..300 {
+            let mut buffer = music(block);
+            let now = if (100..200).contains(&block) {
+                &calibrated
+            } else {
+                &plain
+            };
+            shell.process_block(&mut buffer, FRAMES, true, now, 0);
+            for frame in buffer.as_chunks::<2>().0 {
+                if block > 20 {
+                    steepest = steepest.max((frame[0] - last).abs());
+                }
+                last = frame[0];
+            }
+        }
+        // A 440 Hz sine of 0.3 moves 0.0173 a sample at the steepest; the profile and the 20 ms
+        // changes over leave it well under a step anyone hears.
+        assert!(steepest < 0.03, "{steepest}");
+    }
+
+    #[test]
+    fn like_the_original_plays_no_calibration_and_is_not_softened() {
+        let params = DspParams {
+            compat: DspCompat::Windows,
+            ..DspParams::default()
+        };
+        let (mut with, _) = stereo();
+        let (mut without, _) = stereo();
+        let calibrated = control(params, true, calibration());
+        let plain = control(params, false, CalibrationSpec::default());
+        settle(&mut with, &calibrated);
+        settle(&mut without, &plain);
+        // As in the lane, the engine rests the profile with its first parameters, and the level it
+        // had gives way at 3 dB a second.
+        peak(&mut with, &calibrated, 0, 500);
+        peak(&mut without, &plain, 0, 500);
+        for block in 0..60 {
+            let (mut ours, mut theirs) = (music(block), music(block));
+            with.process_block(&mut ours, FRAMES, true, &calibrated, 0);
+            without.process_block(&mut theirs, FRAMES, true, &plain, 0);
+            assert_eq!(ours, theirs, "block {block}");
+        }
+    }
+
+    fn arm(id: u64, sound: ProbeSound, listening: Listening) -> ApoProbeArm {
+        ApoProbeArm {
+            id,
+            generation: id as u32,
+            sound,
+            listening,
+            step: 0,
+            volume_db: 0.0,
+        }
+    }
+
+    fn with_arm(arm: Option<ApoProbeArm>) -> RtControl {
+        let mut control = control(DspParams::default(), false, CalibrationSpec::default());
+        control.blob.stages.probe = arm;
+        control
+    }
+
+    /// The loudest sample of `blocks` blocks of silence run through `shell`.
+    fn peak(shell: &mut DspShell, control: &RtControl, open: u64, blocks: usize) -> f32 {
+        let mut peak = 0.0_f32;
+        for _ in 0..blocks {
+            let mut block = vec![0.0; FRAMES * 2];
+            shell.process_block(&mut block, FRAMES, true, control, open);
+            peak = block
+                .iter()
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+        peak
+    }
+
+    #[test]
+    fn a_test_sound_waits_for_the_audio_to_flow_plays_once_and_ends() {
+        let (mut shell, _) = stereo();
+        let control = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        settle(&mut shell, &control);
+        assert_eq!(shell.meters().probe, ProbeSnapshot::default(), "not open");
+        // 300 ms are 30 blocks: the 30th starts it, with 60 ms of silence first.
+        assert_eq!(peak(&mut shell, &control, 10, 29), 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Waiting);
+        assert_eq!(shell.meters().probe.generation, 10);
+        let heard = peak(&mut shell, &control, 10, 60);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Playing);
+        assert!(heard > 1e-4, "{heard}");
+        peak(&mut shell, &control, 10, 300);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Ended);
+        // The arm is still in the blob, renewed again and again: it is over.
+        assert_eq!(peak(&mut shell, &control, 10, 400), 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Ended);
+    }
+
+    #[test]
+    fn two_objects_with_the_same_arm_play_it_once() {
+        let (mut old, claimed) = stereo();
+        let (mut new, _) = stereo();
+        new.probe.claim_from(claimed);
+        let control = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        settle(&mut old, &control);
+        settle(&mut new, &control);
+        let (mut first, mut second) = (0.0_f32, 0.0_f32);
+        for _ in 0..200 {
+            first = first.max(peak(&mut old, &control, 10, 1));
+            second = second.max(peak(&mut new, &control, 10, 1));
+        }
+        assert!(first > 0.0);
+        assert_eq!(second, 0.0);
+        assert_eq!(new.meters().probe.id, 0, "it has nothing to report");
+        // The next lock of either does not take it up again, nor an older one.
+        old.lock_format(RATE, 2, 0x3);
+        settle(&mut old, &control);
+        assert_eq!(peak(&mut old, &control, 10, 200), 0.0);
+        let older = with_arm(Some(arm(9, ProbeSound::Front, Listening::Speakers)));
+        assert_eq!(peak(&mut old, &older, 9, 200), 0.0);
+    }
+
+    #[test]
+    fn an_arm_that_is_no_longer_open_is_dropped_unheard() {
+        let (mut shell, _) = stereo();
+        let control = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        settle(&mut shell, &control);
+        assert_eq!(peak(&mut shell, &control, 10, 10), 0.0);
+        assert_eq!(peak(&mut shell, &control, 0, 200), 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Dropped);
+    }
+
+    #[test]
+    fn a_lost_lease_silences_the_sound_within_the_fade_and_it_stays_silent() {
+        let (mut shell, _) = stereo();
+        let control = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        settle(&mut shell, &control);
+        assert!(peak(&mut shell, &control, 10, 90) > 0.0);
+        let mut block = vec![0.0; FRAMES * 2];
+        shell.process_block(&mut block, FRAMES, false, &control, 10);
+        assert!(block[FRAMES * 2 - 2].abs() < 1e-6, "faded out at the end");
+        for _ in 0..5 {
+            let mut block = vec![0.0; FRAMES * 2];
+            shell.process_block(&mut block, FRAMES, false, &control, 10);
+            assert!(block.iter().all(|&sample| sample == 0.0));
+        }
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Dropped);
+        // The lease comes back with the same arm.
+        assert_eq!(peak(&mut shell, &control, 10, 300), 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Dropped);
+    }
+
+    #[test]
+    fn taking_the_arm_out_stops_the_sound_and_a_mute_refuses_a_measurement() {
+        let (mut shell, _) = stereo();
+        let front = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        settle(&mut shell, &front);
+        assert!(peak(&mut shell, &front, 10, 90) > 0.0);
+        let none = with_arm(None);
+        peak(&mut shell, &none, 0, 3);
+        assert_eq!(peak(&mut shell, &none, 0, 100), 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Ended);
+
+        let bass = ProbeSound::Measure(MeasureKind::Bass);
+        let mut measured = with_arm(Some(arm(11, bass, Listening::Speakers)));
+        assert!(peak(&mut shell, &measured, 11, 90) > 0.0);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Playing);
+        measured.blob.params.mute = true;
+        peak(&mut shell, &measured, 11, 3);
+        assert_eq!(shell.meters().probe.phase, ProbePhase::Muted);
+        assert_eq!(peak(&mut shell, &measured, 11, 50), 0.0);
+    }
+
+    #[test]
+    fn a_measurement_bypasses_the_calibration_and_the_music_does_not() {
+        let bass = ProbeSound::Measure(MeasureKind::Bass);
+        let mut calibrated = control(DspParams::default(), false, calibration());
+        calibrated.blob.stages.probe = Some(arm(10, bass, Listening::Speakers));
+        let plain = with_arm(Some(arm(10, bass, Listening::Speakers)));
+        let (mut with, _) = stereo();
+        let (mut without, _) = stereo();
+        settle(&mut with, &calibrated);
+        settle(&mut without, &plain);
+        let mut heard = 0.0_f32;
+        for block in 0..400 {
+            let mut ours = vec![0.0; FRAMES * 2];
+            let mut theirs = ours.clone();
+            with.process_block(&mut ours, FRAMES, true, &calibrated, 10);
+            without.process_block(&mut theirs, FRAMES, true, &plain, 10);
+            assert_eq!(ours, theirs, "block {block}");
+            heard = ours
+                .iter()
+                .fold(heard, |peak, sample| peak.max(sample.abs()));
+        }
+        assert!(heard > 0.0);
+    }
+
+    #[test]
+    fn no_blob_makes_the_test_sound_louder_than_the_lane_s_limits() {
+        for (listening, highest_db) in [
+            (Listening::Headphones, -28.0_f32),
+            (Listening::Speakers, 0.0),
+        ] {
+            for sound in [
+                ProbeSound::Channel(0),
+                ProbeSound::Front,
+                ProbeSound::Measure(MeasureKind::Bass),
+            ] {
+                let (mut shell, _) = stereo();
+                let hostile = with_arm(Some(ApoProbeArm {
+                    step: u8::MAX,
+                    volume_db: -100.0,
+                    ..arm(10, sound, listening)
+                }));
+                settle(&mut shell, &hostile);
+                let loudest = peak(&mut shell, &hostile, 10, 500);
+                let limit = 10_f32.powf((highest_db - 2.0) / 20.0);
+                assert!(loudest > 0.0);
+                assert!(
+                    loudest <= limit * 1.01,
+                    "{listening:?} {sound:?}: {loudest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_scope_formats_take_up_no_test_sound() {
+        let (mut shell, claimed) = stereo();
+        shell.lock_format(384_000.0, 2, 0x3);
+        let control = with_arm(Some(arm(10, ProbeSound::Front, Listening::Speakers)));
+        assert_eq!(peak(&mut shell, &control, 10, 50), 0.0);
+        assert_eq!(claimed.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(shell.meters().probe.id, 0);
     }
 }

@@ -975,7 +975,7 @@ mod tests {
     use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, STROLL_PPM, quantum_frames};
     use super::*;
     use crate::lane_dsp::FADE_IN_SECONDS;
-    use crate::soft_stop::SoftStop;
+    use crossfx_dsp::soft_stop::SoftStop;
 
     /// A deterministic number in `0.0..1.0` for `n` and `salt`: the simulations' jitter.
     fn noise(n: u64, salt: u64) -> f64 {

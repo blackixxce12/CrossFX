@@ -972,6 +972,53 @@ impl Layout {
         layout
     }
 
+    /// The layout a Windows format's speaker mask (`WAVEFORMATEXTENSIBLE::dwChannelMask`) names for
+    /// `channels` channels: the mask's speakers in the order of their bits. A channel past them, or
+    /// at a speaker the calibration does not name, is `None`; a mask of zero gives Windows' own
+    /// layout for the count. The render APO places its stages by it, and the engine lists the same
+    /// channels from the mask the effect reports.
+    #[must_use]
+    pub fn of_mask(mask: u32, channels: usize) -> Self {
+        use Position as P;
+        /// `ksmedia.h`, `SPEAKER_*`, from the lowest bit up; the higher ones are the ceiling's.
+        const SPEAKERS: [Position; 12] = [
+            P::FrontLeft,
+            P::FrontRight,
+            P::FrontCentre,
+            P::Lfe,
+            P::RearLeft,
+            P::RearRight,
+            P::FrontLeftCentre,
+            P::FrontRightCentre,
+            P::RearCentre,
+            P::SideLeft,
+            P::SideRight,
+            P::TopCentre,
+        ];
+        let channels = channels.clamp(1, LANE_CHANNELS);
+        let mask = match (mask, channels) {
+            (0, 1) => 0x4,
+            (0, 2) => 0x3,
+            (0, 3) => 0xB,
+            (0, 4) => 0x33,
+            (0, 5) => 0x37,
+            (0, 6) => 0x3F,
+            (0, 7) => 0x70F,
+            (0, _) => 0x63F,
+            (mask, _) => mask,
+        };
+        let mut positions = [None; LANE_CHANNELS];
+        let named = (0..u32::BITS).filter(|bit| mask & (1 << bit) != 0);
+        for (slot, bit) in positions.iter_mut().zip(named) {
+            *slot = SPEAKERS.get(bit as usize).copied();
+        }
+        // One channel at the centre is Windows' mono (`KSAUDIO_SPEAKER_MONO`).
+        if channels == 1 && positions[0] == Some(P::FrontCentre) {
+            positions[0] = Some(P::Mono);
+        }
+        Self::new(&positions[..channels])
+    }
+
     /// Every channel's position, in the device's order.
     #[must_use]
     pub fn positions(&self) -> &[Option<Position>] {
@@ -1109,6 +1156,9 @@ pub enum ProbeRefusal {
     /// Linux: the real device's own volume stands above 100 %, which would raise the test sound
     /// past its cap (design §4.1).
     AboveFull,
+    /// Windows' APO mode: the effect Windows runs is of an older CrossFX, which plays no
+    /// calibration and no test sound; Windows loads the new one when its audio service restarts.
+    EffectOutdated,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1168,8 +1218,12 @@ pub enum MeasureRefusal {
     MicNotRaw,
     /// A device effect is active on the output endpoint; named.
     DeviceEffectActive(String),
-    /// The sound mode does not run the output lane's calibration (APO mode).
+    /// The sound mode does not play the output lane's calibration («Like the original FxSound
+    /// LLC», or the original FxSound itself in charge of the sound).
     SoundModeUnsupported,
+    /// Windows' APO mode: the effect Windows runs is of an older CrossFX
+    /// ([`ProbeRefusal::EffectOutdated`]).
+    EffectOutdated,
     /// The output lane is not on the request's device and port, or on none.
     OutputBusy,
     /// The output lane is muted.
@@ -1191,6 +1245,7 @@ impl MeasureRefusal {
             Self::MicNotRaw => "mic_not_raw",
             Self::DeviceEffectActive(_) => "device_effect_active",
             Self::SoundModeUnsupported => "sound_mode_unsupported",
+            Self::EffectOutdated => "effect_outdated",
             Self::OutputBusy => "output_busy",
             Self::OutputMuted => "output_muted",
             Self::AboveFull => "above_full",
@@ -1219,9 +1274,11 @@ pub struct MeasureAvailability {
     /// The user's answer is "Separate speakers" (the wizard's listener answer; for status the
     /// device form factor outside headphones/headset).
     pub separate_speakers: bool,
-    /// The sound mode runs the output lane's probe (false in APO mode and «Like the original
-    /// FxSound LLC» with sound).
+    /// The sound mode runs the output lane's probe (false in «Like the original FxSound LLC» with
+    /// sound).
     pub sound_mode_supported: bool,
+    /// Windows' APO mode runs an older version of the effect.
+    pub effect_outdated: bool,
     /// The output lane is not on this device/port or has no stream.
     pub output_busy: bool,
     /// The output lane is muted.
@@ -1243,6 +1300,9 @@ pub struct MeasureAvailability {
 pub fn measure_availability(facts: &MeasureAvailability) -> Option<MeasureRefusal> {
     if !facts.sound_mode_supported {
         return Some(MeasureRefusal::SoundModeUnsupported);
+    }
+    if facts.effect_outdated {
+        return Some(MeasureRefusal::EffectOutdated);
     }
     if !facts.separate_speakers {
         return Some(MeasureRefusal::NotSeparateSpeakers);
@@ -1432,6 +1492,37 @@ swap_front = false
 invert = ["FR"]
 levels_db = { FL = -1.5 }
 "#;
+
+    #[test]
+    fn a_windows_mask_names_the_channels_in_the_order_of_its_bits() {
+        use Position as P;
+        let named = |mask, channels| Layout::of_mask(mask, channels).positions().to_vec();
+        assert_eq!(named(0x3, 2), [Some(P::FrontLeft), Some(P::FrontRight)]);
+        assert_eq!(named(0x3, 2), named(0, 2));
+        assert_eq!(
+            named(0x60F, 6),
+            [
+                Some(P::FrontLeft),
+                Some(P::FrontRight),
+                Some(P::FrontCentre),
+                Some(P::Lfe),
+                Some(P::SideLeft),
+                Some(P::SideRight)
+            ]
+        );
+        assert_eq!(named(0x4, 1), [Some(P::Mono)]);
+        assert_eq!(
+            named(0x5003, 4),
+            [Some(P::FrontLeft), Some(P::FrontRight), None, None],
+            "a ceiling speaker has no name here"
+        );
+        assert_eq!(named(0x3, 4)[2..], [None, None], "more channels than named");
+        assert_eq!(named(0x3F, 2).len(), 2, "fewer channels than named");
+        assert_eq!(named(0xFFFF_FFFF, 99).len(), LANE_CHANNELS);
+        for channels in 1..=LANE_CHANNELS {
+            assert!(named(0, channels).iter().all(Option::is_some));
+        }
+    }
 
     #[test]
     fn a_filter_reads_back_to_the_same_values_and_refuses_anything_out_of_range() {
@@ -1877,6 +1968,14 @@ room_cuts = ["PK 63 -4.5 5.2", "PK 122 -3.0 6.0"]
             }),
             Some(MeasureRefusal::SoundModeUnsupported)
         );
+        assert_eq!(
+            measure_availability(&MeasureAvailability {
+                effect_outdated: true,
+                ..ready.clone()
+            }),
+            Some(MeasureRefusal::EffectOutdated)
+        );
+        assert_eq!(MeasureRefusal::EffectOutdated.code(), "effect_outdated");
         assert_eq!(
             measure_availability(&MeasureAvailability {
                 separate_speakers: false,

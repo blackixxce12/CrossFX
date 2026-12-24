@@ -413,6 +413,13 @@ fn a_sound_not_started_within_three_seconds_is_given_up_and_said_so() {
         .expect("asked");
     wizard.refused(request.generation, ProbeRefusal::AboveFull);
     assert_eq!(wizard.view().message.as_deref(), Some(ABOVE_FULL));
+    // An effect of an older CrossFX: what to do about it.
+    let request = requests(&wizard.act(OcAction::Play(0), now))
+        .pop()
+        .expect("asked");
+    wizard.refused(request.generation, ProbeRefusal::EffectOutdated);
+    assert_eq!(wizard.view().message.as_deref(), Some(EFFECT_OUTDATED));
+    assert!(!wizard.is_live());
     // Muted: said so.
     let request = requests(&wizard.act(OcAction::Play(0), now))
         .pop()
@@ -707,6 +714,47 @@ fn the_original_sound_mode_offers_no_check_and_says_why() {
     assert_eq!(view.notes, [ORIGINAL_SOUND]);
     wizard.act(OcAction::Begin, now);
     assert_eq!(wizard.page(), OcPage::Start);
+}
+
+#[test]
+fn with_the_power_off_or_the_output_elsewhere_no_sound_is_asked_for_and_the_window_says_why() {
+    for (silent, why) in [
+        (
+            Context {
+                power_off: true,
+                ..mic_context()
+            },
+            POWER_OFF,
+        ),
+        (
+            Context {
+                output_busy: true,
+                ..mic_context()
+            },
+            REFUSAL_OUTPUT_BUSY,
+        ),
+    ] {
+        let (mut wizard, now) = open_with(stereo(), silent.clone());
+        let view = wizard.view();
+        assert!(!view.can_next);
+        assert_eq!(view.notes, [why]);
+        wizard.act(OcAction::Begin, now);
+        assert_eq!(wizard.page(), OcPage::Start);
+        // What is saved can still be edited.
+        assert!(view.timing_editable && view.timing_blocked_note.is_none());
+        // Back again: the open window goes on.
+        wizard.set_context(mic_context());
+        assert!(wizard.view().can_next && wizard.view().notes.is_empty());
+        wizard.act(OcAction::Begin, now);
+        assert_eq!(wizard.page(), OcPage::Listening);
+
+        // The measurement page: refused, with the same reason.
+        let (mut wizard, now) = on_measure_page(mic_context());
+        wizard.set_context(silent);
+        assert_eq!(wizard.view().message.as_deref(), Some(why));
+        let commands = wizard.act(OcAction::MeasureStart, now);
+        assert!(measure_requests(&commands).is_empty());
+    }
 }
 
 // ---- the headphone profile (K2) ----------------------------------------------------------------
@@ -1379,16 +1427,22 @@ fn measurement_refusals_are_honest_and_stop_hide_and_escape_end_the_burst() {
     assert!(measure_requests(&commands).is_empty());
     let _ = (wizard, now);
 
-    // APO mode (and the start page note): the action is gated honestly and never opens the
+    // An outdated effect (and the start page note): the action is gated honestly and never opens the
     // measurement page.
     let (mut wizard, now) = open_with(
         stereo(),
         Context {
-            measure_mode_unsupported: true,
+            effect_outdated: true,
             ..mic_context()
         },
     );
-    assert!(wizard.view().notes.iter().any(|note| note.contains("APO")));
+    assert!(
+        wizard
+            .view()
+            .notes
+            .iter()
+            .any(|note| note.contains("older CrossFX effect"))
+    );
     assert!(!wizard.view().measure_open);
     let commands = wizard.act(OcAction::OpenMeasure, now);
     assert!(commands.is_empty());
@@ -2327,11 +2381,11 @@ fn a_bass_retry_hides_the_old_result_while_running_and_restores_it_on_stop_error
 }
 
 #[test]
-fn apo_and_original_sound_gate_delays_measure_switches_next_and_save() {
+fn an_outdated_effect_and_the_original_sound_gate_delays_measure_switches_next_and_save() {
     // Run the same checks in both unsupported modes, with a non-empty stereo layout.
     for context in [
         Context {
-            measure_mode_unsupported: true,
+            effect_outdated: true,
             ..mic_context()
         },
         Context {
@@ -2383,6 +2437,51 @@ fn apo_and_original_sound_gate_delays_measure_switches_next_and_save() {
                 .act(OcAction::OpenMeasure, now)
                 .iter()
                 .any(|c| matches!(c, Command::Measure(_)))
+        );
+    }
+}
+
+#[test]
+fn the_last_page_says_why_save_is_grey_when_the_calibration_became_unavailable() {
+    // The effect says it is an older one only once sound plays: the check may be under way by then.
+    for (blocked, why) in [
+        (
+            Context {
+                effect_outdated: true,
+                ..context()
+            },
+            EFFECT_OUTDATED,
+        ),
+        (
+            Context {
+                original_sound: true,
+                ..context()
+            },
+            ORIGINAL_SOUND,
+        ),
+    ] {
+        let (mut wizard, now) = open(stereo());
+        to_sides(&mut wizard, Listener::SeparateSpeakers, now);
+        wizard.draft.levels_db.insert("FL".to_owned(), -1.5);
+        wizard.go(OcPage::Done, &mut Vec::new());
+        assert!(wizard.view().can_next);
+        assert_eq!(wizard.view().message, None);
+        let draft = wizard.draft().clone();
+        wizard.set_context(blocked);
+        assert!(!wizard.view().can_next);
+        assert_eq!(wizard.view().message.as_deref(), Some(why));
+        wizard.act(OcAction::Save, now);
+        assert_eq!(wizard.page(), OcPage::Done);
+        // Available again: the same draft is saved.
+        wizard.set_context(context());
+        assert!(wizard.view().can_next);
+        assert_eq!(wizard.view().message, None);
+        assert_eq!(wizard.draft(), &draft);
+        assert!(
+            wizard
+                .act(OcAction::Save, now)
+                .iter()
+                .any(|command| matches!(command, Command::Save(_)))
         );
     }
 }

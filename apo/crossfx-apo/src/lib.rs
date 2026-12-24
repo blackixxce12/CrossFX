@@ -23,7 +23,8 @@
 //!    `RegNotifyChangeKeyValue`, re-reads the store through CAPX on a change or the 1 s tick,
 //!    publishes through a wait-free triple buffer, writes the heartbeat and post-DSP meters to
 //!    the CAPX `Volatile` store, and exits on unlock/drop with a bounded join. No file I/O, no
-//!    raw registry values, no global panic hook.
+//!    raw registry values, no global panic hook. It also designs the output calibration for the
+//!    locked format, and reports the calibration window's test sound (blob v1.2).
 
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
@@ -33,6 +34,7 @@ mod capture;
 mod capture_shell;
 mod dsp_shell;
 mod mediatype;
+mod probe_seat;
 mod watcher;
 
 #[cfg(feature = "test-hooks")]
@@ -55,9 +57,12 @@ use std::sync::{Arc, Mutex};
 use crossfx_core::apo::{
     APO_BLOB_KNOWN_MINOR, APO_BLOB_MAX_LEN, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128,
     APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID,
-    ApoAckState, ApoControlBlob, ApoHeartbeat, ApoMeters, CLSID_RENDER_APO_U128, decode_apo_blob,
-    encode_apo_heartbeat, encode_apo_meters,
+    APO_PROBE_PID, ApoAckState, ApoControlBlob, ApoHeartbeat, ApoMeters, ApoProbeStatus,
+    CLSID_RENDER_APO_U128, decode_apo_blob, encode_apo_heartbeat, encode_apo_meters,
+    encode_apo_probe,
 };
+use crossfx_core::calibration::Layout;
+use crossfx_dsp::calibrated::StageDesign;
 use triple_buffer::TripleBuffer;
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOINTERFACE,
@@ -96,7 +101,8 @@ use windows::Win32::System::Variant::{VARENUM, VT_BLOB, VT_CLSID};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore_Vtbl;
 use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR};
 
-use crate::dsp_shell::{DspShell, FormatState, MetersSnapshot};
+use crate::dsp_shell::{DspShell, FormatState, MetersSnapshot, RtControl};
+use crate::probe_seat::ProbeSnapshot;
 
 /// COM CLSID of CrossFX's render APO (`{91BC3E81-…}`).
 pub const CLSID_CROSSFX_RENDER_APO: GUID = GUID::from_u128(CLSID_RENDER_APO_U128);
@@ -123,6 +129,10 @@ static HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
 static METERS_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: PARAMS_FMTID,
     pid: APO_METERS_PID,
+};
+static PROBE_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_PROBE_PID,
 };
 
 const ID_CAP: usize = 512;
@@ -166,6 +176,8 @@ struct Shared {
     locked: AtomicBool,
     channels: AtomicU32,
     sample_rate: AtomicU32,
+    /// The format's `dwChannelMask`, for the heartbeat.
+    channel_mask: AtomicU32,
     lock_serial: AtomicU32,
     /// Last published blob generation, engaged flag and the RT lease budget left.
     last_generation: AtomicU32,
@@ -177,10 +189,13 @@ struct Shared {
     /// Frames processed by the DSP path (the engine's processed-audio accumulator, zeroed by
     /// event slot 2 `ResetProcessedTime`).
     processed_frames: AtomicU64,
-    /// Non-RT -> RT: the published control blob (wait-free).
-    tb_in: UnsafeCell<triple_buffer::Input<ApoControlBlob>>,
-    tb_out: UnsafeCell<triple_buffer::Output<ApoControlBlob>>,
-    /// RT -> non-RT: the post-DSP meters snapshot (wait-free).
+    /// The test sound that may start now ([`crossfx_core::apo::ApoProbeArm::id`]), 0 for none:
+    /// written by the control thread, which has the clock to tell a request from one left over.
+    probe_open: AtomicU64,
+    /// Non-RT -> RT: the published control blob and its designed calibration (wait-free).
+    tb_in: UnsafeCell<triple_buffer::Input<RtControl>>,
+    tb_out: UnsafeCell<triple_buffer::Output<RtControl>>,
+    /// RT -> non-RT: the post-DSP meters snapshot and the test sound's state (wait-free).
     tb_meters_in: UnsafeCell<triple_buffer::Input<MetersSnapshot>>,
     tb_meters_out: UnsafeCell<triple_buffer::Output<MetersSnapshot>>,
     /// RT-only lease bookkeeping (never touched by the non-RT side while locked).
@@ -196,7 +211,7 @@ struct RtState {
     last_generation: u32,
     last_renewed_at: u64,
     last_engaged: bool,
-    last_power: bool,
+    last_wanted: bool,
     budget_left: u64,
 }
 
@@ -226,6 +241,15 @@ struct NonRt {
     /// Major/minor version of the last blob the effect decoded (`0` before any).
     applied_major: u16,
     applied_minor: u16,
+    /// The locked format, as the calibration is designed for it.
+    rate: f64,
+    layout: Layout,
+    /// The calibration last published, designed.
+    design: StageDesign,
+    /// When the lock was taken (UTC `FILETIME`): a test sound asked for before it is not for it.
+    locked_at: u64,
+    /// The test sound's state last written to the `Volatile` store.
+    probe_written: ProbeSnapshot,
 }
 
 impl Default for NonRt {
@@ -243,6 +267,11 @@ impl Default for NonRt {
             mode_code: 0,
             applied_major: 0,
             applied_minor: 0,
+            rate: 48_000.0,
+            layout: Layout::default(),
+            design: StageDesign::default(),
+            locked_at: 0,
+            probe_written: ProbeSnapshot::default(),
         }
     }
 }
@@ -261,7 +290,7 @@ impl Drop for NonRt {
 
 impl Shared {
     fn new() -> Arc<Self> {
-        let (tb_in, tb_out) = TripleBuffer::new(&ApoControlBlob::default()).split();
+        let (tb_in, tb_out) = TripleBuffer::new(&RtControl::default()).split();
         let (tb_meters_in, tb_meters_out) = TripleBuffer::new(&MetersSnapshot::default()).split();
         Arc::new(Self {
             non_rt: Mutex::new(NonRt::default()),
@@ -273,6 +302,8 @@ impl Shared {
             locked: AtomicBool::new(false),
             channels: AtomicU32::new(2),
             sample_rate: AtomicU32::new(48_000),
+            channel_mask: AtomicU32::new(0),
+            probe_open: AtomicU64::new(0),
             lock_serial: AtomicU32::new(0),
             last_generation: AtomicU32::new(0),
             last_engaged: AtomicBool::new(false),
@@ -573,13 +604,21 @@ pub(crate) unsafe fn write_blob_property(
 
 // ---- Blob publication, heartbeat, meters (non-RT) ---------------------------------------------
 
-/// Publish `blob` to the RT side when it differs from the last published blob. Called with
-/// `non_rt` held. Returns `true` when something was written.
+/// Publish `blob` to the RT side when it differs from the last published blob, with its calibration
+/// designed for the locked format here, off the audio thread. Called with `non_rt` held. Returns
+/// `true` when something was written.
 fn publish_blob(shared: &Shared, nonrt: &mut NonRt, blob: ApoControlBlob) -> bool {
     if nonrt.last_published == Some(blob) {
         return false;
     }
     nonrt.last_published = Some(blob);
+    // A blob that switches the effect off is an empty one: the sound fading out keeps its design.
+    if blob.wants_processing()
+        && let Some(design) =
+            (nonrt.design).next(blob.stages.calibration, Some(nonrt.rate), nonrt.layout)
+    {
+        nonrt.design = design;
+    }
     shared
         .last_generation
         .store(blob.generation, Ordering::Relaxed);
@@ -589,17 +628,18 @@ fn publish_blob(shared: &Shared, nonrt: &mut NonRt, blob: ApoControlBlob) -> boo
         .store(blob.budget_frames, Ordering::Relaxed);
     // SAFETY: `non_rt` is held, the RT side only reads `tb_out`.
     unsafe {
-        (*shared.tb_in.get()).write(blob);
+        (*shared.tb_in.get()).write(RtControl {
+            blob,
+            design: nonrt.design,
+        });
     }
     true
 }
 
 /// Re-read the endpoint's `User` store through CAPX, fail-closed: any absence, wrong type,
 /// oversize or malformed body clears the raw snapshot and publishes a disengaged blob.
-#[allow(clippy::unnecessary_min_or_max)] // APO_BLOB_KNOWN_MINOR is 0 today; keep the cap for future minors.
 fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
     let rate = shared.sample_rate.load(Ordering::Relaxed);
-    let now = now_filetime();
     let dev = nonrt.device;
     let parsed = if dev.is_null() {
         None
@@ -614,6 +654,13 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
             None
         }
     };
+    // After the read, which may take a while: a blob renewed meanwhile would lie in the future of a
+    // clock read before it, and switch the effect off until the next look.
+    let now = now_filetime();
+    probe_seat::forget_future_claim(now);
+    // A clock set back behind the lock would leave every test sound asked for from now on "asked for
+    // before it", until the clock has caught up.
+    nonrt.locked_at = nonrt.locked_at.min(now);
     match parsed {
         Some(raw) => {
             let effective = raw.published_at(now, rate);
@@ -624,6 +671,11 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
             // reverb/field compatibility checks gate on `APO_BLOB_KNOWN_MINOR` / this minor).
             nonrt.applied_minor = raw.minor.min(APO_BLOB_KNOWN_MINOR);
             nonrt.raw_blob = Some(raw);
+            let open = (effective.stages.probe)
+                .filter(|arm| effective.engaged && arm.may_start(now, nonrt.locked_at))
+                .map_or(0, |arm| arm.id);
+            // Before the blob, so that the audio thread finds the arm open with it.
+            shared.probe_open.store(open, Ordering::Release);
             publish_blob(shared, nonrt, effective)
         }
         None => {
@@ -631,6 +683,7 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
             // Missing or malformed blob: no version was applied.
             nonrt.applied_major = 0;
             nonrt.applied_minor = 0;
+            shared.probe_open.store(0, Ordering::Release);
             publish_blob(shared, nonrt, ApoControlBlob::default())
         }
     }
@@ -649,7 +702,7 @@ fn ack_state(shared: &Shared, nonrt: &NonRt) -> ApoAckState {
         && nonrt
             .last_published
             .as_ref()
-            .is_some_and(|b| b.engaged && b.params.power)
+            .is_some_and(ApoControlBlob::wants_processing)
         && shared.lease_budget.load(Ordering::Relaxed) > 0
     {
         ApoAckState::Processing
@@ -675,6 +728,8 @@ fn build_heartbeat(shared: &Shared, nonrt: &NonRt) -> ApoHeartbeat {
         processed_frames: shared.processed_frames.load(Ordering::Relaxed),
         written_at: now_filetime(),
         budget_left_frames: shared.lease_budget.load(Ordering::Relaxed),
+        known_minor: APO_BLOB_KNOWN_MINOR,
+        channel_mask: shared.channel_mask.load(Ordering::Relaxed),
     }
 }
 
@@ -699,6 +754,27 @@ fn write_inactive_meters(shared: &Shared, nonrt: &NonRt) {
     };
     let mut bytes = encode_apo_meters(&meters);
     unsafe { write_blob_property(nonrt.device, true, &METERS_KEY, &mut bytes) };
+}
+
+/// Report the test sound's state to the `Volatile` store when it changed. Only the object that took
+/// it up has one to report. Called with `non_rt` held.
+fn report_probe(shared: &Shared, nonrt: &mut NonRt, state: ProbeSnapshot) {
+    if state.id == 0 || state == nonrt.probe_written || nonrt.device.is_null() {
+        return;
+    }
+    let mut bytes = encode_apo_probe(&ApoProbeStatus {
+        pid: std::process::id(),
+        lock_serial: shared.lock_serial.load(Ordering::Relaxed),
+        id: state.id,
+        generation: state.generation,
+        phase: state.phase,
+        slider_limits: state.slider_limits,
+        written_at: now_filetime(),
+    });
+    // A write that failed is tried again at the next wake.
+    if unsafe { write_blob_property(nonrt.device, true, &PROBE_KEY, &mut bytes) } {
+        nonrt.probe_written = state;
+    }
 }
 
 // ---- Watcher callback (non-RT thread) ---------------------------------------------------------
@@ -735,6 +811,10 @@ fn on_watcher_wake(
         refresh_from_device(shared, &mut nonrt);
     }
     let processing = ack_state(shared, &nonrt) == ApoAckState::Processing;
+    // SAFETY: `non_rt` is held: one reader of `tb_meters_out`; RT is the only writer of
+    // `tb_meters_in`.
+    let snapshot = unsafe { *(*shared.tb_meters_out.get()).read() };
+    report_probe(shared, &mut nonrt, snapshot.probe);
 
     if wake.refresh || wake.heartbeat || local.last_heartbeat.is_none() {
         let hb = build_heartbeat(shared, &nonrt);
@@ -747,8 +827,6 @@ fn on_watcher_wake(
 
     if processing {
         if wake.meters {
-            // SAFETY: one reader of `tb_meters_out`, RT is the only writer of `tb_meters_in`.
-            let snapshot = unsafe { *(*shared.tb_meters_out.get()).read() };
             let written_at = now_filetime();
             let meters = snapshot.to_apo(written_at);
             if local.last_meters != Some(meters) {
@@ -776,6 +854,11 @@ fn on_watcher_wake(
         } else {
             watcher::WakeMode::WatchFrames
         };
+    }
+    // The window follows a test sound as it plays, and a measurement times itself by it.
+    let open = shared.probe_open.load(Ordering::Acquire);
+    if snapshot.probe.is_live() || (open != 0 && open != snapshot.probe.id) {
+        mode = watcher::WakeMode::FastMeters;
     }
     mode
 }
@@ -1237,6 +1320,14 @@ unsafe extern "system" fn cfg_lock(
         shared
             .sample_rate
             .store(rate.round().max(0.0) as u32, Ordering::Relaxed);
+        shared
+            .channel_mask
+            .store(f_in.dwChannelMask, Ordering::Relaxed);
+        nonrt.rate = f64::from(rate);
+        nonrt.layout = Layout::of_mask(f_in.dwChannelMask, channels as usize);
+        nonrt.locked_at = now_filetime();
+        nonrt.probe_written = ProbeSnapshot::default();
+        shared.probe_open.store(0, Ordering::Release);
         let serial = LOCK_SERIAL.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         shared.lock_serial.store(serial, Ordering::Relaxed);
         nonrt.unsupported_format = false;
@@ -1251,6 +1342,8 @@ unsafe extern "system" fn cfg_lock(
         shared.latency_100ns.store(0, Ordering::Relaxed);
         // SAFETY: `non_rt` is held; the RT side is not processing before `locked` is set.
         *shared.rt.get() = RtState::default();
+        // The last lock's meters and test sound are not this one's.
+        (*shared.tb_meters_in.get()).write(MetersSnapshot::default());
 
         if is_default {
             // SAFETY: `non_rt` is held and the object is not locked. A failed allocation at an
@@ -1310,6 +1403,7 @@ unsafe extern "system" fn cfg_unlock(this: *mut c_void) -> HRESULT {
             };
             let was_default = shared.is_default.load(Ordering::Acquire);
             shared.locked.store(false, Ordering::Release);
+            shared.probe_open.store(0, Ordering::Release);
             shared.last_engaged.store(false, Ordering::Relaxed);
             shared.lease_budget.store(0, Ordering::Relaxed);
             shared.latency_100ns.store(0, Ordering::Relaxed);
@@ -1319,6 +1413,12 @@ unsafe extern "system" fn cfg_unlock(this: *mut c_void) -> HRESULT {
                 nonrt.raw_blob = None;
                 write_heartbeat(shared, &nonrt);
                 write_inactive_meters(shared, &nonrt);
+                // A sound cut off with its graph has not been heard: said at once, not left to the
+                // window's wait.
+                if let Some(dsp) = (*shared.dsp.get()).as_mut() {
+                    let state = dsp.lose_probe();
+                    report_probe(shared, &mut nonrt, state);
+                }
             }
             let watcher = slot.take();
             if watcher.is_some() {
@@ -1461,22 +1561,24 @@ unsafe fn process_body(
     };
 
     // The published blob and the RT lease budget (plain arithmetic, no clock/syscall).
-    let blob = unsafe { *(*shared.tb_out.get()).read() };
+    // SAFETY: RT is the only reader of `tb_out`, and nothing else takes a reference to it.
+    let control = unsafe { (*shared.tb_out.get()).read() };
+    let blob = &control.blob;
+    let want_processing = blob.wants_processing();
     let rt = unsafe { &mut *shared.rt.get() };
     if !rt.has_blob
         || blob.generation != rt.last_generation
         || blob.renewed_at != rt.last_renewed_at
         || blob.engaged != rt.last_engaged
-        || blob.params.power != rt.last_power
+        || want_processing != rt.last_wanted
     {
         rt.has_blob = true;
         rt.last_generation = blob.generation;
         rt.last_renewed_at = blob.renewed_at;
         rt.last_engaged = blob.engaged;
-        rt.last_power = blob.params.power;
+        rt.last_wanted = want_processing;
         rt.budget_left = blob.budget_frames;
     }
-    let want_processing = blob.engaged && blob.params.power;
     let desired = if want_processing && rt.budget_left >= u64::from(frames) {
         rt.budget_left -= u64::from(frames);
         shared.lease_budget.store(rt.budget_left, Ordering::Relaxed);
@@ -1490,7 +1592,8 @@ unsafe fn process_body(
     };
 
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
-    let _processed = dsp.process_block(slice, frames as usize, desired, &blob);
+    let open = shared.probe_open.load(Ordering::Acquire);
+    let _processed = dsp.process_block(slice, frames as usize, desired, control, open);
     let snapshot = dsp.meters();
     shared
         .processed_frames
@@ -1898,6 +2001,45 @@ pub(crate) fn copy_wide(dst: &mut [u16; 256], text: &str) {
 
 const _: () = assert!(APO_FLAG_DEFAULT.0 == 0x0E);
 const _: () = assert!(APO_LEASE_MS >= 1_000);
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use crossfx_core::apo::ApoProbeArm;
+    use crossfx_core::calibration::{Listening, ProbeSound};
+
+    #[test]
+    fn a_clock_set_back_behind_the_lock_does_not_refuse_every_test_sound() {
+        const HOUR: u64 = 3600 * 10_000_000;
+        let shared = Shared::new();
+        let mut nonrt = shared.non_rt.lock().unwrap();
+        let arm = |id| ApoProbeArm {
+            id,
+            generation: 1,
+            sound: ProbeSound::Front,
+            listening: Listening::Speakers,
+            step: 0,
+            volume_db: 0.0,
+        };
+
+        // Locked an hour "from now": the clock was set back since.
+        let before = now_filetime();
+        nonrt.locked_at = before + HOUR;
+        assert!(!arm(before).may_start(before, nonrt.locked_at));
+        refresh_from_device(&shared, &mut nonrt);
+        let now = now_filetime();
+        assert!(arm(now).may_start(now, nonrt.locked_at));
+        assert!(
+            !arm(before - 1).may_start(now, nonrt.locked_at),
+            "a sound asked for before the clock was set back stays unplayed"
+        );
+
+        // A lock in the past is left alone.
+        nonrt.locked_at = before - HOUR;
+        refresh_from_device(&shared, &mut nonrt);
+        assert_eq!(nonrt.locked_at, before - HOUR);
+    }
+}
 
 #[cfg(test)]
 mod selection_tests {
