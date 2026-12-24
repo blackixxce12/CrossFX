@@ -1620,6 +1620,7 @@ impl Wizard {
                 commands.extend(self.stop_sound());
                 commands.extend(self.stop_measurement(false));
                 self.saved = None;
+                self.hearing = hearing::State::default();
                 self.draft = fresh_draft(&self.device, &self.port, None, &self.context.name);
                 commands.push(Command::Preview(None));
                 commands.push(Command::Remove(self.device.clone(), self.port.clone()));

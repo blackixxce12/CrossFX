@@ -741,6 +741,21 @@ fn a_profile_saved_or_removed_on_its_page_rests_the_check_and_brings_it_back() {
 }
 
 #[test]
+fn a_check_that_rests_is_not_spoken_of_once_everything_is_removed() {
+    let mut entry = with_check();
+    put_gains(
+        &mut entry,
+        &gains(&[[-55.0; HEARING_BANDS]; 2], &[[0.0; HEARING_BANDS]; 2]),
+    );
+    entry.hearing_on = false;
+    let (mut wizard, now) = open_with(with_table(entry));
+    act(&mut wizard, HearingAction::On(true), now);
+    assert_eq!(wizard.view().message.as_deref(), Some(NOTHING_LEFT));
+    wizard.act(OcAction::Remove, now);
+    assert_eq!(wizard.view().message, None);
+}
+
+#[test]
 fn a_saved_check_is_removed_alone_and_the_entry_with_it_when_nothing_else_is_in_it() {
     let mut both = saved_profile();
     copy_check(&with_check(), &mut both);
