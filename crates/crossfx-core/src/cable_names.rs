@@ -1,0 +1,937 @@
+//! The names of VB-Audio's virtual cable (Windows, 1.3.0): "CrossFX Output" to play into and
+//! "CrossFX Input" to record from, in place of "CABLE Input" and "CABLE Output", whose sense is the
+//! cable's own and reads the wrong way round in a list of the PC's devices.
+//!
+//! An endpoint is shown as `<name> (<adapter>)`, and the two are two properties of its own store:
+//! [`What::Name`], which the Sound settings let the user change, and [`What::Adapter`], "VB-Audio
+//! Virtual Cable". Only the names are changed unless the user also asks for the second
+//! ([`Wish::bare`]), because the adapter's name is what CrossFX 1.2 and other programs know the
+//! cable by. This module knows it without: by the parent devnode's service and hardware id
+//! ([`is_vb_cable`]), and by the journal of what was changed ([`Journal::adapter_of`]).
+//!
+//! # Someone else's names
+//!
+//! The device is VB-Audio's and its names may be the user's, so nothing is written that cannot be
+//! put back:
+//!
+//! - what a property held is in the journal, on the disk, **before** it is written ([`carry_out`]);
+//!   a run that ends in between leaves an entry that is not `done`, and the next goes on from it;
+//! - a name that is neither what CrossFX wrote nor what it found is the user's: it is left, and
+//!   left for good until the switch is turned on anew;
+//! - a name that is refused undoes the ones given before it, so a cable never keeps half its names;
+//! - only a cable a lane of CrossFX stands on is touched ([`Lanes`]). With no lane on one — the APO
+//!   mode, no cable installed — nothing is done, and names given before stay until the switch is
+//!   turned off or CrossFX is uninstalled.
+//!
+//! A cable installed again has new endpoints, with VB-Audio's names and nothing in the journal; a
+//! cable updated in place keeps its endpoints, and is told from the user's own change back by the
+//! date its driver was installed ([`Side::installed`]).
+//!
+//! Pure: the machine is a [`Machine`], and the tests' is a list. No name is matched in the language
+//! of Windows: VB-Audio's are the same in every one, and a side is known by its direction and by
+//! the "16ch" in the name of the second way in.
+
+use serde::{Deserialize, Serialize};
+
+use crate::DeviceDirection;
+
+/// What applications play into.
+pub const OUTPUT: &str = "CrossFX Output";
+/// The cable's second, sixteen-channel way in, "CABLE In 16ch".
+pub const OUTPUT_16CH: &str = "CrossFX Output 16ch";
+/// What applications record from.
+pub const INPUT: &str = "CrossFX Input";
+
+/// What stands in the adapter's place with [`Wish::bare`], best first: nothing — or, where Windows
+/// shows empty brackets for that, CrossFX's name.
+pub const ADAPTERS: [&str; 2] = ["", "CrossFX"];
+
+/// The service VB-CABLE's devnode is bound to, and its hardware id (`vbMmeCable64_win10.inf`).
+pub const SERVICE: &str = "VBAudioVACMME";
+/// See [`SERVICE`].
+pub const HARDWARE_ID: &str = "VBAudioVACWDM";
+/// The adapter's name VB-CABLE's INF gives it, the same in every language.
+pub const ADAPTER: &str = "VB-Audio Virtual Cable";
+/// The names VB-CABLE's driver gives its endpoints, likewise: main way in, second one, way out.
+const FACTORY: [&str; 3] = ["CABLE Input", "CABLE In 16ch", "CABLE Output"];
+
+/// The file of the user's journal, in `Settings::local_dir()`.
+pub const FILE: &str = "cable-names.toml";
+/// The journal of what the elevated helper changed: under `HKLM`, in the 64-bit view, one string.
+pub const ELEVATED_KEY: &str = r"SOFTWARE\CrossFX\CableNames";
+/// The value of [`ELEVATED_KEY`] that holds it.
+pub const ELEVATED_VALUE: &str = "Journal";
+
+/// Entries kept at most: ids of cables long gone are dropped first.
+const MOST_ENTRIES: usize = 48;
+
+/// Whether a devnode is VB-CABLE's, whatever its endpoints are called.
+#[must_use]
+pub fn is_vb_cable(service: Option<&str>, hardware_ids: &[String]) -> bool {
+    service.is_some_and(|service| service.eq_ignore_ascii_case(SERVICE))
+        || hardware_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(HARDWARE_ID))
+}
+
+/// `name` with the number Windows puts in front of a second device of the same name taken off:
+/// "2- vb-audio virtual cable" is "vb-audio virtual cable". A name that only starts with a digit
+/// is left as it is.
+#[must_use]
+pub fn without_instance_number(name: &str) -> &str {
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == name.len() {
+        return name;
+    }
+    rest.strip_prefix("- ").unwrap_or(name)
+}
+
+/// A cable of VB-Audio's, by its adapter's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VbAudio {
+    /// VB-CABLE.
+    Cable,
+    /// Cables A to D, and the Hi-Fi Cable.
+    Other,
+}
+
+/// Which cable of VB-Audio's an adapter's name says it is, with or without an instance number.
+#[must_use]
+pub fn vb_audio(adapter: &str) -> Option<VbAudio> {
+    let adapter = adapter.trim().to_lowercase();
+    let adapter = without_instance_number(&adapter);
+    if adapter.starts_with("vb-audio virtual cable") {
+        Some(VbAudio::Cable)
+    } else if adapter.starts_with("vb-audio cable ") || adapter.starts_with("vb-audio hi-fi cable")
+    {
+        Some(VbAudio::Other)
+    } else {
+        None
+    }
+}
+
+/// Whether `label`, a device's name as the Sound settings show it, is one CrossFX gives a cable
+/// with its adapter's name taken away: all there is to know such a cable by once it is gone.
+#[must_use]
+pub fn is_our_label(label: &str) -> bool {
+    let label = label.trim();
+    let name = match label.rsplit_once(" (") {
+        Some((name, rest)) => {
+            let adapter = rest.trim_end_matches(')').trim();
+            if !ADAPTERS.contains(&adapter) {
+                return false;
+            }
+            name
+        }
+        None => label,
+    };
+    is_our_name(name)
+}
+
+fn is_our_name(name: &str) -> bool {
+    [OUTPUT, OUTPUT_16CH, INPUT].contains(&name.trim())
+}
+
+fn is_16ch(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("16ch")
+}
+
+/// `name (adapter)`, as Windows shows an endpoint.
+#[must_use]
+pub fn label(name: &str, adapter: &str) -> String {
+    if adapter.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} ({adapter})")
+    }
+}
+
+/// One of the two properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum What {
+    /// `{a45c254e-df1c-4efd-8020-67d146a850e0},2`: the endpoint's own name.
+    Name,
+    /// `{b3f8fa53-0004-438e-9003-51a46e139bfc},6`: the adapter's, in brackets after it.
+    Adapter,
+}
+
+/// An active endpoint of a cable of VB-Audio's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    /// The endpoint ID.
+    pub id: String,
+    pub direction: DeviceDirection,
+    /// [`What::Name`] and [`What::Adapter`] as Windows has them now.
+    pub name: String,
+    pub adapter: String,
+    /// What the sides of one cable share: the parent devnode's instance id, or the adapter's name
+    /// where that cannot be read.
+    pub cable: String,
+    /// VB-CABLE itself, whose names are known ([`FACTORY`]).
+    pub standard: bool,
+    /// When the devnode's driver was installed (a FILETIME), 0 where it cannot be read.
+    pub installed: u64,
+}
+
+impl Side {
+    fn now(&self, what: What) -> &str {
+        match what {
+            What::Name => &self.name,
+            What::Adapter => &self.adapter,
+        }
+    }
+}
+
+/// The playback endpoints of the cables the two lanes stand on now, by ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lanes {
+    pub output: Option<String>,
+    pub input: Option<String>,
+}
+
+/// The two switches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wish {
+    /// CrossFX's names for the cable.
+    pub names: bool,
+    /// And the adapter's name taken away; means nothing without the first.
+    pub bare: bool,
+}
+
+impl Wish {
+    const fn wants(self, what: What) -> bool {
+        match what {
+            What::Name => self.names,
+            What::Adapter => self.names && self.bare,
+        }
+    }
+}
+
+/// One property CrossFX changed, or was about to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// The endpoint ID.
+    pub id: String,
+    pub what: What,
+    /// What it held before CrossFX, byte for byte.
+    pub before: String,
+    /// What CrossFX wrote.
+    pub after: String,
+    /// The write was read back. An entry without it was cut off, or refused.
+    #[serde(default)]
+    pub done: bool,
+    /// The user has changed it since: theirs.
+    #[serde(default)]
+    pub users: bool,
+    /// [`Side::installed`] when it was written.
+    #[serde(default)]
+    pub installed: u64,
+}
+
+/// What CrossFX changed and has to put back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Journal {
+    pub entries: Vec<Entry>,
+}
+
+impl Journal {
+    /// The journal `text` holds; empty for one that cannot be read, with the reason.
+    ///
+    /// # Errors
+    /// Why it cannot be read.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|error| error.to_string())
+    }
+
+    /// The text to keep, or `None` when there is nothing to.
+    #[must_use]
+    pub fn render(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let body = toml::to_string(self).ok()?;
+        Some(format!(
+            "# The names CrossFX gave the virtual cable, and the ones to put back.\n# Written and \
+             removed by CrossFX itself.\n{body}"
+        ))
+    }
+
+    fn entry(&self, id: &str, what: What) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))
+    }
+
+    fn remove(&mut self, id: &str, what: What) -> Option<Entry> {
+        let at = self
+            .entries
+            .iter()
+            .position(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))?;
+        Some(self.entries.remove(at))
+    }
+
+    fn put(&mut self, entry: Entry) {
+        self.remove(&entry.id, entry.what);
+        self.entries.push(entry);
+    }
+
+    /// The adapter's name the endpoint `id` had, where `now` is what CrossFX put in its place: the
+    /// name a cable is recognised by.
+    #[must_use]
+    pub fn adapter_of(&self, id: &str, now: &str) -> Option<&str> {
+        self.entry(id, What::Adapter)
+            .filter(|entry| entry.after == now)
+            .map(|entry| entry.before.as_str())
+    }
+}
+
+/// Something to do about one property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Write `value` where `now` stands, `before` being what goes back one day.
+    Set {
+        id: String,
+        what: What,
+        now: String,
+        before: String,
+        value: String,
+        installed: u64,
+    },
+    /// Write `before` back where CrossFX's `after` stands.
+    PutBack {
+        id: String,
+        what: What,
+        after: String,
+        before: String,
+    },
+    /// Nothing to write: the journal's entry becomes this, or goes.
+    Note(Entry),
+    Forget {
+        id: String,
+        what: What,
+    },
+}
+
+/// What a side of the cable was called before CrossFX.
+fn original<'a>(side: &'a Side, journal: &'a Journal) -> &'a str {
+    journal
+        .entry(&side.id, What::Name)
+        .filter(|entry| entry.after == side.name)
+        .map_or(side.name.as_str(), |entry| entry.before.as_str())
+}
+
+/// Which endpoint gets which name; `None` while no lane stands on a cable.
+fn names(journal: &Journal, sides: &[Side], lanes: &Lanes) -> Option<Vec<(String, &'static str)>> {
+    let cable_of = |id: &Option<String>| {
+        let id = id.as_deref()?;
+        let side = sides.iter().find(|side| side.id.eq_ignore_ascii_case(id))?;
+        Some(side.cable.as_str())
+    };
+    let (output, input) = (cable_of(&lanes.output), cable_of(&lanes.input));
+    if output.is_none() && input.is_none() {
+        return None;
+    }
+    // A lane that is off for now leaves its name where it is; one that never had a cable of its
+    // own shares the other's.
+    let holder = |name: &str| {
+        sides
+            .iter()
+            .find(|side| {
+                side.name == name
+                    && journal
+                        .entry(&side.id, What::Name)
+                        .is_some_and(|entry| entry.after == name && !entry.users)
+            })
+            .map(|side| side.cable.as_str())
+    };
+    let plays = output.or_else(|| holder(OUTPUT)).or(input)?;
+    let records = input.or_else(|| holder(INPUT)).or(output)?;
+
+    let mut names = Vec::new();
+    let of = |cable: &str, direction: DeviceDirection| -> Vec<&Side> {
+        sides
+            .iter()
+            .filter(|side| side.cable == cable && side.direction == direction)
+            .collect()
+    };
+    let (wide, main): (Vec<&Side>, Vec<&Side>) = of(plays, DeviceDirection::Output)
+        .into_iter()
+        .partition(|side| is_16ch(original(side, journal)));
+    // Two that are not the 16-channel one: only the one a lane plays into is surely the main one.
+    let main = match main.as_slice() {
+        [one] => Some(*one),
+        several => several.iter().copied().find(|side| {
+            [&lanes.output, &lanes.input]
+                .into_iter()
+                .flatten()
+                .any(|id| id.eq_ignore_ascii_case(&side.id))
+        }),
+    };
+    names.extend(main.map(|side| (side.id.clone(), OUTPUT)));
+    if let [one] = wide.as_slice() {
+        names.push((one.id.clone(), OUTPUT_16CH));
+    }
+    if let [one] = of(records, DeviceDirection::Input).as_slice() {
+        names.push((one.id.clone(), INPUT));
+    }
+    Some(names)
+}
+
+/// What VB-CABLE's own driver calls the side given `name`, for one that carries CrossFX's name with
+/// no record of what it had.
+fn factory(what: What, name: &str) -> &'static str {
+    match (what, name) {
+        (What::Adapter, _) => ADAPTER,
+        (What::Name, OUTPUT_16CH) => FACTORY[1],
+        (What::Name, INPUT) => FACTORY[2],
+        (What::Name, _) => FACTORY[0],
+    }
+}
+
+/// What to do so that the cable's names are what `wish` asks, `elsewhere` being another journal —
+/// the elevated helper's — that may know what a name was. Names are put back first, so that no two
+/// cables ever carry the same one.
+#[must_use]
+pub fn plan(
+    journal: &Journal,
+    elsewhere: &Journal,
+    sides: &[Side],
+    lanes: &Lanes,
+    wish: Wish,
+) -> Vec<Step> {
+    let named = names(journal, sides, lanes);
+    let wanted = |id: &str| -> Option<&'static str> {
+        named
+            .iter()
+            .flatten()
+            .find(|(side, _)| side.eq_ignore_ascii_case(id))
+            .map(|&(_, name)| name)
+    };
+
+    let mut back = Vec::new();
+    for entry in &journal.entries {
+        let wished = wish.wants(entry.what);
+        // No lane on a cable changes nothing the switches do not.
+        if wished && (named.is_none() || wanted(&entry.id).is_some()) {
+            continue;
+        }
+        let forget = || Step::Forget {
+            id: entry.id.clone(),
+            what: entry.what,
+        };
+        if entry.users {
+            if !wished {
+                back.push(forget());
+            }
+            continue;
+        }
+        let Some(side) = sides
+            .iter()
+            .find(|side| side.id.eq_ignore_ascii_case(&entry.id))
+        else {
+            // Disabled, or gone: put back should it return.
+            continue;
+        };
+        if side.now(entry.what) == entry.after {
+            back.push(Step::PutBack {
+                id: entry.id.clone(),
+                what: entry.what,
+                after: entry.after.clone(),
+                before: entry.before.clone(),
+            });
+        } else {
+            back.push(forget());
+        }
+    }
+
+    // Every name before any adapter: a refusal of the second leaves the first ([`carry_out`]).
+    let mut set = Vec::new();
+    for what in [What::Name, What::Adapter] {
+        if !wish.wants(what) {
+            continue;
+        }
+        for (id, name) in named.iter().flatten() {
+            // An endpoint whose name is the user's keeps its adapter's too.
+            let users = what == What::Adapter
+                && journal
+                    .entry(id, What::Name)
+                    .is_some_and(|entry| entry.users);
+            let side = sides.iter().find(|side| side.id == *id && !users);
+            set.extend(side.and_then(|side| step(journal, elsewhere, side, what, name)));
+        }
+    }
+    back.extend(set);
+    back
+}
+
+/// What to do about `what` of `side`, which is to be `name`'s.
+fn step(
+    journal: &Journal,
+    elsewhere: &Journal,
+    side: &Side,
+    what: What,
+    name: &str,
+) -> Option<Step> {
+    let now = side.now(what);
+    let value = match what {
+        What::Name => name,
+        What::Adapter => ADAPTERS[0],
+    };
+    let ours = |text: &str| match what {
+        What::Name => text == value,
+        What::Adapter => ADAPTERS.contains(&text),
+    };
+    let set = |before: &str| {
+        Some(Step::Set {
+            id: side.id.clone(),
+            what,
+            now: now.to_owned(),
+            before: before.to_owned(),
+            value: value.to_owned(),
+            installed: side.installed,
+        })
+    };
+    let Some(entry) = journal.entry(&side.id, what) else {
+        if !ours(now) {
+            return set(now);
+        }
+        // CrossFX's already, and this user's journal does not say since when: the elevated helper's
+        // work, another account's, or a journal that was lost.
+        let before = elsewhere
+            .entry(&side.id, what)
+            .filter(|entry| entry.after == now)
+            .map(|entry| entry.before.as_str())
+            .or_else(|| side.standard.then(|| factory(what, name)))?;
+        return Some(Step::Note(Entry {
+            id: side.id.clone(),
+            what,
+            before: before.to_owned(),
+            after: now.to_owned(),
+            done: true,
+            users: false,
+            installed: side.installed,
+        }));
+    };
+    if entry.users {
+        return None;
+    }
+    if now == entry.after {
+        if !ours(now) {
+            // It had another of CrossFX's names: the lanes changed cables.
+            return set(&entry.before);
+        }
+        return (!entry.done).then(|| {
+            Step::Note(Entry {
+                done: true,
+                ..entry.clone()
+            })
+        });
+    }
+    // Back at what it was: a write that never came to be, a driver installed over it — or, for the
+    // adapter's name, which nobody can change by hand, Windows itself. Else the user's own hand.
+    if now == entry.before
+        && (!entry.done || what == What::Adapter || side.installed != entry.installed)
+    {
+        return set(now);
+    }
+    Some(Step::Note(Entry {
+        users: true,
+        ..entry.clone()
+    }))
+}
+
+/// Every name of CrossFX's put back, for the uninstall: what the journals say, and VB-CABLE's own
+/// names where neither does.
+#[must_use]
+pub fn plan_removal(journal: &Journal, elsewhere: &Journal, sides: &[Side]) -> Vec<Step> {
+    let mut steps = plan(
+        journal,
+        elsewhere,
+        sides,
+        &Lanes::default(),
+        Wish::default(),
+    );
+    for side in sides {
+        for what in [What::Name, What::Adapter] {
+            let now = side.now(what);
+            if journal.entry(&side.id, what).is_some() {
+                continue;
+            }
+            let recorded = elsewhere
+                .entry(&side.id, what)
+                .filter(|entry| entry.after == now)
+                .map(|entry| entry.before.as_str());
+            let ours = match what {
+                What::Name => is_our_name(now),
+                What::Adapter => ADAPTERS.contains(&now),
+            };
+            let before = recorded.or_else(|| {
+                (ours && side.standard).then(|| match what {
+                    What::Name => factory(what, now),
+                    What::Adapter => ADAPTER,
+                })
+            });
+            if let Some(before) = before {
+                steps.push(Step::PutBack {
+                    id: side.id.clone(),
+                    what,
+                    after: now.to_owned(),
+                    before: before.to_owned(),
+                });
+            }
+        }
+    }
+    steps
+}
+
+/// Why a name could not be changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Windows wants an administrator for it.
+    AccessDenied,
+    /// The journal could not be written, so nothing was changed.
+    NoJournal(String),
+    /// Windows said yes and the name is not what was written, or is not shown as it should be.
+    NotTaken,
+    /// Anything else, as Windows says it.
+    Failed(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccessDenied => f.write_str("access denied"),
+            Self::NoJournal(why) => write!(f, "the journal cannot be written: {why}"),
+            Self::NotTaken => f.write_str("Windows did not take the name"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The endpoints and the journal's place.
+pub trait Machine {
+    /// Keep the journal, durably.
+    ///
+    /// # Errors
+    /// Why it cannot be kept.
+    fn keep(&mut self, journal: &Journal) -> Result<(), String>;
+    /// `what` of the endpoint `id` as it is now.
+    ///
+    /// # Errors
+    /// Why it cannot be read.
+    fn read(&mut self, id: &str, what: What) -> Result<String, Refusal>;
+    /// The endpoint as Windows shows it, name and adapter in one.
+    ///
+    /// # Errors
+    /// Why it cannot be read.
+    fn shown(&mut self, id: &str) -> Result<String, Refusal>;
+    /// Write `what` of the endpoint `id`.
+    ///
+    /// # Errors
+    /// Why Windows would not.
+    fn write(&mut self, id: &str, what: What, value: &str) -> Result<(), Refusal>;
+}
+
+/// One property as it was and as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub id: String,
+    pub what: What,
+    pub from: String,
+    pub to: String,
+}
+
+/// What came of the steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub changes: Vec<Change>,
+    /// The first refusal. Properties of the same kind given before it in the same run were taken
+    /// back.
+    pub refused: Option<Refusal>,
+}
+
+/// Carry `steps` out, the journal kept before every write and after it.
+pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Machine) -> Outcome {
+    let mut outcome = Outcome::default();
+    // What each `Set` found, so that a later refusal can undo it: the change, and the entry before.
+    let mut given: Vec<(Change, Option<Entry>)> = Vec::new();
+    for step in steps {
+        match step {
+            Step::Note(entry) => {
+                journal.put(entry);
+                let _ = machine.keep(journal);
+            }
+            Step::Forget { id, what } => {
+                journal.remove(&id, what);
+                let _ = machine.keep(journal);
+            }
+            Step::PutBack {
+                id,
+                what,
+                after,
+                before,
+            } => match put_back(&id, what, &after, &before, machine) {
+                Ok(changed) => {
+                    journal.remove(&id, what);
+                    let _ = machine.keep(journal);
+                    outcome.changes.extend(changed);
+                }
+                // The entry stays, for another try.
+                Err(refusal) => outcome.refused = outcome.refused.or(Some(refusal)),
+            },
+            Step::Set {
+                id,
+                what,
+                now,
+                before,
+                value,
+                installed,
+            } => {
+                let earlier = journal.entry(&id, what).cloned();
+                let entry = Entry {
+                    id,
+                    what,
+                    before,
+                    after: value,
+                    done: false,
+                    users: false,
+                    installed,
+                };
+                match set(journal, entry, &now, machine) {
+                    Ok(Some(change)) => {
+                        outcome.changes.push(change.clone());
+                        given.push((change, earlier));
+                    }
+                    Ok(None) => {}
+                    Err(refusal) => {
+                        outcome.refused = outcome.refused.or(Some(refusal));
+                        given.retain(|(change, _)| change.what == what);
+                        undo(journal, &mut outcome, given, machine);
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+    prune(journal);
+    outcome
+}
+
+/// Write `before` where `after` stands. Nothing to change where it no longer does.
+fn put_back(
+    id: &str,
+    what: What,
+    after: &str,
+    before: &str,
+    machine: &mut dyn Machine,
+) -> Result<Option<Change>, Refusal> {
+    if machine.read(id, what)? != after {
+        return Ok(None);
+    }
+    machine.write(id, what, before)?;
+    if machine.read(id, what)? != before {
+        return Err(Refusal::NotTaken);
+    }
+    Ok(Some(Change {
+        id: id.to_owned(),
+        what,
+        from: after.to_owned(),
+        to: before.to_owned(),
+    }))
+}
+
+/// One write: `entry` in the journal, then the property, then read back. `None` when the property
+/// is no longer what the plan saw.
+fn set(
+    journal: &mut Journal,
+    mut entry: Entry,
+    now: &str,
+    machine: &mut dyn Machine,
+) -> Result<Option<Change>, Refusal> {
+    let (id, what) = (entry.id.clone(), entry.what);
+    if machine.read(&id, what)? != now {
+        return Ok(None);
+    }
+    let earlier = journal.entry(&id, what).cloned();
+    let values: Vec<String> = match what {
+        What::Name => vec![entry.after.clone()],
+        What::Adapter => ADAPTERS.map(str::to_owned).to_vec(),
+    };
+    let mut refusal = Refusal::NotTaken;
+    for value in values {
+        entry.after.clone_from(&value);
+        journal.put(entry.clone());
+        if let Err(why) = machine.keep(journal) {
+            restore_entry(journal, &id, what, earlier);
+            return Err(Refusal::NoJournal(why));
+        }
+        let taken = machine
+            .write(&id, what, &value)
+            .and_then(|()| Ok(machine.read(&id, what)? == value))
+            .and_then(|read| Ok(read && (what == What::Name || shown_well(&machine.shown(&id)?))));
+        match taken {
+            Ok(true) => {
+                entry.done = true;
+                journal.put(entry);
+                let _ = machine.keep(journal);
+                return Ok(Some(Change {
+                    id,
+                    what,
+                    from: now.to_owned(),
+                    to: value,
+                }));
+            }
+            Ok(false) => refusal = Refusal::NotTaken,
+            Err(why) => refusal = why,
+        }
+        // Whatever stands there now, what stood there before goes back; if even that fails, the
+        // journal keeps the entry.
+        if machine.read(&id, what).as_deref() != Ok(now) {
+            machine.write(&id, what, now)?;
+            if machine.read(&id, what)? != now {
+                return Err(Refusal::NotTaken);
+            }
+        }
+        if refusal == Refusal::AccessDenied {
+            break;
+        }
+    }
+    restore_entry(journal, &id, what, earlier);
+    let _ = machine.keep(journal);
+    Err(refusal)
+}
+
+/// Whether an endpoint without its adapter's name is shown as a person would write it.
+fn shown_well(shown: &str) -> bool {
+    let shown = shown.trim();
+    !shown.is_empty() && !shown.replace(' ', "").contains("()") && vb_audio_in(shown).is_none()
+}
+
+fn vb_audio_in(shown: &str) -> Option<VbAudio> {
+    let (_, inside) = shown.rsplit_once('(')?;
+    vb_audio(inside.trim_end_matches(')'))
+}
+
+fn restore_entry(journal: &mut Journal, id: &str, what: What, earlier: Option<Entry>) {
+    journal.remove(id, what);
+    if let Some(earlier) = earlier {
+        journal.put(earlier);
+    }
+}
+
+/// Take back what this run gave, last first.
+fn undo(
+    journal: &mut Journal,
+    outcome: &mut Outcome,
+    given: Vec<(Change, Option<Entry>)>,
+    machine: &mut dyn Machine,
+) {
+    for (change, earlier) in given.into_iter().rev() {
+        if put_back(&change.id, change.what, &change.to, &change.from, machine).is_ok() {
+            restore_entry(journal, &change.id, change.what, earlier);
+            outcome.changes.retain(|made| *made != change);
+        }
+    }
+    let _ = machine.keep(journal);
+}
+
+fn prune(journal: &mut Journal) {
+    let over = journal.entries.len().saturating_sub(MOST_ENTRIES);
+    journal.entries.drain(..over);
+}
+
+/// One endpoint of the cable, for a person to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub direction: DeviceDirection,
+    /// As Windows shows it.
+    pub now: String,
+    /// As it was before CrossFX, and will be again.
+    pub before: String,
+    /// The name is the user's own: CrossFX leaves it.
+    pub users: bool,
+}
+
+/// How the cable's names stand: what the engine tells the application (`AudioToUi::CableNames`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CableNames {
+    /// The cable's endpoints, the way in first; empty with nothing to say: no lane on a cable, and
+    /// no name of CrossFX's anywhere.
+    pub sides: Vec<Named>,
+    /// Why the names are not what the switches ask.
+    pub refused: Option<Refusal>,
+    /// This run changed "CABLE Input" and the others into CrossFX's names.
+    pub renamed: bool,
+}
+
+impl CableNames {
+    /// How `sides` stand by the journal, the cables in use or renamed only.
+    #[must_use]
+    pub fn of(journal: &Journal, sides: &[Side], lanes: &Lanes) -> Self {
+        let used: Vec<&str> = [&lanes.output, &lanes.input]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                let side = sides.iter().find(|side| side.id.eq_ignore_ascii_case(id))?;
+                Some(side.cable.as_str())
+            })
+            .collect();
+        let mut shown: Vec<Named> = sides
+            .iter()
+            .filter(|side| {
+                used.contains(&side.cable.as_str())
+                    || [What::Name, What::Adapter].into_iter().any(|what| {
+                        journal
+                            .entry(&side.id, what)
+                            .is_some_and(|entry| !entry.users && side.now(what) == entry.after)
+                    })
+            })
+            .map(|side| {
+                let name = original(side, journal);
+                let adapter = journal
+                    .adapter_of(&side.id, &side.adapter)
+                    .unwrap_or(&side.adapter);
+                Named {
+                    direction: side.direction,
+                    now: label(&side.name, &side.adapter),
+                    before: label(name, adapter),
+                    users: journal
+                        .entry(&side.id, What::Name)
+                        .is_some_and(|entry| entry.users),
+                }
+            })
+            .collect();
+        shown.sort_by_key(|side| {
+            (
+                side.direction == DeviceDirection::Input,
+                is_16ch(&side.before),
+                side.before.clone(),
+            )
+        });
+        Self {
+            sides: shown,
+            refused: None,
+            renamed: false,
+        }
+    }
+
+    /// The device applications record the processed microphone from, as Windows shows it.
+    #[must_use]
+    pub fn microphone(&self) -> Option<&str> {
+        self.sides
+            .iter()
+            .find(|side| side.direction == DeviceDirection::Input)
+            .map(|side| side.now.as_str())
+    }
+
+    /// Whether any endpoint carries a name of CrossFX's.
+    #[must_use]
+    pub fn given(&self) -> bool {
+        self.sides.iter().any(|side| side.now != side.before)
+    }
+}
+
+#[cfg(test)]
+mod tests;

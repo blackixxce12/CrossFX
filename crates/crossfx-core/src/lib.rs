@@ -20,6 +20,7 @@ pub mod apps;
 pub mod atomic;
 pub mod audio_mode;
 pub mod browsers;
+pub mod cable_names;
 pub mod calibration;
 pub mod customization;
 pub mod device_notices;
