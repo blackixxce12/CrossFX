@@ -171,6 +171,9 @@ const STAMP_SLACK: f64 = 1e-3;
 /// This many implausible stamps in a row, or one before any plausible, and the stream's stamps
 /// are not used any more in this lock.
 const BAD_STAMPS: u32 = 3;
+/// This many reference packets in a row that were partly dropped while the reads around them went
+/// short, and the stamps are not used any more in this lock ([`CaptureShell::watch_starving`]).
+const STARVED_PACKETS: u32 = 10;
 
 /// One stream's time stamps (`APO_CONNECTION_PROPERTY_V2::u64QPCTime`), checked before use.
 ///
@@ -183,6 +186,8 @@ struct StampedStream {
     seen: bool,
     /// Implausible or missing stamps in a row.
     bad: u32,
+    /// When the frame after the last packet was recorded, if the stream went on without a gap.
+    next: Option<f64>,
     /// How long before now the packets' first frames lie by their stamps, in seconds, averaged:
     /// for the diagnostics, implausible stamps included.
     age: Option<f64>,
@@ -190,24 +195,30 @@ struct StampedStream {
 
 impl StampedStream {
     /// The stamp of a packet's first frame, if its last one, `length` seconds later, lies in a
-    /// time the packet can have been recorded in.
+    /// time the packet can have been recorded in. For a single stamp that does not, the time the
+    /// stream had come to: taken for just recorded instead, the packet would put the far end's
+    /// FIFO ahead by the stream's age, and the good stamps after it would be too old for it.
     fn check(&mut self, now: f64, first: Option<f64>, length: f64) -> Option<f64> {
         let first = first.filter(|at| at.is_finite());
         if let Some(first) = first {
             let age = now - first;
             self.age = Some(self.age.map_or(age, |old| old + (age - old) * 0.01));
         }
-        let plausible = first.filter(|first| {
+        let recorded = |first: &f64| {
             let ended = now - (first + length);
             (-STAMP_SLACK..=OLDEST_STAMP).contains(&ended)
-        });
+        };
+        let plausible = first.filter(recorded);
         if plausible.is_some() {
             self.seen = true;
             self.bad = 0;
         } else {
             self.bad = self.bad.saturating_add(1);
         }
-        plausible
+        let expected = self.next.filter(|_| !self.given_up()).filter(recorded);
+        let first = plausible.or(expected);
+        self.next = first.map(|first| first + length);
+        first
     }
 
     const fn given_up(&self) -> bool {
@@ -318,6 +329,10 @@ pub(crate) struct CaptureShell {
     /// The stamps are not used in this lock any more: one of the streams has none to rely on,
     /// and one stream placed by its stamps and the other by its arrival would not meet.
     stamps_off: bool,
+    /// What the FIFO had counted when [`Self::watch_starving`] last saw a new packet, and how
+    /// many packets in a row have starved it.
+    far_watched: FarStats,
+    starved: u32,
     /// When the next microphone frame was recorded, while its stream is stamped.
     mic_next: Option<f64>,
     ref_bad: bool,
@@ -390,6 +405,8 @@ impl CaptureShell {
             mic_stamps: StampedStream::default(),
             far_stamps: StampedStream::default(),
             stamps_off: false,
+            far_watched: FarStats::default(),
+            starved: 0,
             mic_next: None,
             ref_bad: false,
             can_cancel: true,
@@ -495,6 +512,8 @@ impl CaptureShell {
         self.mic_stamps = StampedStream::default();
         self.far_stamps = StampedStream::default();
         self.stamps_off = false;
+        self.far_watched = FarStats::default();
+        self.starved = 0;
         self.mic_next = None;
 
         if !self.in_scope {
@@ -941,7 +960,35 @@ impl CaptureShell {
         let length = frames as f64 / f64::from(self.sample_rate);
         let first = self.mic_stamps.check(now_secs, first, length);
         self.stamps_off |= self.mic_stamps.given_up();
+        self.watch_starving();
         self.mic_next = first.filter(|_| !self.stamps_off);
+    }
+
+    /// Give the stamps up when they starve the canceller of its reference (RT).
+    ///
+    /// The FIFO holds so much of the reference and no more. If the reference's stamps lie further
+    /// behind the microphone's than that, every read comes before the packet it is for: it gets
+    /// zeros, and the packet, late for its place, is dropped for the most part. Nothing ends that
+    /// while packets keep coming. Placed by when they came, as in 1.2, the streams do meet.
+    ///
+    /// Short reads alone are no sign: a FIFO that lacks a few frames at every read and gets them
+    /// from the packet after it loses nothing.
+    fn watch_starving(&mut self) {
+        let Some(stats) = self.fifo.as_ref().map(FarFifo::stats) else {
+            return;
+        };
+        let before = self.far_watched;
+        if self.stamps_off || stats.packets == before.packets {
+            return;
+        }
+        // From one packet to the next, however many blocks lie between them.
+        self.far_watched = stats;
+        if stats.late_frames > before.late_frames && stats.dropped_frames > before.dropped_frames {
+            self.starved += 1;
+            self.stamps_off = self.starved >= STARVED_PACKETS;
+        } else {
+            self.starved = 0;
+        }
     }
 
     /// Feed one drained reference packet, its first frame recorded at `first_secs`, into the
@@ -1513,7 +1560,88 @@ mod tests {
         }
     }
 
-    /// One odd stamp among good ones costs that packet's place, not the stamps.
+    /// Run 10 ms blocks whose stamps lie `ages(block)` before now, the microphone's and the
+    /// reference's, after five blocks in which the reference has not come yet: the FIFO is full
+    /// when its first packet does. Returns the zeros the reads were short of in the last blocks,
+    /// from `settled` on.
+    fn late_after(
+        shell: &mut CaptureShell,
+        blob: &ApoCaptureBlob,
+        settled: u32,
+        ages: impl Fn(u32) -> (Option<f64>, Option<f64>),
+    ) -> u64 {
+        let mut before = 0;
+        for block in 0..150 {
+            let now = 1.0 + f64::from(block) * 0.01;
+            let (mic_age, far_age) = ages(block);
+            if block < 5 {
+                shell.begin_block(now, mic_age.map(|age| now - age), 480);
+                let mut output = [0.0_f32; 480];
+                let input = [0.0_f32; 480];
+                unsafe {
+                    shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, blob, now);
+                }
+            } else {
+                stamped_block(shell, blob, now, mic_age, far_age);
+            }
+            if block == settled {
+                before = shell.far_diagnostics().stats.late_frames;
+            }
+        }
+        shell.far_diagnostics().stats.late_frames - before
+    }
+
+    /// N3-1: a stream that is some time old goes on where it was after a stamp that is missing
+    /// or cannot be true, on either side. Taken for just recorded, that one packet used to leave
+    /// the canceller with a seventh of its reference for the rest of the lock.
+    #[test]
+    fn one_odd_stamp_does_not_starve_the_canceller() {
+        for odd in [None, Some(-1.0), Some(5.0)] {
+            for of_microphone in [false, true] {
+                let (mut shell, blob) = locked_with_reference();
+                let late = late_after(&mut shell, &blob, 55, |block| match block {
+                    50 if of_microphone => (odd, Some(0.025)),
+                    50 => (Some(0.018), odd),
+                    _ => (Some(0.018), Some(0.025)),
+                });
+                let told = shell.far_diagnostics();
+                assert!(told.stamps_used, "{odd:?} {of_microphone}: {told:?}");
+                assert_eq!(late, 0, "{odd:?} {of_microphone}: {told:?}");
+                assert_eq!(
+                    told.stats.dropped_frames, 0,
+                    "{odd:?} {of_microphone}: {told:?}"
+                );
+            }
+        }
+    }
+
+    /// N3-1: a reference whose stamps are further behind the microphone's than the FIFO reaches
+    /// is placed by when it came.
+    #[test]
+    fn a_reference_too_far_behind_gives_the_stamps_up() {
+        let (mut shell, blob) = locked_with_reference();
+        let late = late_after(&mut shell, &blob, 30, |_| (Some(0.015), Some(0.030)));
+        let told = shell.far_diagnostics();
+        assert!(!told.stamps_used, "{told:?}");
+        assert_eq!(late, 0, "{told:?}");
+    }
+
+    /// N3-1: a reference that comes with the first block leaves the FIFO a little short at every
+    /// read. Nothing is lost by it, and the stamps are kept.
+    #[test]
+    fn a_fifo_that_is_only_a_little_short_keeps_the_stamps() {
+        let (mut shell, blob) = locked_with_reference();
+        for block in 0..150 {
+            let now = 1.0 + f64::from(block) * 0.01;
+            stamped_block(&mut shell, &blob, now, Some(0.018), Some(0.025));
+        }
+        let told = shell.far_diagnostics();
+        assert!(told.stamps_used, "{told:?}");
+        assert!(told.stats.late_frames > 1_000, "{told:?}");
+        assert_eq!(told.stats.dropped_frames, 0, "{told:?}");
+    }
+
+    /// One odd stamp among good ones does not cost the stamps.
     #[test]
     fn a_single_odd_stamp_does_not_give_the_stamps_up() {
         let (mut shell, blob) = locked_with_reference();
