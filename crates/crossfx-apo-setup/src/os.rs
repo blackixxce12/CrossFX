@@ -15,6 +15,8 @@ use crossfx_hardening::Refusal;
 use serde::{Deserialize, Serialize};
 use windows_core::Interface as _;
 
+use crate::settings::{Flow, RawValue, Record, RecordRead, SettingKey};
+
 /// A system call failed: the call and its Windows error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsError {
@@ -181,6 +183,10 @@ pub struct CaptureEndpointSnapshot {
     pub format_channels: FxValue<u32>,
     /// `FxProperties\{APO_CONTEXT_GUID}` exists.
     pub context_key_present: bool,
+    /// The device's container id, the same in every port when the device has a serial number.
+    pub container_id: Option<String>,
+    /// `DeviceState` says the device is connected now (active, or merely disabled by the user).
+    pub present: bool,
 }
 
 impl CaptureEndpointSnapshot {
@@ -953,6 +959,54 @@ pub trait Os {
     /// # Errors
     /// The task exists and could not be deleted.
     fn delete_engine_repair_task(&mut self) -> Result<bool, OsError>;
+    /// The active console user's `mic_apo_keep`: microphones that stay registered although another
+    /// one is due, because they are only unplugged ([`crossfx_core::apo_vendor::next_keep`]).
+    /// `None` when absent or unreadable, which reads as an empty list.
+    fn read_mic_apo_keep(&mut self) -> Option<String>;
+
+    // ---- the values of others, changed on the user's word (`crate::settings`) ----
+
+    /// The active console user's `apo_output_due`: the output the app plays to, which the
+    /// `--output-…` switches are about. `None` when absent or unreadable.
+    fn read_apo_output_due(&mut self) -> Option<String>;
+    /// One of the compiled-in endpoint values, as it is; `None` when absent.
+    ///
+    /// # Errors
+    /// The read failed.
+    fn read_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+    ) -> Result<Option<RawValue>, OsError>;
+    /// Write one of the compiled-in endpoint values as it is, or delete it (`None`). Never makes
+    /// a key: an endpoint without the key fails.
+    ///
+    /// # Errors
+    /// The write failed, or the endpoint's key is not there.
+    fn write_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+        value: Option<&RawValue>,
+    ) -> Result<(), OsError>;
+    /// The record of the changed endpoint values, read without creating its key. Only
+    /// administrators may write it; anybody may read it, so `plan` works without elevation.
+    ///
+    /// # Errors
+    /// The registry read failed.
+    fn read_settings_record(&mut self) -> Result<RecordRead, OsError>;
+    /// Write the record, flush it and read it back.
+    ///
+    /// # Errors
+    /// The write, DACL read-back or value read-back failed.
+    fn write_settings_record(&mut self, record: &Record) -> Result<(), OsError>;
+    /// Delete the record with its key (absent is not an error).
+    ///
+    /// # Errors
+    /// The key could not be deleted.
+    fn delete_settings_record(&mut self) -> Result<(), OsError>;
     /// Best-effort on-demand wake of the `CrossFX Engine Repair` task; `false` when the wake
     /// failed (the periodic repetition remains the fallback).
     fn wake_engine_repair_task(&mut self) -> bool;

@@ -3,6 +3,10 @@
 //! (path E cleanup, the hidden SYSTEM `task-c` verb, remove/unhook/finalize), the write-ahead
 //! journal entries for capture endpoints/COM, and plan/status report documents.
 //!
+//! What of the maker's a microphone carries, and the few Windows switches the user may let CrossFX
+//! change, are `crate::settings`' business: path E plans them there, and every removal gives them
+//! back there before it takes our own class out.
+//!
 //! Security rules carried over from the render object: only compiled-in CLSIDs/keys/task paths;
 //! no argument names a DLL, path, CLSID or endpoint; capture registration happens **only** on
 //! path E (`repair`/explicit `register`), never by the installer, never by task C; removal only
@@ -12,12 +16,17 @@
 
 use crossfx_core::apo::{
     CAPTURE_CLSID_LIST_PIDS, CAPTURE_EMPTY_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, MicApo,
-    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid, capture_mode_list,
+    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid, capture_channels_in_scope,
+    capture_mode_list,
 };
+use crossfx_core::apo_vendor::{PortFacts, former_port, parse_keep};
 use serde::Serialize;
 
 use crate::decide::{self, MalformedFx, normalized_list};
 use crate::engine::{VERSION, validate_journal};
+use crate::offers::{self, MicrophoneOffers};
+use crate::settings::{self, Flow, SettingKey};
+
 use crate::os::{
     CaptureEndpointSnapshot, EndpointEntry, EngineState, FxValue, HostFacts, JOURNAL_SCHEMA,
     Journal, JournalRead, Os, OsError, Stage, com_equals_prior, com_matches, com_present,
@@ -496,7 +505,7 @@ pub fn evaluate_capture(
                 reason: "device_format",
             };
         }
-        FxValue::Present(ch) if !(1..=2).contains(&ch) => {
+        FxValue::Present(ch) if !capture_channels_in_scope(ch) => {
             return CaptureVerdict::Ineligible {
                 reason: "device_format",
             };
@@ -687,6 +696,10 @@ fn capture_entry_from_plan(
 /// created it and it is still ours (prior absent); leaves another program's changes alone.
 /// Returns whether anything changed.
 ///
+/// The values of others that CrossFX changed on the user's word go back first
+/// ([`settings::restore`]); what follows is the ordinary removal, which then has nothing left to
+/// do in those lists.
+///
 /// # Errors
 /// A read or write failed (fail closed; caller reports it).
 pub fn cas_remove_capture_endpoint<O: Os>(
@@ -698,10 +711,14 @@ pub fn cas_remove_capture_endpoint<O: Os>(
     if !decide::is_braced_guid(guid) {
         return Err(OsError::new("capture guid", 87));
     }
-    let Some(ep) = os.read_capture_endpoint(guid)? else {
-        return Ok(false);
+    let mut found = os.read_capture_endpoint(guid)?;
+    let mut changed = settings::restore(os, Flow::Capture, guid, found.is_none())?;
+    if changed {
+        found = os.read_capture_endpoint(guid)?;
+    }
+    let Some(ep) = found else {
+        return Ok(changed);
     };
-    let mut changed = false;
     let current = match normalized_list(&ep.composite_mfx) {
         Ok(list) => list,
         Err(MalformedFx) => {
@@ -759,12 +776,28 @@ pub fn cas_remove_capture_endpoint<O: Os>(
     Ok(changed)
 }
 
+/// The microphones a run leaves registered: the due one and those the app says are only unplugged
+/// (`mic_apo_keep`, item «absent is not given up»). Nothing due: none, whatever the list says.
+fn kept_microphones<O: Os>(os: &mut O, due: Option<&str>) -> Vec<String> {
+    let Some(due) = due else {
+        return Vec::new();
+    };
+    let mut keep = vec![due.to_owned()];
+    keep.extend(
+        os.read_mic_apo_keep()
+            .map(|text| parse_keep(&text))
+            .unwrap_or_default(),
+    );
+    keep
+}
+
 fn remove_capture_entries_except<O: Os>(
     os: &mut O,
     journal: &mut Option<Journal>,
-    keep: Option<&str>,
+    keep: &[String],
     restore_modes: bool,
 ) -> Result<(bool, usize), OsError> {
+    let kept = |guid: &str| keep.iter().any(|known| known.eq_ignore_ascii_case(guid));
     let mut changed = false;
     let mut failed = 0_usize;
     let mut failed_guids: Vec<String> = Vec::new();
@@ -778,8 +811,7 @@ fn remove_capture_entries_except<O: Os>(
             .cloned()
             .collect();
         for entry in entries {
-            let due_keep = keep.is_some_and(|k| k.eq_ignore_ascii_case(&entry.guid));
-            if due_keep {
+            if kept(&entry.guid) {
                 continue;
             }
             match cas_remove_capture_endpoint(os, &entry.guid, Some(&entry), restore_modes) {
@@ -803,8 +835,7 @@ fn remove_capture_entries_except<O: Os>(
     // read error is a failure too (never silently "no residue").
     let endpoints = os.list_capture_endpoints()?;
     for ep in endpoints {
-        let due_keep = keep.is_some_and(|k| k.eq_ignore_ascii_case(&ep.guid));
-        if due_keep {
+        if kept(&ep.guid) {
             // Never remove the due microphone's registration in task C; it never adds either.
             continue;
         }
@@ -842,12 +873,26 @@ fn remove_capture_entries_except<O: Os>(
             }
         }
     }
+    // Endpoints known only to the settings record (their journal entry is gone, or Windows forgot
+    // the endpoint).
+    for guid in settings::recorded(os, Flow::Capture) {
+        if kept(&guid) || failed_guids.iter().any(|g| g.eq_ignore_ascii_case(&guid)) {
+            continue;
+        }
+        match cas_remove_capture_endpoint(os, &guid, None, false) {
+            Ok(c) => changed |= c,
+            Err(_) => {
+                failed += 1;
+                failed_guids.push(guid);
+            }
+        }
+    }
     // Drop capture journal entries not kept, except those whose removal failed (the journal is
     // preserved so a retry knows their prior values).
     if let Some(j) = journal.as_mut() {
         j.endpoints.retain(|e| {
             e.flow != "capture"
-                || keep.is_some_and(|k| k.eq_ignore_ascii_case(&e.guid))
+                || kept(&e.guid)
                 || failed_guids.iter().any(|g| g.eq_ignore_ascii_case(&e.guid))
         });
     }
@@ -922,10 +967,14 @@ pub struct CaptureReport {
 
 /// Path E capture sync (after the render path-E flow): called by `repair` and explicit `register`.
 /// With `mic_apo == None` only removes any stale capture registration. Otherwise registers the
-/// single console-due microphone if eligible, and CAS-removes any capture registration not named
-/// by the due record (at most one microphone registered at a time). Capture COM is written only
-/// here, never by `register --from-installer`; task C is installed when a capture endpoint is
-/// registered.
+/// single console-due microphone if eligible, and CAS-removes any capture registration named
+/// neither by the due record nor by the list of microphones that are only unplugged. Capture COM is
+/// written only here, never by `register --from-installer`; task C is installed when a capture
+/// endpoint is registered.
+///
+/// `request` is what the command line asks for about the due microphone beyond the registration
+/// itself; an empty one keeps the choices of earlier runs. A request that cannot be met fails the
+/// run and leaves a registered microphone as it is.
 #[allow(clippy::too_many_lines)]
 pub fn path_e<O: Os>(
     os: &mut O,
@@ -933,6 +982,7 @@ pub fn path_e<O: Os>(
     dll_path: &str,
     options_run_id: Option<&str>,
     mic_apo: MicApo,
+    request: &settings::Request,
 ) -> CaptureReport {
     let mut out = CaptureReport::default();
     let run_id = options_run_id
@@ -970,7 +1020,8 @@ pub fn path_e<O: Os>(
     let mut removed_any = false;
     let mut ahead_prior: Option<Option<EngineState>> = None;
     // Remove capture registrations not named by the due record (or all when none due).
-    match remove_capture_entries_except(os, &mut journal, due.as_deref(), true) {
+    let keep = kept_microphones(os, due.as_deref());
+    match remove_capture_entries_except(os, &mut journal, &keep, true) {
         Ok((changed, fails)) => {
             out.changed |= changed;
             removed_any |= changed;
@@ -993,101 +1044,150 @@ pub fn path_e<O: Os>(
         {
             match os.read_capture_endpoint(due_guid) {
                 // keep block structure below
-                Ok(Some(ep)) => match evaluate_capture(&ep, host, mic_apo) {
-                    CaptureVerdict::Ineligible { reason } => {
-                        out.lines.push(format!(
-                            "capture: due microphone {due_guid} skipped ({reason})"
+                Ok(Some(ep)) => {
+                    match judge_due(os, &ep, host, mic_apo, request, journal.as_ref()) {
+                        Err(error) => {
+                            // What was changed on this microphone, or what is there, is unknown:
+                            // nothing of it is touched.
+                            failed = true;
+                            if capture_endpoint_listed(&ep) {
+                                registered_guid = Some(due_guid.to_owned());
+                            }
+                            out.lines.push(format!(
+                                "capture: the settings of {due_guid} could not be planned: {error}"
+                            ));
+                        }
+                        Ok((CaptureVerdict::Ineligible { reason }, _)) if !request.is_empty() => {
+                            failed = true;
+                            if capture_endpoint_listed(&ep) {
+                                registered_guid = Some(due_guid.to_owned());
+                            }
+                            out.lines.push(format!(
+                            "capture: microphone {due_guid} cannot be set up as asked ({reason}); it stays as it was"
                         ));
-                        if capture_endpoint_listed(&ep) {
+                        }
+                        Ok((CaptureVerdict::Ineligible { reason }, _))
+                            if !ep.present && capture_endpoint_listed(&ep) =>
+                        {
+                            // Unplugged says nothing about the microphone: it stays set up for
+                            // when it is plugged in again.
+                            registered_guid = Some(due_guid.to_owned());
+                            was_listed = true;
+                            out.lines.push(format!(
+                                "capture: due microphone {due_guid} is not connected ({reason}); it stays as it was"
+                            ));
+                        }
+                        Ok((CaptureVerdict::Ineligible { reason }, _)) => {
+                            out.lines.push(format!(
+                                "capture: due microphone {due_guid} skipped ({reason})"
+                            ));
+                            if capture_endpoint_listed(&ep) {
+                                let existing = journal
+                                    .as_ref()
+                                    .and_then(|j| capture_entry(j, due_guid))
+                                    .cloned();
+                                match cas_remove_capture_endpoint(
+                                    os,
+                                    due_guid,
+                                    existing.as_ref(),
+                                    true,
+                                ) {
+                                    Ok(changed) => {
+                                        out.changed |= changed;
+                                        removed_any |= changed;
+                                        if let Some(j) = journal.as_mut() {
+                                            j.endpoints.retain(|e| {
+                                                !(e.flow == "capture"
+                                                    && e.guid.eq_ignore_ascii_case(due_guid))
+                                            });
+                                        }
+                                    }
+                                    Err(error) => {
+                                        failed = true;
+                                        out.lines.push(format!(
+                                        "capture: removing ineligible microphone failed: {error}"
+                                    ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok((CaptureVerdict::Eligible(plan), chosen)) => {
+                            was_listed = capture_endpoint_listed(&ep);
                             let existing = journal
                                 .as_ref()
                                 .and_then(|j| capture_entry(j, due_guid))
                                 .cloned();
-                            match cas_remove_capture_endpoint(os, due_guid, existing.as_ref(), true)
-                            {
-                                Ok(changed) => {
-                                    out.changed |= changed;
-                                    removed_any |= changed;
-                                    if let Some(j) = journal.as_mut() {
-                                        j.endpoints.retain(|e| {
-                                            !(e.flow == "capture"
-                                                && e.guid.eq_ignore_ascii_case(due_guid))
-                                        });
+                            let mut blocked = false;
+                            let rebuild =
+                                chosen.as_ref().is_some_and(settings::Plan::needs_restart);
+                            // A switch Windows reads when a program opens the microphone: nothing has
+                            // to be loaded again for it alone.
+                            let switch_only = was_listed
+                                && chosen.is_some()
+                                && !rebuild
+                                && ep.context_key_present
+                                && os.read_capture_com_state().is_ok_and(|com| {
+                                    com_matches(&com, &desired_capture_com_state(dll_path))
+                                });
+                            if plan.needs_composite_write || plan.needs_modes_write || rebuild {
+                                match mark_capture_pending_ahead(os, host) {
+                                    Ok(written) => {
+                                        if let Some(before) = written {
+                                            ahead_prior = Some(before);
+                                        }
                                     }
-                                }
-                                Err(error) => {
-                                    failed = true;
-                                    out.lines.push(format!(
-                                        "capture: removing ineligible microphone failed: {error}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    CaptureVerdict::Eligible(plan) => {
-                        was_listed = capture_endpoint_listed(&ep);
-                        let existing = journal
-                            .as_ref()
-                            .and_then(|j| capture_entry(j, due_guid))
-                            .cloned();
-                        let mut blocked = false;
-                        if plan.needs_composite_write || plan.needs_modes_write {
-                            match mark_capture_pending_ahead(os, host) {
-                                Ok(written) => {
-                                    if let Some(before) = written {
-                                        ahead_prior = Some(before);
-                                    }
-                                }
-                                Err(error) => {
-                                    failed = true;
-                                    blocked = true;
-                                    out.lines.push(format!(
+                                    Err(error) => {
+                                        failed = true;
+                                        blocked = true;
+                                        out.lines.push(format!(
                                         "capture: writing the capture pending state failed: {error}"
                                     ));
+                                    }
                                 }
                             }
-                        }
-                        if !blocked {
-                            let result = register_capture_endpoint(
-                                os,
-                                &ep,
-                                &plan,
-                                &mut journal,
-                                &run_id,
-                                dll_path,
-                                host,
-                                existed_journal,
-                                existing.as_ref(),
-                            );
-                            match result {
-                                Ok(changed) => {
-                                    if !changed && let Some(before) = ahead_prior.take() {
-                                        restore_capture_pending_ahead(os, before);
-                                    }
-                                    out.changed |= changed;
-                                    if changed {
-                                        out.needs_restart = true;
-                                    }
-                                    registered_guid = Some(due_guid.to_owned());
-                                }
-                                Err(error) => {
-                                    failed = true;
-                                    // A microphone registered before this run still is: only
-                                    // this run's writes were taken back.
-                                    if was_listed {
+                            if !blocked {
+                                let result = register_capture_endpoint(
+                                    os,
+                                    &ep,
+                                    &plan,
+                                    &mut journal,
+                                    &run_id,
+                                    dll_path,
+                                    host,
+                                    existed_journal,
+                                    existing.as_ref(),
+                                    chosen.as_ref(),
+                                );
+                                match result {
+                                    Ok(changed) => {
+                                        if !changed && let Some(before) = ahead_prior.take() {
+                                            restore_capture_pending_ahead(os, before);
+                                        }
+                                        out.changed |= changed;
+                                        if changed && !switch_only {
+                                            out.needs_restart = true;
+                                        }
                                         registered_guid = Some(due_guid.to_owned());
                                     }
-                                    if let Some(before) = ahead_prior.take() {
-                                        restore_capture_pending_ahead(os, before);
+                                    Err(error) => {
+                                        failed = true;
+                                        // A microphone registered before this run still is: only
+                                        // this run's writes were taken back.
+                                        if was_listed {
+                                            registered_guid = Some(due_guid.to_owned());
+                                        }
+                                        if let Some(before) = ahead_prior.take() {
+                                            restore_capture_pending_ahead(os, before);
+                                        }
+                                        out.lines.push(format!(
+                                            "capture: registering {due_guid} failed: {error}"
+                                        ));
                                     }
-                                    out.lines.push(format!(
-                                        "capture: registering {due_guid} failed: {error}"
-                                    ));
                                 }
                             }
                         }
                     }
-                },
+                }
                 Ok(None) => {
                     out.lines
                         .push(format!("capture: due microphone {due_guid} is not present"));
@@ -1120,8 +1220,15 @@ pub fn path_e<O: Os>(
             "capture: installing the repair task failed: {error}"
         ));
         if !was_listed {
-            // Roll back this run's new capture registration/context/COM and the pending marker.
-            if let Err(rollback_error) = remove_capture_entries_except(os, &mut journal, None, true)
+            // Roll back this run's new capture registration/context/COM and the pending marker; a
+            // microphone kept from earlier runs stays.
+            let others: Vec<String> = keep
+                .iter()
+                .filter(|guid| Some(guid.as_str()) != due.as_deref())
+                .cloned()
+                .collect();
+            if let Err(rollback_error) =
+                remove_capture_entries_except(os, &mut journal, &others, true)
             {
                 out.lines.push(format!(
                     "capture: rolling back after task install failure failed: {rollback_error}"
@@ -1135,7 +1242,8 @@ pub fn path_e<O: Os>(
             out.needs_restart = false;
         }
     }
-    out.registered = registered_guid.is_some();
+    out.registered = registered_guid.is_some()
+        || (keep.len() > 1 && any_capture_reference_left(os).unwrap_or(true));
     // Persist the capture journal entries only when this run changed capture state; an idempotent
     // path-E run must not rewrite the journal (render idempotency contract).
     let journal_changed = journal != before_journal;
@@ -1159,7 +1267,17 @@ pub fn path_e<O: Os>(
         out.lines.push(format!(
             "capture: registered microphone {} (mode list {})",
             registered_guid.as_deref().unwrap_or(""),
-            capture_mode_list(mic_apo).join(";")
+            match registered_guid
+                .as_deref()
+                .map(|guid| os.read_capture_endpoint(guid))
+            {
+                Some(Ok(Some(ep))) => normalized_list(&ep.capture_modes)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+                _ => capture_mode_list(mic_apo),
+            }
+            .join(";")
         ));
     }
     if out.changed || registered_guid.is_some() || failed {
@@ -1168,6 +1286,141 @@ pub fn path_e<O: Os>(
     }
     out.failed = failed;
     out
+}
+
+/// The due microphone's verdict with the user's choices, stored and asked for now, and the plan of
+/// the values to change for them. Without any choice this is [`evaluate_capture`] alone, and the
+/// registration writes what it always wrote.
+///
+/// # Errors
+/// The record of earlier changes is needed and cannot be used, or a read failed.
+pub(crate) fn judge_due<O: Os>(
+    os: &mut O,
+    ep: &CaptureEndpointSnapshot,
+    host: &HostFacts,
+    mic_apo: MicApo,
+    request: &settings::Request,
+    journal: Option<&Journal>,
+) -> Result<(CaptureVerdict, Option<settings::Plan>), OsError> {
+    let ordinary = evaluate_capture(ep, host, mic_apo);
+    let existing = journal.and_then(|journal| capture_entry(journal, &ep.guid));
+    // The journal keeps a list as strings. Where that would not bring back what is there now, the
+    // record keeps the bytes, whether or not the user chose anything.
+    let inexact = match &ordinary {
+        CaptureVerdict::Eligible(plan) => journal_would_lose(os, &ep.guid, plan, existing)?,
+        CaptureVerdict::Ineligible { .. } => false,
+    };
+    let record = match settings::load(os) {
+        Ok(record) => record,
+        // Without the record an ordinary registration is still an ordinary one.
+        Err(_)
+            if request.is_empty()
+                && !inexact
+                && matches!(ordinary, CaptureVerdict::Eligible(_)) =>
+        {
+            return Ok((ordinary, None));
+        }
+        Err(error) => return Err(error),
+    };
+    let stored = record.entry(Flow::Capture, &ep.guid).map(|e| e.choices);
+    let mut start = stored;
+    let mut request = *request;
+    if request.from_previous_port {
+        let endpoints = os.list_capture_endpoints()?;
+        let facts: Vec<PortFacts<'_>> = endpoints.iter().map(port_facts).collect();
+        // Looked for again here: the app's word that there is one is not enough.
+        let Some(former) = former_port(&ep.guid, &facts) else {
+            return Ok((
+                CaptureVerdict::Ineligible {
+                    reason: "no_previous_port",
+                },
+                None,
+            ));
+        };
+        start = start.or_else(|| record.entry(Flow::Capture, former).map(|e| e.choices));
+        if record.blocks_exclusive(Flow::Capture, former) {
+            request.exclusive_blocked = request.exclusive_blocked.or(Some(true));
+        }
+    }
+    let choices = request.over(start.unwrap_or_default());
+    if stored.is_none()
+        && !inexact
+        && choices == settings::Choices::default()
+        && !request.enhancements
+        && request.exclusive_blocked.is_none()
+    {
+        return Ok((ordinary, None));
+    }
+    let planned =
+        match settings::plan_microphone(os, &record, ep, existing, choices, &request, mic_apo) {
+            Ok(planned) => planned,
+            Err(settings::Refusal::Reason(reason)) => {
+                return Ok((CaptureVerdict::Ineligible { reason }, None));
+            }
+            Err(settings::Refusal::Os(error)) => return Err(error),
+        };
+    Ok(match evaluate_capture(&planned.view, host, mic_apo) {
+        CaptureVerdict::Eligible(plan) => (
+            CaptureVerdict::Eligible(CapturePlan {
+                composite_prior: None,
+                composite_planned: planned
+                    .plan
+                    .final_list(SettingKey::ModeList)
+                    .unwrap_or(plan.composite_planned),
+                already_listed: capture_endpoint_listed(ep),
+                needs_composite_write: false,
+                modes_prior: None,
+                modes_planned: planned.modes,
+                needs_modes_write: false,
+            }),
+            Some(planned.plan),
+        ),
+        refused => (refused, None),
+    })
+}
+
+/// Whether an ordinary registration, whose way back is the journal's lists of strings, would not
+/// give back exactly what is there now: the value's type, its terminators, spaces or an empty list
+/// would be lost, or the journal still holds the list from before one that somebody wrote since.
+fn journal_would_lose<O: Os>(
+    os: &mut O,
+    guid: &str,
+    plan: &CapturePlan,
+    existing: Option<&EndpointEntry>,
+) -> Result<bool, OsError> {
+    for (key, written, prior) in [
+        (
+            SettingKey::ModeList,
+            plan.needs_composite_write,
+            &plan.composite_prior,
+        ),
+        (
+            SettingKey::ModeEffectModes,
+            plan.needs_modes_write,
+            &plan.modes_prior,
+        ),
+    ] {
+        if written
+            && os.read_setting(Flow::Capture, guid, key)?
+                != prior.as_deref().map(settings::RawValue::multi_sz)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(plan.needs_modes_write
+        && existing
+            .and_then(|entry| entry.modes_written.as_ref())
+            .is_some_and(|written| Some(written) != plan.modes_prior.as_ref()))
+}
+
+/// A capture endpoint as the search for a device's former port sees it.
+pub(crate) fn port_facts(ep: &CaptureEndpointSnapshot) -> PortFacts<'_> {
+    PortFacts {
+        endpoint: &ep.guid,
+        container: ep.container_id.as_deref(),
+        registered: capture_endpoint_listed(ep),
+        present: ep.present,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,6 +1434,7 @@ fn register_capture_endpoint<O: Os>(
     host: &HostFacts,
     existed_journal: bool,
     existing_entry: Option<&EndpointEntry>,
+    chosen: Option<&settings::Plan>,
 ) -> Result<bool, OsError> {
     let journal_before = journal.clone();
     let com_before = os.read_capture_com_state()?;
@@ -1199,28 +1453,34 @@ fn register_capture_endpoint<O: Os>(
         dll_path,
         host,
         existing_entry,
+        chosen,
     );
     if let Err(error) = result {
         // Roll back every piece this failed attempt may have written: lists to what this run
-        // found, a newly created context key, capture COM (when it was not already desired), and
-        // the journal itself.
-        let _ = undo_capture_list_writes(os, &ep.guid, plan);
-        if let Some(j) = journal.as_mut() {
-            j.endpoints
-                .retain(|e| !(e.flow == "capture" && e.guid.eq_ignore_ascii_case(&ep.guid)));
+        // found, a newly created context key, capture COM (when it was not already desired and no
+        // list still needs it), and the journal itself.
+        let mut undone = undo_capture_list_writes(os, &ep.guid, plan).is_ok();
+        if let Some(chosen) = chosen {
+            undone &= chosen.undo(os).is_ok();
         }
         if !context_before
             && let Ok(Some(after)) = os.read_capture_endpoint(&ep.guid)
             && !capture_endpoint_listed(&after)
             && after.context_key_present
         {
-            let _ = os.delete_capture_context_keys(&ep.guid);
+            undone &= os.delete_capture_context_keys(&ep.guid).is_ok();
         }
-        if !com_matches(&com_before, &desired) {
+        if !com_matches(&com_before, &desired)
+            && (undone || !any_capture_reference_left(os).unwrap_or(true))
+        {
             let _ = os.restore_capture_com_state(&com_before);
         }
-        restore_capture_journal_after_failure(os, &journal_before, existed_journal);
-        *journal = journal_before;
+        // The journal written ahead is the only note of what could not be taken back: it stays
+        // for `remove` and the next `repair` then.
+        if undone {
+            restore_capture_journal_after_failure(os, &journal_before, existed_journal);
+            *journal = journal_before;
+        }
         return Err(error);
     }
     result
@@ -1236,8 +1496,8 @@ fn register_capture_endpoint_inner<O: Os>(
     dll_path: &str,
     host: &HostFacts,
     existing_entry: Option<&EndpointEntry>,
+    chosen: Option<&settings::Plan>,
 ) -> Result<bool, OsError> {
-    let mut changed = false;
     // Validate DLL path is the compiled-in one (same check as render).
     let desired_dll = decide::dll_path(&host.program_files);
     let dll_str = desired_dll.to_string_lossy().into_owned();
@@ -1247,59 +1507,82 @@ fn register_capture_endpoint_inner<O: Os>(
     let Some(sid) = host.console_user_sid.clone() else {
         return Err(OsError::new("capture console sid", 5));
     };
+    let desired = desired_capture_com_state(dll_path);
+    let current_com = os.read_capture_com_state()?;
+    let com_stale = !com_matches(&current_com, &desired);
+    let context_existed = os
+        .read_capture_endpoint(&ep.guid)?
+        .ok_or(OsError::new("capture endpoint gone", 2))?
+        .context_key_present;
+    // Idempotent path-E run: nothing to write but, at most, the context key's DACL; do not touch
+    // the journal.
+    if !com_stale
+        && context_existed
+        && !plan.needs_composite_write
+        && !plan.needs_modes_write
+        && existing_entry.is_some()
+        && match chosen {
+            Some(chosen) => !chosen.changes_anything(),
+            None => {
+                matches!(normalized_list(&ep.composite_mfx), Ok(Some(ref l)) if l == &plan.composite_planned)
+                    && matches!(normalized_list(&ep.capture_modes), Ok(Some(ref l)) if l == &plan.modes_planned)
+            }
+        }
+    {
+        return Ok(os.ensure_capture_context_keys(&ep.guid, &sid)?.changed);
+    }
     if journal.is_none() {
         *journal = Some(new_journal(run_id, dll_path));
     }
     let j = journal.as_mut().ok_or(OsError::new("capture journal", 5))?;
-    // COM registration (only if not matching desired).
-    let desired = desired_capture_com_state(dll_path);
-    let current_com = os.read_capture_com_state()?;
-    if !com_matches(&current_com, &desired) {
+    if com_stale {
         if !j.capture_com_written {
             j.capture_com_prior = Some(current_com.clone());
             j.capture_com_written = true;
         }
         j.capture_com_changed_by_run = Some(run_id.to_owned());
-        os.write_capture_com(dll_path)?;
-        let after = os.read_capture_com_state()?;
-        if !com_matches(&after, &desired) {
-            if let Some(prior) = j.capture_com_prior.clone() {
-                let _ = os.restore_capture_com_state(&prior);
-            }
-            return Err(OsError::new("capture COM read-back", 13));
-        }
-        changed = true;
     }
-    // Context keys with protected DACL.
-    let ctx = os.ensure_capture_context_keys(&ep.guid, &sid)?;
-    if ctx.changed {
-        changed = true;
-    }
-    // Idempotent path-E run: nothing to write and nothing changed; do not touch the journal.
-    if !changed
-        && !plan.needs_composite_write
-        && !plan.needs_modes_write
-        && existing_entry.is_some()
-        && matches!(normalized_list(&ep.composite_mfx), Ok(Some(ref l)) if l == &plan.composite_planned)
-        && matches!(normalized_list(&ep.capture_modes), Ok(Some(ref l)) if l == &plan.modes_planned)
-    {
-        return Ok(false);
-    }
-    // Journal entry before writing lists. `context_created` stays true across re-registrations
-    // when we created the key originally (or recreated a deleted one now); a key that existed
-    // before any CrossFX run is never ours to delete.
+    // The journal comes before everything it describes. `context_created` in particular is
+    // written before the key is made: a run cut short in between would otherwise leave a key that
+    // the next one takes for somebody else's and never deletes. It stays true across
+    // re-registrations when we created the key originally (or recreate a deleted one now); a key
+    // that existed before any CrossFX run is never ours to delete.
     let mut entry = capture_entry_from_plan(&ep.guid, plan, ep, existing_entry, run_id);
-    if !ctx.existed {
+    if !context_existed {
         entry.context_created = true;
         entry.context_prior_existed = false;
     } else if existing_entry.is_none() {
         entry.context_created = false;
         entry.context_prior_existed = true;
     }
+    if let Some(chosen) = chosen {
+        // From here on the settings record holds the way back of both lists. It is on disk before
+        // the journal lets go of what it knew about the mode list, so one of them always knows. The
+        // journal keeps an ordinary entry, which an older helper can still take out.
+        chosen.write_ahead(os)?;
+        entry.composite_written = vec![CAPTURE_CLSID.to_owned()];
+        entry.modes_prior = None;
+        entry.modes_written = None;
+    }
     j.endpoints
         .retain(|e| !(e.flow == "capture" && e.guid == ep.guid));
-    j.endpoints.push(entry.clone());
+    j.endpoints.push(entry);
     write_capture_journal(os, j)?;
+    let mut changed = false;
+    // COM registration (only if not matching desired), before any list names the class.
+    if com_stale {
+        os.write_capture_com(dll_path)?;
+        if !com_matches(&os.read_capture_com_state()?, &desired) {
+            return Err(OsError::new("capture COM read-back", 13));
+        }
+        changed = true;
+    }
+    // Context keys with protected DACL.
+    changed |= os.ensure_capture_context_keys(&ep.guid, &sid)?.changed;
+    if let Some(chosen) = chosen {
+        chosen.write_values(os)?;
+        changed |= chosen.changes_anything();
+    }
     // Write the sole composite MFX list and the mode list, read back; the caller undoes a mismatch.
     if plan.needs_composite_write {
         let fresh = os
@@ -1408,6 +1691,8 @@ fn undo_capture_list_writes<O: Os>(
 }
 
 fn revert_capture_endpoint<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<(), OsError> {
+    let gone = os.read_capture_endpoint(&entry.guid)?.is_none();
+    settings::restore(os, Flow::Capture, &entry.guid, gone)?;
     if let Ok(Some(ep)) = os.read_capture_endpoint(&entry.guid)
         && matches!(normalized_list(&ep.composite_mfx), Ok(Some(ref l)) if l == &entry.composite_written)
     {
@@ -1431,7 +1716,7 @@ fn revert_capture_endpoint<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<(
 /// The hidden SYSTEM verb `task-c` (executed by the scheduled task `CrossFX Engine Repair`):
 /// reads the console user's `mic_apo_due` once. Absent/unreadable/no console user → no change.
 /// Empty → removes every capture registration. A GUID X → removes every capture registration
-/// except X (never adds). Never restarts Audiosrv, never writes `Disable_SysFx` or vendor values,
+/// except X and those `mic_apo_keep` names as only unplugged (never adds). Never restarts Audiosrv, never writes `Disable_SysFx` or vendor values,
 /// never touches foreign CLSIDs; with a missing/tampered journal it performs a bounded rescan
 /// removing only our CLSID from capture `,14` and leaves the mode list alone (safe direction).
 pub fn task_c<O: Os>(os: &mut O, mic_apo: MicApo) -> CaptureReport {
@@ -1464,7 +1749,8 @@ pub fn task_c<O: Os>(os: &mut O, mic_apo: MicApo) -> CaptureReport {
     let journal_valid = load_capture_journal(os);
     let had_journal = journal_valid.is_some();
     let mut journal = journal_valid;
-    match remove_capture_entries_except(os, &mut journal, keep.as_deref(), had_journal) {
+    let keep = kept_microphones(os, keep.as_deref());
+    match remove_capture_entries_except(os, &mut journal, &keep, had_journal) {
         Ok((changed, failed)) => {
             out.changed = changed;
             out.failed = failed > 0;
@@ -1584,7 +1870,10 @@ pub fn cleanup_for_removal<O: Os>(
         // Full removal: CAS-remove every capture entry/endpoint, verify zero references, then
         // remove capture COM/context keys/task. Cleanup is decided by zero remaining references,
         // never by a removed_any flag; on partial failure the journal keeps the failed entries.
-        match remove_capture_entries_except(os, &mut journal, None, true) {
+        if settings::unreadable(os) {
+            out.lines.push(settings::UNREADABLE.to_owned());
+        }
+        match remove_capture_entries_except(os, &mut journal, &[], true) {
             Ok((c, fails)) => {
                 changed |= c;
                 if fails > 0 {
@@ -1717,6 +2006,8 @@ pub struct CaptureEndpointDocument {
     /// This capture endpoint lists the capture CLSID while its registration waits for Audiosrv to
     /// restart.
     pub restart_pending: bool,
+    /// What the user can agree to beyond the registration, and what they did.
+    pub setup: MicrophoneOffers,
 }
 
 /// Plan/status JSON microphone document.
@@ -1740,6 +2031,10 @@ pub struct MicrophoneDocument {
     pub planned_modes: Option<Vec<String>>,
     /// The due microphone is listed while its registration waits for an Audiosrv restart.
     pub restart_pending: bool,
+    /// The due microphone's [`CaptureEndpointDocument::setup`]; `null` when it is not there.
+    pub setup: Option<MicrophoneOffers>,
+    /// The microphones `mic_apo_keep` names: they stay registered while unplugged.
+    pub kept: Vec<String>,
 }
 
 /// Read-only plan/status capture documents (`capture_endpoints`, `microphone`).
@@ -1747,6 +2042,7 @@ pub fn plan_capture<O: Os>(
     os: &mut O,
     host: &HostFacts,
     mic_apo: MicApo,
+    view: &offers::RecordView,
 ) -> Result<(Vec<CaptureEndpointDocument>, MicrophoneDocument), OsError> {
     let endpoints = os.list_capture_endpoints()?;
     let aud = os.audiosrv_status().unwrap_or_default();
@@ -1779,10 +2075,13 @@ pub fn plan_capture<O: Os>(
         listed: bool,
         planned_composite: Option<Vec<String>>,
         planned_modes: Option<Vec<String>>,
+        setup: Option<MicrophoneOffers>,
     }
     let mut due_eval: Option<DueEval> = None;
     for ep in &endpoints {
-        let verdict = evaluate_capture(ep, host, mic_apo);
+        // With the choices on record: a microphone set up beside its maker's effects is eligible.
+        let verdict = offers::verdict(os, ep, host, mic_apo, &settings::Request::default());
+        let setup = offers::microphone_offers(os, ep, &endpoints, host, mic_apo, view);
         let (eligible, reason, planned_composite, planned_modes) = match verdict {
             CaptureVerdict::Eligible(plan) => (
                 true,
@@ -1803,6 +2102,7 @@ pub fn plan_capture<O: Os>(
                 listed,
                 planned_composite: planned_composite.clone(),
                 planned_modes: planned_modes.clone(),
+                setup: Some(setup.clone()),
             });
         }
         docs.push(CaptureEndpointDocument {
@@ -1817,6 +2117,7 @@ pub fn plan_capture<O: Os>(
             planned_composite,
             planned_modes,
             restart_pending: capture_pending && listed,
+            setup,
         });
     }
     let shipped = mic_apo != MicApo::None;
@@ -1826,6 +2127,7 @@ pub fn plan_capture<O: Os>(
         listed,
         planned_composite,
         planned_modes,
+        setup,
     } = match due_eval {
         Some(found) => found,
         None => {
@@ -1840,6 +2142,7 @@ pub fn plan_capture<O: Os>(
                 listed: false,
                 planned_composite: None,
                 planned_modes: None,
+                setup: None,
             }
         }
     };
@@ -1854,6 +2157,11 @@ pub fn plan_capture<O: Os>(
         planned_composite,
         planned_modes,
         restart_pending,
+        setup,
+        kept: os
+            .read_mic_apo_keep()
+            .map(|text| parse_keep(&text))
+            .unwrap_or_default(),
     };
     Ok((docs, microphone))
 }
@@ -1921,6 +2229,24 @@ pub fn journal_entry_valid(entry: &EndpointEntry, seen_guid: bool, duplicate: bo
 mod capture_tests {
     use super::*;
     use crate::fake::{FakeOs, bare_endpoint};
+
+    /// Path E as an ordinary run: nothing asked for beyond the registration.
+    fn path_e(
+        os: &mut FakeOs,
+        host: &HostFacts,
+        dll_path: &str,
+        run_id: Option<&str>,
+        mic_apo: MicApo,
+    ) -> CaptureReport {
+        super::path_e(
+            os,
+            host,
+            dll_path,
+            run_id,
+            mic_apo,
+            &settings::Request::default(),
+        )
+    }
     use crate::os::{CaptureEndpointSnapshot, ComState, FxValue, desired_capture_com_state};
     use std::collections::BTreeMap;
 
@@ -1944,6 +2270,8 @@ mod capture_tests {
             capture_modes: FxValue::Absent,
             format_channels: FxValue::Present(2),
             context_key_present: false,
+            container_id: None,
+            present: true,
         }
     }
 
@@ -2062,7 +2390,14 @@ mod capture_tests {
             }
         );
         let mut m = mic(A);
-        m.format_channels = FxValue::Present(4);
+        for channels in [1, 4, 8] {
+            m.format_channels = FxValue::Present(channels);
+            assert!(!matches!(
+                evaluate_capture(&m, &h, MicApo::Default),
+                CaptureVerdict::Ineligible { .. }
+            ));
+        }
+        m.format_channels = FxValue::Present(9);
         assert_eq!(
             evaluate_capture(&m, &h, MicApo::Default),
             CaptureVerdict::Ineligible {
@@ -2342,7 +2677,8 @@ mod capture_tests {
             fake.capture_endpoints[0].composite_mfx,
             FxValue::Present(vec![CAPTURE_CLSID.to_owned()])
         );
-        let (_, microphone) = plan_capture(&mut fake, &h, MicApo::Default).expect("plan");
+        let view = offers::record_view(&mut fake);
+        let (_, microphone) = plan_capture(&mut fake, &h, MicApo::Default, &view).expect("plan");
         assert_eq!(microphone.due.as_deref(), Some(A));
         assert!(microphone.listed);
         assert!(microphone.restart_pending);

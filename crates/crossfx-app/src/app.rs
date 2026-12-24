@@ -56,6 +56,7 @@ pub(crate) mod apo;
 mod device_notices;
 mod driver;
 pub mod driver_setup;
+pub(crate) mod effect_setup;
 mod hotkeys;
 mod mcp;
 #[cfg(test)]
@@ -830,6 +831,11 @@ pub struct App {
     /// the one selected as they started a set-up, repair or removal of its effect. Only that word
     /// moves or clears `mic_apo_due` over a microphone; one Windows made the default does not.
     users_microphone: Option<String>,
+    /// The microphone a set-up or repair of its effect is about, from its start until the engine
+    /// has seen its end ([`effect_setup`]).
+    microphone_run: Option<effect_setup::MicrophoneRun>,
+    /// The options of CrossFX's effect on a device: the helper's plan, the dialog, the choices.
+    effect_setup: effect_setup::EffectSetups,
     /// Notice A10 was already raised this run (once per run, APO effective with microphone
     /// processing off).
     apo_calls_notified: bool,
@@ -1031,6 +1037,8 @@ impl App {
             apo_busy: false,
             apo_completion_pending: false,
             users_microphone: None,
+            microphone_run: None,
+            effect_setup: effect_setup::EffectSetups::new(persist),
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new_loaded(persist && cfg!(windows)),
         };
@@ -1210,6 +1218,7 @@ impl App {
         self.tend_alerts(now);
         // A finished elevated helper run, with or without an engine (rev 4 R4-D42).
         self.poll_apo_helper();
+        self.poll_effect_setup();
         self.poll_driver_setup(now);
 
         let Some(engine) = self.engine.as_mut() else {
@@ -1597,6 +1606,11 @@ impl App {
             // `mic_apo_due` record; a change of the due microphone wakes the removal task.
             AudioToUi::ApoMicrophone(snapshot) => {
                 if self.apo_microphone != snapshot {
+                    self.state.capture_meters = snapshot
+                        .as_ref()
+                        .filter(|snapshot| snapshot.path == "apo")
+                        .map(|snapshot| snapshot.meters)
+                        .unwrap_or_default();
                     self.apo_microphone = snapshot;
                     self.clear_apo_completion_when_resolved();
                     self.refresh_microphone_cable();
@@ -4374,6 +4388,8 @@ impl App {
             apo_busy: false,
             apo_completion_pending: false,
             users_microphone: None,
+            microphone_run: None,
+            effect_setup: effect_setup::EffectSetups::new(false),
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new(false),
         };
@@ -7111,6 +7127,27 @@ impl App {
                 self.start_input_apo_remove();
                 state.modes = self.modes_pane();
             }
+            // The options of the effect on one device. A tick is only kept; the dialog's own
+            // button is the user's Yes, and the administrator prompt follows it.
+            A::OpenEffectSetup(side) => {
+                state.mode_details = None;
+                state.input_mode_details = None;
+                self.open_effect_setup(*side);
+                self.copy_effect_setup(state);
+            }
+            A::EffectSetup(action) => {
+                use crossfx_ui::dialogs::effect_setup::EffectSetupAction as E;
+                match action {
+                    E::Close => self.close_effect_setup(),
+                    E::Tick(consent) => self.tick_effect_setup(*consent),
+                    E::Apply => self.apply_effect_setup(),
+                    E::Reread => self.reread_effect_setup(),
+                    // The pane asks for the removal by its own action, with its question.
+                    E::Remove => {}
+                }
+                self.copy_effect_setup(state);
+                state.modes = self.modes_pane();
+            }
             A::ShowInputDetails(entry) => state.input_mode_details = Some(*entry),
             A::CloseInputModeDetails => state.input_mode_details = None,
             // The window asks its confirmation before these reach here (rev 4 R4-D42); the
@@ -7344,6 +7381,7 @@ impl App {
         state.refresh_mcp_copied(Instant::now());
         // Settings ▸ Experimental ▸ «Режим звука»: the choice and what the engine made of it.
         self.copy_audio_mode(state);
+        self.copy_effect_setup(state);
         if state.device_effects_open {
             state.device_effects = self.device_effects_pane();
         }
@@ -7453,7 +7491,15 @@ impl App {
                 raw: facts.and_then(|facts| facts.raw),
                 level_db: facts.and_then(|facts| facts.level_db),
             },
-            processing: self.state.input_active,
+            // In the capture APO path the lane also counts as processing while the effect's live
+            // meters are shown: only a stream of CrossFX's own says how it opened the microphone,
+            // and only that one is measured.
+            processing: self.state.input_active
+                && (capture_apo.is_none()
+                    || self
+                        .audio_status_for(DeviceDirection::Input)
+                        .capture_raw
+                        .is_some()),
             channels: self.audio_status_for(DeviceDirection::Input).channels,
             meters,
             playing,
@@ -7709,7 +7755,10 @@ impl App {
         if self.in_lane_depth > 0 {
             return;
         }
-        let hold = self.wizard_holds_microphone || self.meters_watch_the_microphone();
+        // Not while the elevated helper runs: it does not restart the audio service, which would
+        // load the effect anew, while anybody records.
+        let hold =
+            !self.apo_busy && (self.wizard_holds_microphone || self.meters_watch_the_microphone());
         if hold != self.microphone_held {
             self.microphone_held = hold;
             self.send(UiToAudio::KeepInputAwake(hold));
@@ -14691,6 +14740,32 @@ mod tests {
             NONE,
             "the meters are still in sight, so KeepInputAwake stays held"
         );
+    }
+
+    /// The live meters of the effect inside Windows show the processed microphone: the wizard
+    /// begins only on a stream of CrossFX's own.
+    #[test]
+    fn the_wizard_does_not_measure_the_live_meters_of_the_capture_effect() {
+        let (mut app, _engine, _dir, _) = calibrating(IN);
+        let heard = Meters::default();
+        assert!(app.state.input_active);
+        assert!(app.calibration_lane(&heard, false).processing);
+        app.apo_microphone = Some(crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        });
+        assert!(!app.calibration_lane(&heard, false).processing);
+        for raw in [true, false] {
+            app.receive(AudioToUi::Status {
+                direction: IN,
+                status: crossfx_core::AudioStatus {
+                    capture_raw: Some(raw),
+                    ..status(true)
+                },
+            });
+            assert!(app.calibration_lane(&heard, false).processing);
+        }
     }
 
     #[test]

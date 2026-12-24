@@ -102,6 +102,7 @@ use crate::os::{
     EndpointSnapshot, EngineState, FxList, FxValue, HostFacts, JOURNAL_SCHEMA, Journal,
     JournalRead, NativeArch, OUTCOME_NOTHING, Os, OsError, RegData, desired_com_state,
 };
+use crate::settings::{self, Flow, RawValue, Record, RecordRead, SettingKey};
 
 const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const SAC_KEY: &str = r"SYSTEM\CurrentControlSet\Control\CI\Policy";
@@ -1954,7 +1955,66 @@ fn read_capture_endpoint_inner(
         capture_modes,
         format_channels,
         context_key_present,
+        container_id: reg_get_raw_on(
+            HKEY_LOCAL_MACHINE,
+            &props,
+            crossfx_core::apo_vendor::PKEY_CONTAINER_ID,
+        )
+        .ok()
+        .flatten()
+        .filter(|(kind, _)| *kind == REG_BINARY.0)
+        .and_then(|(_, bytes)| crossfx_core::apo_vendor::container_id(&bytes)),
+        // The low bits are the DEVICE_STATE_* value, the high ones Windows' own; "not present"
+        // and "unplugged" are the two that say the device is not there.
+        present: reg_read_dword(HKEY_LOCAL_MACHINE, &endpoint_key, "DeviceState")
+            .is_some_and(|state| matches!(state & 0xF, 1 | 2)),
     }))
+}
+
+/// Write a text value into a key only administrators may write, flush it and read it back.
+fn write_protected_text(
+    path: &str,
+    access: journal::KeyAccess,
+    name: &str,
+    text: String,
+) -> Result<(), OsError> {
+    let mut key = ProtectedKey::open(path, access)
+        .map_err(|error| journal_error("ProtectedKey::open(journal)", error))?;
+    key.write(name, &RegValue::Sz(text.clone()))
+        .map_err(|error| journal_error("RegSetValueExW(journal)", error))?;
+    key.flush()
+        .map_err(|error| journal_error("RegFlushKey(journal)", error))?;
+    let read_back = key
+        .read(name)
+        .map_err(|error| journal_error("RegQueryValueExW(journal)", error))?;
+    match read_back {
+        Some(RegValue::Sz(read)) if read == text => Ok(()),
+        _ => Err(OsError::new("journal read-back", 0)),
+    }
+}
+
+/// The key one of the compiled-in endpoint values lives in; `None` for a name that is not an
+/// endpoint's.
+fn setting_path(flow: Flow, guid: &str, key: SettingKey) -> Option<String> {
+    if !decide::is_braced_guid(guid) || !key.allowed_on(flow) {
+        return None;
+    }
+    Some(match (flow, key.in_fx_properties()) {
+        (Flow::Capture, true) => capture_fx_path(guid),
+        (Flow::Capture, false) => capture_props_path(guid),
+        (Flow::Render, true) => endpoint_fx_path(guid),
+        (Flow::Render, false) => endpoint_props_path(guid),
+    })
+}
+
+/// A value of the console user's `HKCU\Software\CrossFX\Mode`; `None` when absent, unreadable or
+/// nobody is at the console. No SYSTEM fallback (see `console_user_sid`).
+fn read_console_mode_value(name: &str) -> Option<String> {
+    let sid = console_user_sid()?;
+    if !sid.starts_with("S-1-") {
+        return None;
+    }
+    reg_read_sz(HKEY_USERS, &format!(r"{sid}\{MODE_KEY_SUFFIX}"), name)
 }
 
 fn capture_clsid() -> &'static str {
@@ -2559,19 +2619,7 @@ impl Os for WindowsOs {
     fn write_journal(&mut self, journal: &Journal) -> Result<(), OsError> {
         let json = serde_json::to_string(journal)
             .map_err(|_| OsError::new("serde_json::to_string(journal)", 0))?;
-        let mut key = ProtectedKey::open(APO_JOURNAL_KEY, journal::ADMIN_ONLY)
-            .map_err(|error| journal_error("ProtectedKey::open(journal)", error))?;
-        key.write(JOURNAL_VALUE, &RegValue::Sz(json.clone()))
-            .map_err(|error| journal_error("RegSetValueExW(journal)", error))?;
-        key.flush()
-            .map_err(|error| journal_error("RegFlushKey(journal)", error))?;
-        let read_back = key
-            .read(JOURNAL_VALUE)
-            .map_err(|error| journal_error("RegQueryValueExW(journal)", error))?;
-        match read_back {
-            Some(RegValue::Sz(text)) if text == json => Ok(()),
-            _ => Err(OsError::new("journal read-back", 0)),
-        }
+        write_protected_text(APO_JOURNAL_KEY, journal::ADMIN_ONLY, JOURNAL_VALUE, json)
     }
 
     fn delete_journal(&mut self) -> Result<(), OsError> {
@@ -2971,14 +3019,86 @@ impl Os for WindowsOs {
 
     fn read_mic_apo_due(&mut self) -> Option<String> {
         // `None` = absent/unreadable/no console user: path E and task C treat it as no change.
-        // No SYSTEM `S-1-5-18` fallback (see `console_user_sid`): SYSTEM's hive is not the
-        // console user's record.
-        let sid = console_user_sid()?;
-        if !sid.starts_with("S-1-") {
-            return None;
+        read_console_mode_value("mic_apo_due")
+    }
+
+    fn read_mic_apo_keep(&mut self) -> Option<String> {
+        read_console_mode_value("mic_apo_keep")
+    }
+
+    fn read_apo_output_due(&mut self) -> Option<String> {
+        read_console_mode_value("apo_output_due")
+    }
+
+    fn read_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+    ) -> Result<Option<RawValue>, OsError> {
+        let path =
+            setting_path(flow, guid, key).ok_or(OsError::new("endpoint setting name", 87))?;
+        reg_get_raw_on(HKEY_LOCAL_MACHINE, &path, key.value_name())
+            .map(|value| value.map(|(kind, bytes)| RawValue { kind, bytes }))
+            .map_err(|code| OsError::new("RegQueryValueExW(endpoint setting)", code))
+    }
+
+    fn write_setting(
+        &mut self,
+        flow: Flow,
+        guid: &str,
+        key: SettingKey,
+        value: Option<&RawValue>,
+    ) -> Result<(), OsError> {
+        let path =
+            setting_path(flow, guid, key).ok_or(OsError::new("endpoint setting name", 87))?;
+        match reg_key_exists(HKEY_LOCAL_MACHINE, &path) {
+            Ok(true) => {}
+            Ok(false) => return Err(OsError::new("endpoint setting key", 2)),
+            Err(code) => return Err(OsError::new("RegOpenKeyExW(endpoint setting)", code)),
         }
-        let path = format!(r"{sid}\{MODE_KEY_SUFFIX}");
-        reg_read_sz(HKEY_USERS, &path, "mic_apo_due")
+        match value {
+            Some(value) => reg_set_bytes(
+                HKEY_LOCAL_MACHINE,
+                &path,
+                key.value_name(),
+                REG_VALUE_TYPE(value.kind),
+                &value.bytes,
+            ),
+            None => reg_delete_value(HKEY_LOCAL_MACHINE, &path, key.value_name()),
+        }
+    }
+
+    fn read_settings_record(&mut self) -> Result<RecordRead, OsError> {
+        let value = reg_get_raw_on(
+            HKEY_LOCAL_MACHINE,
+            settings::RECORD_KEY,
+            settings::RECORD_VALUE,
+        )
+        .map_err(|code| OsError::new("RegQueryValueExW(endpoint settings)", code))?;
+        Ok(match value {
+            None => RecordRead::Absent,
+            Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .map_or(RecordRead::Unreadable, RecordRead::Present),
+            Some(_) => RecordRead::Unreadable,
+        })
+    }
+
+    fn write_settings_record(&mut self, record: &Record) -> Result<(), OsError> {
+        let json = serde_json::to_string(record)
+            .map_err(|_| OsError::new("serde_json::to_string(endpoint settings)", 0))?;
+        write_protected_text(
+            settings::RECORD_KEY,
+            journal::RECORD_ACCESS,
+            settings::RECORD_VALUE,
+            json,
+        )
+    }
+
+    fn delete_settings_record(&mut self) -> Result<(), OsError> {
+        ProtectedKey::delete_key(settings::RECORD_KEY)
+            .map_err(|error| journal_error("delete endpoint settings record", error))
     }
 
     fn read_capture_com_state(&mut self) -> Result<ComState, OsError> {

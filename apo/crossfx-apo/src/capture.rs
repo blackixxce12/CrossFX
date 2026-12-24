@@ -7,17 +7,18 @@
 //! `IApoAuxiliaryInputConfiguration` and `IApoAuxiliaryInputRT` (the render object answers
 //! `E_NOINTERFACE` for all four). The AEC interfaces exist only on this capture object.
 //!
-//! * Processing runs only in the mode the build constant `MIC_APO` selects (DEFAULT for 1.2.0)
-//!   and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
+//! * Processing runs only in the modes the build constant `MIC_APO` selects (DEFAULT, and RAW
+//!   where the microphone's mode list names it) and only when the CAPX `User` capture blob is live and engaged at `LockForProcess`; every
 //!   other mode / format / lock is bit-exact pass-through. Out-of-scope microphone formats
-//!   (outside float32 16–192 kHz 1–2 channels) are accepted `S_OK` as pass-through and reported
+//!   (outside float32 8–384 kHz 1–8 channels) are accepted `S_OK` as pass-through and reported
 //!   `unsupported_format`.
 //! * `GetEffectsList` reports one non-controllable capture discovery GUID and never an AEC GUID.
 //! * One non-RT watcher thread runs per locked processing-mode object (same hardened lifecycle as
 //!   the render object): `RegNotifyChangeKeyValue` on the endpoint's `User` key, 250 ms poll when
 //!   the key is absent, 1 s tick, re-read through CAPX, fail-closed decode, publish through a
-//!   wait-free triple buffer, write the `CFXJ` capture heartbeat to the `Volatile` store. No
-//!   meters value is written by the capture object.
+//!   wait-free triple buffer, write the `CFXJ` capture heartbeat to the `Volatile` store. While
+//!   the blob asks for them, the same thread wakes some thirty times a second and writes the
+//!   `CFXN` live meters, which `APOProcess` hands it through a triple buffer of their own.
 //! * `AcceptInput` (render-side thread, not synchronised with `APOProcess`) copies the packet,
 //!   the `BUFFER_SILENT` flag and the QPC time stamp (only when the property signature is
 //!   `'ACP2'`) into a preallocated wait-free SPSC packet ring. `APOProcess` drains it into the
@@ -35,10 +36,12 @@ use std::sync::{Arc, Mutex};
 
 use crossfx_core::apo::{
     APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_DISCOVERY_GUID_U128, APO_CAPTURE_FMTID_U128,
-    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CAPTURE_REFERENCE_ID_MAX,
-    APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, ApoAckState, ApoCaptureBlob, ApoCaptureHeartbeat,
-    CLSID_CAPTURE_APO_U128, EchoVerdict, MIC_APO, decode_capture_blob, encode_capture_heartbeat,
-    mic_apo_processes,
+    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_METERS_PID, APO_CAPTURE_MODE_RAW,
+    APO_CAPTURE_PARAMS_PID, APO_CAPTURE_RAW_HEARTBEAT_PID, APO_CAPTURE_RAW_METERS_PID,
+    APO_CAPTURE_REFERENCE_ID_MAX, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, ApoAckState,
+    ApoCaptureBlob, ApoCaptureHeartbeat, ApoCaptureMeters, CLSID_CAPTURE_APO_U128, EchoVerdict,
+    MIC_APO, capture_channels_in_scope, decode_capture_blob, encode_capture_heartbeat,
+    encode_capture_meters, mic_apo_processes,
 };
 use triple_buffer::TripleBuffer;
 use windows::Win32::Foundation::{
@@ -60,7 +63,7 @@ use windows::Win32::Media::Audio::Apo::{
     IAudioProcessingObjectNotifications, IAudioProcessingObjectNotifications_Vtbl,
     IAudioProcessingObjectRT, IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects,
     IAudioSystemEffects_Vtbl, IAudioSystemEffects2, IAudioSystemEffects2_Vtbl,
-    IAudioSystemEffects3, IAudioSystemEffects3_Vtbl,
+    IAudioSystemEffects3, IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::Media::Audio::{
     AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER, AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_VOLATILE,
@@ -69,12 +72,12 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Variant::{VARENUM, VT_BLOB};
+use windows::Win32::System::Variant::{VARENUM, VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore_Vtbl;
 use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR};
 
 use crate::LIVE;
-use crate::capture_shell::{CaptureShell, MAX_QUANTUM_FRAMES, MAX_RATE, MIN_RATE};
+use crate::capture_shell::{CORE_RATE, CaptureShell, MAX_QUANTUM_FRAMES, MAX_RATE, MIN_RATE};
 
 const CLSID_CAPTURE_APO: GUID = GUID::from_u128(CLSID_CAPTURE_APO_U128);
 const CONTEXT_GUID: GUID = GUID::from_u128(APO_CONTEXT_GUID_U128);
@@ -94,11 +97,39 @@ static HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
     fmtid: PARAMS_FMTID,
     pid: APO_CAPTURE_HEARTBEAT_PID,
 };
+static METERS_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_METERS_PID,
+};
+static RAW_METERS_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_RAW_METERS_PID,
+};
+static RAW_HEARTBEAT_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PARAMS_FMTID,
+    pid: APO_CAPTURE_RAW_HEARTBEAT_PID,
+};
 /// Monotonic `LockForProcess` serial shared across the DLL's objects.
 static LOCK_SERIAL: AtomicU32 = AtomicU32::new(0);
 
-/// `ACP2` (the `APO_CONNECTION_PROPERTY_V2` signature).
-const SIGNATURE_ACP2: u32 = 0x3250_4341;
+/// `APO_CONNECTION_PROPERTY_V2_SIGNATURE`: the C literal `'ACP2'`, whose first character is the
+/// number's highest byte.
+const SIGNATURE_ACP2: u32 = u32::from_be_bytes(*b"ACP2");
+
+/// The QPC stamp of a connection property that may be an `APO_CONNECTION_PROPERTY_V2`.
+///
+/// # Safety
+/// `connection` must point to a readable property, of the length its signature says; it need not
+/// be aligned.
+unsafe fn qpc_stamp(connection: *const APO_CONNECTION_PROPERTY) -> Option<u64> {
+    // SAFETY: the caller's promise; the longer structure is read only where it is one.
+    unsafe {
+        let property = core::ptr::read_unaligned(connection);
+        (property.u32Signature == SIGNATURE_ACP2).then(|| {
+            core::ptr::read_unaligned(connection.cast::<APO_CONNECTION_PROPERTY_V2>()).u64QPCTime
+        })
+    }
+}
 
 #[inline]
 fn now_filetime() -> u64 {
@@ -295,8 +326,6 @@ struct CaptureNonRt {
     applied_minor: u16,
     reference_id: [u16; APO_CAPTURE_REFERENCE_ID_MAX],
     reference_len: u16,
-    fallback_reference_id: [u16; APO_CAPTURE_REFERENCE_ID_MAX],
-    fallback_len: u16,
     ref_format: Option<(bool, u32, usize)>,
     aux_id: u32,
     aux_active: bool,
@@ -322,8 +351,7 @@ impl Default for CaptureNonRt {
             applied_minor: 0,
             reference_id: [0; APO_CAPTURE_REFERENCE_ID_MAX],
             reference_len: 0,
-            fallback_reference_id: [0; APO_CAPTURE_REFERENCE_ID_MAX],
-            fallback_len: 0,
+
             ref_format: None,
             aux_id: 0,
             aux_active: false,
@@ -368,6 +396,11 @@ struct CaptureShared {
     qpc_freq: AtomicU64,
     tb_in: UnsafeCell<triple_buffer::Input<ApoCaptureBlob>>,
     tb_out: UnsafeCell<triple_buffer::Output<ApoCaptureBlob>>,
+    /// Written by `APOProcess` alone, read by the watcher with `non_rt` held.
+    meters_in: UnsafeCell<triple_buffer::Input<ApoCaptureMeters>>,
+    meters_out: UnsafeCell<triple_buffer::Output<ApoCaptureMeters>>,
+    /// How often `meters_in` was written: what the watcher tells new meters by.
+    meters_count: AtomicU64,
     shell: UnsafeCell<Option<CaptureShell>>,
     ref_ring: UnsafeCell<Option<RefRing>>,
 }
@@ -382,6 +415,7 @@ unsafe impl Sync for CaptureShared {}
 impl CaptureShared {
     fn new() -> Arc<Self> {
         let (tb_in, tb_out) = TripleBuffer::new(&ApoCaptureBlob::default()).split();
+        let (meters_in, meters_out) = TripleBuffer::new(&ApoCaptureMeters::default()).split();
         let mut freq: i64 = 0;
         // SAFETY: plain out-pointer query; user-mode.
         let ok = unsafe { QueryPerformanceFrequency(&raw mut freq) }.is_ok() && freq > 0;
@@ -412,6 +446,9 @@ impl CaptureShared {
             qpc_freq: AtomicU64::new(if ok { freq as u64 } else { 10_000_000 }),
             tb_in: UnsafeCell::new(tb_in),
             tb_out: UnsafeCell::new(tb_out),
+            meters_in: UnsafeCell::new(meters_in),
+            meters_out: UnsafeCell::new(meters_out),
+            meters_count: AtomicU64::new(0),
             shell: UnsafeCell::new(None),
             ref_ring: UnsafeCell::new(None),
         })
@@ -680,7 +717,6 @@ fn publish_blob(shared: &CaptureShared, nonrt: &mut CaptureNonRt, blob: ApoCaptu
 
 fn refresh_from_device(shared: &CaptureShared, nonrt: &mut CaptureNonRt) -> bool {
     let rate = shared.sample_rate.load(Ordering::Relaxed);
-    let now = now_filetime();
     let dev = nonrt.device;
     let parsed = if dev.is_null() {
         None
@@ -697,7 +733,9 @@ fn refresh_from_device(shared: &CaptureShared, nonrt: &mut CaptureNonRt) -> bool
     };
     match parsed {
         Some(raw) => {
-            let effective = raw.published_at(now, rate);
+            // Taken after the read: CrossFX may renew the lease while the store is being read,
+            // and a stamp later than this time counts as stale.
+            let effective = raw.published_at(now_filetime(), rate);
             nonrt.applied_major = APO_CAPTURE_BLOB_MAJOR;
             nonrt.applied_minor = crossfx_core::apo::APO_CAPTURE_BLOB_KNOWN_MINOR;
             nonrt.raw_blob = Some(raw);
@@ -731,7 +769,8 @@ fn capture_ack_state(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoAckStat
             .is_some_and(|b| b.engaged && b.params.power)
         && shared.lease_budget.load(Ordering::Relaxed) > 0;
     if live {
-        if nonrt.ref_bad {
+        // The voice chain runs either way: this says that the echo cancelling asked for does not.
+        if nonrt.ref_bad && nonrt.last_published.is_some_and(|b| b.echo_cancel) {
             ApoAckState::ReferenceFormat
         } else {
             ApoAckState::Processing
@@ -744,17 +783,9 @@ fn capture_ack_state(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoAckStat
 }
 
 fn build_heartbeat(shared: &CaptureShared, nonrt: &CaptureNonRt) -> ApoCaptureHeartbeat {
-    let ref_len = if nonrt.reference_len > 0 {
-        usize::from(nonrt.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX)
-    } else {
-        usize::from(nonrt.fallback_len).min(APO_CAPTURE_REFERENCE_ID_MAX)
-    };
+    let ref_len = usize::from(nonrt.reference_len).min(APO_CAPTURE_REFERENCE_ID_MAX);
     let mut reference_id = [0_u16; APO_CAPTURE_REFERENCE_ID_MAX];
-    if nonrt.reference_len > 0 {
-        reference_id[..ref_len].copy_from_slice(&nonrt.reference_id[..ref_len]);
-    } else {
-        reference_id[..ref_len].copy_from_slice(&nonrt.fallback_reference_id[..ref_len]);
-    }
+    reference_id[..ref_len].copy_from_slice(&nonrt.reference_id[..ref_len]);
     let (ref_rate, ref_channels) = match nonrt.ref_format {
         Some((_, rate, ch)) if nonrt.aux_active => (rate, ch as u32),
         _ => (0, 0),
@@ -788,15 +819,39 @@ fn write_heartbeat(shared: &CaptureShared, nonrt: &CaptureNonRt) -> bool {
     if nonrt.device.is_null() {
         return false;
     }
-    let mut bytes = encode_capture_heartbeat(&build_heartbeat(shared, nonrt));
-    unsafe { crate::write_blob_property(nonrt.device, true, &HEARTBEAT_KEY, &mut bytes) }
+    put_heartbeat(nonrt, &build_heartbeat(shared, nonrt))
+}
+
+/// Write `heartbeat` where the object's mode has its place.
+fn put_heartbeat(nonrt: &CaptureNonRt, heartbeat: &ApoCaptureHeartbeat) -> bool {
+    let key = if nonrt.mode_code == APO_CAPTURE_MODE_RAW {
+        &RAW_HEARTBEAT_KEY
+    } else {
+        &HEARTBEAT_KEY
+    };
+    let mut bytes = encode_capture_heartbeat(heartbeat);
+    unsafe { crate::write_blob_property(nonrt.device, true, key, &mut bytes) }
 }
 
 // ---- watcher (non-RT thread) -------------------------------------------------------------------
 
-#[derive(Default)]
 struct WatchLocal {
     last_heartbeat: Option<ApoCaptureHeartbeat>,
+    /// [`CaptureShared::meters_count`] of the meters last seen.
+    meters_seen: u64,
+}
+
+/// What of a heartbeat is worth writing at once: all but the clock and the counters, which move
+/// with every look and are written once a second.
+fn heartbeat_news(heartbeat: &ApoCaptureHeartbeat) -> ApoCaptureHeartbeat {
+    ApoCaptureHeartbeat {
+        written_at: 0,
+        frames_total: 0,
+        processed_frames: 0,
+        ref_packets: 0,
+        budget_left_frames: u64::from(heartbeat.budget_left_frames != 0),
+        ..*heartbeat
+    }
 }
 
 fn on_watcher_wake(
@@ -805,26 +860,55 @@ fn on_watcher_wake(
     wake: crate::watcher::Wake,
     epoch: u64,
 ) -> crate::watcher::WakeMode {
-    let mode = crate::watcher::WakeMode::Idle;
+    let idle = crate::watcher::WakeMode::Idle;
     let Ok(mut nonrt) = shared.non_rt.lock() else {
-        return mode;
+        return idle;
     };
     if shared.watcher_epoch.load(Ordering::Acquire) != epoch {
-        return mode;
+        return idle;
     }
     if !shared.locked.load(Ordering::Acquire) || nonrt.discovery_only || nonrt.device.is_null() {
-        return mode;
+        return idle;
     }
     if wake.refresh {
         refresh_from_device(shared, &mut nonrt);
     }
     let hb = build_heartbeat(shared, &nonrt);
-    if wake.refresh || wake.heartbeat || local.last_heartbeat != Some(hb) {
-        let mut bytes = encode_capture_heartbeat(&hb);
-        unsafe { crate::write_blob_property(nonrt.device, true, &HEARTBEAT_KEY, &mut bytes) };
+    let news = Some(heartbeat_news(&hb)) != local.last_heartbeat.as_ref().map(heartbeat_news);
+    if wake.refresh || wake.heartbeat || news {
+        put_heartbeat(&nonrt, &hb);
         local.last_heartbeat = Some(hb);
     }
-    mode
+    if !nonrt.last_published.is_some_and(|blob| blob.meters) {
+        return idle;
+    }
+    let count = shared.meters_count.load(Ordering::Acquire);
+    if count == local.meters_seen {
+        return crate::watcher::WakeMode::WatchFrames;
+    }
+    if wake.meters {
+        local.meters_seen = count;
+        // SAFETY: the buffer's one reader is a watcher that holds `non_rt`.
+        let meters = unsafe { *(*shared.meters_out.get()).read() };
+        put_meters(shared, &nonrt, meters);
+    }
+    crate::watcher::WakeMode::FastMeters
+}
+
+/// Write `meters` where the object's mode has its place.
+fn put_meters(shared: &CaptureShared, nonrt: &CaptureNonRt, meters: ApoCaptureMeters) {
+    let key = if nonrt.mode_code == APO_CAPTURE_MODE_RAW {
+        &RAW_METERS_KEY
+    } else {
+        &METERS_KEY
+    };
+    let mut bytes = encode_capture_meters(&ApoCaptureMeters {
+        pid: std::process::id(),
+        lock_serial: shared.lock_serial.load(Ordering::Relaxed),
+        written_at: now_filetime(),
+        ..meters
+    });
+    unsafe { crate::write_blob_property(nonrt.device, true, key, &mut bytes) };
 }
 
 fn start_watcher(
@@ -838,7 +922,11 @@ fn start_watcher(
     let key = crate::watcher::user_key_path(endpoint_id, APO_CONTEXT_GUID)?;
     let epoch = shared.watcher_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let cb_shared = Arc::clone(shared);
-    let mut local = WatchLocal::default();
+    let mut local = WatchLocal {
+        last_heartbeat: None,
+        // Whatever an earlier lock left behind is old.
+        meters_seen: shared.meters_count.load(Ordering::Acquire),
+    };
     crate::watcher::Watcher::spawn(Some(key), move |wake| {
         on_watcher_wake(&cb_shared, &mut local, wake, epoch)
     })
@@ -846,9 +934,11 @@ fn start_watcher(
 
 // ---- format helpers ----------------------------------------------------------------------------
 
-/// Capture format negotiation: float32 16–192 kHz, 1–2 channels is accepted (`S_OK`); anything
-/// else is answered `S_FALSE` with a float32 48 kHz suggestion and the channel count clamped to
-/// 1–2, never a failure HRESULT.
+/// Capture format negotiation. Windows' engine runs its effects in float32 whatever the device
+/// records in, so any float32 stream is accepted, also one the effect then passes through
+/// (`unsupported_format`): a refusal could cost the user the microphone. Anything else is
+/// answered `S_FALSE` with the same rate, channels and mask in float32, which is what the engine
+/// converts to, and never with a failure HRESULT.
 unsafe fn capture_format_supported(
     opposite: *mut c_void,
     req: *mut c_void,
@@ -861,34 +951,31 @@ unsafe fn capture_format_supported(
     if req.is_null() {
         return E_POINTER;
     }
-    let Some(f) = (unsafe { crate::uncompressed(req) }) else {
-        unsafe { *out = crate::mediatype::new_float(1, 48_000.0) };
+    let usable = |f: &UNCOMPRESSEDAUDIOFORMAT| {
+        f.dwSamplesPerFrame > 0 && f.fFramesPerSecond.is_finite() && f.fFramesPerSecond > 0.0
+    };
+    let suggest = |f: &UNCOMPRESSEDAUDIOFORMAT| {
+        crate::mediatype::new_float_masked(f.dwSamplesPerFrame, f.fFramesPerSecond, f.dwChannelMask)
+    };
+    let Some(f) = (unsafe { crate::uncompressed(req) }).filter(usable) else {
+        unsafe { *out = crate::mediatype::new_float(1, CORE_RATE as f32) };
         return S_FALSE;
     };
-    let rate = f.fFramesPerSecond;
-    let ch = f.dwSamplesPerFrame;
-    let opp_bad = match unsafe { crate::uncompressed(opposite) } {
-        Some(opp) => {
-            opp.dwSamplesPerFrame != ch
-                || !opp.fFramesPerSecond.is_finite()
-                || !rate.is_finite()
-                || (opp.fFramesPerSecond - rate).abs() > 0.5
-        }
-        None => false,
-    };
-    let in_scope = crate::is_float32(&f)
-        && rate.is_finite()
-        && (MIN_RATE..=MAX_RATE).contains(&rate)
-        && (1..=2).contains(&ch)
-        && !opp_bad;
-    if in_scope {
+    // The effect changes neither the rate nor the number of channels.
+    if let Some(other) = unsafe { crate::uncompressed(opposite) }.filter(usable)
+        && (other.dwSamplesPerFrame != f.dwSamplesPerFrame
+            || (other.fFramesPerSecond - f.fFramesPerSecond).abs() > 0.5)
+    {
+        unsafe { *out = suggest(&other) };
+        return S_FALSE;
+    }
+    if crate::is_float32(&f) {
         let mt = ManuallyDrop::new(unsafe { IAudioMediaType::from_raw(req) });
         let owned = (*mt).clone();
         unsafe { *out = owned.into_raw() };
         S_OK
     } else {
-        let suggest_ch = ch.clamp(1, 2);
-        unsafe { *out = crate::mediatype::new_float(suggest_ch, 48_000.0) };
+        unsafe { *out = suggest(&f) };
         S_FALSE
     }
 }
@@ -988,8 +1075,7 @@ unsafe fn classify_init(cb: usize, p: *const u8) -> CaptureInit {
 }
 
 /// Choose this object's own endpoint from the collection: the single item whose CrossFX context
-/// key exists, else the last item. Also records the last item as a fallback echo reference when
-/// the collection holds more than one device.
+/// key exists, else the last item.
 unsafe fn capture_devices(nonrt: &mut CaptureNonRt, coll: *mut c_void) {
     if coll.is_null() {
         return;
@@ -1000,31 +1086,15 @@ unsafe fn capture_devices(nonrt: &mut CaptureNonRt, coll: *mut c_void) {
         return;
     }
     let mut keyed: Vec<u32> = Vec::new();
-    let mut last_id: Option<String> = None;
     for index in 0..n {
         let mut probe: *mut c_void = null_mut();
         if unsafe { ((*cv).Item)(coll, index, &raw mut probe) }.is_err() || probe.is_null() {
             continue;
         }
-        if let Some(text) = device_id(probe) {
-            if crate::user_context_key_exists(&text) {
-                keyed.push(index);
-            }
-            if index == n - 1 {
-                last_id = Some(text);
-            }
+        if device_id(probe).is_some_and(|text| crate::user_context_key_exists(&text)) {
+            keyed.push(index);
         }
         unsafe { com_release(probe) };
-    }
-    if n >= 2
-        && let Some(text) = last_id
-        && crate::watcher::user_key_path(&text, APO_CONTEXT_GUID).is_some()
-    {
-        set_reference_id(
-            &mut nonrt.fallback_reference_id,
-            &mut nonrt.fallback_len,
-            &text,
-        );
     }
     let chosen = crate::choose_collection_index(&keyed, n);
     let mut dev: *mut c_void = null_mut();
@@ -1139,6 +1209,8 @@ unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, p: *const u
             0
         } else if d.mode.to_u128() == crossfx_core::apo::MODE_COMMUNICATIONS_U128 {
             1
+        } else if d.mode.to_u128() == crossfx_core::apo::MODE_RAW_U128 {
+            APO_CAPTURE_MODE_RAW
         } else {
             2
         };
@@ -1282,7 +1354,7 @@ unsafe extern "system" fn cfg_lock(
 
         let in_scope = rate.is_finite()
             && (MIN_RATE..=MAX_RATE).contains(&rate)
-            && (1..=2).contains(&channels);
+            && capture_channels_in_scope(channels);
         let mut locked_engaged = false;
         if processing_mode {
             if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
@@ -1314,15 +1386,18 @@ unsafe extern "system" fn cfg_lock(
                     };
                     let info = unsafe {
                         match (*shared.shell.get()).as_mut() {
-                            Some(shell) => shell.lock_format(
-                                rate,
-                                channels as usize,
-                                0,
-                                processing_mode,
-                                locked_engaged,
-                                effective.as_ref(),
-                                ref_info,
-                            ),
+                            Some(shell) => {
+                                shell.expect_reference(nonrt.mode_code != APO_CAPTURE_MODE_RAW);
+                                shell.lock_format(
+                                    rate,
+                                    channels as usize,
+                                    voice_mask(&nonrt, channels, f_in.dwChannelMask),
+                                    processing_mode,
+                                    locked_engaged,
+                                    effective.as_ref(),
+                                    ref_info,
+                                )
+                            }
                             None => crossfx_capture_lock_default(),
                         }
                     };
@@ -1352,13 +1427,12 @@ unsafe extern "system" fn cfg_lock(
                         // A wrong-format reference leaves the canceller bypassed: the first
                         // heartbeat (written just below) must not claim echo cancellation or
                         // the presence cap is held.
-                        let echo_cancel = effective.is_some_and(|b| b.echo_cancel)
-                            && info.locked_engaged
-                            && !ref_bad;
+                        let cancels = info.locked_engaged
+                            && unsafe { (*shared.shell.get()).as_ref() }
+                                .is_some_and(CaptureShell::can_cancel);
+                        let echo_cancel = effective.is_some_and(|b| b.echo_cancel) && cancels;
                         shared.echo_cancel_on.store(echo_cancel, Ordering::Relaxed);
-                        shared
-                            .cap_held
-                            .store(info.locked_engaged && !ref_bad, Ordering::Relaxed);
+                        shared.cap_held.store(cancels, Ordering::Relaxed);
                         locked_engaged = info.locked_engaged;
                     }
                 }
@@ -1383,6 +1457,60 @@ unsafe extern "system" fn cfg_lock(
         let _ = locked_engaged;
         S_OK
     })
+}
+
+/// `PKEY_AudioEndpoint_JackSubType`: what kind of device the endpoint is, as a GUID's text.
+static JACK_SUBTYPE_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1DA5_D803_D492_4EDD_8C23_E0C0_FFEE_7F0E),
+    pid: 8,
+};
+/// `KSNODETYPE_MICROPHONE_ARRAY`.
+const MICROPHONE_ARRAY: &str = "{DFF21BE5-F70F-11D0-B917-00A0C9223196}";
+
+/// The channel mask the voice is chosen by. The channels of a microphone array without a mask
+/// are the same voice from places a few centimetres apart, not a left and a right one: the first
+/// of them is taken alone.
+unsafe fn voice_mask(nonrt: &CaptureNonRt, channels: u32, mask: u32) -> u32 {
+    if channels > 2 && mask == 0 && unsafe { is_microphone_array(nonrt.device) } {
+        crate::capture_shell::FRONT_CENTER
+    } else {
+        mask
+    }
+}
+
+unsafe fn is_microphone_array(device: *mut c_void) -> bool {
+    if device.is_null() {
+        return false;
+    }
+    let mut store: *mut c_void = null_mut();
+    let hr = unsafe {
+        ((*vt::<IMMDevice_Vtbl>(device)).OpenPropertyStore)(device, STGM_READ, &raw mut store)
+    };
+    if hr.is_err() || store.is_null() {
+        return false;
+    }
+    let mut pv = ManuallyDrop::new(PROPVARIANT::default());
+    let hr = unsafe {
+        ((*vt::<IPropertyStore_Vtbl>(store)).GetValue)(
+            store,
+            &raw const JACK_SUBTYPE_KEY,
+            &raw mut *pv,
+        )
+    };
+    let mut array = false;
+    if hr.is_ok() {
+        let inner = unsafe { &*pv.Anonymous.Anonymous };
+        if inner.vt == VT_LPWSTR {
+            let text = unsafe { inner.Anonymous.pwszVal };
+            if !text.is_null() {
+                let text = String::from_utf16_lossy(unsafe { text.as_wide() });
+                array = text.eq_ignore_ascii_case(MICROPHONE_ARRAY);
+            }
+        }
+        let _ = unsafe { PropVariantClear(&raw mut *pv) };
+    }
+    unsafe { com_release(store) };
+    array
 }
 
 fn crossfx_capture_lock_default() -> crate::capture_shell::LockInfo {
@@ -1586,6 +1714,12 @@ unsafe fn process_body(
 
     let now = qpc_now_seconds(shared);
     let qpc_freq = shared.qpc_freq.load(Ordering::Relaxed);
+    // SAFETY: Windows' property, valid for this call and of the length its signature says.
+    let stamp = unsafe { qpc_stamp(*pp_in) };
+    if let Some(shell) = unsafe { (*shared.shell.get()).as_mut() } {
+        let first = stamp.map(|ticks| qpc_ticks_to_seconds(ticks, qpc_freq));
+        shell.begin_block(now, first, frames as usize);
+    }
     // Drain the reference packet ring into the FarFifo.
     if let Some(ring) = unsafe { (*shared.ref_ring.get()).as_ref() } {
         ring.drain(|pkt_frames, _silent, stamp, bytes| {
@@ -1600,8 +1734,10 @@ unsafe fn process_body(
     let mut any_nonzero = false;
     let mut done = 0_usize;
     let total_frames = frames as usize;
+    let most_frames = unsafe { (*shared.shell.get()).as_ref() }
+        .map_or(MAX_QUANTUM_FRAMES, CaptureShell::most_frames);
     while done < total_frames {
-        let chunk = (total_frames - done).min(MAX_QUANTUM_FRAMES);
+        let chunk = (total_frames - done).min(most_frames);
         let in_ptr = if silent_in {
             core::ptr::null()
         } else {
@@ -1626,6 +1762,13 @@ unsafe fn process_body(
             shared.cap_held.store(shell.cap_held(), Ordering::Relaxed);
         }
         done += chunk;
+    }
+    if blob.meters
+        && let Some(meters) = unsafe { (*shared.shell.get()).as_ref() }.and_then(|s| s.meters())
+    {
+        // SAFETY: `APOProcess` is the buffer's one writer. A swap: no allocation, no lock.
+        unsafe { (*shared.meters_in.get()).write(meters) };
+        shared.meters_count.fetch_add(1, Ordering::Release);
     }
     if silent_in {
         output.u32BufferFlags = if any_nonzero {
@@ -1776,6 +1919,11 @@ unsafe extern "system" fn notif_handle(this: *mut c_void, notif: *const APO_NOTI
         {
             return;
         }
+        // An object of another mode only passes sound through, and has no heartbeat of its own:
+        // it would write over the one of the object that processes.
+        if !shared.processing_mode.load(Ordering::Acquire) {
+            return;
+        }
         let n = &*(*notif).Anonymous.audioSystemEffectsPropertyChange;
         if n.propertyStoreContext != CONTEXT_GUID {
             return;
@@ -1814,12 +1962,6 @@ unsafe extern "system" fn aec2_desired_reference_properties(
 
 // ---- IApoAuxiliaryInputConfiguration / RT -----------------------------------------------------
 
-#[repr(C)]
-struct AecReferenceInput {
-    apo: APOInitSystemEffects3,
-    stream_properties: u32,
-}
-
 unsafe extern "system" fn aux_add(
     this: *mut c_void,
     input_id: u32,
@@ -1848,6 +1990,11 @@ unsafe extern "system" fn aux_add(
         }
         if desc.u32MaxFrameCount == 0 || desc.u32MaxFrameCount > 65_536 {
             return E_INVALIDARG;
+        }
+        // `AcceptInput` copies four bytes a sample: a shorter sample would be read past the end
+        // of Windows' buffer. We ask for float32, so nothing else is expected.
+        if !crate::is_float32(&f) {
+            return APOERR_FORMAT_NOT_SUPPORTED;
         }
         let Ok(ring) =
             RefRing::try_new(desc.u32MaxFrameCount as usize, f.dwSamplesPerFrame as usize)
@@ -1883,11 +2030,15 @@ unsafe extern "system" fn aux_add(
             .ref_channels
             .store(ch.min(u32::MAX as usize) as u32, Ordering::Relaxed);
         shared.ref_packets.store(0, Ordering::Relaxed);
-        if !p_by_data.is_null() && (cb_data_size as usize) >= size_of::<AecReferenceInput>() {
-            // The caller's buffer is not guaranteed to be aligned for `AecReferenceInput`;
-            // read it unaligned after the size check (the COM pointers inside stay valid).
-            let init = core::ptr::read_unaligned(p_by_data.cast::<AecReferenceInput>());
-            let coll = raw_collection(&init.apo.pDeviceCollection);
+        nonrt.reference_len = 0;
+        if !p_by_data.is_null() && (cb_data_size as usize) >= size_of::<APOInitSystemEffects3>() {
+            // Windows passes an `APOInitSystemEffects3` (newer builds may put the stream's
+            // properties after it) whose collection ends with the device the reference is taken
+            // from. The buffer is not guaranteed to be aligned for it;
+            // read it unaligned after the size check (the COM pointers inside stay valid, and
+            // stay the caller's: every one of them is a `ManuallyDrop`).
+            let init = core::ptr::read_unaligned(p_by_data.cast::<APOInitSystemEffects3>());
+            let coll = raw_collection(&init.pDeviceCollection);
             if let Some(id) = last_collection_id(coll) {
                 let CaptureNonRt {
                     reference_id,
@@ -1923,6 +2074,7 @@ unsafe extern "system" fn aux_remove(this: *mut c_void, input_id: u32) -> HRESUL
         nonrt.aux_id = 0;
         nonrt.aux_active = false;
         nonrt.ref_format = None;
+        nonrt.reference_len = 0;
         shared.aux_id.store(0, Ordering::Relaxed);
         shared.ref_rate.store(0, Ordering::Relaxed);
         shared.ref_channels.store(0, Ordering::Relaxed);
@@ -1931,7 +2083,7 @@ unsafe extern "system" fn aux_remove(this: *mut c_void, input_id: u32) -> HRESUL
 }
 
 unsafe extern "system" fn aux_is_input_format_supported(
-    this: *mut c_void,
+    _this: *mut c_void,
     _requested: *mut c_void,
     supported: *mut *mut c_void,
 ) -> HRESULT {
@@ -1940,10 +2092,9 @@ unsafe extern "system" fn aux_is_input_format_supported(
             return E_POINTER;
         }
         *supported = null_mut();
-        let apo = CaptureApo::base(this, offset_of!(CaptureApo, vtbl_aux));
-        let shared = &(*apo).core;
-        let rate = shared.sample_rate.load(Ordering::Relaxed).max(1) as f32;
-        *supported = crate::mediatype::new_float(1, rate);
+        // The canceller runs at 48 kHz whatever the microphone's rate, which is not even known
+        // yet: Windows adds the reference before it locks the microphone's format.
+        *supported = crate::mediatype::new_float(1, CORE_RATE as f32);
         S_FALSE
     })
 }
@@ -1973,20 +2124,14 @@ unsafe extern "system" fn auxrt_accept_input(
         if frames == 0 {
             return;
         }
-        let mut has_stamp = false;
-        let mut stamp = 0_u64;
-        if prop.u32Signature == SIGNATURE_ACP2 {
-            let v2 = core::ptr::read_unaligned(connection.cast::<APO_CONNECTION_PROPERTY_V2>());
-            has_stamp = true;
-            stamp = v2.u64QPCTime;
-        }
+        let stamp = qpc_stamp(connection);
         let silent = prop.u32BufferFlags == BUFFER_SILENT;
         let src = prop.pBuffer as *const u8;
         if !silent && src.is_null() {
             return;
         }
         if let Some(ring) = (*shared.ref_ring.get()).as_ref()
-            && ring.offer(frames, silent, has_stamp, stamp, src)
+            && ring.offer(frames, silent, stamp.is_some(), stamp.unwrap_or(0), src)
         {
             shared.ref_packets.fetch_add(1, Ordering::Relaxed);
         }
@@ -2099,5 +2244,20 @@ mod tests {
         assert_eq!(qpc_ticks_to_seconds(24_000_000, 24_000_000), 1.0);
         assert_eq!(qpc_ticks_to_seconds(12_000_000, 24_000_000), 0.5);
         assert_eq!(qpc_ticks_to_seconds(0, 0), 0.0);
+    }
+
+    /// R1-3: the signature is the C literal `'ACP2'`, 0x41435032, not its bytes in memory order.
+    #[test]
+    fn a_stamp_is_read_where_windows_signs_the_longer_structure() {
+        let mut property = APO_CONNECTION_PROPERTY_V2 {
+            u64QPCTime: 77,
+            ..Default::default()
+        };
+        property.property.u32Signature = 0x4143_5032;
+        let connection = (&raw const property).cast::<APO_CONNECTION_PROPERTY>();
+        assert_eq!(unsafe { qpc_stamp(connection) }, Some(77));
+        // The shorter structure has nothing after it to read.
+        let plain = APO_CONNECTION_PROPERTY::default();
+        assert_eq!(unsafe { qpc_stamp(&raw const plain) }, None);
     }
 }

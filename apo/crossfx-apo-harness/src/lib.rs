@@ -63,6 +63,13 @@ mod tests {
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore_Impl};
     use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, implement};
 
+    mod capture_core;
+    mod capture_formats;
+    mod capture_meters;
+    mod capture_pcm;
+    mod capture_rates;
+    mod capture_raw;
+
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
     const CONTEXT_GUID: GUID = GUID::from_u128(APO_CONTEXT_GUID_U128);
@@ -79,6 +86,8 @@ mod tests {
     const CAPTURE_DISCOVERY_GUID: GUID = GUID::from_u128(APO_CAPTURE_DISCOVERY_GUID_U128);
     /// `IApoAcousticEchoCancellation2` IID (not in `windows 0.101`).
     const AEC2_IID: GUID = GUID::from_u128(0xF235_855F_F06D_45B3_A63F_EE4B_7150_9DC2);
+    /// `APO_CONNECTION_PROPERTY_V2_SIGNATURE`: `'ACP2'` of audioenginebaseapo.h, as MSVC reads it.
+    const SIGNATURE_ACP2: u32 = 0x4143_5032;
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     fn now_ft() -> u64 {
@@ -169,10 +178,17 @@ mod tests {
     #[derive(Default)]
     struct StoreState {
         user_blob: Option<Vec<u8>>,
+        /// The endpoint's `PKEY_AudioEndpoint_JackSubType`, where the device has a property store.
+        jack_subtype: Option<&'static str>,
+        /// Runs on the user blob just before it is read: CrossFX writing at that very moment.
+        before_user_read: Option<fn(&mut Vec<u8>)>,
         volatile_heartbeat: Option<Vec<u8>>,
+        heartbeats_written: u32,
         volatile_meters: Option<Vec<u8>>,
         /// Every report about the test sound, in order.
         probe_reports: Vec<ApoProbeStatus>,
+        /// The other volatile values of the capture object, by PID.
+        volatile_capture: std::collections::HashMap<u32, Vec<u8>>,
     }
 
     #[implement(IPropertyStore)]
@@ -200,18 +216,40 @@ mod tests {
         }
         fn GetValue(&self, key: *const PROPERTYKEY) -> windows_core::Result<PROPVARIANT> {
             let key = unsafe { &*key };
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let params_fmt = key.fmtid == PARAMS_FMTID || key.fmtid == CAPTURE_PARAMS_FMTID;
+            if !self.volatile
+                && let Some(change) = state.before_user_read
+                && let Some(blob) = state.user_blob.as_mut()
+            {
+                change(blob);
+            }
             let bytes = if !self.volatile && params_fmt && key.pid == APO_PARAMS_PID {
                 state.user_blob.as_deref()
             } else if self.volatile && params_fmt && key.pid == APO_HEARTBEAT_PID {
                 state.volatile_heartbeat.as_deref()
             } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                 state.volatile_meters.as_deref()
+            } else if self.volatile && key.fmtid == CAPTURE_PARAMS_FMTID {
+                state.volatile_capture.get(&key.pid).map(Vec::as_slice)
             } else {
                 None
             };
             let mut pv = PROPVARIANT::default();
+            if key.fmtid == GUID::from_u128(0x1DA5_D803_D492_4EDD_8C23_E0C0_FFEE_7F0E)
+                && key.pid == 8
+                && let Some(text) = state.jack_subtype
+            {
+                let units: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+                unsafe {
+                    let mem = CoTaskMemAlloc(units.len() * 2) as *mut u16;
+                    assert!(!mem.is_null());
+                    core::ptr::copy_nonoverlapping(units.as_ptr(), mem, units.len());
+                    (*pv.Anonymous.Anonymous).vt = windows::Win32::System::Variant::VT_LPWSTR;
+                    (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(mem);
+                }
+                return Ok(pv);
+            }
             if let Some(data) = bytes {
                 unsafe {
                     let mem = CoTaskMemAlloc(data.len()) as *mut u8;
@@ -240,11 +278,14 @@ mod tests {
                 let params_fmt = key.fmtid == PARAMS_FMTID || key.fmtid == CAPTURE_PARAMS_FMTID;
                 if self.volatile && params_fmt && key.pid == APO_HEARTBEAT_PID {
                     state.volatile_heartbeat = Some(slice.to_vec());
+                    state.heartbeats_written += 1;
                 } else if self.volatile && params_fmt && key.pid == APO_METERS_PID {
                     state.volatile_meters = Some(slice.to_vec());
-                } else if self.volatile && params_fmt && key.pid == APO_PROBE_PID {
+                } else if self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_PROBE_PID {
                     let report = decode_apo_probe(slice).expect("a report that decodes");
                     state.probe_reports.push(report);
+                } else if self.volatile && key.fmtid == CAPTURE_PARAMS_FMTID {
+                    state.volatile_capture.insert(key.pid, slice.to_vec());
                 } else if !self.volatile && params_fmt && key.pid == APO_PARAMS_PID {
                     state.user_blob = Some(slice.to_vec());
                 }
@@ -340,7 +381,14 @@ mod tests {
             }
         }
         fn OpenPropertyStore(&self, _stgm: STGM) -> windows_core::Result<IPropertyStore> {
-            Err(E_NOINTERFACE.into())
+            if self.store.lock().unwrap().jack_subtype.is_none() {
+                return Err(E_NOINTERFACE.into());
+            }
+            Ok(FakePropertyStore {
+                volatile: false,
+                state: Arc::clone(&self.store),
+            }
+            .into())
         }
         fn GetId(&self) -> windows_core::Result<PWSTR> {
             let units: Vec<u16> = self.id.encode_utf16().chain(core::iter::once(0)).collect();
@@ -772,7 +820,7 @@ mod tests {
 
     fn make_capture_fixture_with(
         ep_id: &'static str,
-        mut extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
+        extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
         mode: GUID,
         initial_blob: Option<Vec<u8>>,
     ) -> Fixture {
@@ -780,6 +828,16 @@ mod tests {
             user_blob: initial_blob,
             ..StoreState::default()
         }));
+        make_capture_fixture_on(ep_id, store_state, extra, mode)
+    }
+
+    /// An object of `mode` on the endpoint whose stores are `store_state`.
+    fn make_capture_fixture_on(
+        ep_id: &'static str,
+        store_state: Arc<Mutex<StoreState>>,
+        mut extra: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
+        mode: GUID,
+    ) -> Fixture {
         let mut items = vec![(ep_id, Arc::clone(&store_state))];
         items.append(&mut extra);
         let coll: IMMDeviceCollection = FakeCollection { items }.into();
@@ -845,6 +903,7 @@ mod tests {
             echo_cancel,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         })
     }
@@ -2261,7 +2320,8 @@ mod tests {
         unsafe { suggested.GetUncompressedAudioFormat(&raw mut u) }.expect("uncompressed");
         assert_eq!(u.guidFormatType, SUBTYPE_IEEE_FLOAT);
         assert_eq!(u.dwSamplesPerFrame, 1);
-        assert_eq!(u.fFramesPerSecond, 48_000.0);
+        // The device's own rate: the effect has no other to offer.
+        assert_eq!(u.fFramesPerSecond, 44_100.0);
         drop(suggested);
         drop(apo);
         unsafe { outer_release(outer.cast::<c_void>()) };
@@ -2362,6 +2422,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 0,
         };
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(encode_capture_blob(&blob)));
@@ -2464,7 +2525,7 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{dddddddd-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
         let auxrt: IApoAuxiliaryInputRT = qi_from_outer(f.outer);
@@ -2621,13 +2682,13 @@ mod tests {
             u32Signature: 0,
         };
 
-        // Without auxiliary init data, the collection's last item is the fallback reference.
+        // Without a reference stream there is no reference device to name.
         lock(&f, &f.fmt);
         let hb = wait_capture_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
-        assert_eq!(hb.reference_id_text(), REF);
+        assert_eq!(hb.reference_id_text(), "");
         assert_eq!(hb.ref_rate, 0);
         assert_eq!(hb.ref_channels, 0);
-        unsafe { f.cfg.UnlockForProcess() }.expect("unlock fallback");
+        unsafe { f.cfg.UnlockForProcess() }.expect("unlock without a reference");
 
         // Unaligned aux init data with a two-item collection: its last item becomes the
         // reference id, and the stream format is read from the descriptor.
@@ -2700,7 +2761,7 @@ mod tests {
         let hb = wait_capture_heartbeat(&f.store_state, |hb| {
             hb.state == ApoAckState::ReferenceFormat
         });
-        assert_eq!(hb.reference_id_text(), OTHER);
+        assert_eq!(hb.reference_id_text(), "", "added without a device");
         assert_eq!(hb.ref_rate, 48_000);
         assert_eq!(hb.ref_channels, 2);
         assert!(
@@ -2817,6 +2878,7 @@ mod tests {
             echo_cancel: true,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 2_000_000,
         });
         let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));
@@ -2929,7 +2991,7 @@ mod tests {
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{eeeeeeee-2222-4222-8333-444444444444}";
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
-        let fmt = FakeMediaType::float32(4, 48_000);
+        let fmt = FakeMediaType::float32(9, 48_000);
         let desc = APO_CONNECTION_DESCRIPTOR {
             Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
             pBuffer: 0,
@@ -2968,7 +3030,7 @@ mod tests {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _hooks = HooksGuard::watcher_disabled();
         const EP: &str = "{0.0.1.00000000}.{ffffffff-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(false)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);
         let auxrt: IApoAuxiliaryInputRT = qi_from_outer(f.outer);
@@ -3068,6 +3130,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&changed));
@@ -3134,6 +3197,7 @@ mod tests {
             echo_cancel: false,
             params: InputDspParams::default(),
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&next));
@@ -3172,7 +3236,7 @@ mod tests {
     fn capture_fuzz_chunk_lengths_and_non_finite_samples_do_not_panic() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const EP: &str = "{0.0.1.00000000}.{e2e2e2e2-1111-4222-8333-444444444444}";
-        const SIG_ACP2: u32 = 0x3250_4341;
+        const SIG_ACP2: u32 = SIGNATURE_ACP2;
         let _hooks = HooksGuard::watcher_disabled();
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(capture_blob_bytes(true)));
         let aux: IApoAuxiliaryInputConfiguration = qi_from_outer(f.outer);

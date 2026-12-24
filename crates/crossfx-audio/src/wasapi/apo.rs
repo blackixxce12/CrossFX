@@ -35,17 +35,20 @@ use std::time::{Duration, Instant};
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
     APO_BLOB_MAX_LEN, APO_CAPTURE_BLOB_MAGIC, APO_CAPTURE_FMTID_U128, APO_CAPTURE_HEARTBEAT_LEN,
-    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_PARAMS_PID, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128,
-    APO_DEFAULT_ON, APO_DLL_NAME, APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME,
-    APO_EVENT_RESET_SPECTRUM, APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED,
-    APO_EVENT_SLOTS, APO_HEARTBEAT_LEN, APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN,
-    APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, APO_PROBE_LEN, APO_PROBE_PID,
-    APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoCaptureHeartbeat, ApoControlBlob,
-    ApoHeartbeat, ApoMeters, ApoProbeStatus, ApoStages, CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO,
-    CLSID_RENDER_APO, HARDWARE_ENUMERATORS, PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES,
+    APO_CAPTURE_HEARTBEAT_PID, APO_CAPTURE_METERS_LEN, APO_CAPTURE_METERS_PID,
+    APO_CAPTURE_PARAMS_PID, APO_CAPTURE_RAW_HEARTBEAT_PID, APO_CAPTURE_RAW_METERS_PID,
+    APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON, APO_DLL_NAME,
+    APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM,
+    APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN,
+    APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128,
+    APO_PARAMS_PID, APO_PROBE_LEN, APO_PROBE_PID, APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY,
+    ApoAckState, ApoCaptureMeters, ApoControlBlob, ApoHeartbeat, ApoMeters, ApoProbeStatus,
+    ApoStages, CAPTURE_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, CLSID_RENDER_APO, CaptureHeartbeats,
+    HARDWARE_ENUMERATORS, PKEY_CAPTURE_CLSID_LISTS_FMTID, PKEY_CAPTURE_MFX_MODES,
     PKEY_COMPOSITE_FX_ENDPOINT, PKEY_COMPOSITE_MFX, PKEY_DISABLE_SYSFX, PKEY_EFX_MODES,
-    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat, decode_apo_meters, decode_apo_probe,
-    decode_capture_heartbeat, encode_apo_blob, encode_capture_blob,
+    PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, capture_channels_in_scope, decode_apo_heartbeat,
+    decode_apo_meters, decode_apo_probe, decode_capture_heartbeat, decode_capture_meters,
+    encode_apo_blob, encode_capture_blob,
 };
 use crossfx_core::audio_mode::{ApoFacts, Edition, SelectedMicrophone};
 use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
@@ -1066,50 +1069,38 @@ fn read_capture_registry(endpoint_id: &str) -> Option<CaptureRegData> {
     })
 }
 
+/// What a microphone's effect lists say: `(malformed, foreign, ours)`.
+///
+/// `ours`: the composite MFX list names CrossFX's effect once and first, the place the helper
+/// gives it (`crossfx_core::apo_vendor`), and nothing else names it. The maker's effects may then
+/// stand behind it or in the other lists: the user agreed to that, "beside" or "instead", and
+/// Windows runs ours all the same. `foreign`: others' effects with no such set-up of ours.
 fn capture_lists_state(data: &CaptureRegData) -> (bool, bool, bool) {
     let mut malformed = false;
-    let mut foreign = false;
-    let mut ours = false;
+    let mut others = false;
+    let mut placed = false;
+    let mut misplaced = false;
     for (pid, value) in &data.clsid_lists {
-        match value {
-            FxValue::Absent => {}
-            FxValue::Malformed => malformed = true,
-            FxValue::Present(list) => {
-                if list.is_empty() {
-                    continue;
-                }
-                let has_ours = list
-                    .iter()
-                    .any(|entry| entry.eq_ignore_ascii_case(CLSID_CAPTURE_APO));
-                let exact_ours = list.len() == 1 && list[0].eq_ignore_ascii_case(CLSID_CAPTURE_APO);
-                if *pid == 14 {
-                    if has_ours {
-                        if exact_ours {
-                            ours = true;
-                        } else {
-                            // Duplicates of our CLSID or foreign entries in `,14`.
-                            foreign = true;
-                            if list.len() > 1
-                                && list
-                                    .iter()
-                                    .all(|e| e.eq_ignore_ascii_case(CLSID_CAPTURE_APO))
-                            {
-                                malformed = true;
-                            }
-                        }
-                    } else {
-                        foreign = true;
-                    }
-                } else {
-                    // Every other capture CLSID list (1, 2, 5..20) must be empty; any non-empty
-                    // list is vendor effects even when it names our own CLSID alone (parity with
-                    // the helper's `CAPTURE_EMPTY_CLSID_LIST_PIDS` rule).
-                    foreign = true;
-                }
+        let list = match value {
+            FxValue::Absent => continue,
+            FxValue::Malformed => {
+                malformed = true;
+                continue;
             }
+            FxValue::Present(list) => list,
+        };
+        let is_ours = |entry: &String| entry.eq_ignore_ascii_case(CLSID_CAPTURE_APO);
+        let times = list.iter().filter(|entry| is_ours(entry)).count();
+        others |= list.len() > times;
+        if *pid == 14 && times == 1 && list.first().is_some_and(is_ours) {
+            placed = true;
+        } else {
+            // Twice, behind another effect, or in a list CrossFX never writes.
+            misplaced |= times > 0;
         }
     }
-    (malformed, foreign, ours)
+    let ours = placed && !misplaced;
+    (malformed, misplaced || (others && !ours), ours)
 }
 
 /// Evaluate one capture endpoint's eligibility and list state (fail closed, mirroring the
@@ -1181,7 +1172,7 @@ fn evaluate_capture_endpoint(endpoint: &Endpoint, data: &CaptureRegData) -> Capt
             eval.reason = Some("device_format");
             return eval;
         }
-        FxValue::Present(channels) if !(1..=2).contains(&channels) => {
+        FxValue::Present(channels) if !capture_channels_in_scope(channels) => {
             eval.reason = Some("device_format");
             return eval;
         }
@@ -1527,19 +1518,46 @@ pub(crate) fn read_apo_probe_with(
     )
 }
 
-/// Read and decode the capture heartbeat from the endpoint's CAPX `Volatile` store (capture
-/// FMTID, PID 3).
-pub(crate) fn read_capture_heartbeat_with(
+/// Read and decode the heartbeats of the capture objects from the endpoint's CAPX `Volatile`
+/// store (capture FMTID, PID 3 and, of the RAW mode, 5).
+pub(crate) fn read_capture_heartbeats_with(
     enumerator: &com::Enumerator,
     endpoint_id: &str,
-) -> Option<ApoCaptureHeartbeat> {
+) -> CaptureHeartbeats {
+    let read = |pid| {
+        read_volatile(
+            enumerator,
+            endpoint_id,
+            APO_CAPTURE_FMTID_U128,
+            pid,
+            APO_CAPTURE_HEARTBEAT_LEN,
+            decode_capture_heartbeat,
+        )
+    };
+    CaptureHeartbeats {
+        default: read(APO_CAPTURE_HEARTBEAT_PID),
+        raw: read(APO_CAPTURE_RAW_HEARTBEAT_PID),
+    }
+}
+
+/// Read and decode the live meters of the ordinary or the RAW capture object from the endpoint's
+/// CAPX `Volatile` store (capture FMTID, PID 4 and 6).
+pub(crate) fn read_capture_meters_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+    raw: bool,
+) -> Option<ApoCaptureMeters> {
     read_volatile(
         enumerator,
         endpoint_id,
         APO_CAPTURE_FMTID_U128,
-        APO_CAPTURE_HEARTBEAT_PID,
-        APO_CAPTURE_HEARTBEAT_LEN,
-        decode_capture_heartbeat,
+        if raw {
+            APO_CAPTURE_RAW_METERS_PID
+        } else {
+            APO_CAPTURE_METERS_PID
+        },
+        APO_CAPTURE_METERS_LEN,
+        decode_capture_meters,
     )
 }
 
@@ -2534,6 +2552,14 @@ mod tests {
                 14,
                 vec!["{55555555-5555-4555-8555-555555555555}".to_owned()],
             ),
+            // Ours is the one closest to the device, or it is not the helper's doing.
+            (
+                14,
+                vec![
+                    "{55555555-5555-4555-8555-555555555555}".to_owned(),
+                    CLSID_CAPTURE_APO.to_owned(),
+                ],
+            ),
         ] {
             let mut data = capture_reg_data();
             data.clsid_lists = vec![(pid, FxValue::Present(list))];
@@ -2541,9 +2567,48 @@ mod tests {
             assert_eq!(eval.reason, Some("vendor_effects"), "pid {pid}");
             assert!(!eval.registered);
         }
+        // Set up with the maker's effects on the user's word: beside them, or instead of the one
+        // in the mode place while those in the others go on.
+        let maker = || "{55555555-5555-4555-8555-555555555555}".to_owned();
+        let own = || CLSID_CAPTURE_APO.to_owned();
+        for (lists, ok) in [
+            (vec![(14, vec![own(), maker()])], true),
+            (
+                vec![
+                    (5, vec![maker()]),
+                    (13, vec![maker()]),
+                    (14, vec![own(), maker()]),
+                    (15, vec![maker()]),
+                ],
+                true,
+            ),
+            (vec![(13, vec![maker()]), (14, vec![own()])], true),
+            (vec![(13, vec![own()]), (14, vec![own(), maker()])], false),
+            (vec![(14, vec![own(), maker(), own()])], false),
+            (vec![(13, vec![maker()])], false),
+        ] {
+            let mut data = capture_reg_data();
+            data.clsid_lists = lists
+                .iter()
+                .map(|(pid, list)| (*pid, FxValue::Present(list.clone())))
+                .collect();
+            let eval = evaluate_capture_endpoint(&ep, &data);
+            assert_eq!(eval.reason.is_none(), ok, "{lists:?}");
+            assert_eq!(eval.registered, ok, "{lists:?}");
+        }
+        let mut data = capture_reg_data();
+        data.clsid_lists.push((13, FxValue::Malformed));
+        assert_eq!(
+            evaluate_capture_endpoint(&ep, &data).reason,
+            Some("vendor_effects")
+        );
         // Format, enhancements, combined Bluetooth, missing FxProperties, broken devnode.
         let mut data = capture_reg_data();
-        data.format_channels = FxValue::Present(4);
+        for channels in [1, 4, 8] {
+            data.format_channels = FxValue::Present(channels);
+            assert_eq!(evaluate_capture_endpoint(&ep, &data).reason, None);
+        }
+        data.format_channels = FxValue::Present(9);
         assert_eq!(
             evaluate_capture_endpoint(&ep, &data).reason,
             Some("device_format")

@@ -2682,6 +2682,7 @@ fn every_language_fits_the_capture_microphone_pane_in_its_states() {
         load_failed: false,
         reason: reason.map(str::to_owned),
         pc_sound_in_mic_blocked: false,
+        ..ApoMicrophoneSnapshot::default()
     };
     let _ = EchoVerdict::Unknown;
     let facts = ModeFacts {
@@ -2892,7 +2893,10 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
         Some(i18n::tr(crossfx_ui::modes::APO_START_NOW).as_str())
     );
     let vendor = state("none", "vendor_effects", Some("vendor_effects"), None);
-    assert_eq!(vendor.capture_setup_action(), None);
+    let options = Some(settings::SettingsAction::OpenEffectSetup(
+        crossfx_core::apo_offers::Side::Microphone,
+    ));
+    assert_eq!(vendor.capture_setup_action(), options);
     assert_eq!(
         vendor.capture_path_line().as_deref(),
         Some(i18n::tr(settings::MIC_CAPTURE_VENDOR_EFFECTS).as_str())
@@ -2926,4 +2930,111 @@ fn capture_microphone_pane_rules_pick_the_right_strings_and_action() {
         outside_apo.microphone_needs_cable_hint(),
         i18n::tr(crossfx_ui::state::MICROPHONE_NEEDS_CABLE)
     );
+}
+
+/// The dialog of the effect's options: every choice there is at once, a device that is set up,
+/// and each reason there is nothing to show.
+#[test]
+fn every_language_fits_the_dialog_of_the_effects_options() {
+    use crossfx_core::apo_offers::{
+        Consent, DevicePlan, EnhancementsOffer, ExclusiveOffer, Offers, PlanFailure, PlanReading,
+        PreviousPort, RawOffer, Side, VendorOffer,
+    };
+    use crossfx_ui::dialogs::effect_setup::{self, EffectSetupView, SetupNote};
+
+    let device = |listed: bool| DevicePlan {
+        guid: "{11111111-1111-4111-8111-111111111111}".to_owned(),
+        name: String::new(),
+        eligible: listed,
+        reason: None,
+        listed,
+        restart_pending: listed,
+        offers: Offers {
+            connected: Some(true),
+            vendor_effects: Some(VendorOffer {
+                present: true,
+                mode: listed.then(|| "instead".to_owned()),
+                beside: true,
+                instead: true,
+            }),
+            raw: Some(RawOffer {
+                on: listed,
+                available: true,
+                reason: None,
+            }),
+            enhancements: EnhancementsOffer {
+                off: !listed,
+                can_turn_on: !listed,
+                changed_by_crossfx: listed,
+            },
+            exclusive: ExclusiveOffer {
+                allowed: Some(true),
+                blocked_by_crossfx: false,
+                available: true,
+            },
+            previous_port: (!listed).then(|| PreviousPort {
+                guid: String::new(),
+                name: REAL_SPEAKERS.to_owned(),
+            }),
+        },
+    };
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, side, reading) in [
+            (
+                "everything",
+                Side::Microphone,
+                PlanReading::Device(Box::new(Some(device(false)))),
+            ),
+            (
+                "set up",
+                Side::Output,
+                PlanReading::Device(Box::new(Some(device(true)))),
+            ),
+            ("reading", Side::Microphone, PlanReading::Reading),
+            (
+                "unplugged",
+                Side::Microphone,
+                PlanReading::Device(Box::new(None)),
+            ),
+            (
+                "old helper",
+                Side::Microphone,
+                PlanReading::Failed(PlanFailure::OldHelper("1.2.2".to_owned())),
+            ),
+            (
+                "no helper",
+                Side::Output,
+                PlanReading::Failed(PlanFailure::Missing),
+            ),
+        ] {
+            let mut state = SettingsState::new(Settings::default());
+            state.platform = Platform::WINDOWS;
+            state.effect_setup = Some(EffectSetupView {
+                side,
+                name: REAL_SPEAKERS.to_owned(),
+                reading,
+                ticked: Consent::default(),
+                note: Some(SetupNote::Said(i18n::tr(effect_setup::REFUSED_NOTICE))),
+            });
+            let mut painted = settings_window(&state);
+            let title = effect_setup::title(side);
+            let at = painted
+                .iter()
+                .rposition(|p| p.text == title)
+                .expect("the dialog is drawn");
+            found.extend(problems(
+                &format!("{code} effect options {what}"),
+                WINDOW_SIZE,
+                &painted.split_off(at),
+                |p| {
+                    !p.elided
+                        && p.rect.left() >= p.clip.left() - SLACK
+                        && p.rect.right() <= p.clip.right() + SLACK
+                        && p.rect.top() < p.clip.bottom()
+                },
+            ));
+        }
+        found
+    });
 }

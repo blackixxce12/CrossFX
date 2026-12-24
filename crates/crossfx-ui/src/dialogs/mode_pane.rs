@@ -35,6 +35,7 @@ use crate::modes::{
 };
 use crate::state::NoticeLink;
 use crate::theme::{FxColor, Palette};
+use crossfx_core::apo_offers::Side;
 use crossfx_core::audio_mode::{Entry, InputEntry, Reason};
 use crossfx_core::i18n::tr;
 use crossfx_core::{AudioInputMode, AudioMode};
@@ -616,7 +617,8 @@ pub fn show(
     let action_label = link
         .as_ref()
         .map(NoticeLink::label)
-        .or_else(|| primary.map(ApoPrimary::label));
+        .or_else(|| primary.map(ApoPrimary::label))
+        .or_else(|| modes_pane.options_label(shown));
     let apo_remove = modes_pane.remove_available(shown);
     let driver_remove = modes_pane.remove_driver_available(shown);
     let remove_label = if apo_remove {
@@ -677,6 +679,12 @@ pub fn show(
         {
             let _ = button.on_hover_text(tip);
         }
+    } else if let (Some(label), Some(rect)) = (action_label.as_deref(), action_rect) {
+        let button = TextButton::new(label).show(ui, rect, palette, id.with("options"));
+        focus_inside |= button.has_focus();
+        if button.clicked() {
+            response.push(SettingsAction::OpenEffectSetup(Side::Output));
+        }
     }
     if let (Some(label), Some(rect)) = (remove_label.as_deref(), remove_rect) {
         let driver = shown == Entry::FxsoundCrossfx;
@@ -727,6 +735,7 @@ pub fn show(
     .next(ui, |entry| {
         modes_pane.action(entry, state.cable_missing).is_some()
             || modes_pane.primary_action(entry).is_some()
+            || modes_pane.options_label(entry).is_some()
             || modes_pane.remove_available(entry)
             || modes_pane.remove_driver_available(entry)
     });
@@ -942,10 +951,15 @@ fn draw_input_pane(
                 let not_set_up = modes_pane.input_reason(InputEntry::Apo)
                     == Some(crossfx_core::audio_mode::InputReason::NotSetUp)
                     || modes_pane.input_primary_action() == Some(ApoPrimary::SetUp);
-                if off {
+                let known = modes_pane.former_port && not_set_up;
+                if modes_pane.input_needs_consent() && !off {
+                    response.push(SettingsAction::OpenEffectSetup(Side::Microphone));
+                } else if off {
                     if *chosen != AudioInputMode::Apo {
                         response.push(SettingsAction::SetAudioInputMode(AudioInputMode::Apo));
                     }
+                } else if known {
+                    response.push(SettingsAction::OpenEffectSetup(Side::Microphone));
                 } else if not_set_up {
                     response.push(SettingsAction::InputApoSetUp);
                 } else if *chosen != AudioInputMode::Apo {
@@ -1029,10 +1043,14 @@ fn draw_input_pane(
 
     let link = modes_pane.input_action(shown, state.cable_missing);
     let primary = modes_pane.input_primary_action();
+    let options = (shown == InputEntry::Apo && primary.is_none())
+        .then(|| modes_pane.input_options_label())
+        .flatten();
     let action_label = link
         .as_ref()
         .map(NoticeLink::label)
-        .or_else(|| primary.map(ApoPrimary::label));
+        .or_else(|| primary.map(ApoPrimary::label))
+        .or(options);
     let remove = modes_pane.input_remove_available();
     let remove_label = remove.then(|| tr(APO_REMOVE));
     let (details_rect, action_rect, remove_rect) = button_rects_with(
@@ -1082,6 +1100,19 @@ fn draw_input_pane(
                 let _ = button.on_hover_text(tip);
             }
         }
+    } else if let (Some(label), Some(rect)) = (action_label.as_deref(), action_rect) {
+        let enabled = state.settings.input_enabled;
+        let button =
+            TextButton::new(label)
+                .enabled(enabled)
+                .show(ui, rect, palette, id.with("options"));
+        focus_inside |= button.has_focus();
+        if button.clicked() && enabled {
+            response.push(SettingsAction::OpenEffectSetup(Side::Microphone));
+        }
+        if !state.settings.hide_help_tooltips && !enabled {
+            let _ = button.on_hover_text(tr("Microphone processing is off"));
+        }
     }
     if let (Some(label), Some(rect)) = (remove_label.as_deref(), remove_rect) {
         let disabled = modes_pane.remove_disabled();
@@ -1115,7 +1146,9 @@ fn draw_input_pane(
         modes_pane
             .input_action(entry, state.cable_missing)
             .is_some()
-            || (entry == InputEntry::Apo && modes_pane.input_primary_action().is_some())
+            || (entry == InputEntry::Apo
+                && (modes_pane.input_primary_action().is_some()
+                    || modes_pane.input_options_label().is_some()))
     });
     if next != remembered {
         ui.data_mut(|data| data.insert_temp(remembered_id, next));
@@ -2472,6 +2505,64 @@ mod tests {
                 crate::dialogs::settings::AudioTab::Output
             )]
         );
+    }
+
+    #[test]
+    fn a_microphone_waiting_for_a_consent_opens_the_options_and_starts_nothing() {
+        use crossfx_core::audio_mode::SelectedMicrophone;
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let options = [SettingsAction::OpenEffectSetup(Side::Microphone)];
+        let button = |harness: &mut Harness, state: &SettingsState, label: Option<String>| {
+            let label = label.expect("a button");
+            let texts = harness.frame(state, vec![]).texts;
+            assert!(texts.contains(&label), "{label}: {texts:?}");
+        };
+        for reason in ["vendor_effects", "enhancements_off"] {
+            let mut facts = input_facts();
+            facts.output_apo = true;
+            facts.selected = SelectedMicrophone::Ineligible { reason };
+            let mut state = input_state(AudioInputMode::Auto, facts);
+            assert!(state.modes.input_needs_consent(), "{reason}");
+            let clicked =
+                harness.click(&state, rects.input_rows[0].center(), PointerButton::Primary);
+            assert_eq!(clicked, options, "{reason}");
+            let label = state.modes.input_options_label();
+            button(&mut harness, &state, label);
+            // Another reason is nobody's to agree to.
+            facts.selected = SelectedMicrophone::Ineligible {
+                reason: "effect_pack",
+            };
+            state = input_state(AudioInputMode::Auto, facts);
+            assert!(!state.modes.input_needs_consent());
+            assert_eq!(state.modes.input_options_label(), None);
+        }
+
+        // Not set up, and known from another port: the options, not the plain set-up.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        facts.selected = SelectedMicrophone::Eligible { registered: false };
+        let mut state = input_state(AudioInputMode::Auto, facts);
+        assert_eq!(state.modes.input_options_label(), None);
+        state.modes.former_port = true;
+        assert_eq!(state.modes.input_primary_action(), None);
+        let label = state.modes.input_options_label();
+        button(&mut harness, &state, label);
+        let clicked = harness.click(&state, rects.input_rows[0].center(), PointerButton::Primary);
+        assert_eq!(clicked, options);
+
+        // While it runs its options are a button away, and the row chooses as before.
+        let mut facts = input_facts();
+        facts.output_apo = true;
+        let state = input_state(AudioInputMode::Auto, facts);
+        assert_eq!(state.modes.input_options_label(), Some(tr("Options…")));
+        let label = state.modes.input_options_label();
+        button(&mut harness, &state, label);
+        // Where the effect cannot be used at all there are none.
+        let mut facts = input_facts();
+        facts.windows_11 = false;
+        let state = input_state(AudioInputMode::Auto, facts);
+        assert!(!state.modes.input_options());
     }
 
     #[test]

@@ -235,6 +235,11 @@ impl App {
         if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
             return Some(String::new());
         }
+        // The helper reads this record after the administrator prompt, and the engine sees what
+        // it did later still: until then it is about the microphone the run was started for.
+        if let Some(run) = &self.microphone_run {
+            return Some(run.guid.clone());
+        }
         let snapshot = self.apo_microphone.as_ref()?;
         // Until the engine has sent the input resolution the path is unknown: preserve the
         // stored due rather than clearing a registration on a startup race.
@@ -296,6 +301,19 @@ impl App {
                 .reason()
                 .is_none_or(|reason| snapshot.state == reason.code());
         if unfit && apo_expected && !(users && agree) {
+            return None;
+        }
+        // The maker's effects and switched-off enhancements are for the user to decide about, and
+        // where the effect is set up they may have decided already: the first word of the engine
+        // after a run can still be from before it.
+        if matches!(
+            apo_reason,
+            Some(InputReason::VendorEffects | InputReason::EnhancementsOff)
+        ) && apo_expected
+            && selected.is_some_and(|selected| {
+                crossfx_core::apo_offers::same_endpoint(selected, self.mode_record.mic_apo_due())
+            })
+        {
             return None;
         }
         // While an APO helper runs or waits for its resolution, the engine can briefly lose
@@ -477,6 +495,20 @@ impl App {
             return;
         }
         if self.apo_input_completion {
+            // Another microphone is selected now: the engine has nothing more to say about the
+            // one that was set up.
+            if let Some(run) = &self.microphone_run
+                && self
+                    .apo_microphone
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.endpoint.as_deref())
+                    .is_some_and(|endpoint| endpoint != run.endpoint)
+            {
+                self.apo_completion_pending = false;
+                self.apo_input_completion = false;
+                self.microphone_run = None;
+                return;
+            }
             // An input set-up succeeded: cleared once the input resolution confirms the new
             // state; an APO-effective path also waits until the capture snapshot leaves the
             // stale pre-setup `lane_mode` (so `mic_apo_due` never empties in the hand-over).
@@ -511,6 +543,7 @@ impl App {
             if resolved {
                 self.apo_completion_pending = false;
                 self.apo_input_completion = false;
+                self.microphone_run = None;
             }
             return;
         }
@@ -541,6 +574,13 @@ impl App {
         }
         let mode = self.settings.audio_mode.key().to_owned();
         let due = self.mic_apo_due();
+        if self.microphone_run.is_none()
+            && let Some(due) = due.as_deref()
+            && due != self.mode_record.mic_apo_due()
+        {
+            let keep = self.microphones_to_keep(due);
+            self.mode_record.set_mic_apo_keep(keep);
+        }
         let changed = if let Some(resolution) = &self.audio_mode {
             self.mode_record.update(
                 &mode,
@@ -585,6 +625,14 @@ impl App {
             driver_busy: self.driver_busy(),
             input: self.audio_input.clone(),
             microphone: self.effects_microphone(),
+            former_port: self.knows_former_port(),
+        }
+    }
+
+    /// Bring the open Settings pane's copy of the effect's options up to date.
+    pub(super) fn copy_effect_setup(&self, state: &mut SettingsState) {
+        if state.effect_setup.as_ref() != self.effect_setup_view() {
+            state.effect_setup = self.effect_setup_view().cloned();
         }
     }
 

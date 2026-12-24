@@ -14,6 +14,7 @@ use crossfx_core::audio_mode::{
 use crossfx_core::i18n::{tr, tr_args};
 
 use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
+use crate::dialogs::effect_setup::{OPTIONS, PORT_TICK};
 use crate::state::{
     NoticeLink, RULE_BY_APP_HEADING, RULE_BY_APP_LONG, RULE_BY_APP_SHORT, VB_CABLE_EXPLAINED,
 };
@@ -1050,6 +1051,9 @@ pub struct ModesPane {
     pub input: Option<crossfx_core::audio_mode::InputResolution>,
     /// The name of the microphone the input resolution is about, where it is known.
     pub microphone: Option<String>,
+    /// That microphone is not set up, and CrossFX's effect is on it in the port it was in before
+    /// (the helper's word, [`crossfx_core::apo_offers::PreviousPort`]).
+    pub former_port: bool,
 }
 
 /// The primary action of entry 1 for its current reason (rev 4 R4-D42).
@@ -1158,6 +1162,66 @@ impl ModesPane {
                     self.reason(entry),
                     None | Some(Reason::ApoNotLoaded | Reason::RestartPending)
                 ))
+    }
+
+    /// The label of entry 1's button to the effect's options on the output: while nothing but
+    /// Windows' switched-off enhancements stands in its way, and while it can run.
+    #[must_use]
+    pub fn options_label(&self, entry: Entry) -> Option<String> {
+        (entry == Entry::Apo
+            && self.output_options()
+            && matches!(
+                self.reason(entry),
+                None | Some(Reason::EnhancementsDisabled)
+            ))
+        .then(|| tr(OPTIONS))
+    }
+
+    /// Whether the effect's options on the output can be looked at: this computer and this copy
+    /// can have the effect at all.
+    #[must_use]
+    pub fn output_options(&self) -> bool {
+        self.resolution.as_ref().is_some_and(|resolution| {
+            let apo = resolution.facts.apo;
+            apo.shipped && apo.windows_11 && !apo.arm64 && apo.installed && !apo.smart_app_control
+        })
+    }
+
+    /// The same of the microphone.
+    #[must_use]
+    pub fn input_options(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| {
+            crossfx_core::audio_mode::input_capture_system_supported(&input.facts)
+                && input.facts.selected != crossfx_core::audio_mode::SelectedMicrophone::None
+        })
+    }
+
+    /// Whether the microphone's effect waits for a consent of the user's: Windows' enhancements
+    /// are off there, or its maker has effects of its own.
+    #[must_use]
+    pub fn input_needs_consent(&self) -> bool {
+        self.input_options()
+            && matches!(
+                self.input_reason(InputEntry::Apo),
+                Some(InputReason::VendorEffects | InputReason::EnhancementsOff)
+            )
+    }
+
+    /// The label of the button to the effect's options on the microphone, where that is the
+    /// button to show: it is the way to set the effect up, or the effect runs.
+    #[must_use]
+    pub fn input_options_label(&self) -> Option<String> {
+        if self.input_needs_consent() {
+            return Some(tr(APO_SET_UP));
+        }
+        if !self.input_options() {
+            return None;
+        }
+        match self.input_reason(InputEntry::Apo) {
+            Some(InputReason::NotSetUp) if self.former_port => Some(tr(PORT_TICK)),
+            None if self.input.as_ref()?.path == InputPath::Apo => Some(tr(OPTIONS)),
+            _ => None,
+        }
     }
 
     /// Whether «Удалить APO…» is disabled now: while the helper runs.
@@ -1504,6 +1568,7 @@ impl ModesPane {
                     InputReason::NotSetUp | InputReason::RestartPending | InputReason::NotLoaded
                 )
             )
+            || self.input_needs_consent()
     }
 
     /// The entry whose input panel and buttons show: hovered/focused, else selected/intended, else
@@ -1599,6 +1664,8 @@ impl ModesPane {
             return None;
         }
         match resolution.path {
+            // The options are the way then: they take the other port's choices over.
+            InputPath::None(InputReason::NotSetUp) if self.former_port => None,
             InputPath::None(InputReason::NotSetUp) => Some(ApoPrimary::SetUp),
             InputPath::None(InputReason::RestartPending) => Some(ApoPrimary::StartNow),
             InputPath::None(InputReason::NotLoaded) => Some(ApoPrimary::Restore),
@@ -1678,6 +1745,7 @@ pub fn input_details(entry: InputEntry, pane: &ModesPane) -> ModeDetails {
         heading: Some(input_entry_label(entry)),
         blocks,
         remove_apo: entry == InputEntry::Apo && pane.input_remove_available(),
+        options: entry == InputEntry::Apo && pane.input_options(),
         apo_busy: pane.remove_disabled(),
     }
 }
@@ -1706,6 +1774,8 @@ pub struct ModeDetails {
     pub blocks: Vec<DetailsBlock>,
     /// Entry 1's secondary «Удалить APO…» button while anything is registered or pending.
     pub remove_apo: bool,
+    /// The button to the effect's options on the device in use.
+    pub options: bool,
     /// Whether the elevated helper is running now: the Details «Удалить APO…» button is
     /// disabled with its busy tooltip (rev 4 R4-D42: every APO action is disabled while busy).
     pub apo_busy: bool,
@@ -1759,6 +1829,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 heading,
                 blocks,
                 remove_apo: pane.remove_available(Entry::Apo),
+                options: pane.output_options(),
                 apo_busy: pane.remove_disabled(),
             }
         }
@@ -1789,6 +1860,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 heading,
                 blocks,
                 remove_apo: false,
+                options: false,
                 apo_busy: false,
             }
         }
@@ -1858,6 +1930,7 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
         heading: Some(entry_label(entry)),
         blocks,
         remove_apo: false,
+        options: false,
         apo_busy: false,
     }
 }

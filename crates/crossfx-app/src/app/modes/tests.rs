@@ -1607,6 +1607,7 @@ fn remove_while_busy_sends_nothing_and_a_lost_or_unspawned_helper_restores_the_e
     a.apo_busy = true;
     a.apo_helper = Some(rx);
     a.apo_run = Some(crate::app::apo::ApoRun {
+        microphone: None,
         command: crate::app::apo::ApoCommand::Remove,
         select_on_success: false,
         select_input_on_success: false,
@@ -1678,6 +1679,17 @@ fn capture_snapshot(
         load_failed: false,
         reason: None,
         pc_sound_in_mic_blocked: false,
+        meters: crossfx_core::apo::CaptureMetersState::Listening,
+        alignment: Some(crossfx_core::apo::CaptureAlignment {
+            stamps_used: true,
+            mic_age_us: 10_000,
+            reference_age_us: -20_000,
+            packets: 600,
+            gap_frames: 1,
+            late_frames: 2,
+            dropped_frames: 3,
+            jumps: 4,
+        }),
     }
 }
 
@@ -1717,6 +1729,21 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
     assert_eq!(mic["heartbeat"]["reference_packets"], 600);
     assert_eq!(mic["heartbeat"]["frames_total"], 48_000);
     assert_eq!(mic["heartbeat"]["processed_frames"], 24_000);
+    assert_eq!(mic["meters"], "listening");
+    let keys: Vec<&String> = mic["alignment"]
+        .as_object()
+        .expect("object")
+        .keys()
+        .collect();
+    assert_eq!(keys.len(), 8, "{keys:?}");
+    assert_eq!(mic["alignment"]["stamps_used"], true);
+    assert_eq!(mic["alignment"]["reference_age_us"], -20_000);
+    assert_eq!(mic["alignment"]["jumps"], 4);
+    assert_eq!(
+        a.state.capture_meters,
+        crossfx_core::apo::CaptureMetersState::Listening,
+        "the window is told as well"
+    );
     let text = status_text(&mut a);
     assert!(
         text.contains(
@@ -1760,6 +1787,12 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
         assert!(mic["raw_supported"].is_null(), "{mic}");
         assert!(mic["heartbeat"].is_null(), "{mic}");
         assert_eq!(mic["fresh"], false, "{mic}");
+        assert!(mic["meters"].is_null(), "{mic}");
+        assert!(mic["alignment"].is_null(), "{mic}");
+        assert_eq!(
+            a.state.capture_meters,
+            crossfx_core::apo::CaptureMetersState::Off
+        );
     }
     // Build without the capture APO (`mic_apo = none`) has `apo.microphone: null`.
     assert!(
@@ -1896,8 +1929,8 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
             .map(|record| record.mic_apo_due.as_str()),
         Some("{11111111-1111-4111-8111-111111111111}")
     );
-    // The microphone the user picked cannot have the effect (vendor effects): due cleared and task
-    // woken.
+    // The maker's effects are for the user to decide about: the record stays, even though the user
+    // picked this microphone.
     a.users_microphone = capture_snapshot("", "", None).endpoint;
     let vendor = InputFacts {
         selected: SelectedMicrophone::Ineligible {
@@ -1909,6 +1942,25 @@ fn the_due_capture_microphone_is_recorded_and_cleared_with_the_path() {
     a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
         "none",
         "vendor_effects",
+        None,
+    ))));
+    assert_eq!(a.mic_apo_due(), None);
+    assert_eq!(
+        a.mode_record.mic_apo_due(),
+        "{11111111-1111-4111-8111-111111111111}"
+    );
+    // The microphone the user picked cannot have the effect at all (an effect pack): due cleared
+    // and task woken.
+    let pack = InputFacts {
+        selected: SelectedMicrophone::Ineligible {
+            reason: "effect_pack",
+        },
+        ..needs_setup
+    };
+    tell_input(&mut a, &AudioInputMode::Auto, pack);
+    a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+        "none",
+        "effect_pack",
         None,
     ))));
     assert_eq!(a.mic_apo_due(), Some(String::new()));
@@ -3692,3 +3744,6 @@ fn a_picked_cable_never_becomes_the_effects_microphone() {
         .expect("a status line");
     assert!(line.ends_with(": Line In (USB Audio)"), "{line}");
 }
+
+#[cfg(windows)]
+mod effect_setup;

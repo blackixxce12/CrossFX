@@ -77,6 +77,22 @@ impl MicApo {
 /// candidate build is `Default` (E1b-AEC M1 passed in DEFAULT, M4/M7/M8/M9 passed).
 pub const MIC_APO: MicApo = MicApo::Default;
 
+/// The sample rates the microphone effect processes, in Hz. Its voice chain and canceller always
+/// run at 48 kHz; any other rate is converted on the way in and back on the way out.
+pub const APO_CAPTURE_MIN_RATE: u32 = 8_000;
+/// See [`APO_CAPTURE_MIN_RATE`].
+pub const APO_CAPTURE_MAX_RATE: u32 = 384_000;
+/// The most channels of a microphone the effect processes. The voice is taken from one or two of
+/// them and written to all; a device with more is passed through.
+pub const APO_CAPTURE_MAX_CHANNELS: u32 = 8;
+
+/// Whether the microphone effect processes a stream of `channels` channels: the one rule for the
+/// effect, for the helper that sets it up and for the engine that offers it.
+#[must_use]
+pub const fn capture_channels_in_scope(channels: u32) -> bool {
+    channels >= 1 && channels <= APO_CAPTURE_MAX_CHANNELS
+}
+
 /// Which default device Windows follows for the capture APO's echo reference (E1b-AEC M2's
 /// recorded `ref_role`; unknown reads as console, the documented default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,12 +159,15 @@ impl BrowserRaw {
 pub const BROWSER_RAW: BrowserRaw = BrowserRaw::True;
 
 /// Whether a locked capture instance in `mode` (a `u128` GUID; `0` is a zero mode treated as
-/// [`MODE_DEFAULT`]) processes under `mic_apo`.
+/// [`MODE_DEFAULT`]) processes under `mic_apo`. A RAW stream meets the effect only where the
+/// microphone's mode list names RAW, so an object made for one is there to process it.
 #[must_use]
 pub const fn mic_apo_processes(mode_guid: u128, mic_apo: MicApo) -> bool {
     match mic_apo {
         MicApo::None => false,
-        MicApo::Default => mode_guid == 0 || mode_guid == MODE_DEFAULT_U128,
+        MicApo::Default => {
+            mode_guid == 0 || mode_guid == MODE_DEFAULT_U128 || mode_guid == MODE_RAW_U128
+        }
         MicApo::CommunicationsOnly => mode_guid == MODE_COMMUNICATIONS_U128,
     }
 }
@@ -291,6 +310,16 @@ pub const APO_CAPTURE_FMTID_U128: u128 = 0xB6E2_C4D1_9A57_4F38_8C20_5D1E_7A9B_3F
 pub const APO_CAPTURE_PARAMS_PID: u32 = 2;
 /// Property PID of the capture heartbeat in the `Volatile` store (`VT_BLOB`).
 pub const APO_CAPTURE_HEARTBEAT_PID: u32 = 3;
+/// Property PID of the heartbeat of the object of the RAW mode. Windows makes an object for
+/// every mode in use, so a RAW and a DEFAULT one may run at once: with one value between them
+/// each would hide the other.
+pub const APO_CAPTURE_RAW_HEARTBEAT_PID: u32 = 5;
+/// Property PID of the DEFAULT object's live meters in the `Volatile` store (`VT_BLOB`).
+pub const APO_CAPTURE_METERS_PID: u32 = 4;
+/// Property PID of the RAW object's live meters.
+pub const APO_CAPTURE_RAW_METERS_PID: u32 = 6;
+/// The mode code ([`ApoCaptureHeartbeat::mode`]) of a RAW object.
+pub const APO_CAPTURE_MODE_RAW: u32 = 3;
 /// `PKEY_CompositeFX_ModeEffectClsid`: `{d04e05a6-…},14` — the microphone's MFX composite
 /// (the capture CLSID is its sole entry).
 pub const PKEY_COMPOSITE_MFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
@@ -1047,6 +1076,75 @@ pub struct ApoMicrophoneSnapshot {
     pub reason: Option<String>,
     /// PC-sound-in-mic is on while the capture APO path has no lane mixing point.
     pub pc_sound_in_mic_blocked: bool,
+    /// Where the live meters come from while they are looked at.
+    pub meters: CaptureMetersState,
+    /// How the effect's echo reference meets the microphone, as the latest meters say.
+    pub alignment: Option<CaptureAlignment>,
+}
+
+/// The live meters of the capture APO, as the engine has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum CaptureMetersState {
+    /// Nobody looks at them, or the effect does not process.
+    #[default]
+    Off,
+    /// Asked for, and none has come yet.
+    Waiting,
+    /// They come from another program's recording.
+    Live,
+    /// Nobody records, so CrossFX itself keeps the microphone open for them: Windows shows its
+    /// microphone icon.
+    Listening,
+    /// The effect that Windows has loaded is of a version that writes none.
+    OldEffect,
+    /// Nobody records, and Windows' privacy setting keeps CrossFX from the microphone.
+    Denied,
+    /// Another program holds the microphone in exclusive mode, which leaves the effect out.
+    InUse,
+    /// Nobody records, and the microphone could not be opened.
+    NoMicrophone,
+    /// CrossFX had the microphone open, and the effect gave no meters.
+    NoAnswer,
+}
+
+impl CaptureMetersState {
+    /// Stable status spelling.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Waiting => "waiting",
+            Self::Live => "live",
+            Self::Listening => "listening",
+            Self::OldEffect => "old_effect",
+            Self::Denied => "denied",
+            Self::InUse => "in_use",
+            Self::NoMicrophone => "no_microphone",
+            Self::NoAnswer => "no_answer",
+        }
+    }
+}
+
+/// How the packets of the echo reference and of the microphone meet in the effect: what a report
+/// of an echo left in is judged by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureAlignment {
+    /// Whether Windows' time stamps of both streams are used, rather than the time of arrival.
+    pub stamps_used: bool,
+    /// How long ago the newest microphone packet was recorded when it came, in µs.
+    pub mic_age_us: i32,
+    /// The same of the reference.
+    pub reference_age_us: i32,
+    /// Reference packets taken.
+    pub packets: u64,
+    /// Reference frames missing between two packets.
+    pub gap_frames: u64,
+    /// Reference frames that came too late.
+    pub late_frames: u64,
+    /// Reference frames dropped.
+    pub dropped_frames: u64,
+    /// Times the reference was aligned anew.
+    pub jumps: u64,
 }
 
 /// The calibration wizard's capture-hold acknowledgement states (plan 3.2, P6 bound).
@@ -1137,7 +1235,13 @@ pub const APO_CAPTURE_BLOB_MAJOR: u16 = 1;
 /// Minor version this build writes.
 pub const APO_CAPTURE_BLOB_MINOR: u16 = 0;
 /// Highest capture-blob minor whose fields this build decodes and applies.
-pub const APO_CAPTURE_BLOB_KNOWN_MINOR: u16 = 0;
+pub const APO_CAPTURE_BLOB_KNOWN_MINOR: u16 = 1;
+/// The minor of a blob that asks for the live meters: v1.0's body and four bytes after it, the
+/// first of them flags (bit 0: the meters are wanted), which an effect of 1.2 leaves unread. A
+/// blob that does not ask is written as v1.0, byte for byte as 1.2 wrote it.
+pub const APO_CAPTURE_BLOB_MINOR_METERS: u16 = 1;
+/// Body bytes of capture blob v1.1.
+pub const APO_CAPTURE_BLOB_BODY_LEN_V1_1: usize = APO_CAPTURE_BLOB_BODY_LEN_V1_0 + 4;
 /// Body bytes of capture blob v1.0: lease/engagement/echo_cancel (18) + the `InputDspParams`
 /// wire table (356).
 pub const APO_CAPTURE_BLOB_BODY_LEN_V1_0: usize = 374;
@@ -1159,6 +1263,9 @@ pub struct ApoCaptureBlob {
     pub params: InputDspParams,
     /// Header minor version this blob was encoded with / decoded from.
     pub minor: u16,
+    /// Whether the effect writes its live meters ([`ApoCaptureMeters`]): only while somebody
+    /// looks at them.
+    pub meters: bool,
     /// Non-RT computed frames left under the lease; never encoded.
     pub budget_frames: u64,
 }
@@ -1304,14 +1411,21 @@ fn deesser_mode_from_u8(v: u8) -> crate::DeEsserMode {
     }
 }
 
-/// Encode a capture control blob as v1.0 (header + [`APO_CAPTURE_BLOB_BODY_LEN_V1_0`]).
+/// Encode a capture control blob as v1.0 (header + [`APO_CAPTURE_BLOB_BODY_LEN_V1_0`]), or as
+/// v1.1 when it asks for the meters.
 #[must_use]
 pub fn encode_capture_blob(blob: &ApoCaptureBlob) -> Vec<u8> {
-    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + APO_CAPTURE_BLOB_BODY_LEN_V1_0);
+    let (minor, length) = if blob.meters {
+        let minor = blob.minor.max(APO_CAPTURE_BLOB_MINOR_METERS);
+        (minor, APO_CAPTURE_BLOB_BODY_LEN_V1_1)
+    } else {
+        (blob.minor, APO_CAPTURE_BLOB_BODY_LEN_V1_0)
+    };
+    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + length);
     out.extend_from_slice(&APO_CAPTURE_BLOB_MAGIC);
     out.extend_from_slice(&APO_CAPTURE_BLOB_MAJOR.to_le_bytes());
-    out.extend_from_slice(&blob.minor.to_le_bytes());
-    out.extend_from_slice(&(APO_CAPTURE_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
+    out.extend_from_slice(&minor.to_le_bytes());
+    out.extend_from_slice(&(length as u32).to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes());
     debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN);
     out.push(u8::from(blob.engaged));
@@ -1379,6 +1493,9 @@ pub fn encode_capture_blob(blob: &ApoCaptureBlob) -> Vec<u8> {
         out.len(),
         APO_BLOB_HEADER_LEN + APO_CAPTURE_BLOB_BODY_LEN_V1_0
     );
+    if blob.meters {
+        out.extend_from_slice(&[1, 0, 0, 0]);
+    }
     out
 }
 
@@ -1477,6 +1594,9 @@ pub fn decode_capture_blob(bytes: &[u8]) -> Option<ApoCaptureBlob> {
     if cursor != APO_CAPTURE_BLOB_BODY_LEN_V1_0 {
         return None;
     }
+    let meters = minor >= APO_CAPTURE_BLOB_MINOR_METERS
+        && length >= APO_CAPTURE_BLOB_BODY_LEN_V1_1
+        && body.get(cursor).is_some_and(|flags| flags & 1 != 0);
     let mut params = InputDspParams {
         power,
         mute,
@@ -1524,6 +1644,7 @@ pub fn decode_capture_blob(bytes: &[u8]) -> Option<ApoCaptureBlob> {
         echo_cancel,
         params,
         minor,
+        meters,
         budget_frames: 0,
     })
 }
@@ -1589,7 +1710,8 @@ pub struct ApoCaptureHeartbeat {
     pub pid: u32,
     /// Counter bumped at each `LockForProcess`.
     pub lock_serial: u32,
-    /// Processing mode code of the instance (`0` = DEFAULT, `1` = COMMUNICATIONS, other = other).
+    /// Processing mode code of the instance (`0` = DEFAULT, `1` = COMMUNICATIONS, `3` = RAW,
+    /// other = other).
     pub mode: u32,
     /// Last blob generation the effect published.
     pub applied_generation: u32,
@@ -1694,11 +1816,60 @@ impl ApoCaptureHeartbeat {
         }
     }
 
+    /// Whether the voice chain runs: `Processing`, or `ReferenceFormat`, which since 1.3.0 costs
+    /// the echo cancelling only. The effect of 1.2 passed the microphone through in that state;
+    /// its count of processed frames stays at zero and tells the two apart.
+    #[must_use]
+    pub fn chain_runs(&self) -> bool {
+        match self.state {
+            ApoAckState::Processing => true,
+            ApoAckState::ReferenceFormat => self.processed_frames > 0,
+            _ => false,
+        }
+    }
+
     /// Load evidence for the build's processing mode code (`0` DEFAULT, `1` COMMUNICATIONS for
-    /// the communications-only gate outcome): fresh, that mode, `state == Processing`.
+    /// the communications-only gate outcome): fresh, that mode, and the voice chain runs.
     #[must_use]
     pub fn processing_at_mode(&self, now_filetime: u64, mode: u32) -> bool {
-        self.fresh_at(now_filetime) && self.mode == mode && self.state == ApoAckState::Processing
+        self.fresh_at(now_filetime) && self.mode == mode && self.chain_runs()
+    }
+}
+
+/// The heartbeats of a microphone's DEFAULT and RAW objects, as they were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureHeartbeats {
+    /// Of the object of the ordinary streams ([`APO_CAPTURE_HEARTBEAT_PID`]).
+    pub default: Option<ApoCaptureHeartbeat>,
+    /// Of the object of the RAW streams ([`APO_CAPTURE_RAW_HEARTBEAT_PID`]).
+    pub raw: Option<ApoCaptureHeartbeat>,
+}
+
+impl CaptureHeartbeats {
+    /// The one that speaks for the microphone: the DEFAULT object's, unless it is gone or idle
+    /// while the RAW object is there or at work.
+    #[must_use]
+    pub fn leading(&self, now_filetime: u64) -> Option<ApoCaptureHeartbeat> {
+        let Some(raw) = self.raw.filter(|raw| raw.fresh_at(now_filetime)) else {
+            return self.default;
+        };
+        match self.default {
+            Some(default)
+                if default.fresh_at(now_filetime)
+                    && (default.chain_runs() || !raw.chain_runs()) =>
+            {
+                Some(default)
+            }
+            _ => Some(raw),
+        }
+    }
+
+    /// Those written lately enough to say what happens now.
+    pub fn fresh(&self, now_filetime: u64) -> impl Iterator<Item = ApoCaptureHeartbeat> + use<> {
+        let both = [self.default, self.raw];
+        both.into_iter()
+            .flatten()
+            .filter(move |heartbeat| heartbeat.fresh_at(now_filetime))
     }
 }
 
@@ -1900,6 +2071,180 @@ pub fn decode_apo_meters(bytes: &[u8]) -> Option<ApoMeters> {
         peak_left: sanitise_meter(f32::from_le_bytes(bytes[32..36].try_into().ok()?)),
         peak_right: sanitise_meter(f32::from_le_bytes(bytes[36..40].try_into().ok()?)),
         spectrum,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Capture live meters (Volatile store, capture FMTID / PID 4 and 6) — magic "CFXN"
+// -------------------------------------------------------------------------------------------------
+
+/// Magic of the capture meters.
+pub const APO_CAPTURE_METERS_MAGIC: [u8; 4] = *b"CFXN";
+/// Schema version of the capture meters.
+pub const APO_CAPTURE_METERS_SCHEMA: u32 = 1;
+/// Fixed encoded capture meters length.
+pub const APO_CAPTURE_METERS_LEN: usize = 200;
+/// Maximum age of meters that are still shown, in 100 ns FILETIME ticks (half a second): the
+/// effect writes some thirty a second while the microphone runs.
+pub const APO_CAPTURE_METERS_MAX_AGE_TICKS: u64 = 5_000_000;
+
+/// What the capture effect measures, written non-RT while [`ApoCaptureBlob::meters`] asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ApoCaptureMeters {
+    /// Host process id.
+    pub pid: u32,
+    /// The lock they belong to ([`ApoCaptureHeartbeat::lock_serial`]).
+    pub lock_serial: u32,
+    /// UTC `FILETIME` when they were written.
+    pub written_at: u64,
+    /// The presence verdict.
+    pub echo_verdict: EchoVerdict,
+    /// Whether the canceller runs.
+    pub echo_cancel: bool,
+    /// The voice chain's readings. The calibration's accumulators, the far end's peak and the
+    /// output lane's probe are not carried and stay at their defaults.
+    pub meters: crate::messages::Meters,
+    /// How the echo reference meets the microphone.
+    pub alignment: CaptureAlignment,
+}
+
+impl ApoCaptureMeters {
+    /// Whether they say what happens at `now_filetime`.
+    #[must_use]
+    pub const fn fresh_at(&self, now_filetime: u64) -> bool {
+        self.pid != 0
+            && match now_filetime.checked_sub(self.written_at) {
+                Some(age) => age <= APO_CAPTURE_METERS_MAX_AGE_TICKS,
+                None => false,
+            }
+    }
+}
+
+/// The meters' readings in their order on the wire, each with the range it is held in.
+fn meter_values(m: &mut crate::messages::Meters) -> [(&mut f32, f32, f32); 12] {
+    const DB: (f32, f32) = (-200.0, 60.0);
+    [
+        (&mut m.peak_left, 0.0, 1.0),
+        (&mut m.peak_right, 0.0, 1.0),
+        (&mut m.input_peak, 0.0, 1.0),
+        (&mut m.input_rms_db, DB.0, DB.1),
+        (&mut m.noise_floor_db, DB.0, DB.1),
+        (&mut m.gate_reduction_db, 0.0, 200.0),
+        (&mut m.compressor_reduction_db, 0.0, 200.0),
+        (&mut m.deesser_reduction_db, 0.0, 200.0),
+        (&mut m.denoise_reduction_db, -200.0, 200.0),
+        (&mut m.dereverb_reduction_db, -200.0, 200.0),
+        (&mut m.deesser_hz, 0.0, 200_000.0),
+        (&mut m.voice_probability, 0.0, 1.0),
+    ]
+}
+
+/// Encode capture meters into their fixed layout: magic (4), schema (4), pid (4), lock serial
+/// (4), written_at (8), processed samples (8), sample rate (4), latency in frames (4), flags (4),
+/// echo verdict (4), twelve readings (48), ten bands (40), two ages in µs (8), reserved (16)
+/// and five counters (40). Little-endian.
+#[must_use]
+pub fn encode_capture_meters(m: &ApoCaptureMeters) -> [u8; APO_CAPTURE_METERS_LEN] {
+    let mut out = [0_u8; APO_CAPTURE_METERS_LEN];
+    let mut at = 0_usize;
+    let mut put = |bytes: &[u8]| {
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
+    };
+    let mut meters = m.meters;
+    put(&APO_CAPTURE_METERS_MAGIC);
+    put(&APO_CAPTURE_METERS_SCHEMA.to_le_bytes());
+    put(&m.pid.to_le_bytes());
+    put(&m.lock_serial.to_le_bytes());
+    put(&m.written_at.to_le_bytes());
+    put(&meters.processed_samples.to_le_bytes());
+    put(&meters.sample_rate.to_le_bytes());
+    put(&meters.latency_frames.to_le_bytes());
+    let flags = u32::from(meters.active)
+        | u32::from(meters.denoiser_running) << 1
+        | u32::from(meters.deesser_running) << 2
+        | u32::from(m.echo_cancel) << 3
+        | u32::from(m.alignment.stamps_used) << 4;
+    put(&flags.to_le_bytes());
+    put(&(m.echo_verdict as u32).to_le_bytes());
+    for (value, low, high) in meter_values(&mut meters) {
+        put(&held_in(*value, low, high).to_le_bytes());
+    }
+    for band in meters.spectrum {
+        put(&sanitise_meter(band).to_le_bytes());
+    }
+    put(&m.alignment.mic_age_us.to_le_bytes());
+    put(&m.alignment.reference_age_us.to_le_bytes());
+    put(&[0; 16]);
+    let a = &m.alignment;
+    for counter in [
+        a.packets,
+        a.gap_frames,
+        a.late_frames,
+        a.dropped_frames,
+        a.jumps,
+    ] {
+        put(&counter.to_le_bytes());
+    }
+    debug_assert_eq!(at, APO_CAPTURE_METERS_LEN);
+    out
+}
+
+/// A reading held in its range; one that is not a number is the range's lower end.
+fn held_in(value: f32, low: f32, high: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(low, high)
+    } else {
+        low
+    }
+}
+
+/// Decode capture meters from untrusted bytes: `None` for another length, magic or schema, and
+/// every reading held in its range.
+#[must_use]
+pub fn decode_capture_meters(bytes: &[u8]) -> Option<ApoCaptureMeters> {
+    if bytes.len() != APO_CAPTURE_METERS_LEN || bytes[0..4] != APO_CAPTURE_METERS_MAGIC {
+        return None;
+    }
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let long = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    if word(4)? != APO_CAPTURE_METERS_SCHEMA {
+        return None;
+    }
+    let flags = word(40)?;
+    let flag = |bit: u32| flags >> bit & 1 != 0;
+    let mut meters = crate::messages::Meters {
+        processed_samples: long(24)?,
+        sample_rate: word(32)?,
+        latency_frames: word(36)?,
+        active: flag(0),
+        denoiser_running: flag(1),
+        deesser_running: flag(2),
+        ..crate::messages::Meters::default()
+    };
+    for (index, (value, low, high)) in meter_values(&mut meters).into_iter().enumerate() {
+        *value = held_in(f32::from_bits(word(48 + index * 4)?), low, high);
+    }
+    for (index, band) in meters.spectrum.iter_mut().enumerate() {
+        *band = sanitise_meter(f32::from_bits(word(96 + index * 4)?));
+    }
+    Some(ApoCaptureMeters {
+        pid: word(8)?,
+        lock_serial: word(12)?,
+        written_at: long(16)?,
+        echo_verdict: EchoVerdict::from_u32(word(44)?),
+        echo_cancel: flag(3),
+        meters,
+        alignment: CaptureAlignment {
+            stamps_used: flag(4),
+            mic_age_us: word(136)?.cast_signed(),
+            reference_age_us: word(140)?.cast_signed(),
+            packets: long(160)?,
+            gap_frames: long(168)?,
+            late_frames: long(176)?,
+            dropped_frames: long(184)?,
+            jumps: long(192)?,
+        },
     })
 }
 

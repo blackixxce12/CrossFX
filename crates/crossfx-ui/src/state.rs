@@ -640,6 +640,8 @@ pub struct UiState {
     /// Whether each lane is actually moving audio right now.
     pub output_active: bool,
     pub input_active: bool,
+    /// Where the microphone's live meters come from in the capture APO path; `Off` elsewhere.
+    pub capture_meters: crossfx_core::apo::CaptureMetersState,
 
     // ---- effects ---------------------------------------------------------------------------
     /// The five knobs on the GUI's own `0..=10` scale, indexed by `Effect as usize`.
@@ -832,6 +834,7 @@ impl Default for UiState {
             direction: DeviceDirection::Output,
             output_active: false,
             input_active: false,
+            capture_meters: crossfx_core::apo::CaptureMetersState::Off,
             effects: [0.0; Effect::COUNT],
             eq_on: true,
             eq_bands: crossfx_core::eq::default_bands(),

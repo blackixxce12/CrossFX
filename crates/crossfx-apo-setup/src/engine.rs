@@ -48,6 +48,8 @@ use crate::os::{
     com_equals_prior, com_matches, com_present, desired_com_state,
 };
 
+use crate::settings::{self, Flow};
+
 /// The helper's crate version written into `EngineState.Version` and the journal.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -85,6 +87,8 @@ pub struct Options {
     pub capture_only: bool,
     /// `--render-only` (1.2.1): remove only the render APO.
     pub render_only: bool,
+    /// What `repair`'s `--microphone-…` and `--output-…` switches ask for.
+    pub setup: settings::Setup,
     /// The build's default-on constant (`APO_DEFAULT_ON`; a parameter for tests).
     pub apo_default_on: bool,
 }
@@ -100,6 +104,7 @@ impl Default for Options {
             no_restart: false,
             capture_only: false,
             render_only: false,
+            setup: settings::Setup::default(),
             apo_default_on: decide::APO_DEFAULT_ON,
         }
     }
@@ -202,6 +207,11 @@ pub struct PlanDocument {
     pub capture_endpoints: Vec<crate::capture::CaptureEndpointDocument>,
     /// The capture APO's microphone document (due record, eligibility, planned lists).
     pub microphone: crate::capture::MicrophoneDocument,
+    /// The output `repair --output-…` would be about (`apo_output_due`).
+    pub output_due: Option<String>,
+    /// The record of values changed on the user's word: `absent`, `present`, or `unreadable`
+    /// (damaged or of a newer version: nothing that needs it can be set up).
+    pub settings_record: &'static str,
 }
 
 /// Host facts in the plan JSON.
@@ -292,6 +302,8 @@ pub struct EndpointDocument {
     pub planned_composite: Option<Vec<String>>,
     /// The planned modes list we would create (eligible endpoints only, `None` when left alone).
     pub planned_modes: Option<Vec<String>>,
+    /// The two Windows switches of the output the user can agree to change.
+    pub setup: crate::offers::OutputOffers,
 }
 
 /// The compact readable `EngineState` in the plan JSON (correction 6).
@@ -404,6 +416,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         audio_engine_present: com_state.audio_engine_key_exists,
     };
 
+    let view = crate::offers::record_view(os);
     let mut endpoint_docs = Vec::with_capacity(endpoints.len());
     for (ep, verdict) in endpoints.iter().zip(&decisions) {
         let (eligible, reason, planned_composite, planned_modes) = match verdict {
@@ -427,6 +440,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
             context_key_present: ep.context_key_present,
             planned_composite,
             planned_modes,
+            setup: crate::offers::output_offers(os, ep, &view),
         });
     }
 
@@ -462,7 +476,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
     let last_error = state.as_ref().map(|s| s.last_error.clone());
     let engine_state = state.as_ref().map(EngineStateDocument::from);
     let (capture_endpoints, microphone) =
-        crate::capture::plan_capture(os, &host, crossfx_core::apo::MIC_APO)
+        crate::capture::plan_capture(os, &host, crossfx_core::apo::MIC_APO, &view)
             .map_err(|error| OsError::new("capture plan", error.code))?;
 
     Ok(PlanDocument {
@@ -500,6 +514,11 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         endpoints: endpoint_docs,
         capture_endpoints,
         microphone,
+        output_due: os
+            .read_apo_output_due()
+            .as_deref()
+            .and_then(crossfx_core::apo::canonical_endpoint_guid),
+        settings_record: view.state,
     })
 }
 
@@ -599,6 +618,22 @@ pub fn plan_text(doc: &PlanDocument) -> Vec<String> {
             doc.microphone.listed,
             doc.microphone.restart_pending
         ));
+        if let Some(setup) = &doc.microphone.setup {
+            lines.push(format!(
+                "microphone: maker's effects {} (mode {}, beside {}, instead {}), raw {}, enhancements off {}, exclusive allowed {}, settings record {}",
+                setup.vendor_effects.present,
+                setup.vendor_effects.mode.unwrap_or("-"),
+                setup.vendor_effects.beside,
+                setup.vendor_effects.instead,
+                setup.raw.on,
+                setup.enhancements.off,
+                setup
+                    .exclusive
+                    .allowed
+                    .map_or_else(|| "unknown".into(), |allowed| allowed.to_string()),
+                doc.settings_record
+            ));
+        }
         for ep in &doc.capture_endpoints {
             if ep.eligible {
                 lines.push(format!(
@@ -1521,6 +1556,7 @@ fn path_e_with_capture<O: Os>(
         &dll_str,
         options.record_id.as_deref(),
         crossfx_core::apo::MIC_APO,
+        &options.setup.microphone,
     );
     report.lines.extend(cap.lines.clone());
     if cap.failed {
@@ -1775,6 +1811,7 @@ fn capture_only_path_e<O: Os>(
         &dll_str,
         options.record_id.as_deref(),
         crossfx_core::apo::MIC_APO,
+        &options.setup.microphone,
     );
     let mut report = Report::with_lines(
         if cap.failed {
@@ -2092,11 +2129,22 @@ fn register_explicit<O: Os>(
         Ok(state) => state,
         Err(error) => return os_failure("EngineState read", &error),
     };
+    // Before the endpoints are read for eligibility: an output with its enhancements off becomes
+    // an eligible one by this.
+    let output = match change_output(os, &options.setup.output) {
+        Ok(output) => output,
+        Err(report) => return report,
+    };
     let endpoints = match os.list_endpoints() {
         Ok(endpoints) => endpoints,
-        Err(error) => return os_failure("endpoint enumeration", &error),
+        Err(error) => {
+            if let Some((_, plan)) = &output {
+                let _ = plan.undo(os);
+            }
+            return os_failure("endpoint enumeration", &error);
+        }
     };
-    register_core(
+    let report = register_core(
         os,
         deadline,
         options,
@@ -2105,7 +2153,97 @@ fn register_explicit<O: Os>(
         state_before,
         journal,
         endpoints,
-    )
+    );
+    match output {
+        Some((guid, plan)) => settle_output(os, report, &guid, &plan),
+        None => report,
+    }
+}
+
+/// The two switches of the output the app plays to (`--output-enhancements`,
+/// `--output-exclusive`). The command line names no device: the app leaves the endpoint in the
+/// console user's `apo_output_due`, and only a playback device on hardware is taken from there.
+fn change_output<O: Os>(
+    os: &mut O,
+    request: &settings::Request,
+) -> Result<Option<(String, settings::Plan)>, Report> {
+    if request.is_empty() {
+        return Ok(None);
+    }
+    let refused =
+        |text: &str| Report::new(Exit::Refused, format!("refused: {text}; nothing changed"));
+    let guid = os
+        .read_apo_output_due()
+        .as_deref()
+        .and_then(crossfx_core::apo::canonical_endpoint_guid)
+        .ok_or_else(|| refused("the output to change is not known"))?;
+    let ep = os
+        .read_endpoint(&guid)
+        .map_err(|error| os_failure("output read", &error))?
+        .ok_or_else(|| refused("the output to change is not there"))?;
+    if !decide::is_hardware_output(&ep) {
+        return Err(refused(
+            "the output is not a device CrossFX's effect can use",
+        ));
+    }
+    let plan = settings::load(os)
+        .and_then(|record| settings::plan_output(os, &record, &ep.guid, request))
+        .map_err(|error| os_failure("output settings", &error))?;
+    if let Err(error) = plan.write_ahead(os).and_then(|()| plan.write_values(os)) {
+        let _ = plan.undo(os);
+        return Err(os_failure("output settings", &error));
+    }
+    Ok(Some((ep.guid, plan)))
+}
+
+/// After the registration: the output keeps its changed switches only if CrossFX's effect is on it
+/// now. They were changed for the effect; without it they are the user's as they were.
+fn settle_output<O: Os>(
+    os: &mut O,
+    mut report: Report,
+    guid: &str,
+    plan: &settings::Plan,
+) -> Report {
+    let listed = matches!(report.exit, Exit::Changed | Exit::Nothing)
+        && matches!(os.read_endpoint(guid), Ok(Some(ep)) if endpoint_composite_has_clsid(&ep));
+    if !listed {
+        report.lines.push(match plan.undo(os) {
+            Ok(()) => format!("output {guid}: not set up, so its settings are as they were"),
+            Err(error) => format!("output {guid}: its settings could not be put back ({error})"),
+        });
+        if matches!(report.exit, Exit::Changed | Exit::Nothing) {
+            report.exit = Exit::Failed;
+        }
+        return report;
+    }
+    if !plan.changes_anything() {
+        return report;
+    }
+    report
+        .lines
+        .push(format!("output {guid}: settings changed as asked"));
+    if report.exit == Exit::Nothing {
+        report.exit = Exit::Changed;
+    }
+    if plan.needs_restart()
+        && let Ok(Some(mut state)) = os.read_state()
+        && !state.restart_pending
+    {
+        // The effect was registered already, but Windows built this output's graph without any.
+        let aud = os.audiosrv_status().unwrap_or_default();
+        state.restart_pending = true;
+        state.audiosrv_pid = aud.pid;
+        if let Ok(host) = os.host_facts() {
+            state.boot_id = host.boot_marker;
+        }
+        if let Err(error) = os.write_state(&state) {
+            report.exit = Exit::Failed;
+            report
+                .lines
+                .push(format!("failed: EngineState write ({error})"));
+        }
+    }
+    report
 }
 
 fn register_from_installer<O: Os>(
@@ -2299,6 +2437,9 @@ fn sac_from_installer<O: Os>(
         };
     }
     let mut report = if existing_render {
+        // What was switched on an output for the effect goes back with it; what cannot be put
+        // back now is the finalizer's.
+        capture_lines.extend(settings::restore_outputs(os).1);
         sac_cleanup(
             os,
             deadline,
@@ -3522,7 +3663,9 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
     }
     if options.render_only {
         // 1.2.1: the Audio output tab removes only the render registration; capture stays.
-        return removal(os, deadline, options, RemovalVerb::Remove, true, true);
+        return with_outputs_restored(os, |os| {
+            removal(os, deadline, options, RemovalVerb::Remove, true, true)
+        });
     }
     let cap = crate::capture::cleanup_for_removal(os, None, true);
     if cap.failed {
@@ -3531,10 +3674,52 @@ pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
             [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
         );
     }
-    let mut report = removal(os, deadline, options, RemovalVerb::Remove, true, false);
+    let mut report = with_outputs_restored(os, |os| {
+        removal(os, deadline, options, RemovalVerb::Remove, true, false)
+    });
     report.lines.extend(cap.lines);
     if cap.changed && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
+    }
+    report
+}
+
+/// `EngineState.LastError` of a removal that could not put an output's Windows switches back.
+const OUTPUT_SETTINGS: &str = "output_settings";
+
+/// A removal of the playback effect, with the outputs' changed switches given back first. A switch
+/// that cannot be given back does not keep the effect in place; the run then reports the failure,
+/// also when the removal itself only waits for Windows to restart: "pending" would promise that the
+/// rest finishes by itself. The record stays, and so does a pending removal: the next `remove` or
+/// `unhook` tries again, and so does the finalizer.
+fn with_outputs_restored<O: Os>(os: &mut O, removal: impl FnOnce(&mut O) -> Report) -> Report {
+    let (changed, lines) = settings::restore_outputs(os);
+    let mut report = removal(os);
+    if lines.is_empty() {
+        if changed && report.exit == Exit::Nothing {
+            report.exit = Exit::Changed;
+        }
+        return report;
+    }
+    report.lines.extend(lines);
+    if matches!(
+        report.exit,
+        Exit::Changed | Exit::Nothing | Exit::PendingRemoval
+    ) {
+        report.lines.push(format!(
+            "failed: CrossFX's effect is taken out{}, but a Windows setting it changed on an output \
+             could not be put back; it is still on record, and the next removal tries again",
+            if report.exit == Exit::PendingRemoval {
+                " (the rest of it goes after Windows restarts)"
+            } else {
+                ""
+            }
+        ));
+        report.exit = Exit::Failed;
+        if let Ok(Some(state)) = os.read_state() {
+            let now = os.now_filetime();
+            let _ = record_finalizer_failure(os, &state, OUTPUT_SETTINGS, now);
+        }
     }
     report
 }
@@ -3557,7 +3742,14 @@ pub fn unhook<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Opt
             [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
         );
     }
-    let mut report = removal(os, deadline, options, RemovalVerb::Unhook, true, false);
+    let mut report = if options.record_id.is_some() {
+        // A rollback of one run: the switches belong to `repair`, which no installer runs.
+        removal(os, deadline, options, RemovalVerb::Unhook, true, false)
+    } else {
+        with_outputs_restored(os, |os| {
+            removal(os, deadline, options, RemovalVerb::Unhook, true, false)
+        })
+    };
     report.lines.extend(cap.lines);
     if cap.changed && report.exit == Exit::Nothing {
         report.exit = Exit::Changed;
@@ -4380,8 +4572,8 @@ fn journal_without_render(journal: &Journal) -> Option<Journal> {
     (keep && validate_journal(&kept)).then_some(kept)
 }
 
-/// Record a finalizer failure in `EngineState` while keeping the pending removal and the
-/// scheduled task (the next Windows start retries).
+/// Record a failure of the finalizer, or of a removal's last part, in `EngineState` while keeping
+/// a pending removal and the scheduled task (the next Windows start retries).
 fn record_finalizer_failure<O: Os>(
     os: &mut O,
     state: &EngineState,
@@ -4408,6 +4600,14 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         return report;
     }
     let capture_remains = crate::capture::capture_registration_present(os);
+    // Outputs whose switches the removal itself could not give back.
+    let output_failures = if !settings::recorded(os, Flow::Render).is_empty()
+        && matches!(os.read_state(), Ok(Some(ref state)) if state.pending_removal)
+    {
+        settings::restore_outputs(os).1
+    } else {
+        Vec::new()
+    };
     if !capture_remains {
         let capture_final = crate::capture::finalize_cleanup(os);
         if capture_final.failed {
@@ -4466,6 +4666,15 @@ pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
         );
     }
     let now = os.now_filetime();
+    if !output_failures.is_empty() {
+        let _ = record_finalizer_failure(os, &state, OUTPUT_SETTINGS, now);
+        let mut report = Report::with_lines(Exit::Failed, output_failures);
+        report.lines.push(
+            "finalizer: a Windows setting of an output could not be put back; pending removal kept"
+                .to_owned(),
+        );
+        return report;
+    }
     let endpoints = match os.list_endpoints() {
         Ok(list) => list,
         Err(error) => {

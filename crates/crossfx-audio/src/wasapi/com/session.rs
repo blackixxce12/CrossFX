@@ -7,7 +7,7 @@
 //!   [`ConsoleWatch`] hears it change: a message-only window on a thread of its own,
 //!   `crossfx-console`, registered with `WTSRegisterSessionNotification` — the one session handler
 //!   of the engine — sends [`Event::Console`] for every `WM_WTSSESSION_CHANGE`; the engine reads
-//!   the rule again then.
+//!   the rule again then. The session's being locked and unlocked is an [`Event::Locked`] besides.
 //! - **Processes' sessions.** `WTSEnumerateProcessesW` lists every running process's executable
 //!   name and session ID without opening the process ([`processes`]), so an ordinary user's own
 //!   processes are told from another user's of the same name; this process's own session comes
@@ -53,7 +53,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     MSG, PostMessageW, PostQuitMessage, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows_core::{PCWSTR, PWSTR, w};
 
@@ -304,6 +304,11 @@ extern "system" fn console_window(window: HWND, message: u32, w: WPARAM, l: LPAR
         WM_WTSSESSION_CHANGE => {
             CONSOLE_EVENTS.with(|events| {
                 if let Some(events) = events.borrow().as_ref() {
+                    match u32::try_from(w.0) {
+                        Ok(WTS_SESSION_LOCK) => drop(events.send(Event::Locked(true))),
+                        Ok(WTS_SESSION_UNLOCK) => drop(events.send(Event::Locked(false))),
+                        _ => {}
+                    }
                     let _ = events.send(Event::Console);
                 }
             });

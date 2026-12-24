@@ -822,6 +822,30 @@ impl Device {
         }
     }
 
+    /// Open this microphone as an ordinary program would — shared, not RAW, so that Windows runs
+    /// its effects on it — for a stream that is never read ([`super::capture_meters`]).
+    ///
+    /// # Errors
+    /// When it cannot be opened: refused by the privacy setting, held in exclusive mode, gone.
+    #[allow(unsafe_code)]
+    pub(crate) fn open_unread_capture(&self) -> windows_core::Result<UnreadCapture> {
+        let client = self.client()?;
+        let mix = MixFormatPtr::of(&client)?;
+        // SAFETY: fresh client, not initialised; `mix.0` points at its mix WAVEFORMATEX, owned by
+        // `mix` and alive for the call; shared mode, eventless, no RAW option.
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                HIDDEN,
+                CAPTURE_BUFFER_HNS,
+                0,
+                mix.0.cast_const(),
+                None,
+            )
+        }?;
+        Ok(UnreadCapture { client })
+    }
+
     /// What the endpoint says of capturing it RAW, without Windows' own processing
     /// (`PKEY_Devices_AudioDevice_RawProcessingSupported` in its property store; `super::raw`).
     #[allow(unsafe_code)]
@@ -2005,6 +2029,43 @@ const RENDER_BUFFER_HNS: i64 = 1_000_000;
 /// everything CrossFX plays with no CrossFX control to say why. The volume the user hears through
 /// CrossFX is the virtual device's, the one the volume keys move.
 const HIDDEN: u32 = AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE;
+
+/// A microphone stream that is only kept running ([`Device::open_unread_capture`]). It has no
+/// capture service, which is what a stream's sound is read through; it stops when dropped.
+pub(crate) struct UnreadCapture {
+    client: IAudioClient,
+}
+
+impl UnreadCapture {
+    /// Start it: from here on the microphone is on.
+    ///
+    /// # Errors
+    /// When Windows refuses, or took the device away meanwhile.
+    #[allow(unsafe_code)]
+    pub(crate) fn start(&self) -> windows_core::Result<()> {
+        // SAFETY: the client is alive and initialised.
+        unsafe { self.client.Start() }
+    }
+
+    /// Whether Windows still has it.
+    ///
+    /// # Errors
+    /// When the device went, or another program took it in exclusive mode.
+    #[allow(unsafe_code)]
+    pub(crate) fn check(&self) -> windows_core::Result<()> {
+        // SAFETY: the client is alive and initialised; it answers with a count of frames.
+        unsafe { self.client.GetCurrentPadding() }.map(|_| ())
+    }
+}
+
+impl Drop for UnreadCapture {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the client is alive; one that was never started or has gone says so, and there
+        // is nothing more to do about it.
+        let _ = unsafe { self.client.Stop() };
+    }
+}
 
 /// What a capture stream records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

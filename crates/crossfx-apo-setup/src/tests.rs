@@ -109,7 +109,7 @@ fn one_endpoint_fake() -> FakeOs {
     fake
 }
 
-fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {
+pub fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {
     crate::os::CaptureEndpointSnapshot {
         guid: guid.to_owned(),
         friendly_name: "Microphone (fifine)".to_owned(),
@@ -129,6 +129,8 @@ fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {
         capture_modes: FxValue::Absent,
         format_channels: FxValue::Present(2),
         context_key_present: false,
+        container_id: None,
+        present: true,
     }
 }
 

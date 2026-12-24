@@ -308,6 +308,12 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         "a doc comment on the original FxSound installed check (D18)",
     ),
     (
+        "crates/crossfx-apo-setup/src/settings.rs",
+        Rule::Forbidden,
+        2,
+        "doc comments naming the two endpoint registry roots of a recorded device's side",
+    ),
+    (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Forbidden,
         4,

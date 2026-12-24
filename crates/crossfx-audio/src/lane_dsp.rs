@@ -451,16 +451,13 @@ impl LaneDsp {
     }
 
     /// Hand `meters` to the GUI through this lane's own buffer, without running the chain (the
-    /// APO mode's synthetic meters, read from the effect's CAPX `Volatile` store). The output
-    /// lane only; whether this was it.
+    /// APO mode's synthetic meters, read from the effect's CAPX `Volatile` store). A lane whose
+    /// stream runs has its DSP with it, so whoever holds this one here writes for a lane without.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn write_synthetic_meters(&mut self, meters: Meters) -> bool {
+    pub(crate) fn write_synthetic_meters(&mut self, meters: Meters) {
         match self {
-            Self::Output(dsp) => {
-                dsp.meters.write(meters);
-                true
-            }
-            Self::Input(_) => false,
+            Self::Output(dsp) => dsp.meters.write(meters),
+            Self::Input(dsp) => dsp.meters.write(meters),
         }
     }
 

@@ -27,11 +27,15 @@ pub mod cli;
 pub mod decide;
 pub mod engine;
 pub mod exit;
+pub mod offers;
 pub mod os;
+pub mod settings;
 pub mod win;
 
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;
 
@@ -86,7 +90,9 @@ fn options_of(command: &Command) -> Option<Options> {
             restart_audio,
             no_restart,
             capture_only,
+            setup,
         } => Some(Options {
+            setup: *setup,
             record_id: record_id.clone(),
             restart_audio: *restart_audio,
             no_restart: *no_restart,

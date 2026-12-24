@@ -5,7 +5,10 @@
 
 use std::fmt;
 
+use crossfx_core::apo_vendor::VendorMode;
+
 use crate::decide::DriverOutcome;
+use crate::settings::{Request, Setup};
 
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +56,11 @@ pub enum Command {
         no_restart: bool,
         /// `--capture-only` (1.2.1): only the microphone capture APO.
         capture_only: bool,
+        /// What the user agreed to change beyond the registration: `--microphone-effects`,
+        /// `--microphone-raw`, `--microphone-enhancements`, `--microphone-exclusive`,
+        /// `--microphone-previous-port`, `--output-enhancements`, `--output-exclusive`. Each has
+        /// fixed values only.
+        setup: Setup,
     },
     /// `remove [--restart-audio] [--no-restart] [--capture-only | --render-only]`
     /// («Удалить APO…»; 1.2.1 removes one side at a time from the two audio tabs, all without
@@ -131,6 +139,9 @@ pub const USAGE: &str = "usage: crossfx-apo-setup plan [--json]
        crossfx-apo-setup status [--json]
        crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
        crossfx-apo-setup repair [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
+                [--microphone-effects=beside|instead] [--microphone-raw=on|off] [--microphone-enhancements=on]
+                [--microphone-exclusive=block|allow] [--microphone-previous-port]
+                [--output-enhancements=on] [--output-exclusive=block|allow]
        crossfx-apo-setup remove [--restart-audio] [--no-restart] [--capture-only | --render-only]
        crossfx-apo-setup unhook [--record-id=<GUID>] [--restart-audio] [--no-restart]
        crossfx-apo-setup --version";
@@ -216,6 +227,58 @@ impl Switches {
     }
 }
 
+/// `name`'s value among `choices`, or an error that lists them.
+fn parse_choice<T: Copy>(
+    switches: &Switches,
+    name: &str,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    let Some(text) = switches.value(name) else {
+        return Ok(None);
+    };
+    choices
+        .iter()
+        .find(|(key, _)| *key == text)
+        .map(|(_, value)| Some(*value))
+        .ok_or_else(|| {
+            let keys: Vec<&str> = choices.iter().map(|(key, _)| *key).collect();
+            format!("{name} wants {}, not {text:?}", keys.join(" or "))
+        })
+}
+
+fn parse_setup(switches: &Switches, capture_only: bool) -> Result<Setup, String> {
+    const ON: &[(&str, bool)] = &[("on", true)];
+    const ON_OFF: &[(&str, bool)] = &[("on", true), ("off", false)];
+    const EXCLUSIVE: &[(&str, bool)] = &[("block", true), ("allow", false)];
+    let setup = Setup {
+        microphone: Request {
+            vendor: parse_choice(
+                switches,
+                "--microphone-effects",
+                &[
+                    (VendorMode::Beside.key(), VendorMode::Beside),
+                    (VendorMode::Instead.key(), VendorMode::Instead),
+                ],
+            )?,
+            raw: parse_choice(switches, "--microphone-raw", ON_OFF)?,
+            enhancements: parse_choice(switches, "--microphone-enhancements", ON)?.is_some(),
+            exclusive_blocked: parse_choice(switches, "--microphone-exclusive", EXCLUSIVE)?,
+            from_previous_port: switches.has("--microphone-previous-port"),
+        },
+        output: Request {
+            enhancements: parse_choice(switches, "--output-enhancements", ON)?.is_some(),
+            exclusive_blocked: parse_choice(switches, "--output-exclusive", EXCLUSIVE)?,
+            ..Request::default()
+        },
+    };
+    if capture_only && !setup.output.is_empty() {
+        return Err(
+            "--capture-only does not take --output-enhancements or --output-exclusive".into(),
+        );
+    }
+    Ok(setup)
+}
+
 /// Parse the arguments after the program's name.
 ///
 /// # Errors
@@ -242,7 +305,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--no-restart",
             "--capture-only",
         ],
-        "repair" => &["--restart-audio", "--no-restart", "--capture-only"],
+        "repair" => &[
+            "--restart-audio",
+            "--no-restart",
+            "--capture-only",
+            "--microphone-previous-port",
+        ],
         "remove" => &[
             "--restart-audio",
             "--no-restart",
@@ -255,7 +323,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     };
     let allowed_values: &[&str] = match verb.as_str() {
         "register" => &["--driver-outcome", "--run-start", "--record-id"],
-        "repair" | "unhook" => &["--record-id"],
+        "repair" => &[
+            "--record-id",
+            "--microphone-effects",
+            "--microphone-raw",
+            "--microphone-enhancements",
+            "--microphone-exclusive",
+            "--output-enhancements",
+            "--output-exclusive",
+        ],
+        "unhook" => &["--record-id"],
         _ => &[],
     };
     let mut switches = Switches {
@@ -360,6 +437,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             restart_audio,
             no_restart,
             capture_only,
+            setup: parse_setup(&switches, capture_only)?,
         }),
         "remove" => Ok(Command::Remove {
             restart_audio,
@@ -401,6 +479,57 @@ mod tests {
     }
 
     const ID: &str = "{2B1F0C7E-1111-4A2B-8C3D-000000000001}";
+
+    #[test]
+    fn repair_takes_only_fixed_choices_for_what_it_changes() {
+        let Ok(Command::Repair { setup, .. }) = line(
+            "repair --capture-only --microphone-effects=beside --microphone-raw=off \
+             --microphone-enhancements=on --microphone-exclusive=block --microphone-previous-port",
+        ) else {
+            panic!("the microphone's switches");
+        };
+        assert_eq!(
+            setup,
+            Setup {
+                microphone: Request {
+                    vendor: Some(VendorMode::Beside),
+                    raw: Some(false),
+                    enhancements: true,
+                    exclusive_blocked: Some(true),
+                    from_previous_port: true,
+                },
+                output: Request::default(),
+            }
+        );
+        let Ok(Command::Repair { setup, .. }) =
+            line("repair --output-enhancements=on --output-exclusive allow")
+        else {
+            panic!("the output's switches");
+        };
+        assert_eq!(
+            setup.output,
+            Request {
+                enhancements: true,
+                exclusive_blocked: Some(false),
+                ..Request::default()
+            }
+        );
+        for wrong in [
+            "repair --microphone-effects=none",
+            "repair --microphone-effects",
+            "repair --microphone-enhancements=off",
+            "repair --microphone-raw={9E90EA20-B493-4FD1-A1A8-7E1361A956CF}",
+            "repair --microphone-previous-port=1",
+            "repair --microphone-raw=on --microphone-raw=off",
+            "repair --capture-only --output-exclusive=block",
+            "register --microphone-raw=on",
+            "remove --output-exclusive=allow",
+            "unhook --microphone-effects=instead",
+            "status --microphone-raw=on",
+        ] {
+            assert!(line(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn every_verb_parses_with_its_switches() {
@@ -452,6 +581,7 @@ mod tests {
                 restart_audio: true,
                 no_restart: false,
                 capture_only: true,
+                setup: Setup::default(),
             })
         );
         assert_eq!(
@@ -495,6 +625,7 @@ mod tests {
                 restart_audio: true,
                 no_restart: false,
                 capture_only: false,
+                setup: Setup::default(),
             })
         );
         assert_eq!(
