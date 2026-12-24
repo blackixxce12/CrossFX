@@ -2,7 +2,8 @@
 // The rate cases in real engines (design 1.1.0 item 3.10 §8.2, WP10): rate and pitch flag on an
 // attached, a never-attached and a closed-shadow-root element, Normal putting them back, a rate
 // change within a mode, a cross-origin frame, two copies of the script in one frame (§2.1.9), a
-// late start on a hook-list host (b1), and a manager's own exportFunction with the rate guard (b2).
+// late start on a hook-list host (b1), and a manager's own exportFunction with the rate guard (b2);
+// the ends of the wide range, 0.25 and 4, with sound (1.3.0).
 'use strict';
 
 const { initScript, testConfig } = require('./inject.js');
@@ -67,6 +68,42 @@ function debugOf(page, index) {
       duplicateAnswered: d.duplicateAnswered, frameId: d.frameId, rate: d.rate };
   }, index);
 }
+// What the page itself hears of its `attached` element, through a source node of its own (the
+// script makes none outside the reverb): the loudest of twelve reads 50 ms apart, in dBFS, the
+// strongest frequency of the last one, and how far the element moved a second meanwhile.
+function heard(page) {
+  return page.evaluate(async () => {
+    const el = document.getElementById('attached');
+    if (!window.e2e.tap) {
+      const ctx = new AudioContext();
+      await ctx.resume();
+      const analyser = new AnalyserNode(ctx, { fftSize: 8192, smoothingTimeConstant: 0 });
+      ctx.createMediaElementSource(el).connect(analyser);
+      analyser.connect(ctx.destination);
+      window.e2e.tap = analyser;
+    }
+    const analyser = window.e2e.tap;
+    el.currentTime = 1;                  // far from the loop's end, even at 4x
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const from = { at: performance.now(), position: el.currentTime };
+    const data = new Float32Array(analyser.fftSize);
+    let best = 0;
+    for (let i = 0; i < 12; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      analyser.getFloatTimeDomainData(data);
+      let sum = 0;
+      for (let k = 0; k < data.length; k++) sum += data[k] * data[k];
+      best = Math.max(best, Math.sqrt(sum / data.length));
+    }
+    const speed = (el.currentTime - from.position) / ((performance.now() - from.at) / 1000);
+    const bins = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(bins);
+    let peak = 1;
+    for (let k = 1; k < bins.length; k++) if (bins[k] > bins[peak]) peak = k;
+    return { dbfs: best > 0 ? 20 * Math.log10(best) : -999,
+      hz: Math.round(peak * analyser.context.sampleRate / analyser.fftSize), speed: speed };
+  });
+}
 
 module.exports = [
   {
@@ -103,6 +140,29 @@ module.exports = [
       await topAt(h, page, 1, true, 'Normal: rate 1 and pitch correction back');
       // Not 1 and true: the page's own values, which a script writing the defaults would lose.
       await ownAt(h, page, 1.5, false, 'Normal: the page\'s own 1.5 and pitch flag false back');
+    },
+  },
+  {
+    // Firefox mutes an element outside 0.25-4: the two ends are inside, and must sound (R-10).
+    name: 'rates: 0.25 and 4, the ends of the wide range, play with sound, with and without the original pitch',
+    timeoutMs: 90000,
+    async run(h) {
+      const page = await h.page();
+      await startTop(h, page);
+      for (const rate of [0.25, 4]) {
+        for (const keep of [false, true]) {
+          h.crossfx.serve({ mode: rate < 1 ? 'slowed' : 'speed', rate: rate, preserves_pitch: keep });
+          await topAt(h, page, rate, keep, rate + ', the original pitch ' + (keep ? 'kept' : 'not kept'));
+          const sound = await heard(page);
+          h.note(rate + (keep ? ' with' : ' without') + ' the original pitch: ' + JSON.stringify(sound));
+          h.assert(sound.dbfs > -40, 'there is sound at ' + rate + ': ' + JSON.stringify(sound));
+          h.assert(sound.speed > rate * 0.6 && sound.speed < rate * 1.4,
+            'it really plays at about ' + rate + ': ' + JSON.stringify(sound));
+        }
+      }
+      // Just outside, nothing is taken: a rate CrossFX never serves is no rate.
+      h.crossfx.serve({ mode: 'speed', rate: 4.01, preserves_pitch: false });
+      await topAt(h, page, 1, true, 'a rate above 4 is no rate');
     },
   },
   {
