@@ -96,6 +96,8 @@ windows = { workspace = true, features = [
     # A console to print to from a terminal (`AttachConsole`), and Ctrl+C or the console closing
     # as a quit (`SetConsoleCtrlHandler`).
     "Win32_System_Console",
+    # The screen lock (`win::session`).
+    "Win32_System_RemoteDesktop",
     # Suspend and resume (`win::power`).
     "Win32_System_Power",
     # The hidden window that hears the session end, and the tray thread's message loop; the

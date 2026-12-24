@@ -1,4 +1,5 @@
-//! Suspend and resume: logind's `PrepareForSleep` on the system bus (U13).
+//! Suspend and resume: logind's `PrepareForSleep` on the system bus (U13), and the screen lock:
+//! the `LockedHint` of the session CrossFX runs in, on the same connection.
 //!
 //! logind broadcasts `org.freedesktop.login1.Manager.PrepareForSleep(true)` as the machine goes to
 //! sleep and `PrepareForSleep(false)` once it is back. A thread of its own, `crossfx-sleep`,
@@ -14,6 +15,12 @@
 //! the engine only after the resume, then; the mute and the unmute that follow it at once cost
 //! nothing, and the clean start is what matters.
 //!
+//! The lock is for the window alone: its decorations ask for no frames behind a lock screen
+//! ([`SleepWatch::screen_locked`]). A Wayland compositor withholds the frames of a window it does
+//! not show by itself; X11 paints on under the lock. GNOME, KDE and the other desktops that lock
+//! through logind keep the hint; a locker that does not is not seen, and the decorations move on
+//! behind it as they would behind another window.
+//!
 //! No system bus — a container, a minimal session — is not an error: the watcher says so in the
 //! log and ends, and CrossFX runs on without it.
 //!
@@ -24,8 +31,10 @@
 //! feature that runs one runtime for the whole process, and a wait parked in it for the whole
 //! session would be the thread driving every other connection made inside it.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
@@ -35,7 +44,8 @@ use crate::wake::WakingSender;
 use tokio::sync::oneshot;
 use zbus::export::futures_core::Stream;
 use zbus::message::Type;
-use zbus::{MatchRule, Message, MessageStream};
+
+use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant};
 
 /// logind's well-known name on the system bus.
 pub const LOGIND: &str = "org.freedesktop.login1";
@@ -45,11 +55,21 @@ pub const LOGIND_PATH: &str = "/org/freedesktop/login1";
 pub const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
 /// The signal, with one `b` argument: `true` going to sleep, `false` resumed.
 pub const PREPARE_FOR_SLEEP: &str = "PrepareForSleep";
+/// The interface of one of logind's sessions.
+pub const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
+/// The session's property that says whether its screen is locked.
+pub const LOCKED_HINT: &str = "LockedHint";
+/// The standard interface whose `PropertiesChanged` tells of it.
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// How long connecting and subscribing may take before the watcher gives up. zbus has no timeout
 /// of its own for either, and a bus that accepts and then says nothing would leave the watcher
 /// starting for ever with nothing in the log to say why.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long finding the session to watch for the lock may take. A suspend heard meanwhile waits in
+/// the subscription's queue until it is over, so it is short.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Which bus to listen on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +115,8 @@ pub struct SleepWatch {
     /// Dropped to stop the watcher: its receiver then wakes the thread, wherever it is waiting.
     stop: Option<oneshot::Sender<()>>,
     state: Arc<StateCell>,
+    /// The session's `LockedHint`, as last heard.
+    locked: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -118,11 +140,13 @@ impl SleepWatch {
             state: Mutex::new(WatchState::Starting),
             settled: Condvar::new(),
         });
+        let locked = Arc::new(AtomicBool::new(false));
         let thread = {
             let state = Arc::clone(&state);
+            let locked = Arc::clone(&locked);
             thread::Builder::new()
                 .name("crossfx-sleep".to_owned())
-                .spawn(move || watch(&bus, &sleeping, stopped, &state))
+                .spawn(move || watch(&bus, &sleeping, stopped, &state, &locked))
         };
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -135,8 +159,15 @@ impl SleepWatch {
         Self {
             stop: Some(stop),
             state,
+            locked,
             thread,
         }
+    }
+
+    /// Whether the session's screen is locked, as far as logind has said since CrossFX started.
+    #[must_use]
+    pub fn screen_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
     }
 
     /// Where the watcher is.
@@ -216,6 +247,7 @@ fn watch(
     sleeping: &WakingSender<bool>,
     mut stopped: oneshot::Receiver<()>,
     state: &StateCell,
+    locked: &AtomicBool,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -242,8 +274,8 @@ fn watch(
                     ))
                 })
         };
-        let mut signals = match until_stopped(subscribing, &mut stopped).await {
-            Some(Ok(signals)) => signals,
+        let (connection, mut signals) = match until_stopped(subscribing, &mut stopped).await {
+            Some(Ok(subscribed)) => subscribed,
             Some(Err(why)) => {
                 log::warn!("not watching for suspend: {why}; CrossFX runs on without it");
                 state.set(WatchState::Unavailable);
@@ -254,13 +286,27 @@ fn watch(
                 return;
             }
         };
+        let finding = tokio::time::timeout(SESSION_TIMEOUT, subscribe_to_the_lock(&connection));
+        let mut locks = match until_stopped(finding, &mut stopped).await {
+            Some(found) => found.ok().flatten(),
+            None => None,
+        };
+        if locks.is_none() {
+            log::debug!("logind has no session of CrossFX's to watch for the screen lock");
+        }
         state.set(WatchState::Listening);
         log::info!("watching for suspend: logind's {PREPARE_FOR_SLEEP} on the system bus");
 
         let mut asleep = false;
-        while let Some(next) = until_stopped(next_message(&mut signals), &mut stopped).await {
+        while let Some(next) =
+            until_stopped(next_of_either(&mut signals, locks.as_mut()), &mut stopped).await
+        {
             match next {
                 Some(Ok(message)) => {
+                    if let Some(now) = locked_hint(&message) {
+                        locked.store(now, Ordering::Relaxed);
+                        continue;
+                    }
                     let Some(now) = prepare_for_sleep(&message) else {
                         continue;
                     };
@@ -280,13 +326,15 @@ fn watch(
                 }
             }
         }
-        drop(signals);
+        drop((signals, locks));
     });
+    // Nobody left to say that it was unlocked.
+    locked.store(false, Ordering::Relaxed);
     state.set(WatchState::Unavailable);
 }
 
 /// Connect to `bus` and ask it for logind's `PrepareForSleep`.
-async fn subscribe(bus: &SleepBus) -> Result<MessageStream, String> {
+async fn subscribe(bus: &SleepBus) -> Result<(Connection, MessageStream), String> {
     // The address first, on its own: zbus 6's builder keeps every error for `build`, and a
     // missing system bus is a different thing to report from an unreachable one.
     let address = match bus {
@@ -300,9 +348,89 @@ async fn subscribe(bus: &SleepBus) -> Result<MessageStream, String> {
         .build()
         .await
         .map_err(|err| format!("the system bus could not be reached ({err})"))?;
-    MessageStream::for_match_rule(rule().map_err(|err| err.to_string())?, &connection, None)
+    let signals =
+        MessageStream::for_match_rule(rule().map_err(|err| err.to_string())?, &connection, None)
+            .await
+            .map_err(|err| format!("the bus refused the subscription ({err})"))?;
+    Ok((connection, signals))
+}
+
+/// Ask for the property changes of the session CrossFX runs in; `None` when logind knows of none.
+async fn subscribe_to_the_lock(connection: &Connection) -> Option<MessageStream> {
+    let session = session_path(connection).await?;
+    let rule = lock_rule(session).ok()?;
+    MessageStream::for_match_rule(rule, connection, None)
         .await
-        .map_err(|err| format!("the bus refused the subscription ({err})"))
+        .ok()
+}
+
+/// The object of the session CrossFX runs in: the one the environment names, else the one its
+/// process is in. A CrossFX the systemd user manager started is in none, and has the first.
+async fn session_path(connection: &Connection) -> Option<OwnedObjectPath> {
+    let named = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty());
+    let mut answer = None;
+    if let Some(id) = named {
+        answer = connection
+            .call_method(
+                Some(LOGIND),
+                LOGIND_PATH,
+                Some(LOGIND_MANAGER),
+                "GetSession",
+                &(id,),
+            )
+            .await
+            .ok();
+    }
+    if answer.is_none() {
+        answer = connection
+            .call_method(
+                Some(LOGIND),
+                LOGIND_PATH,
+                Some(LOGIND_MANAGER),
+                "GetSessionByPID",
+                &(std::process::id(),),
+            )
+            .await
+            .ok();
+    }
+    answer?.body().deserialize::<OwnedObjectPath>().ok()
+}
+
+/// The property changes of `session`, from logind only.
+fn lock_rule(session: OwnedObjectPath) -> zbus::Result<MatchRule<'static>> {
+    MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(LOGIND)
+        .path(session)
+        .interface(PROPERTIES)
+        .member("PropertiesChanged")
+        .build()
+}
+
+/// What a message says about the lock: the `LockedHint` of a session's `PropertiesChanged`, `None`
+/// for anything else. A broadcast only, as [`prepare_for_sleep`].
+#[must_use]
+pub fn locked_hint(message: &Message) -> Option<bool> {
+    let header = message.header();
+    let ours = header.message_type() == Type::Signal
+        && header.destination().is_none()
+        && header
+            .interface()
+            .is_some_and(|interface| interface.as_str() == PROPERTIES)
+        && header
+            .member()
+            .is_some_and(|member| member.as_str() == "PropertiesChanged");
+    if !ours {
+        return None;
+    }
+    let (interface, changed, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+        message.body().deserialize().ok()?;
+    if interface != LOGIND_SESSION {
+        return None;
+    }
+    bool::try_from(changed.get(LOCKED_HINT)?).ok()
 }
 
 /// logind's `PrepareForSleep`, from logind only.
@@ -316,9 +444,22 @@ fn rule() -> zbus::Result<MatchRule<'static>> {
         .build()
 }
 
-/// The next message on `stream`; `None` once the connection has gone.
-async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+/// The next message on `signals` or on `locks`, a suspend before a lock; `None` once the
+/// connection, which is both streams', has gone.
+async fn next_of_either(
+    signals: &mut MessageStream,
+    mut locks: Option<&mut MessageStream>,
+) -> Option<zbus::Result<Message>> {
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(next) = Pin::new(&mut *signals).poll_next(cx) {
+            return Poll::Ready(next);
+        }
+        match locks.as_deref_mut() {
+            Some(locks) => Pin::new(locks).poll_next(cx),
+            None => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// `work`, unless the handle goes away first — `None` then.
@@ -419,6 +560,49 @@ mod tests {
             "path='/org/freedesktop/login1'",
             "interface='org.freedesktop.login1.Manager'",
             "member='PrepareForSleep'",
+        ] {
+            assert!(rule.contains(part), "{rule} lacks {part}");
+        }
+    }
+
+    // ---- the screen lock, without a bus -------------------------------------------------------
+
+    fn session() -> OwnedObjectPath {
+        OwnedObjectPath::try_from("/org/freedesktop/login1/session/_32").expect("a path")
+    }
+
+    /// A `PropertiesChanged` of `interface` with one property in it.
+    fn changed(interface: &str, property: &str, value: bool) -> Message {
+        let properties = HashMap::from([(property, zbus::Variant::from(value))]);
+        Message::signal(session(), PROPERTIES, "PropertiesChanged")
+            .build(&(interface, properties, Vec::<String>::new()))
+            .expect("a signal")
+    }
+
+    #[test]
+    fn the_sessions_locked_hint_is_the_lock_and_nothing_else_is() {
+        for locked in [true, false] {
+            let hint = changed(LOGIND_SESSION, LOCKED_HINT, locked);
+            assert_eq!(locked_hint(&hint), Some(locked));
+            assert_eq!(prepare_for_sleep(&hint), None);
+        }
+        assert_eq!(locked_hint(&changed(LOGIND_SESSION, "Active", true)), None);
+        assert_eq!(
+            locked_hint(&changed(LOGIND_MANAGER, LOCKED_HINT, true)),
+            None
+        );
+        assert_eq!(locked_hint(&signal(true)), None);
+    }
+
+    #[test]
+    fn the_lock_is_asked_for_of_crossfxs_own_session_and_of_logind_only() {
+        let rule = lock_rule(session()).expect("a rule").to_string();
+        for part in [
+            "type='signal'",
+            "sender='org.freedesktop.login1'",
+            "path='/org/freedesktop/login1/session/_32'",
+            "interface='org.freedesktop.DBus.Properties'",
+            "member='PropertiesChanged'",
         ] {
             assert!(rule.contains(part), "{rule} lacks {part}");
         }

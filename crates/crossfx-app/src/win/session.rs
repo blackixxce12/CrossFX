@@ -54,6 +54,11 @@
 //!
 //! The pump needs waking for the flag: the handlers do that through the [`Waker`], which is all
 //! they do besides the flag and the wait.
+//!
+//! The same window hears the screen being locked and unlocked (`WM_WTSSESSION_CHANGE`), for CrossFX's
+//! own window alone, whose decorations ask for no frames behind the lock screen
+//! ([`Termination::screen_locked`]). The engine has a watch of its own for the session's changes
+//! (`crossfx-audio`'s `wasapi::com::session`), whose word is the lanes'.
 
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -76,13 +81,19 @@ use windows::Win32::System::Console::{
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+    WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_NCDESTROY, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -110,6 +121,8 @@ struct Shared {
     /// Set by [`Termination::close`] once the way out has handed the devices back.
     done: Mutex<bool>,
     settled: Condvar,
+    /// The session's screen is locked.
+    locked: AtomicBool,
 }
 
 impl Shared {
@@ -691,11 +704,26 @@ unsafe extern "system" fn session_window(
                 }
                 LRESULT(0)
             }
+            WM_WTSSESSION_CHANGE => {
+                let shared = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Shared;
+                let locked = match u32::try_from(wparam.0) {
+                    Ok(WTS_SESSION_LOCK) => Some(true),
+                    Ok(WTS_SESSION_UNLOCK) => Some(false),
+                    _ => None,
+                };
+                if let (Some(shared), Some(locked)) = (shared.as_ref(), locked) {
+                    shared.locked.store(locked, Ordering::SeqCst);
+                    // A frame: unlocked, the decorations move again from it on.
+                    shared.waker.wake();
+                }
+                LRESULT(0)
+            }
             WM_STOP_WATCHING => {
                 let _ = DestroyWindow(window);
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = WTSUnRegisterSessionNotification(window);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -765,6 +793,7 @@ impl Termination {
             waker: waker.clone(),
             done: Mutex::new(false),
             settled: Condvar::new(),
+            locked: AtomicBool::new(false),
         });
         let (tx, rx) = crossbeam_channel::bounded(1);
         let for_window = Arc::clone(&shared);
@@ -785,6 +814,12 @@ impl Termination {
             }
         };
         Self { shared, window }
+    }
+
+    /// Whether the session's screen is locked.
+    #[must_use]
+    pub fn screen_locked(&self) -> bool {
+        self.shared.locked.load(Ordering::SeqCst)
     }
 
     /// The way out has handed the devices back: whatever waits for it may let the process end.
@@ -813,6 +848,37 @@ impl Drop for Termination {
     }
 }
 
+/// Whether the session's screen is locked now, asked of Windows: CrossFX may start behind the lock
+/// screen, as Windows signs the user in and locks after an update. `false` when it cannot tell.
+fn screen_locked_now() -> bool {
+    let mut buffer = windows::core::PWSTR::null();
+    let mut bytes = 0_u32;
+    // SAFETY: two out-pointers to locals; the buffer Windows allocates is freed below.
+    let asked = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut buffer,
+            &raw mut bytes,
+        )
+    };
+    if asked.is_err() || buffer.is_null() {
+        return false;
+    }
+    // SAFETY: for this question the buffer holds a `WTSINFOEXW`, read by copy when it is that long
+    // and of the one level there is; it is freed once, afterwards.
+    unsafe {
+        let locked = bytes as usize >= size_of::<WTSINFOEXW>() && {
+            let info = buffer.0.cast::<WTSINFOEXW>().read_unaligned();
+            info.Level == 1
+                && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK.cast_signed()
+        };
+        WTSFreeMemory(buffer.0.cast());
+        locked
+    }
+}
+
 /// The watcher window's thread: create it, of `class` ([`window_class`]), say where it is on
 /// `ready`, and pump its messages until it is closed.
 fn run_window(
@@ -823,7 +889,7 @@ fn run_window(
     // The window's share, until it takes it ([`Slot`]). A creation that fails after
     // `WM_NCCREATE` has freed it already, by `WM_NCDESTROY`; one that failed before has left it
     // here. Either way it is freed once.
-    let slot: Slot = Cell::new(Some(shared));
+    let slot: Slot = Cell::new(Some(Arc::clone(&shared)));
     // SAFETY: the class is registered; `slot` outlives the call, the only time the window reads it.
     let created = unsafe {
         CreateWindowExW(
@@ -850,12 +916,21 @@ fn run_window(
     let window = match created {
         Ok(window) => window,
         Err(err) => {
-            drop(slot);
+            drop((slot, shared));
             log::warn!("the end of the session will not quit cleanly: {err}");
             let _ = ready.send(None);
             return;
         }
     };
+    // SAFETY: the window is this thread's; `WM_DESTROY` takes the registration back.
+    if let Err(err) = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) } {
+        log::debug!("the screen lock will not be heard: {err}");
+    } else if screen_locked_now() {
+        // Asked once registered: a change since then comes as a message, read after this.
+        shared.locked.store(true, Ordering::SeqCst);
+    }
+    // The window has a share of its own.
+    drop(shared);
     let _ = ready.send(Some(window.0 as isize));
     let mut msg = MSG::default();
     // SAFETY: the loop of the thread the window belongs to.
@@ -1008,6 +1083,7 @@ mod tests {
             waker: Waker::new(),
             done: Mutex::new(false),
             settled: Condvar::new(),
+            locked: AtomicBool::new(false),
         })
     }
 
@@ -1147,6 +1223,29 @@ mod tests {
         {
             assert!(!is_redirected(handle(&console)));
         }
+    }
+
+    #[test]
+    fn the_screen_lock_is_heard_and_wakes_the_window_when_it_goes() {
+        let terminate = Arc::new(AtomicBool::new(false));
+        let waker = Waker::new();
+        let termination = Termination::start(Arc::clone(&terminate), &waker);
+        assert_eq!(termination.screen_locked(), screen_locked_now());
+        for (change, locked) in [
+            (WTS_SESSION_LOCK, true),
+            // `WTS_REMOTE_CONTROL`: neither.
+            (9, true),
+            (WTS_SESSION_UNLOCK, false),
+        ] {
+            let _ = waker.pending().try_recv();
+            assert_eq!(
+                send(&termination, WM_WTSSESSION_CHANGE, change as usize),
+                LRESULT(0)
+            );
+            assert_eq!(termination.screen_locked(), locked, "{change}");
+            assert_eq!(waker.pending().len(), usize::from(change != 9), "{change}");
+        }
+        assert!(!terminate.load(Ordering::SeqCst), "a lock is no quit");
     }
 
     #[test]
