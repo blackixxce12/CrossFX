@@ -436,8 +436,8 @@ pub struct Cli {
     /// `slowed`, `speed` or `slowed_reverb` (also `slowed-reverb`, `slowed+reverb`).
     ///
     /// A CrossFX addition (item 3.10). It needs the browser script, installed from Settings >
-    /// Browser; the rates, the reverb strength and remembering the mode are set there. Refused
-    /// while the speed modes are hidden.
+    /// Browser; the reverb strength and remembering the mode are set there, the rates there or
+    /// with --speed-rate. Refused while the speed modes are hidden.
     #[arg(
         long = "speed-mode",
         alias = "speed_mode",
