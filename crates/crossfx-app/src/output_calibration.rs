@@ -2337,7 +2337,7 @@ impl Wizard {
     }
 
     fn preview(&self) -> Command {
-        Command::Preview(Some(self.output_entry()))
+        Command::Preview(Some(self.as_saved(self.output_entry())))
     }
 
     fn others(&self) -> Vec<&OutputCalibration> {

@@ -477,8 +477,9 @@ impl App {
         }
     }
 
-    /// `entry` in place of the table's for its device and port, or added. A headphone profile other
-    /// than the table's has the hearing check's gains worked out again, whoever changed it.
+    /// `entry` in place of the table's for its device and port, or added. A headphone profile or a
+    /// full-range response other than the table's has the hearing check's gains worked out again,
+    /// whoever changed it.
     fn keep_output_calibration(&mut self, mut entry: OutputCalibration) {
         let table = &mut self.settings.output_calibrations;
         match table

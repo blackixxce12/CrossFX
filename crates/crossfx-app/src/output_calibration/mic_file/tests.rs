@@ -270,6 +270,35 @@ fn five_places_correct_the_speakers_and_not_the_microphone() {
     assert_eq!(wizard.draft().response_left, entry.response_left);
 }
 
+/// N14-6: the preview plays the hearing check's gains as "Save" keeps them.
+#[test]
+fn a_saved_hearing_check_follows_the_response_in_the_preview_too() {
+    let at = vec![-55.0, -55.0, -55.0, -40.0, -30.0, -25.0, -20.0];
+    let mut checked = OutputCalibration::new(DEVICE, "");
+    checked.name = "Speakers".to_owned();
+    checked.hearing_on = true;
+    checked.hearing_left_at.clone_from(&at);
+    checked.hearing_right_at = at;
+    checked.hearing_left_db = vec![0.0, 0.0, 0.0, 1.0, 5.0, 4.0, 4.0];
+    checked
+        .hearing_right_db
+        .clone_from(&checked.hearing_left_db);
+    let (mut wizard, now) = measuring(Context {
+        table: vec![checked.clone()],
+        ..mic_context()
+    });
+    let place = || recorded(bass(60.0), range(8.0));
+    let last = (0..5)
+        .map(|at| measure(&mut wizard, at, place(), now))
+        .last();
+    let heard = previewed(&last.expect("five")).expect("it plays at once");
+    assert!(heard.response_on && heard.hearing_on);
+    assert!(heard.hearing_left_db != checked.hearing_left_db);
+    assert_eq!(heard.hearing_left_at, checked.hearing_left_at);
+    let commands = act(&mut wizard, MicFileAction::Save, now);
+    assert!(commands.contains(&Command::Save(heard)), "{commands:?}");
+}
+
 #[test]
 fn even_speakers_get_no_filters_and_what_was_saved_is_replaced() {
     let mut saved = OutputCalibration::new(DEVICE, "");

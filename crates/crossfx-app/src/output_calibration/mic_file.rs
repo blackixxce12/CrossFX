@@ -410,7 +410,8 @@ impl Wizard {
     }
 
     fn full_range_preview(&self) -> Command {
-        Command::Preview(self.full_range_entry())
+        let entry = self.full_range_entry();
+        Command::Preview(entry.map(|entry| self.as_saved(entry)))
     }
 
     fn save_full_range(&mut self, commands: &mut Vec<Command>) {

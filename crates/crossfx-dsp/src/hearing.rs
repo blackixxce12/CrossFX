@@ -30,10 +30,11 @@
 
 use crossfx_core::calibration::{
     HEARING_BANDS, HEARING_GAIN_DB, HEARING_HZ, HEARING_NOT_HEARD, HearingSpec, ProfileSpec,
-    TONE_MOST_DOWN, TONE_SILENT,
+    ResponseSpec, TONE_MOST_DOWN, TONE_SILENT,
 };
 
 use crate::correction;
+use crate::side_eq::SideDesigned;
 
 /// How far under the loudest tone the check begins, dB.
 pub const START_DOWN: u8 = 30;
@@ -412,25 +413,43 @@ pub const NEIGHBOURS_DB: f32 = 4.0;
 const EARS_DIFFER_DB: f32 = 15.0;
 const LARGE_LOSS_DB: f32 = 40.0;
 
+/// The rate the corrections' responses are taken at, Hz.
+const RATE: f64 = 48_000.0;
+
 /// What `profile` does at [`HEARING_HZ`], dB: music passes through it, and the tones do not.
 #[must_use]
 pub fn profile_db(profile: Option<&ProfileSpec>) -> [f32; HEARING_BANDS] {
-    const RATE: f64 = 48_000.0;
     let Some(design) = profile.and_then(|spec| correction::design(spec, RATE).ok()) else {
         return [0.0; HEARING_BANDS];
     };
     HEARING_HZ.map(|hz| design.response_db(f64::from(hz), RATE) as f32)
 }
 
+/// What the filters of `response` do at [`HEARING_HZ`] to the front left and the front right speaker,
+/// dB, in hundredths: music passes through them, and the tones do too.
+#[must_use]
+pub fn response_db(response: Option<&ResponseSpec>) -> [[f32; HEARING_BANDS]; 2] {
+    let Some(design) = response.and_then(|spec| SideDesigned::response(spec, RATE)) else {
+        return [[0.0; HEARING_BANDS]; 2];
+    };
+    [0, 1].map(|side| {
+        HEARING_HZ.map(|hz| {
+            let db = design.response_db(f64::from(hz))[side] - design.preamp_db;
+            // Never a minus zero, which the settings would show.
+            ((db * 100.0).round() / 100.0 + 0.0) as f32
+        })
+    })
+}
+
 /// What each threshold is above the normal curve and above the better ear's middle, dB: `None` for
 /// one there is none of, and for all when neither ear has a middle.
 fn excess(
     levels: [[Option<f32>; HEARING_BANDS]; 2],
-    profile_db: &[f32; HEARING_BANDS],
+    music_db: &[[f32; HEARING_BANDS]; 2],
 ) -> [[Option<f32>; HEARING_BANDS]; 2] {
-    let above = levels.map(|ear| {
-        std::array::from_fn::<_, HEARING_BANDS, _>(|band| {
-            ear[band].map(|level| level - profile_db[band] - NORMAL_DB[band])
+    let above: [[Option<f32>; HEARING_BANDS]; 2] = std::array::from_fn(|side| {
+        std::array::from_fn(|band| {
+            levels[side][band].map(|level| level - music_db[side][band] - NORMAL_DB[band])
         })
     });
     let middle = |ear: &[Option<f32>; HEARING_BANDS]| {
@@ -447,13 +466,14 @@ fn excess(
     above.map(|ear| ear.map(|level| Some(level? - base?)))
 }
 
-/// The gains the thresholds `at` — left and right, as the settings keep them — ask for while a
-/// profile that does `profile_db` ([`profile_db`]) plays. Always within [`HEARING_GAIN_DB`], and in
-/// tenths of a decibel.
+/// The gains the thresholds `at` — left and right, as the settings keep them — ask for while music
+/// passes through what does `music_db` to each side and did not to the tones: the profile
+/// ([`profile_db`]), and what of the full-range response ([`response_db`]) came after the check.
+/// Always within [`HEARING_GAIN_DB`], and in tenths of a decibel.
 #[must_use]
-pub fn gains(at: &[[f32; HEARING_BANDS]; 2], profile_db: &[f32; HEARING_BANDS]) -> HearingSpec {
+pub fn gains(at: &[[f32; HEARING_BANDS]; 2], music_db: &[[f32; HEARING_BANDS]; 2]) -> HearingSpec {
     let levels = at.map(|ear| ear.map(|level| (level <= 0.0).then_some(level)));
-    let [left_db, right_db] = excess(levels, profile_db).map(|ear| {
+    let [left_db, right_db] = excess(levels, music_db).map(|ear| {
         let mut gains = ear.map(|excess| {
             let gain = SHARE * (excess.unwrap_or(0.0) - DEAD_ZONE_DB);
             let gain = gain.clamp(*HEARING_GAIN_DB.start(), *HEARING_GAIN_DB.end());
@@ -497,7 +517,7 @@ pub fn worth_a_look(
     if apart.windows(2).any(|pair| pair[0] && pair[1]) {
         return Some(Look::SidesDiffer);
     }
-    (excess(levels, profile_db).iter().flatten().flatten())
+    (excess(levels, &[*profile_db; 2]).iter().flatten().flatten())
         .any(|excess| *excess >= LARGE_LOSS_DB)
         .then_some(Look::LargeLoss)
 }
@@ -505,7 +525,7 @@ pub fn worth_a_look(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::side_eq::SideDesigned;
+    use crossfx_core::calibration::ResponseFilter;
 
     const ALL: [bool; HEARING_BANDS] = [true; HEARING_BANDS];
     const FLAT: [f32; HEARING_BANDS] = [0.0; HEARING_BANDS];
@@ -640,7 +660,7 @@ mod tests {
             played.len()
         );
         assert_eq!(
-            gains(&[Thresholds::NOTHING.saved(); 2], &FLAT).left_db,
+            gains(&[Thresholds::NOTHING.saved(); 2], &[FLAT; 2]).left_db,
             FLAT
         );
     }
@@ -749,7 +769,7 @@ mod tests {
         let found = Thresholds(thresholds(verdict));
         assert_eq!(found.0[6], Found::Unknown);
         assert_eq!(found.saved()[6], HEARING_NOT_HEARD);
-        let spec = gains(&[found.saved(); 2], &FLAT);
+        let spec = gains(&[found.saved(); 2], &[FLAT; 2]);
         assert_eq!(spec.left_db[6], 0.0);
         assert!(spec.left_db[5] > 0.0);
         assert!(
@@ -768,34 +788,40 @@ mod tests {
     #[test]
     fn usual_hearing_needs_nothing_and_a_loss_gets_a_share_of_what_is_over_the_dead_zone() {
         let usual = with_loss([0.0; HEARING_BANDS]);
-        assert!(gains(&[usual; 2], &FLAT).is_neutral());
+        assert!(gains(&[usual; 2], &[FLAT; 2]).is_neutral());
         let small = with_loss([0.0, 0.0, 0.0, 5.0, 10.0, 8.0, 10.0]);
         assert!(
-            gains(&[small; 2], &FLAT).is_neutral(),
+            gains(&[small; 2], &[FLAT; 2]).is_neutral(),
             "within the dead zone"
         );
         let falling = with_loss([0.0, 0.0, 0.0, 10.0, 20.0, 25.0, 30.0]);
-        let spec = gains(&[usual, falling], &FLAT);
+        let spec = gains(&[usual, falling], &[FLAT; 2]);
         assert_eq!(spec.left_db, FLAT, "each ear its own");
         assert_eq!(spec.right_db, [0.0, 0.0, 0.0, 0.0, 3.0, 4.5, 6.0]);
         // One ear worse all over: against the better one's middle.
         let worse = with_loss([20.0; HEARING_BANDS]);
-        assert_eq!(gains(&[usual, worse], &FLAT).right_db, [3.0; HEARING_BANDS]);
-        assert!(gains(&[worse, worse], &FLAT).is_neutral(), "just quieter");
+        assert_eq!(
+            gains(&[usual, worse], &[FLAT; 2]).right_db,
+            [3.0; HEARING_BANDS]
+        );
+        assert!(
+            gains(&[worse, worse], &[FLAT; 2]).is_neutral(),
+            "just quieter"
+        );
     }
 
     #[test]
     fn a_profiles_own_raise_is_not_raised_a_second_time() {
         let falling = with_loss([0.0, 0.0, 0.0, 10.0, 20.0, 20.0, 20.0]);
-        let without = gains(&[falling; 2], &FLAT);
+        let without = gains(&[falling; 2], &[FLAT; 2]);
         assert_eq!(without.left_db[4..], [3.0, 3.0, 3.0]);
         // Music comes 10 dB louder through the profile up there, the tones did not.
         let raised = [0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
-        assert!(gains(&[falling; 2], &raised).is_neutral());
+        assert!(gains(&[falling; 2], &[raised; 2]).is_neutral());
         let lowered = [0.0, 0.0, 0.0, 0.0, -10.0, -10.0, -10.0];
-        assert_eq!(gains(&[falling; 2], &lowered).left_db[5], 6.0);
+        assert_eq!(gains(&[falling; 2], &[lowered; 2]).left_db[5], 6.0);
         // A profile's preamp is the same everywhere, and asks for nothing.
-        assert_eq!(gains(&[falling; 2], &[-7.0; HEARING_BANDS]), without);
+        assert_eq!(gains(&[falling; 2], &[[-7.0; HEARING_BANDS]; 2]), without);
         assert_eq!(profile_db(None), FLAT);
         let peak = crossfx_core::calibration::ProfileFilter::parse("PK 4000 6 1").expect("valid");
         let spec = ProfileSpec::new(&[peak], -6.0).expect("valid");
@@ -820,7 +846,7 @@ mod tests {
         for round in 0..400 {
             let at: [[f32; HEARING_BANDS]; 2] =
                 std::array::from_fn(|_| std::array::from_fn(|_| level()));
-            let spec = gains(&at, &FLAT);
+            let spec = gains(&at, &[FLAT; 2]);
             assert!(HearingSpec::new(spec.left_db, spec.right_db).is_some());
             for (gains, at) in [(spec.left_db, at[0]), (spec.right_db, at[1])] {
                 for pair in gains.windows(2) {
@@ -841,6 +867,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_response_is_its_filters_without_their_preamp_each_side_its_own() {
+        assert_eq!(response_db(None), [FLAT; 2]);
+        let peak = ResponseFilter {
+            fc: 4000.0,
+            gain_db: -4.0,
+            q: 1.0,
+        };
+        let spec = ResponseSpec::new(&[peak], &[]).expect("in range");
+        let [left, right] = response_db(Some(&spec));
+        assert_eq!(left[4], -4.0);
+        assert!(
+            (-3.0..-0.5).contains(&left[2]) && left[0] > -0.5,
+            "{left:?}"
+        );
+        assert_eq!(right, FLAT);
+        // What only one side gets changes that side's gains, and not the other's.
+        let at = [[-52.0, -54.0, -57.0, -40.0, -40.0, -30.0, -22.0]; 2];
+        let (without, with) = (gains(&at, &[FLAT; 2]), gains(&at, &[left, right]));
+        assert!(with.left_db[4] > without.left_db[4], "lowered, so raised");
+        assert_eq!(with.right_db, without.right_db);
     }
 
     #[test]

@@ -72,8 +72,8 @@ pub const SIDES_DIFFER: &str = "The two sides differ noticeably. If this is new 
 pub const LARGE_LOSS: &str = "Some sounds had to be much louder than others to be heard. If this is \
                               new to you, a hearing specialist can check it properly.";
 pub const REMOVE_HEARING: &str = "Remove the hearing check";
-/// The start page, while the profile leaves a saved check nothing to do.
-pub const NOTHING_LEFT: &str = "With this headphone profile the hearing check has nothing to adjust, \
+/// The start page, while the profile and the full-range response leave a saved check nothing to do.
+pub const NOTHING_LEFT: &str = "With the other corrections the hearing check has nothing to adjust, \
                                 so it is switched off.";
 
 /// Where the page stands.

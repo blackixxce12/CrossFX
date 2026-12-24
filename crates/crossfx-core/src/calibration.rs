@@ -80,6 +80,11 @@ pub const HEARING_THRESHOLD_DB: std::ops::RangeInclusive<f32> = -70.0..=0.0;
 /// What the settings keep for a frequency that was not heard even at the loudest tone: above every
 /// threshold there is, and a plain number, which every TOML reader takes.
 pub const HEARING_NOT_HEARD: f32 = 1.0;
+/// What the full-range response may have done to a tone of the hearing check, dB: all its filters
+/// at one frequency.
+pub const HEARING_PATH_DB: std::ops::RangeInclusive<f32> = MOST_RESPONSE_FILTERS as f32
+    * *RESPONSE_GAIN_DB.start()
+    ..=MOST_RESPONSE_FILTERS as f32 * *RESPONSE_GAIN_DB.end();
 
 /// The most filters of the full-range response, per side.
 pub const MOST_RESPONSE_FILTERS: usize = 6;
@@ -669,6 +674,7 @@ pub struct Playing {
 /// hearing_on = true
 /// hearing_left_db = [0.0, 0.0, 0.0, 1.5, 3.0, 4.5, 4.0]    # HEARING_HZ, low to high
 /// hearing_left_at = [-52.0, -55.0, -58.0, -45.0, -40.0, -30.0, 1.0]    # 1.0: not heard
+/// hearing_left_path_db = [0.0, 0.1, -2.5, -0.8, -0.3, 0.0, 0.0]    # the response, at the check
 /// response_on = true
 /// response_left = ["PK 2000 -2.5 1"]
 /// ```
@@ -744,6 +750,14 @@ pub struct OutputCalibration {
     /// The right side's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hearing_right_at: Vec<f32>,
+    /// What the full-range response did to the left side's tones when the check was made, dB
+    /// ([`HEARING_PATH_DB`]); empty on both sides for nothing. The thresholds were found through it,
+    /// so the gains are worked out again by what it does now and did not then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_left_path_db: Vec<f32>,
+    /// The right side's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hearing_right_path_db: Vec<f32>,
     /// The check was made with both ears at once (loudspeakers).
     #[serde(skip_serializing_if = "is_false")]
     pub hearing_both: bool,
@@ -812,12 +826,14 @@ const TIMING_KEYS: [&str; 2] = ["timing_on", "delays_ms"];
 /// The keys of the room part, likewise.
 const ROOM_KEYS: [&str; 2] = ["room_on", "room_cuts"];
 /// The keys of the hearing check's part, likewise.
-const HEARING_KEYS: [&str; 6] = [
+const HEARING_KEYS: [&str; 8] = [
     "hearing_on",
     "hearing_left_db",
     "hearing_right_db",
     "hearing_left_at",
     "hearing_right_at",
+    "hearing_left_path_db",
+    "hearing_right_path_db",
     "hearing_both",
 ];
 /// The keys of the full-range response, likewise.
@@ -934,6 +950,8 @@ impl OutputCalibration {
             ("hearing_right_db", &mut entry.hearing_right_db),
             ("hearing_left_at", &mut entry.hearing_left_at),
             ("hearing_right_at", &mut entry.hearing_right_at),
+            ("hearing_left_path_db", &mut entry.hearing_left_path_db),
+            ("hearing_right_path_db", &mut entry.hearing_right_path_db),
         ] {
             if let Some(value) = take(&mut table, key, numbers) {
                 *slot = value;
@@ -983,6 +1001,8 @@ impl OutputCalibration {
             && self.hearing_right_db.is_empty()
             && self.hearing_left_at.is_empty()
             && self.hearing_right_at.is_empty()
+            && self.hearing_left_path_db.is_empty()
+            && self.hearing_right_path_db.is_empty()
             && self.response_left.is_empty()
             && self.response_right.is_empty()
             && self.extra.is_empty()
@@ -1144,6 +1164,26 @@ impl OutputCalibration {
                 .then_some(side)
         };
         Some([side(&self.hearing_left_at)?, side(&self.hearing_right_at)?])
+    }
+
+    /// What the full-range response did to the tones of the hearing check, left and right, dB:
+    /// nothing where the entry says nothing. `None` when what it says is damaged: gains are not
+    /// worked out again from half of it. Whether the part plays does not depend on it.
+    #[must_use]
+    pub fn hearing_path(&self) -> Option<[[f32; HEARING_BANDS]; 2]> {
+        if self.hearing_left_path_db.is_empty() && self.hearing_right_path_db.is_empty() {
+            return Some([[0.0; HEARING_BANDS]; 2]);
+        }
+        let side = |path: &[f32]| -> Option<[f32; HEARING_BANDS]> {
+            let side: [f32; HEARING_BANDS] = path.try_into().ok()?;
+            side.iter()
+                .all(|db| HEARING_PATH_DB.contains(db))
+                .then_some(side)
+        };
+        Some([
+            side(&self.hearing_left_path_db)?,
+            side(&self.hearing_right_path_db)?,
+        ])
     }
 
     /// The full-range response as it may play, `Ok(None)` when it is switched off or changes
@@ -2349,6 +2389,40 @@ response_right = ["PK 900 1.1 0.5"]
         assert!(older.extra.contains_key("hearing_left_at"));
         let back = toml::to_string(&older).expect("1.2 writes it");
         assert_eq!(entry(&back), sides());
+    }
+
+    /// What the response did to the check's tones: written only where there is something to say,
+    /// and nothing for an entry without it.
+    #[test]
+    fn what_the_checks_tones_passed_through_is_kept_whole_or_not_used() {
+        let mut read = sides();
+        assert_eq!(read.hearing_path(), Some([[0.0; HEARING_BANDS]; 2]));
+        assert!(!toml::to_string(&read).expect("toml").contains("path"));
+        read.hearing_left_path_db = vec![0.0, 0.12, -2.5, -0.8, -36.0, 18.0, 0.0];
+        read.hearing_right_path_db = vec![0.0; HEARING_BANDS];
+        let written = toml::to_string(&read).expect("toml");
+        assert!(written.contains("0.12"), "{written}");
+        let back = entry(&written);
+        assert_eq!(back, read);
+        assert_eq!(back.hearing_path().expect("whole")[0][2], -2.5);
+        assert_eq!(back.spec(), sides().spec(), "it plays nothing");
+        for damage in [
+            |entry: &mut OutputCalibration| entry.hearing_left_path_db[0] = 18.5,
+            |entry: &mut OutputCalibration| entry.hearing_left_path_db[0] = f32::NAN,
+            |entry: &mut OutputCalibration| entry.hearing_right_path_db.clear(),
+            |entry: &mut OutputCalibration| entry.hearing_right_path_db.push(0.0),
+        ] {
+            let mut damaged = read.clone();
+            damage(&mut damaged);
+            assert_eq!(damaged.hearing_path(), None);
+            assert!(damaged.spec().hearing.is_some(), "what is saved plays on");
+        }
+        let mut alone = OutputCalibration::new("d", "");
+        alone.hearing_left_path_db = vec![0.0; HEARING_BANDS];
+        assert!(!alone.is_empty());
+        // A later version's form of it is written back as it was read.
+        let later = entry("device = \"d\"\nhearing_left_path_db = \"later\"\n");
+        assert!(toml::to_string(&later).expect("toml").contains("\"later\""));
     }
 
     #[test]

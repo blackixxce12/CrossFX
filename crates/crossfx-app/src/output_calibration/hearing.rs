@@ -27,10 +27,12 @@ use std::time::{Duration, Instant};
 use crossfx_core::audio_mode::Entry;
 use crossfx_core::calibration::{
     Compare, Ear, HEARING_BANDS, HEARING_HZ, HearingSpec, MeasureRefusal, OutputCalibration,
-    ProbePhase, ProbeReport, ProbeSound, ProbeVolume, tone_fits,
+    ProbePhase, ProbeReport, ProbeSound, ProbeVolume, ResponseSpec, tone_fits,
 };
 use crossfx_core::i18n::{tr, tr_args};
-use crossfx_dsp::hearing::{EarTest, Look, Thresholds, Verdict, gains, profile_db, worth_a_look};
+use crossfx_dsp::hearing::{
+    EarTest, Look, Thresholds, Verdict, gains, profile_db, response_db, worth_a_look,
+};
 use crossfx_dsp::side_eq::SideDesigned;
 use crossfx_ui::dialogs::output_calibration::hearing::{
     ANSWERS_DISAGREE, HEARD_SILENCE, NO_SOUND_HEARD, NO_SOUND_HEARD_HERE, NOTHING_LEFT,
@@ -103,8 +105,8 @@ pub(super) struct State {
     said: Option<Said>,
     outcome: Option<Outcome>,
     comparing: bool,
-    /// The saved check is switched off because the profile leaves it nothing to do, not by the
-    /// user: a profile that does switches it on again.
+    /// The saved check is switched off because the profile and the full-range response leave it
+    /// nothing to do, not by the user: once they do, it is switched on again.
     rests: bool,
 }
 
@@ -346,7 +348,9 @@ impl Wizard {
             (HearingEar::Both, _) => [at, at],
         };
         let profile = self.saved.as_ref().map_or([0.0; HEARING_BANDS], profile_of);
-        let spec = gains(&at.map(|ear| ear.saved()), &profile);
+        // Of the corrections only the profile was not in the tones' way: the full-range response was,
+        // and is the same still.
+        let spec = gains(&at.map(|ear| ear.saved()), &[profile; 2]);
         let [curves, points] = graph(&spec, self.hearing_rate());
         self.hearing.outcome = Some(Outcome {
             hint: worth_a_look(&at[0], &at[1], &profile).map(|look| match look {
@@ -475,6 +479,7 @@ impl Wizard {
         let [left, right] = outcome.at.map(|ear| ear.saved().to_vec());
         entry.hearing_left_at = left;
         entry.hearing_right_at = right;
+        put_path(&mut entry);
         entry.hearing_both = self.hearing.ear == HearingEar::Both;
         Some(entry)
     }
@@ -534,8 +539,8 @@ impl Wizard {
         self.leave_hearing(commands);
     }
 
-    /// The start page's switch. A check the profile leaves nothing to do stays off, and comes on by
-    /// itself with a profile that does.
+    /// The start page's switch. A check the other corrections leave nothing to do stays off, and
+    /// comes on by itself once they do.
     fn switch_hearing(&mut self, on: bool) -> Vec<Command> {
         let Some(mut entry) = self.saved.clone() else {
             return Vec::new();
@@ -545,8 +550,8 @@ impl Wizard {
         self.store(entry)
     }
 
-    /// `entry` is about to be saved in place of what is: its gains follow the profile, and the
-    /// channel check's draft, which is saved whole, keeps the same.
+    /// `entry` is about to be saved in place of what is: its gains follow the profile and the
+    /// full-range response, and the channel check's draft, which is saved whole, keeps the same.
     pub(super) fn hearing_follows(&mut self, entry: &mut OutputCalibration) {
         self.hearing.rests = self.fit_hearing(entry);
         copy_check(entry, &mut self.draft);
@@ -559,8 +564,8 @@ impl Wizard {
         entry
     }
 
-    /// Fit the check of `entry` to its profile, and switch it on again if only the profile kept it
-    /// off; whether the profile keeps it off now.
+    /// Fit the check of `entry` to its other corrections, and switch it on again if only they kept
+    /// it off; whether they keep it off now.
     fn fit_hearing(&self, entry: &mut OutputCalibration) -> bool {
         let Some(was) = &self.saved else {
             return false;
@@ -597,7 +602,7 @@ impl Wizard {
             .or_else(|| self.no_tones())
     }
 
-    /// What the start page says of a check the profile leaves nothing to do.
+    /// What the start page says of a check the other corrections leave nothing to do.
     pub(super) fn hearing_rests(&self) -> Option<String> {
         (self.page == OcPage::Start && self.hearing.rests).then(|| tr(NOTHING_LEFT))
     }
@@ -675,18 +680,53 @@ fn put_gains(entry: &mut OutputCalibration, spec: &HearingSpec) {
     entry.hearing_right_db = spec.right_db.to_vec();
 }
 
-/// Work the gains of `entry` out again from its thresholds when its headphone profile is not that of
-/// `was`: music passes through the profile and the check's tones did not, so what one leaves to
-/// raise the other does not. Gains without a whole set of thresholds stay as they are. A check left
+/// What the full-range response of `entry` does to the left and the right side at the check's
+/// frequencies, dB: to its tones as to music.
+fn path_of(entry: &OutputCalibration) -> [[f32; HEARING_BANDS]; 2] {
+    let (response, swapped) = response_of(entry).unzip();
+    let mut path = response_db(response.as_ref());
+    if swapped == Some(true) {
+        path.swap(0, 1);
+    }
+    path
+}
+
+/// The full-range response `entry` plays, and whether each side goes through the other speaker's:
+/// the front pair is swapped before it.
+fn response_of(entry: &OutputCalibration) -> Option<(ResponseSpec, bool)> {
+    let speakers = entry.speaker_spec().ok().flatten();
+    let swapped = speakers.is_some_and(|speakers| speakers.swap_front);
+    Some((entry.response_spec().ok().flatten()?, swapped))
+}
+
+/// Keep with a check just made what the response of `entry` did to its tones; nothing for none.
+fn put_path(entry: &mut OutputCalibration) {
+    let path = path_of(entry);
+    let changes = path.as_flattened().iter().any(|db| *db != 0.0);
+    let [left, right] = path.map(|side| if changes { side.to_vec() } else { Vec::new() });
+    entry.hearing_left_path_db = left;
+    entry.hearing_right_path_db = right;
+}
+
+/// Work the gains of `entry` out again from its thresholds when its headphone profile or its
+/// full-range response is not that of `was`: music passes through the profile and the check's tones
+/// did not, and the response they passed through was that of its day, so what one leaves to raise
+/// the other does not. Always from what the check found, never from the gains there are, so doing it
+/// again changes nothing. Gains without a whole set of thresholds stay as they are. A check left
 /// with nothing to do is switched off, so that its switch does not say it plays.
 pub(crate) fn refit_hearing(was: &OutputCalibration, entry: &mut OutputCalibration) {
-    if was.profile_spec().ok().flatten() == entry.profile_spec().ok().flatten() {
+    let profile = |entry: &OutputCalibration| entry.profile_spec().ok().flatten();
+    if profile(was) == profile(entry) && response_of(was) == response_of(entry) {
         return;
     }
-    let Some(at) = entry.hearing_thresholds() else {
+    let (Some(at), Some(then)) = (entry.hearing_thresholds(), entry.hearing_path()) else {
         return;
     };
-    let spec = gains(&at, &profile_of(entry));
+    let (profile, now) = (profile_of(entry), path_of(entry));
+    let music = [0, 1].map(|side| {
+        std::array::from_fn(|band| profile[band] + (now[side][band] - then[side][band]))
+    });
+    let spec = gains(&at, &music);
     put_gains(entry, &spec);
     entry.hearing_on &= !spec.is_neutral();
 }
@@ -699,6 +739,8 @@ fn copy_check(from: &OutputCalibration, to: &mut OutputCalibration) {
     to.hearing_right_db.clone_from(&from.hearing_right_db);
     to.hearing_left_at.clone_from(&from.hearing_left_at);
     to.hearing_right_at.clone_from(&from.hearing_right_at);
+    (to.hearing_left_path_db).clone_from(&from.hearing_left_path_db);
+    (to.hearing_right_path_db).clone_from(&from.hearing_right_path_db);
 }
 
 /// The check of `entry` is saved whole, and its gains are all 0.

@@ -5,7 +5,7 @@ use super::super::tests::{DEVICE, context, ended, requests, saved_profile, stere
 use super::super::{Context, Layout};
 use super::*;
 use crossfx_core::calibration::{ProbeRefusal, ProbeRequest, TONE_SILENT};
-use crossfx_ui::dialogs::output_calibration::{Heard, OcAction};
+use crossfx_ui::dialogs::output_calibration::{Heard, MicFileAction, OcAction};
 
 /// Somebody who hears a tone at each frequency from this many decibels under the loudest on.
 type Listens = [u8; HEARING_BANDS];
@@ -553,7 +553,7 @@ fn with_check() -> OutputCalibration {
         ..OutputCalibration::new(DEVICE, "")
     };
     let thresholds = entry.hearing_thresholds().expect("a whole set");
-    put_gains(&mut entry, &gains(&thresholds, &[0.0; HEARING_BANDS]));
+    put_gains(&mut entry, &gains(&thresholds, &[[0.0; HEARING_BANDS]; 2]));
     entry
 }
 
@@ -600,7 +600,7 @@ fn a_check_the_profile_leaves_nothing_to_do_is_off_until_a_profile_does() {
     entry.preamp_db = -12.0;
     entry.filters = vec!["HSC 2000 12 0.7".to_owned()];
     let thresholds = entry.hearing_thresholds().expect("a whole set");
-    put_gains(&mut entry, &gains(&thresholds, &[0.0; HEARING_BANDS]));
+    put_gains(&mut entry, &gains(&thresholds, &[[0.0; HEARING_BANDS]; 2]));
     let (mut wizard, now) = open_with(with_table(entry.clone()));
     let on = saved(&wizard.act(OcAction::Profile(true), now));
     assert!(!on.hearing_on, "nothing left to raise");
@@ -616,6 +616,103 @@ fn a_check_the_profile_leaves_nothing_to_do_is_off_until_a_profile_does() {
     assert!(!off.hearing_on);
 }
 
+/// `entry` with a response that lowers the left speaker around 2 kHz and raises it at 6 kHz.
+fn with_response(mut entry: OutputCalibration, on: bool) -> OutputCalibration {
+    entry.response_on = on;
+    entry.response_left = vec!["PK 2000 -5 1".to_owned(), "PK 6000 3 1".to_owned()];
+    entry
+}
+
+fn in_range(entry: &OutputCalibration) -> bool {
+    HearingSpec::new(
+        entry.hearing_left_db.clone().try_into().expect("seven"),
+        entry.hearing_right_db.clone().try_into().expect("seven"),
+    )
+    .is_some()
+}
+
+/// N14-6: the tones passed through no response, and music does now.
+#[test]
+fn a_response_switched_on_works_the_gains_out_again_and_off_brings_them_back() {
+    let entry = with_response(with_check(), false);
+    let (mut wizard, now) = open_with(with_table(entry.clone()));
+    let mut switch = |on| {
+        let action = MicFileAction::ResponseOn(on);
+        saved(&wizard.act(OcAction::MicFile(action), now))
+    };
+    let on = switch(true);
+    assert!(on.hearing_left_db[5] < entry.hearing_left_db[5], "raised");
+    assert!(on.hearing_left_db[2] >= entry.hearing_left_db[2]);
+    assert!(in_range(&on) && on.hearing_on);
+    // Again, and nothing adds up; off, and it is what it was.
+    assert!(switch(true) == on);
+    assert!(switch(false) == entry);
+    assert!(switch(true) == on);
+    assert!(switch(false) == entry);
+    // The channel check saves its draft whole: it has the same.
+    assert_eq!(wizard.draft().hearing_left_db, entry.hearing_left_db);
+
+    // Gone for good, as a measurement that finds nothing leaves it.
+    let mut without = on.clone();
+    without.response_on = false;
+    without.response_left.clear();
+    refit_hearing(&on, &mut without);
+    assert_eq!(without.hearing_left_db, entry.hearing_left_db);
+    // A path that is damaged: the gains stay.
+    let mut damaged = entry.clone();
+    damaged.hearing_left_path_db = vec![1.0];
+    damaged.response_on = true;
+    refit_hearing(&entry, &mut damaged);
+    assert_eq!(damaged.hearing_left_db, entry.hearing_left_db);
+}
+
+/// The check was made through the response: its gains stand while it plays, and only then.
+#[test]
+fn a_check_made_through_a_response_keeps_what_it_did() {
+    for swapped in [false, true] {
+        let mut entry = with_response(OutputCalibration::new(DEVICE, ""), true);
+        entry.speakers_on = swapped;
+        entry.swap_front = swapped;
+        let (mut wizard, mut now) = open_with(with_table(entry));
+        check(&mut wizard, SLOPING, &mut now);
+        let made = saved(&act(&mut wizard, HearingAction::Save, now));
+        let at = made.hearing_thresholds().expect("a whole set");
+        let spec = gains(&at, &[[0.0; HEARING_BANDS]; 2]);
+        assert_eq!(made.hearing_left_db, spec.left_db);
+        assert_eq!(made.hearing_right_db, spec.right_db);
+        // The swap stands before the response: the left side came out of the right speaker.
+        let path = made.hearing_path().expect("whole");
+        let (through, past) = (path[usize::from(swapped)], path[usize::from(!swapped)]);
+        assert!(through[2] < -4.0 && through[5] > 2.0, "{through:?}");
+        assert_eq!(past, [0.0; HEARING_BANDS]);
+
+        let mut switch = |action| saved(&wizard.act(action, now));
+        let response = |on| OcAction::MicFile(MicFileAction::ResponseOn(on));
+        let off = switch(response(false));
+        assert!(off.hearing_left_db != made.hearing_left_db || swapped);
+        assert!(off.hearing_right_db != made.hearing_right_db || !swapped);
+        assert!(in_range(&off));
+        assert!(switch(response(true)) == made);
+        if swapped {
+            let straight = switch(OcAction::ChannelCheck(false));
+            assert!(straight.hearing_right_db != made.hearing_right_db);
+            assert!(switch(OcAction::ChannelCheck(true)) == made);
+        }
+        // Removed, it leaves nothing behind.
+        act(&mut wizard, HearingAction::Open, now);
+        let gone = saved(&act(&mut wizard, HearingAction::Remove, now));
+        assert!(gone.hearing_left_path_db.is_empty() && gone.hearing_right_path_db.is_empty());
+    }
+}
+
+#[test]
+fn a_check_made_without_a_response_says_nothing_of_one() {
+    let (mut wizard, mut now) = open_with(context());
+    check(&mut wizard, SLOPING, &mut now);
+    let made = saved(&act(&mut wizard, HearingAction::Save, now));
+    assert!(made.hearing_left_path_db.is_empty() && made.hearing_right_path_db.is_empty());
+}
+
 /// The same by the profile page's own buttons.
 #[test]
 fn a_profile_saved_or_removed_on_its_page_rests_the_check_and_brings_it_back() {
@@ -625,7 +722,7 @@ fn a_profile_saved_or_removed_on_its_page_rests_the_check_and_brings_it_back() {
     entry.hearing_left_at.clone_from(&at);
     entry.hearing_right_at = at;
     let thresholds = entry.hearing_thresholds().expect("a whole set");
-    put_gains(&mut entry, &gains(&thresholds, &[0.0; HEARING_BANDS]));
+    put_gains(&mut entry, &gains(&thresholds, &[[0.0; HEARING_BANDS]; 2]));
     let (mut wizard, now) = open_with(with_table(entry.clone()));
     wizard.act(OcAction::OpenProfile, now);
     let file = b"Preamp: -12 dB\nFilter 1: ON HSC Fc 2000 Hz Gain 12 dB Q 0.7\n";
