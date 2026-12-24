@@ -292,7 +292,11 @@ fn watch(
         let finding = tokio::time::timeout(SESSION_TIMEOUT, subscribe_to_the_lock(&connection));
         let found = match until_stopped(finding, &mut stopped).await {
             Some(found) => found.ok().flatten(),
-            None => None,
+            // On the way out. Not taken for no session: whether to stop may not be asked again.
+            None => {
+                state.set(WatchState::Unavailable);
+                return;
+            }
         };
         let mut locks = if let Some((changes, already)) = found {
             locked.store(already, Ordering::Relaxed);
@@ -716,6 +720,59 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!watch.screen_locked(), "unlocked since");
+    }
+
+    /// A logind that never says which session it is, and tells the test that it was asked.
+    struct SlowManager(crossbeam_channel::Sender<()>);
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl SlowManager {
+        async fn get_session(&self, _id: String) -> zbus::fdo::Result<OwnedObjectPath> {
+            let _ = self.0.send(());
+            std::future::pending().await
+        }
+    }
+
+    /// VH-1: the end of CrossFX asked for while logind is still asked for the session. Polled once
+    /// more after that, the channel panicked, and a released CrossFX aborted before it had given
+    /// the default device back.
+    #[test]
+    fn the_watch_ends_quietly_while_logind_looks_for_the_session() {
+        let Some(bus) = PrivateBus::start_system_like() else {
+            return;
+        };
+        let (ask, asked) = crossbeam_channel::unbounded();
+        let logind = bus.client();
+        logind
+            .block_on(async {
+                let server = logind.connection().object_server();
+                server.at(LOGIND_PATH, SlowManager(ask)).await?;
+                logind.connection().request_name(LOGIND).await
+            })
+            .expect("a logind");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (stop, stopped) = oneshot::channel();
+        let state = StateCell {
+            state: Mutex::new(WatchState::Starting),
+            settled: Condvar::new(),
+        };
+        let address = SleepBus::Address(bus.address.clone());
+        let sleeping = WakingSender::from(tx);
+        thread::scope(|scope| {
+            let watching = scope.spawn(|| {
+                watch(
+                    &address,
+                    &sleeping,
+                    stopped,
+                    &state,
+                    &AtomicBool::new(false),
+                );
+            });
+            asked.recv_timeout(PATIENCE).expect("logind is asked");
+            drop(stop);
+            watching.join().expect("no panic");
+        });
+        assert_eq!(state.get(), WatchState::Unavailable);
     }
 
     fn say(client: &Client, sleeping: bool) {
