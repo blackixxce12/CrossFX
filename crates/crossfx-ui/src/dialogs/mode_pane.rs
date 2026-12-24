@@ -2900,7 +2900,7 @@ mod tests {
             state.cable_missing = missing;
             let mut harness = Harness::new();
             let frame = harness.frame(&state, vec![]);
-            let none = i18n::tr(modes::NO_OTHER_MICROPHONE);
+            let none = i18n::tr(NO_OTHER_MICROPHONE);
             assert!(frame.texts.contains(&none), "{:?}", frame.texts);
             let at = pos2(line.right() - 4.0, line.center().y);
             let expected: &[SettingsAction] = if missing {
