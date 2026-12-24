@@ -208,6 +208,42 @@ test('badge: hidden by the user, it stays away until the reload', function () {
   assert.equal(t.el.playbackRate, 1.25);
 });
 
+test('badge: a repeat goes with the badge that alone could stop it, not with a key for it (N12-1)', function () {
+  var key = { a: 'loop', c: 'KeyB', s: true };
+  var hold = { a: 'hold', c: 'KeyV', s: true };
+  // How the badge goes: the user hides it, or the page has taken it out four times.
+  var ways = {
+    hidden: function (t) { click(t, badgeOf(t).hide); },
+    removed: function (t) {
+      for (var i = 0; i < 4; i++) {
+        badgeOf(t).host.remove();
+        t.clock.advance(5000);
+      }
+    },
+  };
+  Object.keys(ways).forEach(function (way) {
+    [[[], false], [[hold], false], [[key], true]].forEach(function (c) {
+      var t = withBadge({ page: Object.assign({}, BADGE_PAGE, { keys: c[0] }) }, { duration: 600 });
+      var n = badgeOf(t);
+      click(t, n.badge);
+      click(t, n.loop);
+      t.clock.advance(4000);
+      click(t, n.loop);
+      click(t, n.slower);
+      assert(t.cf.debug().tools.loop().b > 0);
+      ways[way](t);
+      assert.equal(badgeOf(t), null);
+      assert.equal(t.cf.debug().tools.loop() !== null, c[1], way + ', keys: ' + JSON.stringify(c[0]));
+      // The speed the user set stays, as hiding the badge undoes nothing else (R-7).
+      assert.equal(t.el.playbackRate, 0.8);
+      var from = t.el.currentTime;
+      t.clock.advance(20000);
+      assert.equal(t.el.currentTime > from + 10, !c[1], 'and the video goes on past B');
+      assert.equal(t.cf.debug().inert, '');
+    });
+  });
+});
+
 test('badge: Escape closes the panel and leaves the focus on the badge', function () {
   var t = withBadge();
   var n = badgeOf(t);

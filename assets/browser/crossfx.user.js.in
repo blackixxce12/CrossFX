@@ -3393,10 +3393,11 @@ function createCrossfx(env) {
     for (let i = 0; i < tools.keys.length; i++) if (tools.keys[i].action === action) return tools.keys[i];
     return null;
   }
-  // After every answer, and with nothing in force any more: what is not wanted now goes.
+  // After every answer, and with nothing in force any more: what is not wanted now goes. So does a
+  // repeat nothing here could stop: without its key, and with the badge off or gone.
   function syncPageTools() {
     const tools = pageTools();
-    if (tools === null || !(tools.badge || toolKey(tools, 'loop') !== null)) dropLoop();
+    if (tools === null || !((tools.badge && !badge.gone) || toolKey(tools, 'loop') !== null)) dropLoop();
     if (tools === null || toolKey(tools, 'hold') === null) endHold();
     hearKeys(tools !== null && tools.keys.length > 0);
     showBadge();
@@ -3947,6 +3948,7 @@ function createCrossfx(env) {
       hide: button(row, '\u00d7', function () {
         badge.gone = true;
         removeBadge();
+        syncPageTools();
       }),
     };
     onBadge(handle, 'pointerdown', startDrag);
