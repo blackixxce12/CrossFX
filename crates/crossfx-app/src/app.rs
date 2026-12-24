@@ -7370,6 +7370,8 @@ impl App {
         state.settings.noise_suppression = self.settings.noise_suppression;
         // And the Experimental pane's slider, which `--windows-parity` and D-Bus move too.
         state.settings.windows_parity = self.settings.windows_parity;
+        // Settings ▸ Browser says so while it is off, whoever turned it off.
+        state.settings.power = self.state.power;
         state.echo_cancel_trouble = self.state.echo_cancel_trouble;
         // The playback devices "Echo reference" offers, as the device list has them now.
         let references = self.echo_references();

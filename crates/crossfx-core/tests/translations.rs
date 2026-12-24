@@ -105,6 +105,27 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
             "The desktop did not set the shortcuts up.",
         ],
     ),
+    // `PageAction::label` in `dialogs/browser_extras.rs`.
+    (
+        "action.label()",
+        &[
+            "Slower",
+            "Faster",
+            "Normal speed",
+            "Hold to speed up",
+            "A–B repeat",
+        ],
+    ),
+    (
+        "by.label()",
+        &[
+            "Slower",
+            "Faster",
+            "Normal speed",
+            "Hold to speed up",
+            "A–B repeat",
+        ],
+    ),
     // The tray tooltip's device line in `tray.rs`.
     ("key", &["Output: ", "Input: "]),
     // `widgets/equalizer.rs`: an element of `BAND_TOOLTIPS`.
