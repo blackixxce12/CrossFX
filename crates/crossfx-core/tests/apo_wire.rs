@@ -119,19 +119,20 @@ fn fixed_372_byte_blob_decodes_and_re_encodes_to_the_same_wire() {
     assert_eq!(reencoded, bytes, "frozen field order must not change");
 }
 
-/// The complete 952-byte v1.2 blob, written by hand in the frozen field order.
+/// The complete 1160-byte v1.2 blob, written by hand in the frozen field order.
 #[test]
-fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
+fn fixed_1160_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
     use crossfx_core::calibration::{
-        FilterKind, Listening, MeasureKind, Position, ProbeSound, ProfileFilter, ProfileSpec,
-        RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+        FilterKind, HearingSpec, Listening, MeasureKind, Position, ProbeSound, ProfileFilter,
+        ProfileSpec, ResponseFilter, ResponseSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
     };
     let mut out = fixed_blob_bytes();
     out[6..8].copy_from_slice(&2_u16.to_le_bytes());
-    out[8..12].copy_from_slice(&936_u32.to_le_bytes());
+    out[8..12].copy_from_slice(&1144_u32.to_le_bytes());
     out.extend_from_slice(&[0; 32]); // the reverb slot, unused by the Hall
-    // Flags: soft stop, profile, speakers, timing, room, preview, swap, test sound.
-    put_u32(&mut out, 0b1_1101_1111);
+    // Flags: soft stop, profile, speakers, timing, room, preview, swap, test sound, hearing,
+    // response, the hearing check compared.
+    put_u32(&mut out, 0b1111_1101_1111);
     out.extend_from_slice(&[2, 0, 0, 0]);
     put_f32(&mut out, -5.5);
     for index in 0..20 {
@@ -168,7 +169,23 @@ fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
     out.extend_from_slice(&[4, 0, 0, 1, 3, 2, 3, 0]);
     put_f32(&mut out, -18.5); // the device's volume
     out.extend_from_slice(&[0; 8]);
-    assert_eq!(out.len(), 952);
+    for index in 0..14 {
+        put_f32(&mut out, if index == 13 { 4.5 } else { 0.5 });
+    }
+    for side in 0..2_u8 {
+        out.extend_from_slice(&[1 - side, 0, 0, 0]);
+        for index in 0..6 {
+            let filter = if side == 0 && index == 0 {
+                [2_500.0, -3.5, 0.75]
+            } else {
+                [1_000.0, 0.0, 1.0]
+            };
+            for value in filter {
+                put_f32(&mut out, value);
+            }
+        }
+    }
+    assert_eq!(out.len(), 1160);
 
     let decoded = decode_apo_blob(&out).expect("fixed vector decodes");
     let filter = |kind, fc, gain_db, q| ProfileFilter {
@@ -206,6 +223,21 @@ fn fixed_952_byte_blob_with_stages_decodes_and_re_encodes_to_the_same_wire() {
             gain_db: -4.5,
             q: 5.0
         }])
+    );
+    assert!(calibration.compare_hearing);
+    let mut right = [0.5; 7];
+    right[6] = 4.5;
+    assert_eq!(calibration.hearing, HearingSpec::new([0.5; 7], right));
+    assert_eq!(
+        calibration.response,
+        ResponseSpec::new(
+            &[ResponseFilter {
+                fc: 2_500.0,
+                gain_db: -3.5,
+                q: 0.75
+            }],
+            &[]
+        )
     );
     assert_eq!(
         decoded.stages.probe,

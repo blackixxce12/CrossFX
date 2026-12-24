@@ -8,8 +8,9 @@ use std::cell::Cell;
 
 use crossfx_core::apo::*;
 use crossfx_core::calibration::{
-    CalibrationSpec, Listening, MOST_FILTERS, MOST_ROOM_CUTS, ProbeSound, ProfileFilter,
-    ProfileSpec, RoomCut, RoomSpec, SpeakerSpec, TimingSpec,
+    CalibrationSpec, HEARING_BANDS, HearingSpec, Listening, MOST_FILTERS, MOST_ROOM_CUTS,
+    ProbeSound, ProfileFilter, ProfileSpec, ResponseSpec, RoomCut, RoomSpec, SpeakerSpec,
+    TimingSpec,
 };
 use crossfx_core::messages::{DspParams, InputDspParams};
 
@@ -63,7 +64,10 @@ fn decoding_any_wire_value_allocates_nothing() {
                 speakers: Some(SpeakerSpec::NEUTRAL),
                 timing: Some(TimingSpec::NEUTRAL),
                 room: RoomSpec::new(&[RoomCut::NONE; MOST_ROOM_CUTS]),
+                hearing: HearingSpec::new([1.0; HEARING_BANDS], [2.0; HEARING_BANDS]),
+                response: Some(ResponseSpec::NONE),
                 compare: true,
+                compare_hearing: true,
                 preview: true,
             },
             probe: Some(ApoProbeArm {

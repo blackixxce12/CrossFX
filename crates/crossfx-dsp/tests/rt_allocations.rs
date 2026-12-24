@@ -792,6 +792,89 @@ fn the_room_cuts_do_no_subnormal_arithmetic_on_a_silent_stream() {
     );
 }
 
+/// Both side filters of the calibration, full, at the test's rate.
+fn side_filters() -> [crossfx_dsp::side_eq::SideDesigned; 2] {
+    use crossfx_core::calibration::{HearingSpec, ResponseFilter, ResponseSpec};
+    use crossfx_dsp::side_eq::SideDesigned;
+    let hearing = HearingSpec::new([1.0, 0.5, 2.0, 1.5, 4.0, 6.0, 5.0], [6.0; 7]).expect("valid");
+    let filters: Vec<ResponseFilter> = [400.0, 900.0, 1800.0, 3500.0, 6000.0, 9500.0]
+        .into_iter()
+        .map(|fc| ResponseFilter {
+            fc,
+            gain_db: -3.0,
+            q: 1.0,
+        })
+        .collect();
+    let response = ResponseSpec::new(&filters, &filters).expect("valid");
+    [
+        SideDesigned::hearing(&hearing, f64::from(FS)).expect("plays"),
+        SideDesigned::response(&response, f64::from(FS)).expect("plays"),
+    ]
+}
+
+#[test]
+fn the_side_filters_and_a_tone_allocate_nothing() {
+    use crossfx_core::calibration::{Ear, Position, ProbeSound};
+    use crossfx_dsp::probe::{Probe, ProbeKind};
+    use crossfx_dsp::side_eq::{SideEq, Sides};
+    let layout = [Some(Position::FrontLeft), Some(Position::FrontRight)];
+    let designs = side_filters();
+    let mut stages = [Sides::Listener, Sides::FrontPair].map(|sides| {
+        let mut stage = SideEq::new(f64::from(FS), sides);
+        stage.set_positions(&layout);
+        stage
+    });
+    let mut probe = Probe::new(f64::from(FS));
+    probe.set_layout(None, Some((0, 1)));
+    let mut block = stereo_fixture(480);
+    let n = allocations_on_a_fresh_thread(|| {
+        for (stage, design) in stages.iter_mut().zip(&designs) {
+            for step in 0..60 {
+                match step {
+                    5 => stage.set_designed(Some(design), false),
+                    6 => stage.set_designed(None, false),
+                    7 => stage.set_designed(Some(design), true),
+                    20 => stage.set_power(false),
+                    30 => stage.set_original(true),
+                    40 => stage.restart(),
+                    50 => stage.reset(),
+                    _ => {}
+                }
+                stage.process(&mut block, 2);
+            }
+        }
+        for (hz, down) in [(1, 0), (6, 70), (3, 255)] {
+            let ear = Ear::Both;
+            let sound = ProbeSound::Tone { ear, hz, down };
+            if let Some(kind) = ProbeKind::of(sound, &layout) {
+                probe.arm(kind, &[1.0; 8]);
+            }
+            for _ in 0..20 {
+                probe.process(&mut block, 2);
+            }
+        }
+    });
+    assert_eq!(n, 0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_side_filters_do_no_subnormal_arithmetic_on_a_silent_stream() {
+    use crossfx_core::calibration::Position;
+    use crossfx_dsp::side_eq::{SideEq, Sides};
+    let layout = [Some(Position::FrontLeft), Some(Position::FrontRight)];
+    for design in side_filters() {
+        let mut stage = SideEq::new(f64::from(FS), Sides::Listener);
+        stage.set_positions(&layout);
+        stage.set_designed(Some(&design), false);
+        assert!(stage.runs());
+        assert!(!subnormal_arithmetic_on_a_silent_stream(
+            &mut |block| stage.process(block, 2),
+            10
+        ));
+    }
+}
+
 /// Whether `stage` does subnormal arithmetic on a muted microphone.
 ///
 /// Two seconds of a talker in a room, then `muted` seconds of digital zeros — a USB microphone

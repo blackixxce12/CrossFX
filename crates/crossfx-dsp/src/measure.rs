@@ -53,6 +53,17 @@ use crossfx_core::calibration::{
 
 use crate::room::RoomDesigned;
 
+/// Whether there is a signal for `kind` yet. The full-range sweeps and the subwoofer's alignment have
+/// their place in the settings, the blob and the lane, but no generator and no decoder: until they
+/// do, a request for one is dropped unheard, by the lane and by the effect alike.
+#[must_use]
+pub const fn plays(kind: MeasureKind) -> bool {
+    match kind {
+        MeasureKind::Timing { .. } | MeasureKind::Bass => true,
+        MeasureKind::Full { .. } | MeasureKind::Sub => false,
+    }
+}
+
 // ---- shared signal constants -----------------------------------------------------------------
 
 /// The RMS level of the sweeps and restart markers, dBFS: the same safe starting level as the
@@ -1009,7 +1020,9 @@ pub fn decode_timing(
 ) -> Result<TimingResult, MeasureFault> {
     let channels = match kind {
         MeasureKind::Timing { channels } => channels,
-        MeasureKind::Bass => return Err(MeasureFault::MarkerMissing),
+        MeasureKind::Bass | MeasureKind::Full { .. } | MeasureKind::Sub => {
+            return Err(MeasureFault::MarkerMissing);
+        }
     };
     let count = plan_len(&channels);
     // Two bursts are required for the repeat agreement; a single run cannot be judged and must
@@ -2500,7 +2513,7 @@ mod tests {
         let frame = 0_u64;
         let plan_channels = match kind {
             MeasureKind::Timing { channels } => channels,
-            MeasureKind::Bass => [None; TIMING_GROUP],
+            _ => [None; TIMING_GROUP],
         };
         let _ = timing_sample_for_position(Position::FrontLeft, &plan_channels, frame, 48_000.0);
         let outcome = MeasureOutcome::Timing(TimingResult {

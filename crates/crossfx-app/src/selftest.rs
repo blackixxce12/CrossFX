@@ -1463,6 +1463,31 @@ fn output_calibrations_check(table: &[crossfx_core::calibration::OutputCalibrati
             }
             Ok(None) => {}
         }
+        // Not what is wrong with it: a result of the hearing check is not for a report.
+        match entry
+            .hearing_spec()
+            .map(|spec| spec.map(|spec| crossfx_dsp::side_eq::verify_hearing(&spec)))
+        {
+            Err(_) => return Check::fail(NAME, format!("{name}: the hearing part is off")),
+            Ok(Some(Err(_))) => {
+                return Check::fail(NAME, format!("{name}: the hearing part cannot be played"));
+            }
+            Ok(None | Some(Ok(()))) => {}
+        }
+        match entry.response_spec() {
+            Err(reason) => {
+                return Check::fail(
+                    NAME,
+                    format!("{name}: the full-range response is off: {reason}"),
+                );
+            }
+            Ok(Some(response)) => {
+                if let Err(reason) = crossfx_dsp::side_eq::verify_response(&response) {
+                    return Check::fail(NAME, format!("{name}: the full-range response: {reason}"));
+                }
+            }
+            Ok(None) => {}
+        }
         match entry.profile_spec() {
             Err(reason) => {
                 return Check::fail(
@@ -3772,6 +3797,25 @@ pub(crate) mod tests {
         let check = output_calibrations_check(&[good.clone(), damaged]);
         assert_eq!(check.status, Status::Fail);
         assert!(check.detail.contains("dev"), "{}", check.detail);
+        // The hearing check's part and the response, each alone; of the first no number is told.
+        let mut sides = good.clone();
+        sides.hearing_on = true;
+        sides.hearing_left_db = vec![0.0, 0.0, 1.0, 2.0, 4.0, 6.0, 5.0];
+        sides.response_on = true;
+        sides.response_right = vec!["PK 1000 -4 1".to_owned()];
+        assert_eq!(
+            output_calibrations_check(std::slice::from_ref(&sides)).status,
+            Status::Ok
+        );
+        let mut deaf = sides.clone();
+        deaf.hearing_left_db[3] = 6.5;
+        let check = output_calibrations_check(&[deaf]);
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(check.detail, "dev: the hearing part is off");
+        sides.response_right = vec!["PK 1000 3 1".to_owned(); 6];
+        let check = output_calibrations_check(&[sides]);
+        assert_eq!(check.status, Status::Fail, "18 dB in one place");
+        assert!(check.detail.contains("full-range"), "{}", check.detail);
         let mut boost = good;
         boost.filters = vec!["PK 1000 20 1".to_owned()];
         let check = output_calibrations_check(&[boost]);

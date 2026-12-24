@@ -1081,11 +1081,11 @@ pub enum UiToAudio {
     SetOutputCalibrations(Vec<crate::calibration::OutputCalibration>),
     /// The calibration window's preview (design §5.2): `entry` plays in place of the saved entry
     /// for its device and port until the window ends it with `entry: None`, a speaker's level
-    /// rising in a 20 ms glide rather than at most 3 dB a second; `compare` rests its profile,
+    /// rising in a 20 ms glide rather than at most 3 dB a second; `compare` rests what it names,
     /// level-matched ("Hold to compare"). Nothing is saved.
     PreviewOutputCalibration {
         entry: Option<Box<crate::calibration::OutputCalibration>>,
-        compare: bool,
+        compare: crate::calibration::Compare,
     },
     /// The channel check's test sound (design §4.3): played on the output lane if it is on the
     /// request's device and port, refused with [`AudioToUi::ProbeRefused`] otherwise. The engine

@@ -19,11 +19,16 @@
 //!   seconds after it was asked for is given up, and the page says that it could not be played.
 //! * No device's volume is written: the levels set here are the lane's own cuts.
 
+mod catalogue;
+mod hearing;
+mod mic_file;
+mod subwoofer;
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crossfx_core::calibration::{
-    BassPosition, DELAY_MS, Layout, Listening, MEASURE_PENDING_LIMIT, MeasureAvailability,
+    BassPosition, Compare, DELAY_MS, Layout, Listening, MEASURE_PENDING_LIMIT, MeasureAvailability,
     MeasureFault, MeasureKind, MeasureMicFacts, MeasureOutcome, MeasureRefusal, MeasureRequest,
     OutputCalibration, PROBE_START_LIMIT, Position, ProbePhase, ProbeRefusal, ProbeReport,
     ProbeRequest, ProbeSound, ProfileFilter, ProfileSpec, RoomCut, TimingReading, delay_trim,
@@ -38,11 +43,11 @@ use crossfx_ui::dialogs::output_calibration::{
     CUT_ROW, ChannelRow, DO_NOT_MATCH, DelayRow, DelayView, EFFECT_OUTDATED, GRAPHIC_EQ,
     HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, LINE_NOT_SUPPORTED, LOWERS_TOO_MUCH, Listener,
     MEASURING, MeasureStage, MeasureView, MicRow, NO_BOOM, NO_SUBWOOFER, NOT_A_PROFILE,
-    NOTHING_SAVED, ONLY_PEAKS, ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PLACE_N,
-    POLARITY_CORRECTED, POWER_OFF, PROCESSED_BY, Pick, PlaceRow, ProfileView, REFUSAL_OUTPUT_BUSY,
-    SAVED_OFF, SEEMS_SILENT, SIDES_SWAPPED, SOUND_MUTED, SWAPPED, SWITCH_DELAY, SWITCH_ROOM,
-    TOO_MANY, TOO_MANY_FILTERS, TURN_UP, TimingRow, channel_label, decibels, measure_fault_text,
-    measure_refusal_text, position_label,
+    NOTHING_SAVED, ONLY_PEAKS, ORIGINAL_SOUND, OcAction, OcPage, Offers, OutputCalibrationView,
+    PLACE_N, POLARITY_CORRECTED, POWER_OFF, PROCESSED_BY, Pick, PlaceRow, ProfileView,
+    REFUSAL_OUTPUT_BUSY, SAVED_OFF, SEEMS_SILENT, SIDES_SWAPPED, SOUND_MUTED, SWAPPED,
+    SWITCH_DELAY, SWITCH_ROOM, TOO_MANY, TOO_MANY_FILTERS, TURN_UP, TimingRow, channel_label,
+    decibels, measure_fault_text, measure_refusal_text, position_label,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -66,9 +71,9 @@ pub(crate) enum Command {
     Remove(String, String),
     /// The window is done.
     Close,
-    /// Play this entry in place of the saved one with its profile resting, level-matched ("Hold
-    /// to compare").
-    Compared(OutputCalibration),
+    /// Play this entry in place of the saved one with its profile, or its hearing check, resting,
+    /// level-matched ("Hold to compare").
+    Compared(OutputCalibration, Compare),
     /// Open this address in the user's browser.
     OpenLink(&'static str),
     /// Start a microphone measurement (`UiToAudio::Measure`).
@@ -402,6 +407,11 @@ pub(crate) struct Wizard {
     measure_baseline: Option<MeasureBaseline>,
     /// Whether the last restore changed the draft (for a preview update).
     measure_restored: bool,
+    // ---- the pages with a file of their own --------------------------------------------------
+    hearing: hearing::State,
+    mic_file: mic_file::State,
+    catalogue: catalogue::State,
+    subwoofer: subwoofer::State,
 }
 
 impl Wizard {
@@ -462,6 +472,10 @@ impl Wizard {
             last_bass_place: None,
             measure_baseline: None,
             measure_restored: false,
+            hearing: hearing::State::default(),
+            mic_file: mic_file::State::default(),
+            catalogue: catalogue::State::default(),
+            subwoofer: subwoofer::State::default(),
         }
     }
 
@@ -568,6 +582,16 @@ impl Wizard {
                     }
                     if fault {
                         self.bass_fault = Some(MeasureFault::Interrupted);
+                    }
+                }
+                MeasureKind::Full { .. } => {
+                    if fault {
+                        commands.extend(self.full_measured(Err(MeasureFault::Interrupted)));
+                    }
+                }
+                MeasureKind::Sub => {
+                    if fault {
+                        commands.extend(self.sub_measured(Err(MeasureFault::Interrupted)));
                     }
                 }
             }
@@ -982,6 +1006,8 @@ impl Wizard {
                 }
                 self.bass_fault = Some(fault);
             }
+            (MeasureKind::Full { .. }, outcome) => commands.extend(self.full_measured(outcome)),
+            (MeasureKind::Sub, outcome) => commands.extend(self.sub_measured(outcome)),
         }
         commands
     }
@@ -1243,6 +1269,15 @@ impl Wizard {
     /// waited too long (design §4.4); and the measurement's own safety deadline and per-generation
     /// `slider_limits`.
     pub(crate) fn tick(&mut self, report: ProbeReport, now: Instant) -> Vec<Command> {
+        let mut commands = self.follow_sounds(report, now);
+        if self.page == OcPage::Hearing {
+            commands.extend(self.hearing_tick(report, now));
+        }
+        commands
+    }
+
+    /// The measurement and the sound asked for last, by the probe's `report`.
+    fn follow_sounds(&mut self, report: ProbeReport, now: Instant) -> Vec<Command> {
         let mut commands = Vec::new();
         // A measurement pending past its safety deadline is stopped and reported as interrupted,
         // so a hung engine can never leave the page saying "Measuring…" forever.
@@ -1275,6 +1310,12 @@ impl Wizard {
                         if self.bass_analysis.is_none() && self.restore_room_baseline() {
                             commands.push(self.preview());
                         }
+                    }
+                    MeasureKind::Full { .. } => {
+                        commands.extend(self.full_measured(Err(MeasureFault::Interrupted)));
+                    }
+                    MeasureKind::Sub => {
+                        commands.extend(self.sub_measured(Err(MeasureFault::Interrupted)));
                     }
                 }
             }
@@ -1343,19 +1384,32 @@ impl Wizard {
             self.comparing = false;
             commands.extend(self.profile_preview());
         }
+        commands.extend(self.page_stopped());
         commands
     }
 
-    /// Whether a file dropped on the window, or text pasted into it, is a profile for it: the
-    /// profile's page is open.
+    /// The open page's sound was stopped, and the page stays: for a page that keeps count itself.
+    fn page_stopped(&mut self) -> Vec<Command> {
+        if self.page == OcPage::Hearing {
+            self.hearing_stopped()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether a file dropped on the window, or text pasted into it, is one for it: the profile's
+    /// page is open, or the microphone file's.
     pub(crate) fn takes_profile(&self) -> bool {
-        self.page == OcPage::Profile
+        matches!(self.page, OcPage::Profile | OcPage::MicFile)
     }
 
     /// A file chosen, dropped or pasted on the profile's page: `name` is the file's (`None` for
     /// pasted text), `bytes` what it holds. It is read whole or refused whole (design §5.4), and a
     /// profile read plays at once as a preview.
     pub(crate) fn import(&mut self, name: Option<&str>, bytes: Option<&[u8]>) -> Vec<Command> {
+        if self.page == OcPage::MicFile {
+            return self.mic_file_import(name, bytes);
+        }
         if self.page != OcPage::Profile {
             return Vec::new();
         }
@@ -1395,7 +1449,13 @@ impl Wizard {
 
     fn profile_preview(&self) -> Vec<Command> {
         match self.profile_entry() {
-            Some(entry) if self.comparing => vec![Command::Compared(entry)],
+            Some(entry) if self.comparing => vec![Command::Compared(
+                entry,
+                Compare {
+                    profile: true,
+                    ..Compare::default()
+                },
+            )],
             Some(entry) => vec![Command::Preview(Some(entry))],
             None => Vec::new(),
         }
@@ -1471,15 +1531,19 @@ impl Wizard {
                 if self.is_live() {
                     let mut commands = self.stop_sound();
                     commands.extend(self.stop_measurement(true));
+                    commands.extend(self.page_stopped());
                     return commands;
                 }
                 return self.close();
             }
             OcAction::Stop => {
-                if self.page == OcPage::Measure && self.measure_pending.is_some() {
-                    return self.stop_measurement(true);
-                }
-                return self.stop_sound();
+                let mut commands = if self.measure_pending.is_some() {
+                    self.stop_measurement(true)
+                } else {
+                    self.stop_sound()
+                };
+                commands.extend(self.page_stopped());
+                return commands;
             }
             OcAction::ChannelCheck(on) => {
                 if let Some(mut entry) = self.saved.clone() {
@@ -1839,6 +1903,10 @@ impl Wizard {
                     ));
                 }
             }
+            OcAction::Hearing(action) => commands.extend(self.hearing_act(action, now)),
+            OcAction::MicFile(action) => commands.extend(self.mic_file_act(action, now)),
+            OcAction::Catalogue(action) => commands.extend(self.catalogue_act(action, now)),
+            OcAction::Subwoofer(action) => commands.extend(self.subwoofer_act(action, now)),
         }
         commands
     }
@@ -1896,7 +1964,13 @@ impl Wizard {
             OcPage::Sides if self.phase_applies() => OcPage::Phase,
             OcPage::Sides | OcPage::Phase => OcPage::Middle,
             OcPage::Middle | OcPage::Done => OcPage::Done,
-            OcPage::Profile | OcPage::Measure => return,
+            // Pages with their own way on, if they have one.
+            OcPage::Profile
+            | OcPage::Measure
+            | OcPage::Hearing
+            | OcPage::MicFile
+            | OcPage::Catalogue
+            | OcPage::Subwoofer => return,
             OcPage::Delays => OcPage::Done,
         };
         let from_delays = self.page == OcPage::Delays;
@@ -1919,7 +1993,9 @@ impl Wizard {
             OcPage::Middle => OcPage::Sides,
             OcPage::Done if self.mono => OcPage::Sides,
             OcPage::Done => OcPage::Middle,
-            OcPage::Delays | OcPage::Measure => OcPage::Start,
+            OcPage::Delays | OcPage::Measure | OcPage::Hearing => OcPage::Start,
+            OcPage::MicFile | OcPage::Subwoofer => OcPage::Measure,
+            OcPage::Catalogue => OcPage::Profile,
         };
         self.leave_phase(page);
         self.go(page, commands);
@@ -2394,6 +2470,18 @@ impl Wizard {
                 .map(|entry| entry.room_on),
             delays_page: (self.page == OcPage::Delays).then(|| self.delay_view()),
             measure_page: measure_view,
+            offers: Offers {
+                hearing: self.hearing_offered(),
+                mic_file: self.mic_file_offered(),
+                catalogue: self.catalogue_offered(),
+                subwoofer: self.subwoofer_offered(),
+            },
+            hearing_switch: self.hearing_switch(),
+            response_switch: self.response_switch(),
+            hearing_page: (self.page == OcPage::Hearing).then(|| self.hearing_view()),
+            mic_file_page: (self.page == OcPage::MicFile).then(|| self.mic_file_view()),
+            catalogue_page: (self.page == OcPage::Catalogue).then(|| self.catalogue_view()),
+            subwoofer_page: (self.page == OcPage::Subwoofer).then(|| self.subwoofer_view()),
             profile_page: (self.page == OcPage::Profile).then(|| self.profile_view()),
         }
     }
@@ -2579,6 +2667,8 @@ fn summary(entry: &OutputCalibration) -> Option<String> {
     if entry.room_on && !entry.room_cuts.is_empty() {
         parts.push(tr(SWITCH_ROOM));
     }
+    parts.extend(hearing::summary(entry));
+    parts.extend(mic_file::summary(entry));
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 

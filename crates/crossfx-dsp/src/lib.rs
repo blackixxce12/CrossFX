@@ -19,6 +19,7 @@ pub mod measure;
 pub mod preset;
 pub mod probe;
 pub mod room;
+pub mod side_eq;
 pub mod smooth;
 pub mod soft_stop;
 pub mod speakers;
