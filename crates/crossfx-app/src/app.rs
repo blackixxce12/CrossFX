@@ -47,6 +47,7 @@ use crate::cli::PresetCommand;
 use crate::events::{AppEvent, LaneState, Published};
 use crate::notify::{Message, Notifier};
 use crate::priority;
+use crossfx_core::apo::CaptureMetersState;
 use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
@@ -1606,11 +1607,16 @@ impl App {
             // `mic_apo_due` record; a change of the due microphone wakes the removal task.
             AudioToUi::ApoMicrophone(snapshot) => {
                 if self.apo_microphone != snapshot {
+                    // `Off` is a lane's word to the strip: its meters come with the sound. The
+                    // effect works on while nobody asks for its own, and what is not known yet
+                    // is no zero.
                     self.state.capture_meters = snapshot
                         .as_ref()
                         .filter(|snapshot| snapshot.path == "apo")
-                        .map(|snapshot| snapshot.meters)
-                        .unwrap_or_default();
+                        .map_or(CaptureMetersState::Off, |snapshot| match snapshot.meters {
+                            CaptureMetersState::Off => CaptureMetersState::Waiting,
+                            told => told,
+                        });
                     self.apo_microphone = snapshot;
                     self.clear_apo_completion_when_resolved();
                     self.refresh_microphone_cable();
