@@ -152,32 +152,39 @@ pub const TOOLS_NEED_SCRIPT: &str =
 // ---------------------------------------------------------------------------------------------
 
 /// The script's `@exclude` lines for one site (`assets/browser/crossfx.user.js.in`).
-const EXCLUDED_SITES: [&str; 7] = [
-    "meet.google.com",
-    "teams.microsoft.com",
-    "teams.live.com",
-    "teams.cloud.microsoft",
-    "web.telegram.org",
-    "web.whatsapp.com",
-    "app.slack.com",
-];
+///
+/// A function and not a table: a table of strings in this crate is interface text to the audit of
+/// the translations (`crossfx-core/tests/translations.rs`), and these are not to be translated.
+const fn excluded_sites() -> [&'static str; 7] {
+    [
+        "meet.google.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "teams.cloud.microsoft",
+        "web.telegram.org",
+        "web.whatsapp.com",
+        "app.slack.com",
+    ]
+}
 
 /// Those for a site with its subdomains.
-const EXCLUDED_WITH_SUBDOMAINS: [&str; 7] = [
-    "zoom.us",
-    "discord.com",
-    "itch.zone",
-    "itch.io",
-    "poki.com",
-    "poki-gdn.com",
-    "crazygames.com",
-];
+const fn excluded_with_subdomains() -> [&'static str; 7] {
+    [
+        "zoom.us",
+        "discord.com",
+        "itch.zone",
+        "itch.io",
+        "poki.com",
+        "poki-gdn.com",
+        "crazygames.com",
+    ]
+}
 
 /// Whether the script never runs on `host`, so that a rule for it does nothing.
 #[must_use]
 pub fn never_changed(host: &str) -> bool {
-    EXCLUDED_SITES.contains(&host)
-        || EXCLUDED_WITH_SUBDOMAINS.iter().any(|site| {
+    excluded_sites().contains(&host)
+        || excluded_with_subdomains().iter().any(|site| {
             host.strip_suffix(site)
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
         })

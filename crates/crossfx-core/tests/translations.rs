@@ -33,7 +33,8 @@ use crossfx_core::audio_mode::{Entry, InputEntry, InputReason, Reason};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
-    DeviceDirection, Effect, NoiseSuppressionOverride, ReverbAlgorithm, SpeedMode, WindowsParity,
+    DeviceDirection, Effect, NoiseSuppressionOverride, PageAction, ReverbAlgorithm, SpeedMode,
+    WindowsParity,
 };
 
 /// The crates that draw text, relative to this one. Everything else passes strings *to* them.
@@ -105,27 +106,6 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
             "The desktop did not set the shortcuts up.",
         ],
     ),
-    // `PageAction::label` in `dialogs/browser_extras.rs`.
-    (
-        "action.label()",
-        &[
-            "Slower",
-            "Faster",
-            "Normal speed",
-            "Hold to speed up",
-            "A–B repeat",
-        ],
-    ),
-    (
-        "by.label()",
-        &[
-            "Slower",
-            "Faster",
-            "Normal speed",
-            "Hold to speed up",
-            "A–B repeat",
-        ],
-    ),
     // The tray tooltip's device line in `tray.rs`.
     ("key", &["Output: ", "Input: "]),
     // `widgets/equalizer.rs`: an element of `BAND_TOOLTIPS`.
@@ -146,6 +126,10 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("level.label()", &[]),
     // The speed modes (`SpeedMode::label`, item 3.10).
     ("mode.label()", &[]),
+    ("SpeedMode::SlowedReverb.label()", &[]),
+    // The keys on the page (`PageAction::label`, `dialogs/browser_extras.rs`).
+    ("action.label()", &[]),
+    ("by.label()", &[]),
     // The words of the CFX badge's panel (`PAGE_TEXT` in `crossfx-app/src/browser/api.rs`).
     (
         "page_word",
@@ -723,6 +707,7 @@ fn core_labels() -> BTreeSet<&'static str> {
     keys.extend(WindowsParity::ALL.iter().map(|level| level.label()));
     keys.extend(WindowsParity::ALL.iter().map(|level| level.hint()));
     keys.extend(SpeedMode::ALL.iter().map(|mode| mode.label()));
+    keys.extend(PageAction::ALL.iter().map(|action| action.label()));
     keys.extend(
         ReverbAlgorithm::ALL
             .iter()

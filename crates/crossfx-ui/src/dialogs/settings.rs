@@ -56,7 +56,7 @@
 //! `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` (§9.6), and on Windows its own
 //! `CrossFX` Run value.
 
-use super::browser_extras::{self, Editing, ExtraItem};
+use super::browser_extras::{self, Editing, ExtraItem, SITES};
 use super::device_effects::DeviceEffectsPane;
 use super::effect_setup::{OPTIONS, PORT_TICK};
 use super::output_calibration::CALIBRATE;
@@ -6161,7 +6161,7 @@ pub const TABS_RELOADED: &str = "the tabs with players are reloaded after instal
 pub const RELOAD_TABS: &str = "Reload open tabs after installing.";
 /// One manager only (item 8).
 pub const ONE_MANAGER: &str = "Install the script in one manager only.";
-/// A site at normal speed (item 8); `%s` is [`browser_extras::SITES`].
+/// A site at normal speed (item 8); `%s` is [`SITES`].
 pub const PER_SITE: &str = "To keep a site at normal speed, add a rule for it under “%s”.";
 /// Removal (item 9).
 pub const REMOVE_SCRIPT: &str = "To remove the script, delete “CrossFX speed modes” in the \
@@ -6542,7 +6542,7 @@ pub fn browser_items_with(
     let notes = [
         tr(RELOAD_TABS),
         tr(ONE_MANAGER),
-        filled(tr(PER_SITE), &tr(browser_extras::SITES)),
+        filled(tr(PER_SITE), &tr(SITES)),
         tr(REMOVE_SCRIPT),
         if state.platform.app_presets {
             tr(REVERB_SCOPE_LINUX)

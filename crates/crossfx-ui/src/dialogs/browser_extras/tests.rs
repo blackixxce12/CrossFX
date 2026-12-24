@@ -779,9 +779,9 @@ fn a_site_the_script_excludes_is_known_here() {
                 .to_owned()
         })
         .collect();
-    let mut known: HashSet<String> = EXCLUDED_SITES.map(str::to_owned).into();
+    let mut known: HashSet<String> = excluded_sites().map(str::to_owned).into();
     // `*.site` in a pattern is the site too, whether or not the script names it apart.
-    for site in EXCLUDED_WITH_SUBDOMAINS {
+    for site in excluded_with_subdomains() {
         known.insert(format!("*.{site}"));
         if excluded.contains(site) {
             known.insert(site.to_owned());
