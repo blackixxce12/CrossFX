@@ -1897,12 +1897,24 @@ pub struct SubReading {
     pub snr_db: f32,
 }
 
+/// One place's full-range response: the power of the left and of the right front speaker, dB, at
+/// the frequencies of `crossfx_dsp::full_range::grid()` or, from a recording of a low rate, at as many
+/// of the first of them as it has. Only its shape counts, not its height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullReading {
+    pub left_db: Vec<f32>,
+    pub right_db: Vec<f32>,
+    /// The worst signal-to-noise ratio of the two sweeps' bands, dB.
+    pub snr_db: f32,
+}
+
 /// What a measurement request produced.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeasureOutcome {
     Timing(TimingResult),
     Bass(BassPosition),
     Sub(SubReading),
+    Full(FullReading),
 }
 
 #[cfg(test)]

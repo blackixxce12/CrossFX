@@ -869,13 +869,16 @@ fn the_measurements_signals_allocate_nothing() {
         MeasureKind::Timing { channels },
         MeasureKind::Bass,
         MeasureKind::Sub,
+        MeasureKind::Full {
+            channels: [Some(FrontLeft), Some(FrontRight)],
+        },
     ];
     let mut probe = Probe::new(f64::from(FS));
     probe.set_layout(Some(2), Some((0, 1)));
     probe.set_positions(&layout);
     let mut music = vec![0.1_f32; 3 * 480];
     let mut signal = vec![0.0_f32; 3 * 480];
-    let mut heard = [0.0_f32; 3];
+    let mut heard = [0.0_f32; 4];
     let n = allocations_on_a_fresh_thread(|| {
         for (kind, heard) in kinds.into_iter().zip(&mut heard) {
             // An unknown sound is dropped before it is armed.

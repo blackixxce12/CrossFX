@@ -122,7 +122,7 @@ fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> 
 
 /// The text of the file: UTF-8 or UTF-16 by its byte-order mark, otherwise UTF-8, a broken
 /// sequence replaced (a filter line with one is then refused, a comment with one does no harm).
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let (pairs, _) = rest.as_chunks::<2>();
         let words = pairs.iter().map(|pair| word(*pair)).collect::<Vec<_>>();

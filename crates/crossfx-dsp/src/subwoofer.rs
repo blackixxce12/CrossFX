@@ -536,6 +536,8 @@ pub(crate) mod tests {
         pub low_pass: Option<f64>,
         /// Reflections: ms after the direct sound, and their share of it.
         pub echoes: Vec<(f64, f64)>,
+        /// Bumps and dips of its response: Hz, dB, Q.
+        pub peaks: Vec<(f64, f64, f64)>,
     }
 
     impl Path {
@@ -547,6 +549,7 @@ pub(crate) mod tests {
                 high_pass: None,
                 low_pass: None,
                 echoes: Vec::new(),
+                peaks: Vec::new(),
             }
         }
 
@@ -560,7 +563,8 @@ pub(crate) mod tests {
                 let one = Complex::new(top * re / norm, -top * im / norm);
                 one.mul(one)
             };
-            let mut value = Complex::new(10.0_f64.powf(self.gain_db / 20.0), 0.0);
+            let gain_db = self.gain_db + peaks_db(&self.peaks, hz);
+            let mut value = Complex::new(10.0_f64.powf(gain_db / 20.0), 0.0);
             if self.inverted {
                 value.re = -value.re;
             }
@@ -577,6 +581,17 @@ pub(crate) mod tests {
             }
             later(value.mul(room), hz, self.delay_ms)
         }
+    }
+
+    /// The level at `hz` of peaks given as Hz, dB and Q, dB.
+    pub(crate) fn peaks_db(peaks: &[(f64, f64, f64)], hz: f64) -> f64 {
+        use crate::correction::{Coeffs, filters_db};
+        use crossfx_core::calibration::FilterKind;
+        let peaks: Vec<Coeffs> = peaks
+            .iter()
+            .map(|&(fc, gain, q)| Coeffs::design(FilterKind::Peak, fc, gain, q, 48_000.0))
+            .collect();
+        filters_db(&peaks, hz.min(23_999.0), 48_000.0)
     }
 
     /// What a microphone records of the channels' `signals` over their `paths`: started
@@ -628,7 +643,20 @@ pub(crate) mod tests {
                 } else {
                     let (index, part) = (at.floor() as usize, at.fract());
                     let point = |index: usize| mixed.get(index).map_or(0.0, |value| value.re);
-                    point(index) + (point(index + 1) - point(index)) * part
+                    if part < 1e-9 {
+                        point(index)
+                    } else {
+                        // A Blackman-windowed sinc: a straight line would lose the top octaves.
+                        (0..48_usize)
+                            .filter_map(|tap| Some((tap, (index + tap).checked_sub(23)?)))
+                            .map(|(tap, index)| {
+                                let x = std::f64::consts::PI * (part + 23.0 - tap as f64);
+                                let w = x / 24.0;
+                                let window = 0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
+                                point(index) * window * x.sin() / x
+                            })
+                            .sum()
+                    }
                 };
                 (heard + noise * random()) as f32
             })

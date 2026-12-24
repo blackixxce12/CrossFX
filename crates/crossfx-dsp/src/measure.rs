@@ -53,17 +53,6 @@ use crossfx_core::calibration::{
 
 use crate::room::RoomDesigned;
 
-/// Whether there is a signal for `kind` yet. The full-range sweeps have their place in the settings,
-/// the blob and the lane, but no generator and no decoder: until they do, a request for one is
-/// dropped unheard, by the lane and by the effect alike.
-#[must_use]
-pub const fn plays(kind: MeasureKind) -> bool {
-    match kind {
-        MeasureKind::Timing { .. } | MeasureKind::Bass | MeasureKind::Sub => true,
-        MeasureKind::Full { .. } => false,
-    }
-}
-
 // ---- shared signal constants -----------------------------------------------------------------
 
 /// The RMS level of the sweeps and restart markers, dBFS: the same safe starting level as the

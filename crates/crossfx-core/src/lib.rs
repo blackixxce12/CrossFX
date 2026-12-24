@@ -31,6 +31,7 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod identity;
 pub mod messages;
+pub mod mic_file;
 pub mod page_tools;
 pub mod parity;
 pub mod platform;

@@ -1697,7 +1697,10 @@ mod tests {
     }
 
     #[test]
-    fn the_subwoofer_s_signal_goes_past_what_is_saved_and_no_blob_makes_it_louder() {
+    fn the_new_measurements_go_past_what_is_saved_and_no_blob_makes_them_louder() {
+        let full = MeasureKind::Full {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+        };
         let play = |kind: MeasureKind, calibrated: bool, step: u8, volume_db: f32| {
             let mut shell = surround();
             let spec = if calibrated {
@@ -1723,16 +1726,17 @@ mod tests {
         let peak = |heard: &[f32], channel: usize| {
             (heard.as_chunks::<6>().0.iter()).fold(0.0_f32, |most, at| most.max(at[channel].abs()))
         };
-        let sub = play(MeasureKind::Sub, false, 0, 0.0);
-        assert_eq!(play(MeasureKind::Sub, true, 0, 0.0), sub);
-        let loudest = play(MeasureKind::Sub, false, u8::MAX, -100.0);
         let channels = [Some(Position::FrontLeft), None, None];
         let timing = play(MeasureKind::Timing { channels }, false, u8::MAX, -100.0);
-        for channel in 0..6 {
-            // The front pair's and the subwoofer's; each no louder than one speaker's own.
-            let plays = [0, 1, 3].contains(&channel);
-            assert_eq!(peak(&loudest, channel) > 0.0, plays, "{channel}");
-            assert!(peak(&loudest, channel) <= peak(&timing, 0), "{channel}");
+        for (kind, plays) in [(MeasureKind::Sub, &[0, 1, 3][..]), (full, &[0, 1])] {
+            assert_eq!(play(kind, true, 0, 0.0), play(kind, false, 0, 0.0));
+            let loudest = play(kind, false, u8::MAX, -100.0);
+            for channel in 0..6 {
+                // Each speaker no louder than when it plays alone.
+                let peak = (peak(&loudest, channel), peak(&timing, 0));
+                assert_eq!(peak.0 > 0.0, plays.contains(&channel), "{kind:?} {channel}");
+                assert!(peak.0 <= peak.1 * 1.001, "{kind:?} {channel}: {peak:?}");
+            }
         }
     }
 
@@ -1783,6 +1787,19 @@ mod tests {
                 },
             ),
             (RATE, ProbeSound::Measure(MeasureKind::Sub)),
+            // The full range has no room under 35.6 kHz, and is the front pair's alone.
+            (
+                32_000.0,
+                ProbeSound::Measure(MeasureKind::Full {
+                    channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+                }),
+            ),
+            (
+                RATE,
+                ProbeSound::Measure(MeasureKind::Full {
+                    channels: [Some(Position::FrontRight), None],
+                }),
+            ),
         ] {
             let (mut shell, _) = stereo();
             shell.lock_format(rate, 2, 0x3);

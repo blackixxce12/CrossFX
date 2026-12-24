@@ -5079,7 +5079,7 @@ pub(crate) mod tests {
             tone(Ear::Both, 100),
             ProbeSound::Measure(MeasureKind::Sub),
             ProbeSound::Measure(MeasureKind::Full {
-                channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+                channels: [Some(Position::FrontLeft), None],
             }),
         ] {
             let (heard, phase) = loudest(None, sound, Listening::Speakers, 0);
@@ -5088,8 +5088,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_subwoofer_s_signal_plays_in_5_1_past_what_is_saved_and_stops_at_once() {
-        let play = |calibrated: bool, stop_after: usize| {
+    fn the_new_measurements_play_in_5_1_past_what_is_saved_and_stop_at_once() {
+        let full = MeasureKind::Full {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+        };
+        let play = |kind: MeasureKind, calibrated: bool, stop_after: usize| {
             let mut wired = wired();
             let layout = crate::devices::ChannelMap::parse("FL,FR,FC,LFE,RL,RR").expect("5.1");
             wired.calibration.set_layout(&layout);
@@ -5102,6 +5105,8 @@ pub(crate) mod tests {
                 entry.levels_db.insert("LFE".to_owned(), -9.0);
                 entry.timing_on = true;
                 entry.delays_ms.insert("FL".to_owned(), 7.0);
+                entry.response_on = true;
+                entry.response_left = vec!["PK 2000 -6 1".to_owned()];
                 wired.calibration.set_table(vec![entry]);
             }
             wired.calibration.set_place(Some(("card", "")));
@@ -5117,7 +5122,7 @@ pub(crate) mod tests {
                 if block == 5 {
                     dsp.ask_probe(ProbeArm {
                         generation: 1,
-                        sound: ProbeSound::Measure(MeasureKind::Sub),
+                        sound: ProbeSound::Measure(kind),
                         listening: Listening::Speakers,
                         step: 0,
                         asked: Instant::now(),
@@ -5133,23 +5138,25 @@ pub(crate) mod tests {
             }
             (heard, probe_report(&wired).phase)
         };
-        let (plain, phase) = play(false, usize::MAX);
-        assert_eq!(phase, ProbePhase::Ended);
-        for channel in 0..6 {
-            let plays = (plain.as_chunks::<6>().0.iter()).any(|frame| frame[channel] != 0.0);
-            assert_eq!(plays, [0, 1, 3].contains(&channel), "{channel}");
-        }
-        assert_eq!(play(true, usize::MAX).0, plain);
-        // In the front pair's sweep and in the subwoofer's: gone within 20 ms.
-        for block in [200, 600] {
-            let (stopped, _) = play(false, block);
-            let end = (block + 3) * 480 * 6;
-            assert!(
-                stopped[(block - 2) * 480 * 6..end]
-                    .iter()
-                    .any(|&at| at != 0.0)
-            );
-            assert!(stopped[end..].iter().all(|&at| at == 0.0), "{block}");
+        for (kind, channels) in [(MeasureKind::Sub, &[0, 1, 3][..]), (full, &[0, 1])] {
+            let (plain, phase) = play(kind, false, usize::MAX);
+            assert_eq!(phase, ProbePhase::Ended);
+            for channel in 0..6 {
+                let plays = (plain.as_chunks::<6>().0.iter()).any(|frame| frame[channel] != 0.0);
+                assert_eq!(plays, channels.contains(&channel), "{kind:?} {channel}");
+            }
+            assert_eq!(play(kind, true, usize::MAX).0, plain, "{kind:?}");
+            // In the first sweep and in the second: gone within 20 ms.
+            for block in [200, 600] {
+                let (stopped, _) = play(kind, false, block);
+                let end = (block + 3) * 480 * 6;
+                let last = &stopped[(block - 2) * 480 * 6..end];
+                assert!(last.iter().any(|&at| at != 0.0), "{kind:?} {block}");
+                assert!(
+                    stopped[end..].iter().all(|&at| at == 0.0),
+                    "{kind:?} {block}"
+                );
+            }
         }
     }
 

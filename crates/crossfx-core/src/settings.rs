@@ -859,6 +859,15 @@ pub struct Settings {
     )]
     pub output_calibrations: Vec<crate::calibration::OutputCalibration>,
 
+    /// The calibration files of the user's measurement microphones ([`crate::mic_file`]), one a
+    /// microphone, as they were read: at most [`crate::mic_file::MOST_CALIBRATIONS`], written only
+    /// when there are any. 1.2.2 and older keep it as a key they do not know.
+    #[serde(
+        deserialize_with = "crate::mic_file::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mic_calibrations: Vec<crate::mic_file::MicCalibration>,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -952,6 +961,7 @@ impl Default for Settings {
             device_notices: Vec::new(),
             quiet_devices: Vec::new(),
             output_calibrations: Vec::new(),
+            mic_calibrations: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -1266,8 +1276,8 @@ impl Settings {
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
     /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, a
-    /// calibrated device and port, and the site of a rule.
-    const KEYED: [crate::held::Keyed; 6] = [
+    /// calibrated device and port, a microphone, and the site of a rule.
+    const KEYED: [crate::held::Keyed; 7] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1304,6 +1314,13 @@ impl Settings {
                     text("device"),
                     text("port")
                 ))
+            },
+        },
+        crate::held::Keyed {
+            array: "mic_calibrations",
+            key: |value| {
+                let device = value.as_table()?.get("device")?;
+                device.as_str().map(str::to_owned)
             },
         },
         crate::held::Keyed {
@@ -1411,6 +1428,7 @@ impl Settings {
         crate::device_notices::tidy(&mut self.device_notices);
         crate::device_notices::tidy(&mut self.quiet_devices);
         crate::calibration::sanitise(&mut self.output_calibrations);
+        crate::mic_file::sanitise(&mut self.mic_calibrations);
 
         self.settle_for(PLATFORM);
     }
@@ -3781,6 +3799,37 @@ noise_floor_db = -48.0
                 read.output_calibrations.is_empty() && !read.power,
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn a_microphone_s_file_is_written_only_when_there_is_one_and_never_costs_the_settings() {
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+        let mut settings: Settings = toml::from_str("power = false\n").expect("parse");
+        assert!(!written(&settings).contains("mic_calibrations"));
+        let mic = crate::mic_file::MicCalibration {
+            device: "alsa_input.usb-made_up".to_owned(),
+            low_hz: 20.0,
+            high_hz: 20_000.0,
+            points_db: vec![0.5; crate::mic_file::grid(20.0, 20_000.0).len()],
+            ..Default::default()
+        };
+        settings.mic_calibrations = vec![mic.clone(), mic.clone()];
+        settings.sanitise();
+        assert_eq!(settings.mic_calibrations, [mic]);
+        let read: Settings = toml::from_str(&written(&settings)).expect("parse");
+        assert_eq!(read, settings);
+        for value in [
+            "3",
+            "[1, \"x\"]",
+            "{ a = 1 }",
+            "[{ device = \"a\", points_db = \"no\" }]",
+            "[{ device = \"a\", low_hz = nan, high_hz = inf, points_db = [nan] }]",
+        ] {
+            let text = format!("power = false\nmic_calibrations = {value}\n");
+            let mut read: Settings = toml::from_str(&text).expect("never the file");
+            read.sanitise();
+            assert!(read.mic_calibrations.is_empty() && !read.power, "{value}");
         }
     }
 
