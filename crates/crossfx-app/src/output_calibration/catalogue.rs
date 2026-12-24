@@ -151,15 +151,15 @@ impl Wizard {
             return None;
         }
         let saved = self.catalogue.shelf.list.is_some();
-        Some(tr(match self.catalogue.shelf.problem? {
-            Problem::NoCurl => INSTALL_CURL,
-            Problem::NotDownloaded if saved => NOT_DOWNLOADED_SAVED_WORKS,
-            Problem::NotDownloaded => NOT_DOWNLOADED,
-            Problem::Damaged => LIST_DAMAGED,
-            Problem::SavedUnreadable => SAVED_UNREADABLE,
-            Problem::NotSaved => LIST_NOT_SAVED,
-            Problem::NotDeleted => LIST_NOT_DELETED,
-        }))
+        Some(match self.catalogue.shelf.problem? {
+            Problem::NoCurl => tr(INSTALL_CURL),
+            Problem::NotDownloaded if saved => tr(NOT_DOWNLOADED_SAVED_WORKS),
+            Problem::NotDownloaded => tr(NOT_DOWNLOADED),
+            Problem::Damaged => tr(LIST_DAMAGED),
+            Problem::SavedUnreadable => tr(SAVED_UNREADABLE),
+            Problem::NotSaved => tr(LIST_NOT_SAVED),
+            Problem::NotDeleted => tr(LIST_NOT_DELETED),
+        })
     }
 
     pub(super) fn catalogue_view(&self) -> CatalogueView {

@@ -13,9 +13,9 @@
 //!   `crossfx_core::opra`, and only a list that passes takes the place of the one that is kept: an
 //!   error, a login page or half a file leaves that one as it was.
 //!
-//! The list is kept in [`Settings::local_dir`]'s `headphones`, as it came, beside a small file with
-//! its ETag and its date; it is read when the page opens and let go with the window. The network,
-//! the disk and the reading are on a thread of their own.
+//! The list is kept in [`Settings::local_dir`] as it came, beside a small file with its ETag and its
+//! date, and both installers remove the two on an uninstall; it is read when the page opens and let
+//! go with the window. The network, the disk and the reading are on a thread of their own.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,14 +36,13 @@ const PATH: &str = "database_v1.jsonl";
 /// The most time one download takes.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
-const FOLDER: &str = "headphones";
-const LIST_FILE: &str = "opra_v1.jsonl";
+const LIST_FILE: &str = "opra.jsonl";
 const KEPT_FILE: &str = "opra.toml";
 
 /// Where the list is kept; `None` where the system names no such folder.
 #[must_use]
 pub fn folder() -> Option<PathBuf> {
-    Settings::local_dir().map(|dir| dir.join(FOLDER))
+    Settings::local_dir()
 }
 
 /// What is asked of the [`Shelf`].
@@ -396,7 +395,7 @@ fn save_kept(folder: &Path, kept: &Kept) -> std::io::Result<()> {
     atomic::write(&folder.join(KEPT_FILE), text.as_bytes())
 }
 
-/// Delete the list kept in `folder`, and the folder when nothing else is in it.
+/// Delete the list kept in `folder`.
 fn delete(folder: &Path) -> std::io::Result<()> {
     for file in [LIST_FILE, KEPT_FILE] {
         match std::fs::remove_file(folder.join(file)) {
@@ -404,7 +403,6 @@ fn delete(folder: &Path) -> std::io::Result<()> {
             _ => {}
         }
     }
-    let _ = std::fs::remove_dir(folder);
     Ok(())
 }
 
@@ -490,7 +488,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_is_asked_of_the_network_until_the_download_is_and_it_is_asked_once() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let folder = dir.path().join(FOLDER);
+        let folder = dir.path().join("not made yet");
         let fake = Arc::new(Fake::new([Ok(list_answer("Acme", "\"a\""))]));
         let mut shelf = shelf(&fake, &folder);
         shelf.ask(Ask::Load);
@@ -673,7 +671,7 @@ pub(crate) mod tests {
     fn a_list_that_cannot_be_written_is_used_and_said_to_be_lost_with_the_window() {
         let dir = tempfile::tempdir().expect("tempdir");
         // A file stands where the folder should be.
-        let folder = dir.path().join(FOLDER);
+        let folder = dir.path().join("not made yet");
         std::fs::write(&folder, "in the way").unwrap();
         for folder in [Some(folder.as_path()), None] {
             let fake = Fake::new([Ok(list_answer("Acme", "\"a\"")), Ok(status(500))]);
@@ -688,7 +686,7 @@ pub(crate) mod tests {
     #[test]
     fn deleting_takes_both_files_and_the_window_closed_lets_the_list_go() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let folder = dir.path().join(FOLDER);
+        let folder = dir.path().join("not made yet");
         let fake = Arc::new(Fake::new([
             Ok(list_answer("Acme", "\"a\"")),
             Ok(list_answer("Newer", "\"b\"")),
@@ -704,7 +702,7 @@ pub(crate) mod tests {
         assert_eq!(brand(&shelf), Some("Acme"));
         shelf.ask(Ask::Delete);
         assert!(shelf.state().list.is_none() && shelf.state().problem.is_none());
-        assert!(!folder.exists());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
         // A download the window did not wait for is on the disk all the same.
         shelf.ask(Ask::Download);
         let until = Instant::now() + Duration::from_secs(60);
