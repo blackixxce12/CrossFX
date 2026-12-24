@@ -1,37 +1,58 @@
-//! The three entry points Windows Installer calls, and the few system calls they make.
+//! The entry points Windows Installer calls, and the few system calls they make.
 //!
 //! A custom action runs inside Windows Installer's own custom action server with the
 //! installation's handle. Nothing here may stop the installation: every failure is logged into the
 //! installation log and every entry returns `ERROR_SUCCESS`. Nothing here panics (the release
 //! profile aborts on a panic, which would end the custom action server): no `unwrap`, no indexing.
 
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_SUCCESS, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
-    INSTALLMESSAGE_INFO, INSTALLSTATE_ABSENT, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle,
-    MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW, MsiSetFeatureStateW,
-    MsiSetMode, MsiSetPropertyW,
+    INSTALLMESSAGE_INFO, INSTALLSTATE, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL,
+    INSTALLSTATE_UNKNOWN, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle, MsiCreateRecord,
+    MsiGetFeatureStateW, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW,
+    MsiSetFeatureStateW, MsiSetMode, MsiSetPropertyW,
+};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
 };
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD,
     RRF_SUBKEY_WOW6464KEY, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows_core::{GUID, PCWSTR, PWSTR};
 
+use crossfx_apo_setup::OFFER_LIMIT;
+use crossfx_apo_setup::offer::{Offer, apo_offer_here};
 use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE, APO_STATE_KEY};
 use crossfx_core::fxvad::{self, RegValue};
 use crossfx_hardening::journal;
 
-use crate::{
-    APO_EXIT_PENDING_REMOVAL, APO_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY,
-    CUSTOM_ACTION_DATA, DECLINED_HANDLED_PROPERTY, RUN_ID_PROPERTY, RUN_START_PROPERTY,
-    braced_guid, is_set_aside, parse_run_start, remove_or_set_aside, restart_for_the_apo,
+use crate::apo_item::{
+    APO_FEATURE, Choice, Page, command_line_choice, feature_wanted, offer_note, open_page,
+    page_choice, refusal_text, step,
 };
+use crate::{
+    APO_ASKED_PROPERTY, APO_CHOICE_PROPERTY, APO_EXIT_PENDING_REMOVAL, APO_OFFERED_PROPERTY,
+    APO_PENDING_REMOVAL, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, APO_SAID_PROPERTY,
+    APO_SHOWN_PROPERTY, APO_STEP_PROPERTY, APO_SWITCH_PROPERTY, APO_TEXT_PROPERTY,
+    APO_TICKED_PROPERTY, APO_TOUCHED_PROPERTY, CUSTOM_ACTION_DATA, DECLINED_HANDLED_PROPERTY,
+    RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, is_set_aside, parse_run_start,
+    remove_or_set_aside, restart_for_the_apo,
+};
+
+/// The package's feature of FxSound LLC's driver, in a build that carries it.
+const DRIVER_FEATURE: &str = "FxvadDriver";
 
 /// `ERROR_SUCCESS` as a custom action returns it.
 const DONE: u32 = ERROR_SUCCESS.0;
@@ -215,7 +236,7 @@ pub extern "system" fn FxvadDeclineNote(install: MSIHANDLE) -> u32 {
 fn explicitly_requests_driver(addlocal: Option<&str>) -> bool {
     addlocal.is_some_and(|value| {
         value.split([',', ';']).map(str::trim).any(|token| {
-            token.eq_ignore_ascii_case("ALL") || token.eq_ignore_ascii_case("FxvadDriver")
+            token.eq_ignore_ascii_case("ALL") || token.eq_ignore_ascii_case(DRIVER_FEATURE)
         })
     })
 }
@@ -247,11 +268,7 @@ pub extern "system" fn FxvadDeclinedState(install: MSIHANDLE) -> u32 {
             ),
         );
     } else {
-        let feature = wide("FxvadDriver");
-        // SAFETY: the installation's handle and a NUL-terminated feature name that outlives the
-        // call.
-        let status =
-            unsafe { MsiSetFeatureStateW(install, PCWSTR(feature.as_ptr()), INSTALLSTATE_ABSENT) };
+        let status = set_feature_state(install, DRIVER_FEATURE, INSTALLSTATE_ABSENT);
         if status == DONE {
             log(
                 install,
@@ -275,6 +292,222 @@ pub extern "system" fn FxvadDeclinedState(install: MSIHANDLE) -> u32 {
         );
     }
     DONE
+}
+
+/// Keeps what the command line said of the APO's item as `APOCHOICE`, "auto" where it said nothing.
+///
+/// Scheduled in `InstallUISequence` only, before the wizard: when that ends, Windows Installer adds
+/// the features chosen there to `ADDLOCAL` and `REMOVE`, and the installation could not tell them
+/// from the user's own. Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoCommandLine(install: MSIHANDLE) -> u32 {
+    let choice = said_choice(install);
+    set_logged(
+        install,
+        "ApoCommandLine",
+        APO_CHOICE_PROPERTY,
+        choice.word(),
+    );
+    DONE
+}
+
+/// Fills in the wizard's page of the APO: whether the item is offered, the line below the box and
+/// the box itself ([`open_page`]), from the APO helper's answer about this computer. Run by the
+/// button that opens the page, each time, as the driver's feature may have changed since. Changes
+/// nothing but the page's properties, which is also how it says anything in the log
+/// ([`APO_SAID_PROPERTY`]). Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoOffer(install: MSIHANDLE) -> u32 {
+    let offer = ask_offer(install, "ApoOffer");
+    let installed = is_set(install, "Installed");
+    let (driver_now, driver_then) = feature_state(install, DRIVER_FEATURE);
+    let driver_chosen = driver_then == INSTALLSTATE_LOCAL;
+    let driver_plays =
+        driver_chosen || (driver_now == INSTALLSTATE_LOCAL && driver_then != INSTALLSTATE_ABSENT);
+    let page = open_page(
+        read_page(install),
+        said_choice(install),
+        offer.as_ref(),
+        driver_plays,
+    );
+    let offered = offer.as_ref().is_some_and(|offer| offer.refusal.is_none());
+    let text = match &offer {
+        Some(offer) if offered => offer_note(offer, installed, driver_chosen).to_owned(),
+        Some(offer) => refusal_text(offer.refusal),
+        None => refusal_text(None),
+    };
+    for (name, value) in [
+        (APO_OFFERED_PROPERTY, offered),
+        (APO_TICKED_PROPERTY, page.ticked),
+        (APO_SHOWN_PROPERTY, page.shown),
+        (APO_TOUCHED_PROPERTY, page.touched),
+        (APO_ASKED_PROPERTY, page.asked),
+    ] {
+        set_logged(install, "ApoOffer", name, if value { "1" } else { "" });
+    }
+    set_logged(install, "ApoOffer", APO_TEXT_PROPERTY, &text);
+    DONE
+}
+
+/// Takes the page's answer as `APOCHOICE` ([`page_choice`]), when the user goes on from it.
+/// Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoAnswer(install: MSIHANDLE) -> u32 {
+    let choice = page_choice(read_page(install), is_set(install, APO_OFFERED_PROPERTY));
+    set_logged(install, "ApoAnswer", APO_CHOICE_PROPERTY, choice.word());
+    DONE
+}
+
+/// Makes the APO's step of this run (`ApoStep`) and the helper's switch (`ApoSwitch`) of what the
+/// wizard or the command line said, and has the feature record it ([`feature_wanted`]). Where the
+/// item is asked for on a computer the helper refuses, the feature is left out and the choice
+/// dropped; the installation goes on.
+///
+/// Scheduled in `InstallExecuteSequence` after `MigrateFeatureStates`, so before `InstallValidate`,
+/// the last place a feature's state can change. The computer is asked only when the item was asked
+/// for: a run that says nothing does what 1.2.2 did. Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoDecide(install: MSIHANDLE) -> u32 {
+    let mut choice = said_choice(install);
+    let (now, then) = feature_state(install, APO_FEATURE);
+    let is_there = now == INSTALLSTATE_LOCAL;
+    let stays = then == INSTALLSTATE_LOCAL || (is_there && then != INSTALLSTATE_ABSENT);
+    let refusal = if choice == Choice::On || (then == INSTALLSTATE_LOCAL && !is_there) {
+        ask_offer(install, "ApoDecide").and_then(|offer| offer.refusal)
+    } else {
+        None
+    };
+    let state = match feature_wanted(choice, refusal.is_some()) {
+        Some(true) if !stays => Some(INSTALLSTATE_LOCAL),
+        Some(false) if stays => Some(INSTALLSTATE_ABSENT),
+        _ => None,
+    };
+    if let Some(state) = state {
+        let status = set_feature_state(install, APO_FEATURE, state);
+        log(
+            install,
+            &format!(
+                "ApoDecide: MsiSetFeatureState({APO_FEATURE}, {}) returned {status}",
+                state.0
+            ),
+        );
+    }
+    if let Some(refusal) = refusal {
+        log(
+            install,
+            &format!("ApoDecide: this computer cannot have the APO ({refusal}); it is left out"),
+        );
+        if choice == Choice::On {
+            choice = Choice::Keep;
+        }
+    }
+    let step = step(choice, get_property(install, "REMOVE").as_deref());
+    set_logged(install, "ApoDecide", APO_STEP_PROPERTY, step.word());
+    set_logged(install, "ApoDecide", APO_SWITCH_PROPERTY, choice.switch());
+    DONE
+}
+
+/// What was said of the APO's item: `APOCHOICE`, or, before the wizard and in an installation
+/// without one, the command line's `ADDLOCAL` and `REMOVE`.
+fn said_choice(install: MSIHANDLE) -> Choice {
+    get_property(install, APO_CHOICE_PROPERTY)
+        .and_then(|word| Choice::from_word(&word))
+        .unwrap_or_else(|| {
+            command_line_choice(
+                get_property(install, "ADDLOCAL").as_deref(),
+                get_property(install, "REMOVE").as_deref(),
+            )
+        })
+        .in_run(is_set(install, "Installed"))
+}
+
+/// The APO helper's answer about this computer, logged; `None` when it could not be found out, or
+/// not in the time the helper's own verb has for it: the wizard's button, or every other
+/// installation of the computer, waits meanwhile.
+fn ask_offer(install: MSIHANDLE, action: &str) -> Option<Offer> {
+    let (offer, said) = match answer_within(OFFER_LIMIT, apo_offer_here) {
+        Some(Ok(offer)) => {
+            let said = offer.lines().join(", ");
+            (Some(offer), said)
+        }
+        Some(Err(error)) => (None, format!("could not be checked: {error}")),
+        None => (
+            None,
+            format!(
+                "could not be checked: no answer within {} s",
+                OFFER_LIMIT.as_secs()
+            ),
+        ),
+    };
+    set_logged(install, action, APO_SAID_PROPERTY, &said);
+    offer
+}
+
+/// `ask`'s answer from a thread of its own, or `None` when that has not ended within `limit`. A
+/// system call that does not return cannot be ended from outside: its thread stays behind, and this
+/// DLL with it ([`ModuleHold`]), until Windows Installer's process ends.
+fn answer_within<T: Send + 'static>(
+    limit: Duration,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let hold = ModuleHold::take()?;
+    // Not `thread::spawn`, which panics where Windows has no thread to give.
+    let thread = std::thread::Builder::new().spawn(ask).ok()?;
+    let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // The thread's end, not its answer, is waited for: until then it runs this DLL's code.
+    // SAFETY: the handle is the live thread's, which `thread` owns.
+    let ended = unsafe { WaitForSingleObject(HANDLE(thread.as_raw_handle()), limit) };
+    if ended == WAIT_OBJECT_0 {
+        thread.join().ok()
+    } else {
+        std::mem::forget(hold);
+        None
+    }
+}
+
+/// Keeps this DLL loaded: Windows Installer unloads it after each action, which must not take the
+/// code away from a thread that still runs. Given back when dropped; forgotten, it stays for the
+/// process's life. Not `GET_MODULE_HANDLE_EX_FLAG_PIN`, which has no way back: Windows Installer
+/// could then never delete its temporary copy of the DLL, even where the answer came at once.
+struct ModuleHold(HMODULE);
+
+impl ModuleHold {
+    fn take() -> Option<Self> {
+        let mut module = HMODULE::default();
+        let address = ModuleHold::take as fn() -> Option<Self> as usize;
+        // SAFETY: with `FROM_ADDRESS` the name is read as an address, here one of this module's; an
+        // out-pointer to a local.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(address as *const u16),
+                &raw mut module,
+            )
+        }
+        .ok()?;
+        Some(Self(module))
+    }
+}
+
+impl Drop for ModuleHold {
+    fn drop(&mut self) {
+        // SAFETY: gives back the one reference `take` got. Windows Installer's own keeps the DLL
+        // loaded while the entry point that asked runs.
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+fn read_page(install: MSIHANDLE) -> Page {
+    Page {
+        asked: is_set(install, APO_ASKED_PROPERTY),
+        ticked: is_set(install, APO_TICKED_PROPERTY),
+        shown: is_set(install, APO_SHOWN_PROPERTY),
+        touched: is_set(install, APO_TOUCHED_PROPERTY),
+    }
 }
 
 /// Sets `APORUNID` to a new GUID and `APORUNSTART` to the current UTC FILETIME. Scheduled before
@@ -513,6 +746,50 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The feature's state now and after this run, `INSTALLSTATE_UNKNOWN` for a feature this package
+/// does not have.
+fn feature_state(install: MSIHANDLE, feature: &str) -> (INSTALLSTATE, INSTALLSTATE) {
+    let feature = wide(feature);
+    let mut now = INSTALLSTATE_UNKNOWN;
+    let mut then = INSTALLSTATE_UNKNOWN;
+    // SAFETY: the installation's handle, a NUL-terminated name and two states that outlive the
+    // call.
+    let status = unsafe {
+        MsiGetFeatureStateW(
+            install,
+            PCWSTR(feature.as_ptr()),
+            &raw mut now,
+            &raw mut then,
+        )
+    };
+    if status == DONE {
+        (now, then)
+    } else {
+        (INSTALLSTATE_UNKNOWN, INSTALLSTATE_UNKNOWN)
+    }
+}
+
+/// Has this run bring the feature into `state`; Windows Installer's own status.
+fn set_feature_state(install: MSIHANDLE, feature: &str, state: INSTALLSTATE) -> u32 {
+    let feature = wide(feature);
+    // SAFETY: the installation's handle and a NUL-terminated feature name that outlives the call.
+    unsafe { MsiSetFeatureStateW(install, PCWSTR(feature.as_ptr()), state) }
+}
+
+/// Whether the property has a value.
+fn is_set(install: MSIHANDLE, name: &str) -> bool {
+    get_property(install, name).is_some()
+}
+
+fn set_logged(install: MSIHANDLE, action: &str, name: &str, value: &str) {
+    let done = if set_property(install, name, value) {
+        format!("{action}: {name} = {value}")
+    } else {
+        format!("{action}: {name} could not be set")
+    };
+    log(install, &done);
+}
+
 fn set_property(install: MSIHANDLE, name: &str, value: &str) -> bool {
     let name = wide(name);
     let value = wide(value);
@@ -620,7 +897,29 @@ fn log(install: MSIHANDLE, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::explicitly_requests_driver;
+    use std::time::{Duration, Instant};
+
+    use super::{answer_within, explicitly_requests_driver};
+
+    #[test]
+    fn a_question_that_does_not_come_back_is_given_up() {
+        assert_eq!(answer_within(Duration::from_secs(60), || 7), Some(7));
+        let asked = Instant::now();
+        let never = answer_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(30));
+            7
+        });
+        assert_eq!(never, None);
+        assert!(asked.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn this_computer_is_asked_with_the_helpers_limit() {
+        let source = include_str!("msi.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(product.contains("answer_within(OFFER_LIMIT, apo_offer_here)"));
+        assert!(!product.contains("apo_offer_here()"));
+    }
 
     #[test]
     fn only_an_addlocal_token_naming_the_driver_or_all_is_an_explicit_request() {

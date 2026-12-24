@@ -32,11 +32,12 @@ use std::time::Duration;
 use crossfx_hardening::deadline::{Deadline, SystemClock};
 use serde::Serialize;
 
+use crate::cli::ItemChoice;
 use crate::decide::{
     self, DriverOutcome, EligiblePlan, FromInstallerAction, FromInstallerInput, PKEY_COMPOSITE_EFX,
-    PKEY_EFX_MODES_KEY, Verdict, any_endpoint_listed, decide_from_installer,
+    PKEY_EFX_MODES_KEY, Verdict, any_endpoint_listed, decide_with_choice,
     endpoint_composite_has_clsid, endpoints_with_reference, evaluate_endpoint,
-    fxvad_driver_present, is_windows_11, list_contains_clsid, normalized_list,
+    fxvad_driver_present, host_refusal, is_windows_11, list_contains_clsid, normalized_list,
     resolve_driver_outcome, scan_references,
 };
 use crate::exit::Exit;
@@ -77,6 +78,8 @@ pub struct Options {
     /// `--run-start=<FILETIME>`: resolve the driver outcome from `HKLM\SOFTWARE\CrossFX` at run
     /// time (deferred MSI `ApoRegister`), ignoring `driver_outcome`.
     pub run_start: Option<u64>,
+    /// `--apo`: the user's word on the installer's APO item.
+    pub apo: ItemChoice,
     /// `--record-id` (the run id; for `unhook` the rollback target).
     pub record_id: Option<String>,
     /// `--restart-audio` (the user's confirmation; installers never pass it).
@@ -99,6 +102,7 @@ impl Default for Options {
             from_installer: false,
             driver_outcome: DriverOutcome::NotRun,
             run_start: None,
+            apo: ItemChoice::Auto,
             record_id: None,
             restart_audio: false,
             no_restart: false,
@@ -392,19 +396,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
 
     let win11 = is_windows_11(host.windows_build);
     let x64 = host.native_arch == NativeArch::X64;
-    let refusal = if !win11 {
-        Some("windows_10")
-    } else if host.native_arch == NativeArch::Arm64 {
-        Some("arm64")
-    } else if !x64 {
-        Some("not_x64")
-    } else if host.sac_enforcing {
-        Some("smart_app_control")
-    } else if host.console_user_sid.is_none() {
-        Some("console_sid_missing")
-    } else {
-        None
-    };
+    let refusal = host_refusal(&host);
 
     let com_doc = ComDocument {
         clsid_present: com_state.clsid_key_exists && com_state.clsid_default.is_some(),
@@ -2317,7 +2309,7 @@ fn register_from_installer<O: Os>(
         },
         None => options.driver_outcome,
     };
-    let action = decide_from_installer(FromInstallerInput {
+    let input = FromInstallerInput {
         win11,
         x64,
         sac: false,
@@ -2327,13 +2319,21 @@ fn register_from_installer<O: Os>(
         removed_by_user: state_before.as_ref().is_some_and(|s| s.removed_by_user),
         saved_mode,
         default_on: options.apo_default_on,
-    });
-    match action {
+    };
+    match decide_with_choice(input, options.apo) {
         FromInstallerAction::NoopUnsupported | FromInstallerAction::CleanupSac => {
             Report::new(Exit::Nothing, "installer no-op: nothing changed")
         }
         FromInstallerAction::NoopEnsureState => {
             if let Err(error) = ensure_state_noop(os, &host, state_before.as_ref()) {
+                return os_failure("EngineState write", &error);
+            }
+            finalize_dll_for_capture(os, &host)
+        }
+        FromInstallerAction::NoopDeclined => {
+            if let Err(error) = ensure_state_noop(os, &host, state_before.as_ref())
+                .and_then(|_| record_declined(os))
+            {
                 return os_failure("EngineState write", &error);
             }
             finalize_dll_for_capture(os, &host)
@@ -2356,6 +2356,19 @@ fn register_from_installer<O: Os>(
                 endpoints,
             )
         }
+    }
+}
+
+/// The APO unticked in the installer is kept as the user's removal is (`RemovedByUser = 1`): no
+/// later installer adds it by itself, and CrossFX does not remind of it. The state is there:
+/// [`ensure_state_noop`] ran first.
+fn record_declined<O: Os>(os: &mut O) -> Result<(), OsError> {
+    match os.read_state()? {
+        Some(mut state) if !state.removed_by_user => {
+            state.removed_by_user = true;
+            os.write_state(&state)
+        }
+        _ => Ok(()),
     }
 }
 

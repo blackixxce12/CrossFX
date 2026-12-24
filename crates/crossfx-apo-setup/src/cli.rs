@@ -10,6 +10,20 @@ use crossfx_core::apo_vendor::VendorMode;
 use crate::decide::DriverOutcome;
 use crate::settings::{Request, Setup};
 
+/// What the user said of an installer's item (`--apo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ItemChoice {
+    /// Nothing (no switch): the installer decides by itself, as before there was a choice.
+    #[default]
+    Auto,
+    /// `on`: ticked.
+    On,
+    /// `off`: unticked; remembered as the user's removal is.
+    Off,
+    /// `keep`: the item was not offered, so nothing is added and nothing remembered.
+    Keep,
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -23,6 +37,9 @@ pub enum Command {
         /// Print the JSON document.
         json: bool,
     },
+    /// `offer`: read only, no elevation, never writes; what the installers may offer here
+    /// ([`crate::offer`]).
+    Offer,
     /// `register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>]
     /// [--record-id=<GUID>] [--restart-audio] [--no-restart]` (the app's explicit set-up uses it
     /// without `--from-installer`).
@@ -44,6 +61,8 @@ pub enum Command {
         no_restart: bool,
         /// `--capture-only` (1.2.1): only the microphone capture APO (no render registration).
         capture_only: bool,
+        /// `--apo=<on|off|keep>`: the installer's APO item (only with `--from-installer`).
+        apo: ItemChoice,
     },
     /// `repair [--record-id=<GUID>] [--restart-audio] [--no-restart]` (path E, «Восстановить» /
     /// «Запустить сейчас…» with `--restart-audio`), optionally `--capture-only`.
@@ -123,6 +142,7 @@ impl Command {
         match self {
             Self::Plan { .. } => "plan",
             Self::Status { .. } => "status",
+            Self::Offer => "offer",
             Self::Register { .. } => "register",
             Self::Repair { .. } => "repair",
             Self::Remove { .. } => "remove",
@@ -137,7 +157,8 @@ impl Command {
 /// The usage text.
 pub const USAGE: &str = "usage: crossfx-apo-setup plan [--json]
        crossfx-apo-setup status [--json]
-       crossfx-apo-setup register [--from-installer] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
+       crossfx-apo-setup offer
+       crossfx-apo-setup register [--from-installer [--apo=<on|off|keep>]] [--driver-outcome=<code|not_run>] [--run-start=<FILETIME>] [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
        crossfx-apo-setup repair [--record-id=<GUID>] [--restart-audio] [--no-restart] [--capture-only]
                 [--microphone-effects=beside|instead] [--microphone-raw=on|off] [--microphone-enhancements=on]
                 [--microphone-exclusive=block|allow] [--microphone-previous-port]
@@ -206,6 +227,15 @@ fn parse_driver_outcome(text: &str) -> Result<DriverOutcome, String> {
         .parse()
         .map_err(|_| format!("--driver-outcome: {text:?} is not a code"))?;
     Ok(DriverOutcome::Code(code))
+}
+
+fn parse_item_choice(text: &str) -> Result<ItemChoice, String> {
+    match text {
+        "on" => Ok(ItemChoice::On),
+        "off" => Ok(ItemChoice::Off),
+        "keep" => Ok(ItemChoice::Keep),
+        _ => Err(format!("--apo wants on, off or keep, not {text:?}")),
+    }
 }
 
 /// One parsed switch of the line.
@@ -318,11 +348,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--render-only",
         ],
         "unhook" => &["--restart-audio", "--no-restart"],
-        "finalize" | "task-c" => &[],
+        "offer" | "finalize" | "task-c" => &[],
         other => return Err(format!("unknown verb {other:?}")),
     };
     let allowed_values: &[&str] = match verb.as_str() {
-        "register" => &["--driver-outcome", "--run-start", "--record-id"],
+        "register" => &["--driver-outcome", "--run-start", "--record-id", "--apo"],
         "repair" => &[
             "--record-id",
             "--microphone-effects",
@@ -404,6 +434,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     if run_start.is_some() && !from_installer {
         return Err("--run-start is only for register --from-installer".into());
     }
+    let apo = match switches.value("--apo") {
+        Some(text) => parse_item_choice(text)?,
+        None => ItemChoice::Auto,
+    };
+    if apo != ItemChoice::Auto && !from_installer {
+        return Err("--apo is only for register --from-installer".into());
+    }
     let restart_audio = switches.has("--restart-audio");
     let no_restart = switches.has("--no-restart");
     let capture_only = switches.has("--capture-only");
@@ -423,6 +460,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     match verb.as_str() {
         "plan" => Ok(Command::Plan { json }),
         "status" => Ok(Command::Status { json }),
+        "offer" => Ok(Command::Offer),
         "register" => Ok(Command::Register {
             from_installer,
             driver_outcome,
@@ -431,6 +469,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             restart_audio,
             no_restart,
             capture_only,
+            apo,
         }),
         "repair" => Ok(Command::Repair {
             record_id,
@@ -548,6 +587,7 @@ mod tests {
                 restart_audio: true,
                 no_restart: true,
                 capture_only: false,
+                apo: ItemChoice::Auto,
             })
         );
         assert_eq!(
@@ -560,6 +600,7 @@ mod tests {
                 restart_audio: false,
                 no_restart: false,
                 capture_only: false,
+                apo: ItemChoice::Auto,
             })
         );
         assert_eq!(
@@ -572,6 +613,7 @@ mod tests {
                 restart_audio: true,
                 no_restart: false,
                 capture_only: true,
+                apo: ItemChoice::Auto,
             })
         );
         assert_eq!(
@@ -614,6 +656,7 @@ mod tests {
                 restart_audio: false,
                 no_restart: false,
                 capture_only: false,
+                apo: ItemChoice::Auto,
             })
         );
         assert_eq!(line("finalize"), Ok(Command::Finalize));
@@ -646,6 +689,26 @@ mod tests {
             })
         );
         assert_eq!(line("--version"), Ok(Command::Version));
+    }
+
+    #[test]
+    fn the_installers_question_and_the_users_answer_parse() {
+        assert_eq!(line("offer"), Ok(Command::Offer));
+        assert!(!Command::Offer.is_mutating());
+        for (text, choice) in [
+            ("", ItemChoice::Auto),
+            (" --apo=on", ItemChoice::On),
+            (" --apo=off", ItemChoice::Off),
+            (" --apo keep", ItemChoice::Keep),
+        ] {
+            let parsed = line(&format!(
+                "register --from-installer --driver-outcome=0 --record-id={ID}{text}"
+            ));
+            assert!(
+                matches!(parsed, Ok(Command::Register { apo, .. }) if apo == choice),
+                "{parsed:?}"
+            );
+        }
     }
 
     #[test]
@@ -690,6 +753,14 @@ mod tests {
             "register --record-id",
             "register --record-id=",
             "register --from-installer=yes",
+            "register --apo=on",
+            "register --from-installer --apo",
+            "register --from-installer --apo=",
+            "register --from-installer --apo=yes",
+            "register --from-installer --apo=on --apo=off",
+            "repair --apo=on",
+            "offer --json",
+            "offer apo",
             "register --from-installer --capture-only",
             "register --capture-only --driver-outcome=0",
             "register --capture-only --run-start=1",

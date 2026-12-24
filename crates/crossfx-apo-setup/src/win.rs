@@ -32,9 +32,9 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Service, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
-    ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, IAudioSessionManager2, IMMDevice,
@@ -391,6 +391,17 @@ fn reg_key_exists(root: HKEY, subkey: &str) -> Result<bool, u32> {
         let _ = RegCloseKey(handle);
     }
     Ok(true)
+}
+
+/// Whether an endpoint's Context key is there, from the attempt to open it. Its DACL names the
+/// console user it was made for: another account that is not elevated is refused the key, which a
+/// missing one never does (`ERROR_FILE_NOT_FOUND`). The read-only verbs run that way
+/// (`offer`, `plan`), and one such key must not hide every device from them.
+fn context_present(opened: Result<bool, u32>) -> Result<bool, u32> {
+    match opened {
+        Err(code) if code == ERROR_ACCESS_DENIED.0 => Ok(true),
+        other => other,
+    }
 }
 
 fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, u32> {
@@ -1101,10 +1112,11 @@ fn read_endpoint_inner(guid: &str) -> Result<Option<EndpointSnapshot>, OsError> 
         )
     };
     let context_path = format!(r"{fx}\{APO_CONTEXT_GUID}");
-    let context_key_present = match reg_key_exists(HKEY_LOCAL_MACHINE, &context_path) {
-        Ok(present) => present,
-        Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
-    };
+    let context_key_present =
+        match context_present(reg_key_exists(HKEY_LOCAL_MACHINE, &context_path)) {
+            Ok(present) => present,
+            Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
+        };
     Ok(Some(EndpointSnapshot {
         guid: guid.to_owned(),
         friendly_name,
@@ -1932,10 +1944,11 @@ fn read_capture_endpoint_inner(
         )
     };
     let context_path = format!(r"{fx}\{APO_CONTEXT_GUID}");
-    let context_key_present = match reg_key_exists(HKEY_LOCAL_MACHINE, &context_path) {
-        Ok(present) => present,
-        Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
-    };
+    let context_key_present =
+        match context_present(reg_key_exists(HKEY_LOCAL_MACHINE, &context_path)) {
+            Ok(present) => present,
+            Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
+        };
     Ok(Some(crate::os::CaptureEndpointSnapshot {
         guid: guid.to_owned(),
         friendly_name,
@@ -3520,8 +3533,9 @@ mod tests {
     use super::{
         FINALIZE_TASK_SDDL, SERVICE_RUNNING, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP_PENDING,
         SERVICE_STOPPED, ServiceControl, ServiceProbe, clear_old_dll, clear_old_dll_with,
-        endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml, may_stop_after,
-        restart_services, sessions_can_observe, settle_service, start_until_running,
+        context_present, endpoint_may_be_in_use, file_cleanup_raw_command, finalize_task_xml,
+        may_stop_after, restart_services, sessions_can_observe, settle_service,
+        start_until_running,
     };
     use crate::os::{BOOT_MARKER_TOLERANCE, OsError, boot_marker_matches};
     use std::time::Duration;
@@ -3580,6 +3594,15 @@ mod tests {
         ] {
             assert!(file_cleanup_raw_command(Path::new(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_context_key_of_another_users_is_there_and_every_other_error_stays_one() {
+        // N6-1: the APO set up for one user, the installer asked by another, not elevated.
+        assert_eq!(context_present(Err(5)), Ok(true));
+        assert_eq!(context_present(Ok(true)), Ok(true));
+        assert_eq!(context_present(Ok(false)), Ok(false));
+        assert_eq!(context_present(Err(1018)), Err(1018));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crossfx_hardening::deadline::{Deadline, SystemClock};
 use crossfx_hardening::lock::LockError;
 
 use crate::capture::capture_endpoint_listed;
-use crate::cli::{self, Command};
+use crate::cli::{self, Command, ItemChoice};
 use crate::decide::{
     self, APO_DEFAULT_ON, CLSID, DriverOutcome, FromInstallerAction, FromInstallerInput,
     PKEY_COMPOSITE_EFX, SavedAudioMode, decide_from_installer,
@@ -107,6 +107,65 @@ fn one_endpoint_fake() -> FakeOs {
     let mut fake = FakeOs::default();
     fake.endpoints.push(bare_endpoint(GUID_A));
     fake
+}
+
+fn from_installer_with(fake: &mut FakeOs, outcome: DriverOutcome, apo: ItemChoice) -> Exit {
+    let options = Options {
+        apo,
+        ..from_installer_options(outcome, true)
+    };
+    engine::register(fake, &deadline(), &options).exit
+}
+
+#[test]
+fn an_unticked_apo_is_not_registered_and_later_installers_remember_it() {
+    let mut fake = one_endpoint_fake();
+    let exit = from_installer_with(&mut fake, DriverOutcome::NotRun, ItemChoice::Off);
+    assert_eq!(exit, Exit::Nothing);
+    let state = fake.state.clone().expect("state");
+    assert!(!state.registered && state.removed_by_user);
+    assert!(!com_present(&fake.com));
+
+    // The next silent upgrade says nothing: still not added. Ticked again: registered, and the
+    // refusal is forgotten.
+    let exit = from_installer_with(&mut fake, DriverOutcome::NotRun, ItemChoice::Auto);
+    assert_eq!(exit, Exit::Nothing);
+    assert!(!com_present(&fake.com));
+    let exit = from_installer_with(&mut fake, DriverOutcome::NotRun, ItemChoice::On);
+    assert_eq!(exit, Exit::Changed);
+    let state = fake.state.clone().expect("state");
+    assert!(state.registered && !state.removed_by_user);
+}
+
+#[test]
+fn a_ticked_apo_is_registered_beside_the_driver_and_an_unoffered_one_never() {
+    let mut fake = one_endpoint_fake();
+    let exit = from_installer_with(&mut fake, DriverOutcome::Code(0), ItemChoice::On);
+    assert_eq!(exit, Exit::Changed);
+    assert!(com_present(&fake.com));
+
+    let mut fake = one_endpoint_fake();
+    let exit = from_installer_with(&mut fake, DriverOutcome::NotRun, ItemChoice::Keep);
+    assert_eq!(exit, Exit::Nothing);
+    assert!(!com_present(&fake.com));
+    assert!(!fake.state.expect("state").removed_by_user);
+}
+
+#[test]
+fn an_unticked_apo_leaves_a_registration_and_windows_10_stays_untouched() {
+    let mut fake = one_endpoint_fake();
+    assert_eq!(register(&mut fake, &reg_opts()).exit, Exit::Changed);
+    let _ = from_installer_with(&mut fake, DriverOutcome::Code(0), ItemChoice::Off);
+    assert!(com_present(&fake.com));
+    let state = fake.state.clone().expect("state");
+    assert!(state.registered && !state.removed_by_user);
+
+    let mut fake = one_endpoint_fake();
+    fake.host.windows_build = Some(19_045);
+    let exit = from_installer_with(&mut fake, DriverOutcome::NotRun, ItemChoice::On);
+    assert_eq!(exit, Exit::Nothing);
+    assert!(!com_present(&fake.com));
+    assert!(fake.state.is_none());
 }
 
 pub fn capture_mic(guid: &str) -> crate::os::CaptureEndpointSnapshot {

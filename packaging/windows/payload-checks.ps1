@@ -748,6 +748,10 @@ function Read-MsiFacts([string]$msi) {
     return @{
         Payload = (Get-MsiPayload $msi)
         Features = @(Get-MsiColumn $msi 'SELECT `Feature` FROM `Feature`')
+        FeatureRows = (Get-MsiRows $msi 'SELECT `Feature`, `Display`, `Level` FROM `Feature`' 3)
+        Events = (Get-MsiRows $msi 'SELECT `Dialog_`, `Control_`, `Event`, `Argument`, `Condition`, `Ordering` FROM `ControlEvent`' 6)
+        ControlConditions = (Get-MsiRows $msi 'SELECT `Dialog_`, `Control_`, `Action`, `Condition` FROM `ControlCondition`' 4)
+        SecureProperties = @(([string]@(Get-MsiColumn $msi 'SELECT `Value` FROM `Property` WHERE `Property` = ''SecureCustomProperties''')[0]) -split ';')
         Binaries = @(Get-MsiColumn $msi 'SELECT `Name` FROM `Binary`')
         Actions = @(Get-MsiColumn $msi 'SELECT `Action` FROM `CustomAction`')
         Bundled = @(Get-MsiColumn $msi 'SELECT `Value` FROM `Registry` WHERE `Name` = ''FxvadBundled''')
@@ -757,6 +761,81 @@ function Read-MsiFacts([string]$msi) {
         Conditions = $conditions
         InstallUISequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`' 3)
         InstallExecuteSequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)
+    }
+}
+
+# T-APO: the APO's item (1.3.0) in every .msi: the feature ApoEffect hidden and above the default
+# install level, with no condition; APOCHOICE handed to the installation; ApoCommandLine in the
+# wizard's sequence and ApoDecide in the installation's after MigrateFeatureStates, the second before
+# InstallValidate and every APO step; the page ApoDlg reached from CustomizeDlg and VerifyReadyDlg by
+# the event that wins (the highest Ordering of a button's NewDialog events), after the question and
+# before the answer; its box enabled by the helper's answer alone; and the steps by ApoStep, never in
+# an uninstall. Throws with a T-APO message on any mismatch.
+function Assert-MsiApoItem([string]$name, [hashtable]$facts) {
+    foreach ($required in @('ApoCommandLine', 'ApoOffer', 'ApoAnswer', 'ApoDecide', 'ApoRemove')) {
+        if (@($facts.Actions) -cnotcontains $required) {
+            throw "T-APO: $name has no $required custom action"
+        }
+    }
+    $feature = @($facts.FeatureRows | Where-Object { [string]$_[0] -ceq 'ApoEffect' })
+    if ($feature.Count -ne 1 -or [string]$feature[0][1] -ne '0' -or [string]$feature[0][2] -ne '101') {
+        throw "T-APO: $name's feature ApoEffect is not hidden at level 101"
+    }
+    if (@($facts.Conditions | Where-Object { [string]$_[0] -ceq 'ApoEffect' }).Count -gt 0) {
+        throw "T-APO: $name's feature ApoEffect has a condition of the package's own"
+    }
+    if (@($facts.SecureProperties) -cnotcontains 'APOCHOICE') {
+        throw "T-APO: $name does not hand APOCHOICE to the installation (SecureCustomProperties)"
+    }
+    $row = {
+        param($sequence, [string]$action)
+        $rows = @($sequence | Where-Object { [string]$_[0] -ceq $action })
+        if ($rows.Count -ne 1) { throw "T-APO: $name schedules $action $($rows.Count) times, not once" }
+        return , $rows[0]
+    }
+    $execute = $facts.InstallExecuteSequence
+    if ([int](& $row $facts.InstallUISequence 'ApoCommandLine')[2] -le [int](& $row $facts.InstallUISequence 'MigrateFeatureStates')[2]) {
+        throw "T-APO: $name's ApoCommandLine does not follow MigrateFeatureStates"
+    }
+    $decide = [int](& $row $execute 'ApoDecide')[2]
+    if ($decide -le [int](& $row $execute 'MigrateFeatureStates')[2] -or $decide -ge [int](& $row $execute 'InstallValidate')[2]) {
+        throw "T-APO: $name's ApoDecide is not between MigrateFeatureStates and InstallValidate"
+    }
+    foreach ($step in @(@('ApoRunInit', 'register'), @('ApoRegister', 'register'), @('ApoRegisterRollback', 'register'), @('ApoRemove', 'remove'))) {
+        $condition = [string](& $row $execute $step[0])[1]
+        if (-not $condition.StartsWith("ApoStep = `"$($step[1])`" AND NOT REMOVE~=`"ALL`" AND WIX_NATIVE_MACHINE <> 43620", [System.StringComparison]::Ordinal)) {
+            throw "T-APO: $name runs $($step[0]) on: $condition"
+        }
+    }
+    foreach ($line in @(@('SetApoRegister', '[APORUNID][ApoSwitch]'), @('SetApoRemove', 'crossfx-apo-setup.exe" remove --render-only --restart-audio'))) {
+        if (-not ([string]$facts.Targets[$line[0]]).EndsWith($line[1], [System.StringComparison]::Ordinal)) {
+            throw "T-APO: $name's $($line[0]) does not end with $($line[1]): $($facts.Targets[$line[0]])"
+        }
+    }
+    $change = 'NOT Installed OR WixUI_InstallMode = "Change"'
+    foreach ($way in @(@('CustomizeDlg', 'Next', '1', 'ApoDlg'), @('VerifyReadyDlg', 'Back', $change, 'ApoDlg'),
+            @('ApoDlg', 'Next', '1', 'VerifyReadyDlg'), @('ApoDlg', 'Back', '1', 'CustomizeDlg'))) {
+        $last = @($facts.Events | Where-Object { [string]$_[0] -ceq $way[0] -and [string]$_[1] -ceq $way[1] -and
+                [string]$_[2] -ceq 'NewDialog' -and [string]$_[4] -ceq $way[2] } |
+                Sort-Object { [int]$_[5] } | Select-Object -Last 1 | ForEach-Object { [string]$_[3] })
+        if ($last.Count -ne 1 -or $last[0] -cne $way[3]) {
+            throw "T-APO: $name's $($way[0]) $($way[1]) leads to '$last', not $($way[3])"
+        }
+    }
+    foreach ($call in @(@('CustomizeDlg', 'ApoOffer', 'ApoDlg'), @('ApoDlg', 'ApoAnswer', 'VerifyReadyDlg'))) {
+        $next = @($facts.Events | Where-Object { [string]$_[0] -ceq $call[0] -and [string]$_[1] -ceq 'Next' })
+        $does = @($next | Where-Object { [string]$_[2] -ceq 'DoAction' -and [string]$_[3] -ceq $call[1] } | ForEach-Object { [int]$_[5] })
+        $goes = @($next | Where-Object { [string]$_[2] -ceq 'NewDialog' -and [string]$_[3] -ceq $call[2] } | ForEach-Object { [int]$_[5] })
+        if ($does.Count -ne 1 -or $goes.Count -ne 1 -or $does[0] -ge $goes[0]) {
+            throw "T-APO: $name's $($call[0]) does not run $($call[1]) before it opens $($call[2])"
+        }
+    }
+    foreach ($want in @(@('Enable', 'ApoOffered'), @('Disable', 'NOT ApoOffered'))) {
+        $found = @($facts.ControlConditions | Where-Object { [string]$_[0] -ceq 'ApoDlg' -and [string]$_[1] -ceq 'Install' -and
+                [string]$_[2] -ceq $want[0] } | ForEach-Object { [string]$_[3] })
+        if ($found.Count -ne 1 -or $found[0] -cne $want[1]) {
+            throw "T-APO: $name's APO box has no $($want[0]) condition $($want[1])"
+        }
     }
 }
 
@@ -853,7 +932,7 @@ function Assert-MsiDriverDecline([string]$name, [hashtable]$facts) {
             if ($note.Count -ne 1) {
                 throw "T-DRV: $seqName has $($note.Count) FxvadDeclineNote rows, not 1"
             }
-            $want = 'NOT REMOVE AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1'
+            $want = '(NOT REMOVE OR (NOT Installed AND NOT REMOVE~="ALL")) AND NOT (&FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE <> 43620 AND MsiNTProductType = 1'
             if ([string]$note[0][1] -ne $want) {
                 throw "T-DRV: $seqName's FxvadDeclineNote condition is '$($note[0][1])'"
             }
@@ -864,14 +943,15 @@ function Assert-MsiDriverDecline([string]$name, [hashtable]$facts) {
 
 # T-B2, T-B4m and T-B7 over a .msi's facts (Read-MsiFacts, or a test's made-up ones):
 #   T-B2   exactly $expected's files, each in its feature (the package files in CrossFX since
-#          1.2.1); the features CrossFX, and FxvadDriver only in a build with the driver; no
-#          FxSound LLC installer tool;
+#          1.2.1); the features CrossFX and ApoEffect (1.3.0), and FxvadDriver only in a build
+#          with the driver; no FxSound LLC installer tool;
 #   T-B4m  crossfx_msi_actions.dll (Binary CrossFxMsiActions) in every form (the APO actions need
 #          it), WiX's Util actions once; CI-only actions (Ci*) in CI's server build and nowhere
 #          else; FxvadBundled #1 with the driver, #0 without (D18);
 #   T-B7   1.2.0's APO files in every x64 form (crossfx_apo.dll.new and crossfx-apo-setup.exe),
 #          carrying the APO custom actions (ApoRunInit, ApoRegister, ApoRegisterRollback,
 #          ApoUnhook, ApoRestartCheck) in every form; no old 1.1.0 "no APO" rule (R4-D43).
+#   T-APO  the APO's item (Assert-MsiApoItem).
 function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, [switch]$WithDriver, [switch]$CiServer) {
     foreach ($required in @('crossfx-apo-setup.exe', 'crossfx_apo.dll.new')) {
         if (-not $expected.ContainsKey($required)) {
@@ -881,7 +961,7 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     Assert-MsiPayload $name $facts.Payload $expected
     Assert-NoForeignFiles $name @($facts.Payload.Keys)
     $features = @($facts.Features | Sort-Object)
-    $wantFeatures = @(@('CrossFX') + $(if ($WithDriver) { @('FxvadDriver') } else { @() }) | Sort-Object)
+    $wantFeatures = @(@('CrossFX', 'ApoEffect') + $(if ($WithDriver) { @('FxvadDriver') } else { @() }) | Sort-Object)
     if (@(Compare-Object $wantFeatures $features).Count -gt 0) {
         throw "T-B2: $name's features are $($features -join ', '), not $($wantFeatures -join ', ')"
     }
@@ -915,6 +995,7 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     if ($bundled.Count -ne 1 -or $bundled[0] -ne $wantBundled) {
         throw "T-B4m: $name writes FxvadBundled = $($bundled -join ', '), not $wantBundled"
     }
+    Assert-MsiApoItem $name $facts
     if ($WithDriver) {
         Assert-MsiDriverDecline $name $facts
     }

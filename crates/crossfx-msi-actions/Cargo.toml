@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "crossfx_msi_actions.dll: the three custom actions of CrossFX's .msi with FxSound LLC's driver (Windows only)"
+description = "crossfx_msi_actions.dll: the custom actions of CrossFX's .msi (Windows only)"
 publish = false
 
 # A DLL Windows Installer loads (`cdylib`), and the same code as a library for the tests (`rlib`).
@@ -16,18 +16,24 @@ crate-type = ["cdylib", "rlib"]
 # Windows only: on every other target the library is empty, so a Linux build and its tests are what
 # they were before this crate (the Linux packages build `--bin crossfx` only).
 [target.'cfg(windows)'.dependencies]
+# What this computer can have of the installers' items: the APO helper's own answer (`offer`), so
+# that the wizard's page has no condition of its own.
+crossfx-apo-setup = { workspace = true }
 # The outcome values' key and names and the restart rule: the one place of them.
 crossfx-core = { workspace = true }
 # The write the helper records its own outcome with, so that the package's record of a failed step
 # (FxvadOutcomeEnsure) is the same write: the one place of it.
 crossfx-hardening = { workspace = true }
 # Windows Installer's handle, properties, run mode and log (`ApplicationInstallationAndServicing`);
-# the outcome values (`Registry`); the clock (`SystemInformation`). GUIDs come from windows-core.
+# the outcome values (`Registry`); the clock (`SystemInformation`); the question about this computer
+# with a limit (`LibraryLoader`, `Threading`). GUIDs come from windows-core.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 windows-core = { workspace = true }

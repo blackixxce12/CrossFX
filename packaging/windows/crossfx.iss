@@ -92,9 +92,10 @@
 #if !FileExists(ApoHelperFile)
   #error ApoHelperFile does not name a file
 #endif
-; The helper's SHA-256 as it is packed: the wizard runs the copy it extracts into {tmp} elevated
+; The helpers' SHA-256 as they are packed: the wizard runs a copy it extracts into {tmp} elevated
 ; only when that copy still has these bytes (RunPlanElevated).
 #define HelperSha256 GetSHA256OfFile(HelperFile)
+#define ApoHelperSha256 GetSHA256OfFile(ApoHelperFile)
 ; The stage is packed by one wildcard here, by the .msi and by the .zip, which carries neither the
 ; helper nor the driver (section 3.1): both are named below, from places of their own.
 #if FileExists(StageDir + "\crossfx-driver-setup.exe")
@@ -222,6 +223,8 @@ UninstallDisplayIcon={app}\{#AppExeName}
 LicenseFile={#StageDir}\LICENSE
 SetupIconFile={#IconFile}
 WizardStyle=modern
+; Higher than the style's own 120: the tasks page holds the driver and the APO with their texts.
+WizardSizePercent=120,140
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 #ifdef OutputManifestFile
@@ -335,6 +338,37 @@ russian.FxvadByHand=Его можно удалить и вручную: в ди�
 ; Where the helper could not run (design section 3.4.6, D24).
 english.FxvadSmartAppControl=Smart App Control blocks programs without a code signature, which CrossFX does not have yet: a known limitation of the unsigned CrossFX 1.x.
 russian.FxvadSmartAppControl=Интеллектуальное управление приложениями (Smart App Control) блокирует программы без цифровой подписи, а у CrossFX её пока нет: это известное ограничение неподписанных версий CrossFX 1.x.
+; An item of the tasks page that this computer cannot have (OfferTaskText): %1 the item, %2 the
+; reason, one of the lines below it.
+english.NotAvailable=%1 - not available: %2
+russian.NotAvailable=%1 — недоступно: %2
+english.WhyWindows11=it needs Windows 11
+russian.WhyWindows11=нужна Windows 11
+english.WhyProcessor=this computer's processor is not supported
+russian.WhyProcessor=процессор этого компьютера не поддерживается
+english.WhySmartAppControl=Smart App Control blocks it, because CrossFX has no code signature yet
+russian.WhySmartAppControl=Интеллектуальное управление приложениями (Smart App Control) блокирует его, потому что у CrossFX пока нет цифровой подписи
+english.WhyNoUser=Windows did not say which user is signed in
+russian.WhyNoUser=Windows не сообщила, какой пользователь вошёл в систему
+english.WhyNoDevice=there is no playback device it can work with
+russian.WhyNoDevice=нет подходящего устройства воспроизведения
+english.WhyUnknown=this computer could not be checked (the setup log has the details)
+russian.WhyUnknown=не удалось проверить этот компьютер (подробности — в журнале установки)
+; The APO's task, and below the list what it is: ApoAbout, then ApoStays over an installed APO, or
+; ApoFallback where the driver is offered too: both come after the microphone's sentence, so each
+; names the audio effect. ApoDone is for the last page.
+english.ApoGroup=CrossFX's audio effect, which works without a driver:
+russian.ApoGroup=Звуковой эффект CrossFX, который работает без драйвера:
+english.ApoTask=Install CrossFX's audio effect (APO)
+russian.ApoTask=Установить звуковой эффект CrossFX (APO)
+english.ApoAbout=The audio effect (APO) processes the sound inside Windows, on your own playback devices. The effect for a microphone is turned on separately, in CrossFX's Settings.
+russian.ApoAbout=Звуковой эффект (APO) обрабатывает звук внутри Windows, на ваших устройствах воспроизведения. Эффект для микрофона включается отдельно, в настройках CrossFX.
+english.ApoStays=The audio effect is installed already; an unticked box does not remove it.
+russian.ApoStays=Звуковой эффект уже установлен; снятый флажок его не удаляет.
+english.ApoFallback=If the driver is chosen but cannot be installed, the setup installs the audio effect instead, unless you have unticked it yourself.
+russian.ApoFallback=Если драйвер выбран, но установить его не удастся, вместо него будет установлен звуковой эффект, если вы сами не сняли его флажок.
+english.ApoDone=CrossFX's audio effect (APO) is installed.
+russian.ApoDone=Звуковой эффект CrossFX (APO) установлен.
 ; The APO step (R4-D43): progress line, and the uninstaller's note when an unhook fails and the
 ; APO's files stay loadable.
 english.ApoInstalling=Installing CrossFX's audio effect (APO)...
@@ -456,19 +490,24 @@ Name: "startmenuicon"; Description: "{cm:StartMenuTask}"; GroupDescription: "{co
 Name: "desktopicon"; Description: "{cm:DesktopTask}"; GroupDescription: "{code:ShortcutsGroup}"; Flags: unchecked
 Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{code:ShortcutsGroup}"; Flags: unchecked
 #ifdef Fxvad
-; Last, above its text at the foot of the page. Ticked in the wizard; DriverOffered hides it where it is not offered and, in a silent install,
+; Ticked in the wizard, its text at the foot of the page; DriverOffered hides it where it is not offered and, in a silent install,
 ; unless /TASKS or /MERGETASKS names it (OD2). It decides only whether a driver is installed for
 ; the first time: an upgrade follows CrossFX's record whatever it says (DriverStep).
 Name: "fxvad"; Description: "{cm:FxvadTask}"; GroupDescription: "{cm:FxvadGroup}"; Check: DriverOffered
 #endif
+; The APO, in every setup program and on every computer: where the APO helper says that it cannot
+; be used, the box is grey and the text says why (ShowOffer). "unchecked", so that a ticked box in a
+; silent install means that the command line named it; the wizard ticks it itself (ShowApoTask).
+Name: "apo"; Description: "{code:ApoTaskText}"; GroupDescription: "{cm:ApoGroup}"; Flags: unchecked
 
 [Files]
 ; First, so that a solid archive need not unpack anything else before them: the copies the wizard
-; extracts into {tmp} (ExtractTemporaryFile), the helper for its read-only plan and the driver's
+; extracts into {tmp} (ExtractTemporaryFile), the helpers for their read-only plans and the driver's
 ; notice and licence for its page. First for a second reason too: ExtractTemporaryFile takes the first
 ; entry of a name, and the stage below has a NOTICE.txt of its own (CrossFX's), which is not the
 ; driver's.
 Source: "{#HelperFile}"; DestName: "crossfx-driver-setup.exe"; Flags: dontcopy noencryption
+Source: "{#ApoHelperFile}"; DestName: "crossfx-apo-setup.exe"; Flags: dontcopy noencryption
 #ifdef Fxvad
 Source: "{#FxvadDir}\NOTICE.txt"; Flags: dontcopy noencryption
 Source: "{#FxvadDir}\license.rtf"; Flags: dontcopy noencryption
@@ -552,6 +591,9 @@ const
   // registered; nothing of the original's own is read (rev 2 section 3.4.3).
   FxsoundUpgradeCode = '{1CA2081B-0D5A-41DF-86E8-2788204CE340}';
   ErrorNoMoreItems = 259;
+  // The packed helpers' SHA-256 (the preprocessor's, above).
+  HelperSha256 = '{#HelperSha256}';
+  ApoHelperSha256 = '{#ApoHelperSha256}';
 
 function MsiEnumRelatedProducts(UpgradeCode: String; Reserved: Cardinal; Index: Cardinal;
   ProductCode: String): Cardinal;
@@ -615,9 +657,9 @@ end;
 
 // What the command line says of Task: 1 when /TASKS= or /MERGETASKS= names it (or names it after
 // a "*") and no later "!" before its name takes it back, 0 when the last word on it is that "!" or
-// a /TASKS= list leaves it out (/TASKS= replaces the defaults), -1 when the command line says
-// nothing of it (Inno's own syntax for both switches).
-function TaskSwitch(const Task: String): Integer;
+// a /TASKS= list leaves it out (/TASKS= replaces the defaults; Unlisted is the answer then), -1
+// when the command line says nothing of it (Inno's own syntax for both switches).
+function TaskWord(const Task: String; Unlisted: Integer): Integer;
 var
   I, Comma: Integer;
   Arg, Name: String;
@@ -629,7 +671,7 @@ begin
     if CompareText(Copy(Arg, 1, 7), '/TASKS=') = 0 then
     begin
       Arg := Copy(Arg, 8, Length(Arg));
-      Result := 0;
+      Result := Unlisted;
     end
     else if CompareText(Copy(Arg, 1, 12), '/MERGETASKS=') = 0 then
       Arg := Copy(Arg, 13, Length(Arg))
@@ -649,6 +691,11 @@ begin
         Result := 0;
     end;
   end;
+end;
+
+function TaskSwitch(const Task: String): Integer;
+begin
+  Result := TaskWord(Task, 0);
 end;
 
 // Whether an earlier setup was told to make no Start menu shortcut and this command line says
@@ -707,12 +754,13 @@ begin
       Result := True;
 end;
 
-procedure LogLines(const Lines: TArrayOfString);
+// A helper's lines into the log; Who is 'driver' or 'APO'.
+procedure LogLines(const Who: String; const Lines: TArrayOfString);
 var
   I: Integer;
 begin
   for I := 0 to GetArrayLength(Lines) - 1 do
-    Log('driver helper: ' + Lines[I]);
+    Log(Who + ' helper: ' + Lines[I]);
 end;
 
 // {app}\crossfx-driver-setup.exe Params, elevated (the setup and the uninstaller run elevated, and
@@ -744,8 +792,8 @@ begin
       ewWaitUntilTerminated, Code, Output) then
     begin
       Lines := Output.StdOut;
-      LogLines(Output.StdOut);
-      LogLines(Output.StdErr);
+      LogLines('driver', Output.StdOut);
+      LogLines('driver', Output.StdErr);
       Log('crossfx-driver-setup.exe ' + Params + ' ended with exit code ' + IntToStr(Code));
       Result := True;
     end
@@ -794,7 +842,6 @@ function RunApoHelper(const Params: String; var Code: Integer; var Lines: TArray
 var
   Helper: String;
   Output: TExecOutput;
-  I: Integer;
 begin
   Result := False;
   Code := -1;
@@ -811,10 +858,8 @@ begin
       ewWaitUntilTerminated, Code, Output) then
     begin
       Lines := Output.StdOut;
-      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
-        Log('APO helper: ' + Output.StdOut[I]);
-      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
-        Log('APO helper: ' + Output.StdErr[I]);
+      LogLines('APO', Output.StdOut);
+      LogLines('APO', Output.StdErr);
       Log('crossfx-apo-setup.exe ' + Params + ' ended with exit code ' + IntToStr(Code));
       Result := True;
     end
@@ -823,6 +868,228 @@ begin
   except
     Log('The APO helper did not start: ' + GetExceptionMessage);
   end;
+end;
+
+// ---------------------------------------------------- the helpers' word before anything is installed
+//
+// In both forms: the driver helper's plan for the driver's task, and a helper's "offer" for a task
+// that is shown on every computer and grey where the helper refuses it.
+
+// Whether Lines came from a helper: the driver helper's first line ("CrossFX <version>, driver
+// helper (x64)"), the APO helper's ("crossfx-apo-setup <version>: ...") or the error line of either.
+// Anything else is cmd.exe's or Windows' word that it did not start.
+function FromHelper(const Lines: TArrayOfString): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if ((Copy(Lines[I], 1, 8) = 'CrossFX ') and (Pos(', driver helper (', Lines[I]) > 0)) or
+      (Copy(Lines[I], 1, 22) = 'crossfx-driver-setup: ') or
+      (Copy(Lines[I], 1, 17) = 'crossfx-apo-setup') then
+      Result := True;
+end;
+
+// The plan elevated, for RunPlan below: the helper extracted into {tmp} again, held open against
+// writes and deletion while it runs, and run only when its bytes are still the packed helper's
+// (Sha256). So no other program can swap the file between the check and the run, and a
+// swapped one never runs with the administrator's token (fix round 1 of wave 3a, pa1).
+function RunPlanElevated(const Exe, Sha256, Who, Params: String; var Code: Integer;
+  var Lines: TArrayOfString): Boolean;
+var
+  Stream: TFileStream;
+  Output: TExecOutput;
+  Helper, Hash: String;
+  Held: Boolean;
+begin
+  Result := False;
+  Helper := ExpandConstant('{tmp}\') + Exe;
+  Held := False;
+  Stream := nil;
+  DeleteFile(Helper);
+  try
+    ExtractTemporaryFile(Exe);
+    // fmShareDenyWrite: others may read the file (Windows' loader does), and nobody may write,
+    // rename or delete it while it is held.
+    Stream := TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);
+    Held := True;
+  except
+    Log('The ' + Who + ' helper could not be extracted again and held: ' + GetExceptionMessage);
+  end;
+  if not Held then
+    Exit;
+  try
+    Hash := GetSHA256OfStream(Stream);
+    if CompareText(Hash, Sha256) <> 0 then
+      Log('The ' + Who + ' helper in {tmp} is not the one this setup carries (SHA-256 ' + Hash +
+        '); it is not run elevated')
+    else
+    begin
+      try
+        if ExecAndCaptureOutput(Helper, Params, ExpandConstant('{tmp}'), SW_HIDE,
+          ewWaitUntilTerminated, Code, Output) then
+        begin
+          Lines := Output.StdOut;
+          Log('The ' + Who + ' plan ran elevated: exit code ' + IntToStr(Code));
+          LogLines(Who, Output.StdOut);
+          LogLines(Who, Output.StdErr);
+          Result := True;
+        end
+        else
+          Log('The ' + Who + ' helper did not start: ' + SysErrorMessage(Code));
+      except
+        Log('The ' + Who + ' helper did not start: ' + GetExceptionMessage);
+      end;
+    end;
+  finally
+    Stream.Free;
+  end;
+end;
+
+// What a helper says of this computer before anything is installed: its read-only verb Params, run
+// from {tmp} (rev 2 section 3.4.1), the driver helper's "plan --summary" or a helper's "offer". Exe
+// is its name in [Files], Sha256 its packed bytes', Who 'driver' or 'APO' for the log. Its exit code
+// into Code and its lines into Lines; False when it did not run at all. As the original user first, so
+// that a DLL planted in {tmp} could at most run unelevated: through cmd.exe, which writes the
+// output into a file, since ExecAsOriginalUser captures none. That works where the original user
+// is the one who elevated, whose {tmp} it is. Elevated only where that run cannot start or cannot
+// write its output into {tmp}, which is the over-the-shoulder case: {tmp} is then in the
+// administrator's profile, which the original user cannot write (RunPlanElevated). A run as the
+// original user that wrote its output without the helper's own line (the helper blocked, or a
+// file another program of that user put in its place) is not run again elevated: the plan has not
+// run. The helper restricts its own DLL search either way (rev 2 section 3.2.1).
+function RunPlan(const Exe, Sha256, Who, Params: String; var Code: Integer;
+  var Lines: TArrayOfString): Boolean;
+var
+  Helper, OutFile: String;
+  Started, SkipOriginalUser: Boolean;
+begin
+  Result := False;
+  SetArrayLength(Lines, 0);
+  Helper := ExpandConstant('{tmp}\') + Exe;
+  OutFile := ExpandConstant('{tmp}\plan.txt');
+  try
+    ExtractTemporaryFile(Exe);
+  except
+    Log('The ' + Who + ' helper could not be extracted: ' + GetExceptionMessage);
+    Exit;
+  end;
+  DeleteFile(OutFile);
+  SkipOriginalUser := False;
+#ifdef CiServerDriverTest
+  // CI's server build only: the runner's original user is the elevated one, so its run always
+  // starts and RunPlanElevated would never run there (fix round 2 of wave 3a, R3).
+  SkipOriginalUser := ExpandConstant('{param:CIFORCEELEVATEDPLAN|0}') = '1';
+  if SkipOriginalUser then
+    Log('CI: the plan as the original user is skipped (/CIFORCEELEVATEDPLAN=1)');
+#endif
+  Started := False;
+  if not SkipOriginalUser then
+  begin
+    try
+      // /d: no AutoRun command of the user's runs first.
+      Started := ExecAsOriginalUser(ExpandConstant('{cmd}'), '/d /c ""' + Helper +
+        '" ' + Params + ' > "' + OutFile + '" 2>&1"', ExpandConstant('{tmp}'), SW_HIDE,
+        ewWaitUntilTerminated, Code);
+    except
+      Started := False;
+      Log('The ' + Who + ' plan did not start as the original user: ' + GetExceptionMessage);
+    end;
+  end;
+  if Started and FileExists(OutFile) then
+  begin
+    if LoadStringsFromFile(OutFile, Lines) and FromHelper(Lines) then
+    begin
+      Log('The ' + Who + ' plan ran as the original user: exit code ' + IntToStr(Code));
+      LogLines(Who, Lines);
+      Result := True;
+    end
+    else
+    begin
+      Log('The ' + Who + ' plan ran as the original user, but the helper said nothing (exit code ' +
+        IntToStr(Code) + '): it is not run elevated');
+      LogLines(Who, Lines);
+      SetArrayLength(Lines, 0);
+    end;
+    Exit;
+  end;
+  if Started then
+    Log('The ' + Who + ' plan could not write its output as the original user; running it elevated')
+  else
+    Log('The ' + Who + ' plan did not start as the original user; running it elevated');
+  Result := RunPlanElevated(Exe, Sha256, Who, Params, Code, Lines);
+end;
+
+type
+  // A helper's answer to "offer" about one task: its lines "setup.<Item>.<key>=<value>". What a
+  // computer needs is the helper's knowledge alone; nothing here repeats it.
+  TOffer = record
+    // The task's name, which is the helper's name of the item too.
+    Item: String;
+    // Whether this computer can have it, and the helper's code of the reason when not.
+    Offered: Boolean;
+    Reason: String;
+    // It is installed already, and what an install does with it when told nothing.
+    Installed, DefaultOn: Boolean;
+  end;
+
+// Asks the helper about Offer.Item. A helper that does not run or finds nothing out offers nothing,
+// and the installation goes on.
+procedure AskOffer(const Exe, Sha256, Who: String; var Offer: TOffer);
+var
+  Code: Integer;
+  Lines: TArrayOfString;
+begin
+  Offer.Offered := False;
+  Offer.Reason := '';
+  Offer.Installed := False;
+  Offer.DefaultOn := False;
+  if RunPlan(Exe, Sha256, Who, 'offer', Code, Lines) and (Code = 0) then
+  begin
+    Offer.Offered := PlanValue(Lines, Offer.Item + '.offered', 'any') = '1';
+    Offer.Reason := PlanValue(Lines, Offer.Item + '.reason', 'any');
+    Offer.Installed := PlanValue(Lines, Offer.Item + '.installed', 'any') = '1';
+    Offer.DefaultOn := PlanValue(Lines, Offer.Item + '.default', 'any') = '1';
+  end;
+  if not Offer.Offered then
+    Log('The task ' + Offer.Item + ' is not offered: ' + Offer.Reason);
+end;
+
+// The task's text: Text, and after it the reason where the helper refuses the item.
+function OfferTaskText(const Offer: TOffer; const Text: String): String;
+var
+  Why: String;
+begin
+  Result := Text;
+  if Offer.Offered then
+    Exit;
+  Why := 'WhyUnknown';
+  if Offer.Reason = 'windows_10' then
+    Why := 'WhyWindows11'
+  else if (Offer.Reason = 'arm64') or (Offer.Reason = 'not_x64') then
+    Why := 'WhyProcessor'
+  else if Offer.Reason = 'smart_app_control' then
+    Why := 'WhySmartAppControl'
+  else if Offer.Reason = 'console_sid_missing' then
+    Why := 'WhyNoUser'
+  else if Offer.Reason = 'no_device' then
+    Why := 'WhyNoDevice';
+  Result := FmtMessage(CustomMessage('NotAvailable'), [Text, CustomMessage(Why)]);
+end;
+
+// The box of the task with this text (OfferTaskText's) on the tasks page: Ticked, or empty and grey
+// where the item is refused, whatever /TASKS=, /MERGETASKS= or /LOADINF= ticked. Inno fills the
+// list anew, every item enabled, each time the page comes up, so this runs each time as well.
+procedure ShowOffer(const Offer: TOffer; const TaskText: String; Ticked: Boolean);
+var
+  I: Integer;
+begin
+  for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+    if WizardForm.TasksList.ItemCaption[I] = TaskText then
+    begin
+      WizardForm.TasksList.Checked[I] := Ticked and Offer.Offered;
+      WizardForm.TasksList.ItemEnabled[I] := Offer.Offered;
+    end;
 end;
 
 // ---------------------------------------------------------------------------- the driver, install
@@ -840,11 +1107,9 @@ const
   DriverNotRun = -1;
   DriverHelperNotStarted = -2;
   NtWorkstation = 1;
-  // The packed helper's SHA-256 (the preprocessor's, above).
-  HelperSha256 = '{#HelperSha256}';
 
 var
-  PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled: Boolean;
+  PlanDone, PlanOffered, DriverPageFilled: Boolean;
   // FxvadDeclined = 1 was in HKLM\SOFTWARE\CrossFX at start: the user removed or declined the
   // driver, so an upgrade's wizard leaves the task unticked unless the command line names it.
   DriverDeclined: Boolean;
@@ -859,7 +1124,6 @@ var
   PlanText: String;
   PlanPage: TOutputMsgWizardPage;
   DriverPage: TOutputMsgMemoWizardPage;
-  DriverLabel: TNewStaticText;
   // The helper's exit code at ssPostInstall, DriverNotRun or DriverHelperNotStarted; the finish
   // page and GetCustomSetupExitCode read it, and DriverLines are its output lines.
   DriverExit: Integer;
@@ -879,19 +1143,6 @@ var
 begin
   GetWindowsVersionEx(Version);
   Result := Version.ProductType = NtWorkstation;
-end;
-
-// Whether Lines came from the helper: its first line ("CrossFX <version>, driver helper (x64)")
-// or its own error line. Anything else is cmd.exe's or Windows' word that it did not start.
-function FromHelper(const Lines: TArrayOfString): Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 0 to GetArrayLength(Lines) - 1 do
-    if ((Copy(Lines[I], 1, 8) = 'CrossFX ') and (Pos(', driver helper (', Lines[I]) > 0)) or
-      (Copy(Lines[I], 1, 22) = 'crossfx-driver-setup: ') then
-      Result := True;
 end;
 
 // Field Index (0, 1, 2) of an "other" value, "<problem>|<version, date>|<instance id>"; the last
@@ -915,131 +1166,6 @@ begin
     Result := Copy(Rest, 1, Bar - 1)
   else
     Result := Rest;
-end;
-
-// The plan elevated, for RunPlan below: the helper extracted into {tmp} again, held open against
-// writes and deletion while it runs, and run only when its bytes are still the packed helper's
-// (HelperSha256). So no other program can swap the file between the check and the run, and a
-// swapped one never runs with the administrator's token (fix round 1 of wave 3a, pa1).
-function RunPlanElevated(const Helper: String; var Code: Integer; var Lines: TArrayOfString): Boolean;
-var
-  Stream: TFileStream;
-  Output: TExecOutput;
-  Hash: String;
-  Held: Boolean;
-begin
-  Result := False;
-  Held := False;
-  Stream := nil;
-  DeleteFile(Helper);
-  try
-    ExtractTemporaryFile('crossfx-driver-setup.exe');
-    // fmShareDenyWrite: others may read the file (Windows' loader does), and nobody may write,
-    // rename or delete it while it is held.
-    Stream := TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);
-    Held := True;
-  except
-    Log('The driver helper could not be extracted again and held: ' + GetExceptionMessage);
-  end;
-  if not Held then
-    Exit;
-  try
-    Hash := GetSHA256OfStream(Stream);
-    if CompareText(Hash, HelperSha256) <> 0 then
-      Log('The driver helper in {tmp} is not the one this setup carries (SHA-256 ' + Hash +
-        '); it is not run elevated')
-    else
-    begin
-      try
-        if ExecAndCaptureOutput(Helper, 'plan --summary', ExpandConstant('{tmp}'), SW_SHOWNORMAL,
-          ewWaitUntilTerminated, Code, Output) then
-        begin
-          Lines := Output.StdOut;
-          Log('The driver plan ran elevated: exit code ' + IntToStr(Code));
-          LogLines(Output.StdOut);
-          LogLines(Output.StdErr);
-          Result := True;
-        end
-        else
-          Log('The driver helper did not start: ' + SysErrorMessage(Code));
-      except
-        Log('The driver helper did not start: ' + GetExceptionMessage);
-      end;
-    end;
-  finally
-    Stream.Free;
-  end;
-end;
-
-// The helper's read-only "plan --summary" from {tmp} (rev 2 section 3.4.1): its exit code into
-// Code and its lines into Lines; False when it did not run at all. As the original user first, so
-// that a DLL planted in {tmp} could at most run unelevated: through cmd.exe, which writes the
-// output into a file, since ExecAsOriginalUser captures none. That works where the original user
-// is the one who elevated, whose {tmp} it is. Elevated only where that run cannot start or cannot
-// write its output into {tmp}, which is the over-the-shoulder case: {tmp} is then in the
-// administrator's profile, which the original user cannot write (RunPlanElevated). A run as the
-// original user that wrote its output without the helper's own line (the helper blocked, or a
-// file another program of that user put in its place) is not run again elevated: the plan has not
-// run. The helper restricts its own DLL search either way (rev 2 section 3.2.1).
-function RunPlan(var Code: Integer; var Lines: TArrayOfString): Boolean;
-var
-  Helper, OutFile: String;
-  Started, SkipOriginalUser: Boolean;
-begin
-  Result := False;
-  SetArrayLength(Lines, 0);
-  Helper := ExpandConstant('{tmp}\crossfx-driver-setup.exe');
-  OutFile := ExpandConstant('{tmp}\fxvad-plan.txt');
-  try
-    ExtractTemporaryFile('crossfx-driver-setup.exe');
-  except
-    Log('The driver helper could not be extracted: ' + GetExceptionMessage);
-    Exit;
-  end;
-  DeleteFile(OutFile);
-  SkipOriginalUser := False;
-#ifdef CiServerDriverTest
-  // CI's server build only: the runner's original user is the elevated one, so its run always
-  // starts and RunPlanElevated would never run there (fix round 2 of wave 3a, R3).
-  SkipOriginalUser := ExpandConstant('{param:CIFORCEELEVATEDPLAN|0}') = '1';
-  if SkipOriginalUser then
-    Log('CI: the plan as the original user is skipped (/CIFORCEELEVATEDPLAN=1)');
-#endif
-  Started := False;
-  if not SkipOriginalUser then
-  begin
-    try
-      // /d: no AutoRun command of the user's runs first.
-      Started := ExecAsOriginalUser(ExpandConstant('{cmd}'), '/d /c ""' + Helper +
-        '" plan --summary > "' + OutFile + '" 2>&1"', ExpandConstant('{tmp}'), SW_HIDE,
-        ewWaitUntilTerminated, Code);
-    except
-      Started := False;
-      Log('The plan did not start as the original user: ' + GetExceptionMessage);
-    end;
-  end;
-  if Started and FileExists(OutFile) then
-  begin
-    if LoadStringsFromFile(OutFile, Lines) and FromHelper(Lines) then
-    begin
-      Log('The driver plan ran as the original user: exit code ' + IntToStr(Code));
-      LogLines(Lines);
-      Result := True;
-    end
-    else
-    begin
-      Log('The driver plan ran as the original user, but the helper said nothing (exit code ' +
-        IntToStr(Code) + '): it is not run elevated');
-      LogLines(Lines);
-      SetArrayLength(Lines, 0);
-    end;
-    Exit;
-  end;
-  if Started then
-    Log('The driver plan could not write its output as the original user; running it elevated')
-  else
-    Log('The driver plan did not start as the original user; running it elevated');
-  Result := RunPlanElevated(Helper, Code, Lines);
 end;
 
 // Whether the task is offered, and PlanText, decided once (DriverOffered's cache; Inno calls a
@@ -1078,7 +1204,7 @@ begin
     Exit;
   end;
 #endif
-  if not RunPlan(Code, Lines) then
+  if not RunPlan('crossfx-driver-setup.exe', HelperSha256, 'driver', 'plan --summary', Code, Lines) then
   begin
     // Named, so that nothing is left half done and the user knows why (section 3.4.6).
     PlanText := CustomMessage('FxvadWhyHelper') + ' ' + CustomMessage('FxvadSmartAppControl') +
@@ -1331,12 +1457,6 @@ begin
   // After the tasks, while the task is chosen: the driver's notice and licences.
   DriverPage := CreateOutputMsgMemoPage(wpSelectTasks, CustomMessage('FxvadPageCaption'),
     CustomMessage('FxvadPageDescription'), CustomMessage('FxvadPageSubCaption'), '');
-  // Below the task, while it is offered: what the driver is, the version, when it is removed.
-  DriverLabel := TNewStaticText.Create(WizardForm);
-  DriverLabel.Parent := WizardForm.SelectTasksPage;
-  DriverLabel.AutoSize := False;
-  DriverLabel.WordWrap := True;
-  DriverLabel.Visible := False;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -1347,7 +1467,140 @@ begin
   else if PageID = DriverPage.ID then
     Result := not WizardIsTaskSelected('fxvad');
 end;
+#endif
 
+// ------------------------------------------------------------------------------- the APO, its task
+
+var
+  Apo: TOffer;
+  ApoAsked, ApoPageShown: Boolean;
+  // The box as it was last seen, and whether the user or the command line has said anything of it;
+  // until then it follows the helper's default and the driver's box.
+  ApoTicked, ApoTouched: Boolean;
+  // The user's tick was carried out (ApoInstallStep), for the last page.
+  ApoDone: Boolean;
+  TasksLabel: TNewStaticText;
+
+// The task's text, for its {code:...}, and with it the helper's one question. A silent install
+// shows no page and asks nothing: "register --from-installer" refuses such a computer itself.
+function ApoTaskText(Param: String): String;
+begin
+  Result := CustomMessage('ApoTask');
+  if WizardSilent then
+    Exit;
+  if not ApoAsked then
+  begin
+    ApoAsked := True;
+    Apo.Item := 'apo';
+    AskOffer('crossfx-apo-setup.exe', ApoHelperSha256, 'APO', Apo);
+  end;
+  Result := OfferTaskText(Apo, Result);
+end;
+
+// Whether CrossFX will play through the driver as far as is known now: its task is ticked, or its
+// device is there already (the plan's exits 2, 8 and 30).
+function DriverPlays: Boolean;
+begin
+#ifdef Fxvad
+  Result := WizardIsTaskSelected('fxvad') or
+    (PlanRan and ((PlanCode = 2) or (PlanCode = 8) or (PlanCode = 30)));
+#else
+  Result := False;
+#endif
+end;
+
+// The box, each time the tasks page comes up and each time the driver's box changes: what the user
+// or the command line said; else ticked over an installed APO, and otherwise as an install does by
+// itself, which leaves the APO out beside a driver that plays.
+procedure ShowApoTask;
+begin
+  if not ApoTouched then
+    ApoTicked := Apo.Installed or (Apo.DefaultOn and not DriverPlays);
+  ShowOffer(Apo, ApoTaskText(''), ApoTicked);
+end;
+
+procedure TasksClicked(Sender: TObject);
+begin
+  if WizardIsTaskSelected('apo') <> ApoTicked then
+  begin
+    ApoTicked := not ApoTicked;
+    ApoTouched := True;
+  end
+  else
+    ShowApoTask;
+end;
+
+// Below the list: what the driver and the APO are, while each is offered.
+procedure ShowTasksText;
+var
+  Text: String;
+begin
+  Text := '';
+  if Apo.Offered then
+  begin
+    Text := CustomMessage('ApoAbout');
+    if Apo.Installed then
+      Text := Text + ' ' + CustomMessage('ApoStays');
+  end;
+#ifdef Fxvad
+  if DriverOffered then
+  begin
+    if Apo.DefaultOn and not Apo.Installed then
+      Text := Text + ' ' + CustomMessage('ApoFallback');
+    if Text <> '' then
+      Text := #13#10#13#10 + Text;
+    Text := PlanText + Text;
+  end;
+#endif
+  if Text = '' then
+    Exit;
+  TasksLabel := TNewStaticText.Create(WizardForm);
+  TasksLabel.Parent := WizardForm.SelectTasksPage;
+  TasksLabel.AutoSize := False;
+  TasksLabel.WordWrap := True;
+  TasksLabel.Left := WizardForm.TasksList.Left;
+  TasksLabel.Width := WizardForm.TasksList.Width;
+  TasksLabel.Caption := Text;
+  TasksLabel.AdjustHeight;
+  TasksLabel.Top := WizardForm.TasksList.Top + WizardForm.TasksList.Height - TasksLabel.Height;
+  WizardForm.TasksList.Height := WizardForm.TasksList.Height - TasksLabel.Height - ScaleY(8);
+end;
+
+// The tasks page comes up (after SetTaskDefaults, which may untick the driver).
+procedure ShowTasksPage;
+begin
+  if not ApoPageShown then
+  begin
+    ApoPageShown := True;
+    ApoTicked := WizardIsTaskSelected('apo');
+    ApoTouched := ApoTicked or (TaskWord('apo', -1) = 0);
+    WizardForm.TasksList.OnClickCheck := @TasksClicked;
+    ShowTasksText;
+  end;
+  ShowApoTask;
+end;
+
+// The helper's --apo for the user's choice, '' where nothing was said: the helper then decides as
+// it did before there was a task, so a driver that could not be installed still leaves the APO.
+function ApoChoice: String;
+begin
+  Result := '';
+  if WizardSilent then
+  begin
+    if WizardIsTaskSelected('apo') then
+      Result := ' --apo=on'
+    else if TaskWord('apo', -1) = 0 then
+      Result := ' --apo=off';
+  end
+  else if not Apo.Offered then
+    Result := ' --apo=keep'
+  else if WizardIsTaskSelected('apo') then
+    Result := ' --apo=on'
+  else if ApoTouched then
+    Result := ' --apo=off';
+end;
+
+#ifdef Fxvad
 // The finish page's one sentence for the driver step's outcome (rev 2 section 3.4.2, design
 // section 3.4): '' when there is nothing to say (a silent install without the driver, which shows
 // no page anyway). "Not chosen" says the cable (OD29); the APO step runs separately in 1.2.0.
@@ -1422,6 +1675,12 @@ var
   At, Delta: Integer;
 begin
   Outcome := DriverOutcome;
+  if ApoDone then
+  begin
+    // The user's own tick was carried out: CrossFX needs no virtual cable then.
+    StringChangeEx(Outcome, ' ' + CustomMessage('FxvadCable'), '', True);
+    Outcome := Trim(Outcome + ' ' + CustomMessage('ApoDone'));
+  end;
   Log('The finish page''s driver sentence: ' + Outcome);
   if Outcome = '' then
     Exit;
@@ -1476,9 +1735,11 @@ begin
   RunId := NewApoRunId;
   Params := 'register --from-installer --driver-outcome=' + DriverStepOutcomeArg +
     ' --record-id=' + RunId;
+  Params := Params + ApoChoice;
   WizardForm.StatusLabel.Caption := CustomMessage('ApoInstalling');
   if RunApoHelper(Params, Code, Lines) then
   begin
+    ApoDone := (Code = 0) and WizardIsTaskSelected('apo');
     if (Code <> 0) and (Code <> 2) then
       Log('The APO step ended with exit code ' + IntToStr(Code) + '; CrossFX''s first start reports it')
   end
@@ -1553,8 +1814,6 @@ end;
 // AdjustHeight makes each label as high as its wrapped text at this font, language and DPI (it
 // returns the change); without it a label keeps the height of the text it was created with.
 procedure ShowDriverPage(CurPageID: Integer);
-var
-  Height: Integer;
 begin
   if CurPageID = PlanPage.ID then
   begin
@@ -1563,18 +1822,6 @@ begin
   end
   else if CurPageID = wpFinished then
     ShowDriverOutcome
-  else if (CurPageID = wpSelectTasks) and DriverOffered and not DriverLabelPlaced then
-  begin
-    DriverLabelPlaced := True;
-    DriverLabel.Left := WizardForm.TasksList.Left;
-    DriverLabel.Width := WizardForm.TasksList.Width;
-    DriverLabel.Caption := PlanText;
-    DriverLabel.AdjustHeight;
-    Height := DriverLabel.Height;
-    DriverLabel.Top := WizardForm.TasksList.Top + WizardForm.TasksList.Height - Height;
-    WizardForm.TasksList.Height := WizardForm.TasksList.Height - Height - ScaleY(8);
-    DriverLabel.Visible := True;
-  end
   else if (CurPageID = DriverPage.ID) and not DriverPageFilled then
   begin
     DriverPageFilled := True;
@@ -1586,7 +1833,11 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpSelectTasks then
+  begin
     SetTaskDefaults;
+    if not WizardSilent then
+      ShowTasksPage;
+  end;
 #ifdef Fxvad
   ShowDriverPage(CurPageID);
 #endif

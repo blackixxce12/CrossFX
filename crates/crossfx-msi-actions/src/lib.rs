@@ -27,6 +27,12 @@
 //!   helper resolves this run's driver outcome from `HKLM\SOFTWARE\CrossFX` at deferred execution
 //!   time, after `FxvadOutcomeEnsure`; never an immediate property computed before the deferred
 //!   driver step, SEC-A1);
+//! - [`ApoCommandLine`], [`ApoOffer`] and [`ApoAnswer`], in the wizard, and [`ApoDecide`], in the
+//!   installation: the APO's item (`apo_item`). The first keeps what `ADDLOCAL` and `REMOVE` said
+//!   of it, before the wizard's own choices are added to them; the second fills in the page with
+//!   the APO helper's answer about this computer (`crossfx_apo_setup::offer`, linked in: no
+//!   condition is repeated here or in the package); the third takes the user's answer; the last
+//!   makes the helper's switch and the APO's step of them;
 //! - [`ApoUnhook`], deferred: runs `crossfx-apo-setup.exe unhook --restart-audio`; removes the
 //!   APO files only after exit 0 (changed) or 2 (nothing to do), i.e. phase 2 finished. Exit 3
 //!   ([`APO_EXIT_PENDING_REMOVAL`]) is pending removal: the helper and DLL stay loadable and the
@@ -38,7 +44,8 @@
 //!
 //! `FxvadRunInit` and the two restart checks read and write nothing else than they say;
 //! `FxvadOutcomeEnsure` writes only those two values and only in that case; `ApoRunInit` sets its
-//! two properties and `ApoUnhook` invokes the helper and removes its files after a finished
+//! two properties, the item's four only read the computer and set properties and the feature's
+//! state, and `ApoUnhook` invokes the helper and removes its files after a finished
 //! unhook. None can fail the installation: each logs what it did and returns success whatever
 //! happened (the package also schedules them with
 //! `Return="ignore"`). Without `FXVADRUNID` the helper makes its own `RecordId` and the rollback
@@ -55,11 +62,12 @@ use std::path::{Path, PathBuf};
 
 use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE};
 
+mod apo_item;
 mod msi;
 
 pub use msi::{
-    ApoRestartCheck, ApoRunInit, ApoUnhook, FxvadDeclineNote, FxvadDeclinedState,
-    FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit,
+    ApoAnswer, ApoCommandLine, ApoDecide, ApoOffer, ApoRestartCheck, ApoRunInit, ApoUnhook,
+    FxvadDeclineNote, FxvadDeclinedState, FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit,
 };
 
 /// The property `FxvadDeclinedState` sets once it has handled (or kept) the declined feature in
@@ -77,6 +85,31 @@ pub const APO_RUN_ID_PROPERTY: &str = "APORUNID";
 /// outcome from `HKLM\SOFTWARE\CrossFX` at deferred execution time (never from an immediate
 /// property computed before the deferred driver step, SEC-A1).
 pub const APO_RUN_START_PROPERTY: &str = "APORUNSTART";
+/// What was said of the APO's item (`apo_item::Choice`'s words), from the wizard to the
+/// installation: a public property, or Windows Installer would not hand it over.
+pub const APO_CHOICE_PROPERTY: &str = "APOCHOICE";
+/// The APO's step in this run (`apo_item::Step`'s words), for the package's conditions.
+pub const APO_STEP_PROPERTY: &str = "ApoStep";
+/// The end of the helper's `register` line: `--apo=…` with a space before it, or nothing. Private,
+/// so that no command line can set it.
+pub const APO_SWITCH_PROPERTY: &str = "ApoSwitch";
+/// The page's properties, all private, "1" or empty, but for the line below the box
+/// ([`APO_TEXT_PROPERTY`]): whether the item is offered, the box, and what
+/// `apo_item::Page` keeps.
+pub const APO_OFFERED_PROPERTY: &str = "ApoOffered";
+/// The helper's answer as it came, for the installation log alone, where Windows Installer writes
+/// every property an action sets: an action a dialog's button runs cannot write a line itself.
+pub const APO_SAID_PROPERTY: &str = "ApoSaid";
+/// See [`APO_OFFERED_PROPERTY`].
+pub const APO_TEXT_PROPERTY: &str = "ApoText";
+/// See [`APO_OFFERED_PROPERTY`].
+pub const APO_TICKED_PROPERTY: &str = "ApoTicked";
+/// See [`APO_OFFERED_PROPERTY`].
+pub const APO_SHOWN_PROPERTY: &str = "ApoShown";
+/// See [`APO_OFFERED_PROPERTY`].
+pub const APO_TOUCHED_PROPERTY: &str = "ApoTouched";
+/// See [`APO_OFFERED_PROPERTY`].
+pub const APO_ASKED_PROPERTY: &str = "ApoAsked";
 /// The helper exit code meaning "pending removal": phase 1 cleared the endpoint lists, phase 2
 /// waits for a Windows restart (the helper's `Exit::PendingRemoval`). Distinct from 0/2 so
 /// `ApoUnhook` never treats it as a finished unhook and never removes the helper/DLL while the
@@ -262,16 +295,57 @@ mod tests {
         // SEC-A1: the deferred ApoRegister passes --run-start=[APORUNSTART] (driver form) and the
         // no-driver form passes not_run explicitly; no immediate ApoOutcomeInit action remains.
         assert!(wxs.contains(&format!(
-            "register --from-installer --run-start=[{APO_RUN_START_PROPERTY}] --record-id [{}]",
-            crate::APO_RUN_ID_PROPERTY
+            "register --from-installer --run-start=[{APO_RUN_START_PROPERTY}] --record-id [{APO_RUN_ID_PROPERTY}][{APO_SWITCH_PROPERTY}]\""
         )));
-        assert!(wxs.contains("register --from-installer --driver-outcome=not_run --record-id"));
+        assert!(wxs.contains(&format!(
+            "register --from-installer --driver-outcome=not_run --record-id [{APO_RUN_ID_PROPERTY}][{APO_SWITCH_PROPERTY}]\""
+        )));
         assert!(!wxs.contains("ApoOutcomeInit"));
         assert!(wxs.contains("DllEntry=\"WixQuietExec\" Execute=\"deferred\""));
         assert!(wxs.contains("After=\"FxvadOutcomeEnsure\""));
         // The value ApoRestartCheck reads is the one the helper writes.
         let helper = include_str!("../../crossfx-apo-setup/src/win.rs");
         assert!(helper.contains(&format!("dword(\"{APO_PENDING_REMOVAL}\")")));
+    }
+
+    #[test]
+    fn the_apos_page_and_the_package_use_these_names() {
+        let wxs = include_str!("../../../packaging/windows/crossfx.wxs");
+        for entry in ["ApoCommandLine", "ApoOffer", "ApoAnswer", "ApoDecide"] {
+            assert!(wxs.contains(&format!("DllEntry=\"{entry}\"")), "{entry}");
+        }
+        assert!(wxs.contains(&format!("<Feature Id=\"{}\"", apo_item::APO_FEATURE)));
+        assert!(wxs.contains(&format!(
+            "<Property Id=\"{APO_CHOICE_PROPERTY}\" Secure=\"yes\" />"
+        )));
+        for step in [apo_item::Step::Register, apo_item::Step::Remove] {
+            assert!(wxs.contains(&format!(
+                "{APO_STEP_PROPERTY} = &quot;{}&quot;",
+                step.word()
+            )));
+        }
+        assert!(wxs.contains(&format!(
+            "Property=\"{APO_TICKED_PROPERTY}\" CheckBoxValue=\"1\""
+        )));
+        assert!(wxs.contains(&format!(
+            "EnableCondition=\"{APO_OFFERED_PROPERTY}\" DisableCondition=\"NOT {APO_OFFERED_PROPERTY}\""
+        )));
+        assert!(wxs.contains(&format!("Text=\"[{APO_TEXT_PROPERTY}]\"")));
+        assert!(wxs.contains(&format!("Property=\"{APO_TOUCHED_PROPERTY}\" Value=\"1\"")));
+    }
+
+    #[test]
+    fn the_dll_delay_loads_what_the_apo_helper_does() {
+        let list = |build: &'static str| {
+            build
+                .lines()
+                .find(|line| line.starts_with("const DELAY_LOADED: "))
+                .expect("a list")
+        };
+        assert_eq!(
+            list(include_str!("../build.rs")),
+            list(include_str!("../../crossfx-apo-setup/build.rs"))
+        );
     }
 
     #[test]

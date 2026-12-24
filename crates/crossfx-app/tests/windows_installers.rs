@@ -583,7 +583,7 @@ fn the_packages_driver_feature_is_1_1_0s() {
     assert_eq!(
         scheduled,
         [
-            "NOT REMOVE AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1"
+            "(NOT REMOVE OR (NOT Installed AND NOT REMOVE~=&quot;ALL&quot;)) AND NOT (&amp;FxvadDriver=3) AND !FxvadDriver=2 AND NOT FXSOUNDINSTALLED AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND MsiNTProductType = 1"
         ]
     );
     let scheduled_tag = tags(&wxs, "Custom")
@@ -697,7 +697,6 @@ fn the_packages_driver_feature_is_1_1_0s() {
     assert!(!common.contains("<Feature Id=\"FxvadDriver\""));
     assert!(!common.contains("FxvadDriverState"));
     assert!(!common.contains("FxvadDriverFeature"));
-    assert!(!common.contains("<ui:WixUI Id=\"WixUI_FeatureTree\""));
 }
 
 /// The .msi's driver steps (driver design rev 3, section 3.5 items 5 to 7): the helper in every
@@ -1018,7 +1017,12 @@ fn the_packages_driver_steps_are_1_1_0s() {
     assert!(common.contains(exit_texts[1]) && !common.contains(exit_texts[0]));
     for text in &exit_texts {
         assert!(text.contains("https://vb-audio.com/Cable/"));
-        assert!(!text.contains("APO"));
+        // The APO's box was just before it (N6-4). The page cannot say whether the effect was set up.
+        assert!(text.ends_with(
+            " A playback device with CrossFX's audio effect (APO) needs no driver or virtual cable."
+        ));
+        // WixUI's ExitDialog cuts off what is longer (220 by 80 units, measured at 96 to 192 dpi).
+        assert!(text.len() <= 445, "{}", text.len());
     }
     // The licence page's sentence in a build with the driver (section 3.5 item 4), and the
     // helper passed to every build.
@@ -1440,8 +1444,8 @@ fn the_installers_carry_the_apo_files_and_actions() {
         "WIX_NATIVE_MACHINE &lt;&gt; 43620",
         "DllEntry=\"ApoRunInit\"",
         "DllEntry=\"ApoUnhook\"",
-        "register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID]",
-        "register --from-installer --driver-outcome=not_run --record-id [APORUNID]",
+        "register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID][ApoSwitch]",
+        "register --from-installer --driver-outcome=not_run --record-id [APORUNID][ApoSwitch]",
         "unhook --record-id [APORUNID]",
         "unhook --restart-audio",
     ] {
@@ -1450,8 +1454,8 @@ fn the_installers_carry_the_apo_files_and_actions() {
     assert!(!wxs.contains("ApoOutcomeInit"));
     assert!(!wxs.contains("APODRIVEROUTCOME"));
     // The APO components/actions, FxvadDeclineNote's client-Windows condition (1.2.0), and the
-    // three driver package components (1.2.1: never installed on ARM64).
-    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 19);
+    // three driver package components (1.2.1: never installed on ARM64); ApoRemove's two (1.3.0).
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 21);
     // A pending removal asks for a restart in an immediate action after InstallFinalize: a
     // deferred one (ApoUnhook) may not set a run mode.
     let restart = tags(&wxs, "Custom")
@@ -1462,7 +1466,7 @@ fn the_installers_carry_the_apo_files_and_actions() {
     assert_eq!(
         attribute(restart, "Condition"),
         Some(
-            "REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
+            "((REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE) OR ApoStep = &quot;remove&quot;) AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
         )
     );
     let unhook_code = &actions[actions
@@ -1482,7 +1486,9 @@ fn the_installers_carry_the_apo_files_and_actions() {
     );
     assert_eq!(
         attribute(deferred_register, "Condition"),
-        Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620")
+        Some(
+            "ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
+        )
     );
     let set_registers: Vec<&str> = tags(&wxs, "SetProperty")
         .into_iter()
@@ -1495,13 +1501,13 @@ fn the_installers_carry_the_apo_files_and_actions() {
     assert_eq!(
         attribute(set_registers[0], "Value"),
         Some(
-            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID]"
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --run-start=[APORUNSTART] --record-id [APORUNID][ApoSwitch]"
         )
     );
     assert_eq!(
         attribute(set_registers[1], "Value"),
         Some(
-            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=not_run --record-id [APORUNID]"
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=not_run --record-id [APORUNID][ApoSwitch]"
         )
     );
     let apo_helper = tag_with(&wxs, "Component", "Id", "ApoHelper");
@@ -1515,7 +1521,9 @@ fn the_installers_carry_the_apo_files_and_actions() {
     for tag in &set_registers {
         assert_eq!(
             attribute(tag, "Condition"),
-            Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID")
+            Some(
+                "ApoStep = &quot;register&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+            )
         );
     }
     let rollback_cmd = tags(&wxs, "SetProperty")
@@ -1535,6 +1543,11 @@ fn the_installers_carry_the_apo_files_and_actions() {
         Some("&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --restart-audio")
     );
     for (id, execute, impersonate) in [
+        ("ApoCommandLine", "immediate", None),
+        ("ApoOffer", "immediate", None),
+        ("ApoAnswer", "immediate", None),
+        ("ApoDecide", "immediate", None),
+        ("ApoRemove", "deferred", Some("no")),
         ("ApoRunInit", "immediate", None),
         ("ApoRestartCheck", "immediate", None),
         ("ApoRegister", "deferred", Some("no")),
@@ -1596,28 +1609,30 @@ fn routine<'a>(iss: &'a str, head: &str) -> &'a str {
 fn the_setup_programs_driver_step_holds() {
     let iss = text("crossfx.iss");
     assert!(iss.contains("#define HelperSha256 GetSHA256OfFile(HelperFile)"));
-    assert!(iss.contains("HelperSha256 = '{#HelperSha256}';"));
+    assert!(iss.contains("  HelperSha256 = '{#HelperSha256}';"));
+    assert!(iss.contains("#define ApoHelperSha256 GetSHA256OfFile(ApoHelperFile)"));
+    assert!(iss.contains("  ApoHelperSha256 = '{#ApoHelperSha256}';"));
     let elevated = routine(&iss, "function RunPlanElevated(");
     for wanted in [
         "DeleteFile(Helper);",
-        "ExtractTemporaryFile('crossfx-driver-setup.exe');",
+        "ExtractTemporaryFile(Exe);",
         "TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);",
         "Hash := GetSHA256OfStream(Stream);",
-        "if CompareText(Hash, HelperSha256) <> 0 then",
-        "ExecAndCaptureOutput(Helper, 'plan --summary'",
+        "if CompareText(Hash, Sha256) <> 0 then",
+        "ExecAndCaptureOutput(Helper, Params, ExpandConstant('{tmp}')",
         "Stream.Free;",
     ] {
         assert!(elevated.contains(wanted), "RunPlanElevated lacks {wanted}");
     }
     assert_eq!(
-        iss.matches("ExecAndCaptureOutput(Helper, 'plan --summary'")
+        iss.matches("ExecAndCaptureOutput(Helper, Params, ExpandConstant('{tmp}')")
             .count(),
         1,
         "the plan runs elevated outside RunPlanElevated"
     );
     let plan = routine(&iss, "function RunPlan(");
     assert!(plan.contains("if Started and FileExists(OutFile) then"));
-    assert!(plan.contains("Result := RunPlanElevated(Helper, Code, Lines);"));
+    assert!(plan.contains("Result := RunPlanElevated(Exe, Sha256, Who, Params, Code, Lines);"));
     let owned = routine(&iss, "function OwnedOnlyWanted: Boolean;");
     assert!(owned.contains(
         "(PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)))"
@@ -1684,7 +1699,9 @@ fn the_setup_programs_driver_step_holds() {
     );
     // The silent install that does not ask for the driver still runs the read-only plan.
     let decide = routine(&iss, "procedure DecidePlan;");
-    let plan_at = decide.find("RunPlan(Code, Lines)").expect("RunPlan");
+    let plan_at = decide
+        .find("RunPlan('crossfx-driver-setup.exe', HelperSha256, 'driver', 'plan --summary', Code, Lines)")
+        .expect("RunPlan");
     assert!(
         decide
             .find("if not Asked then\n    Exit;")
@@ -1827,7 +1844,7 @@ fn the_labels_filled_at_run_time_get_the_height_of_their_text() {
             at + 1
         );
     }
-    assert_eq!(filled, 3, "the reason, the driver's text and the last page");
+    assert_eq!(filled, 3, "the reason, the tasks' text and the last page");
 }
 
 /// The CI-only legs (T-C3, T-C4) look for what crossfx-core names and run only on a throw-away
@@ -1855,13 +1872,11 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(
         legs.contains("$text.Contains('The driver plan ran as the original user: exit code 0')")
     );
-    assert!(
-        iss.contains(
-            "Log('The driver plan ran as the original user: exit code ' + IntToStr(Code));"
-        )
-    );
+    assert!(iss.contains(
+        "Log('The ' + Who + ' plan ran as the original user: exit code ' + IntToStr(Code));"
+    ));
     assert!(legs.contains("-not $text.Contains('The driver plan ran elevated')"));
-    assert!(iss.contains("Log('The driver plan ran elevated: exit code ' + IntToStr(Code));"));
+    assert!(iss.contains("Log('The ' + Who + ' plan ran elevated: exit code ' + IntToStr(Code));"));
     // The .msi's legs (W3m): T-C2 without ADDLOCAL, T-C4m and T-C10m with ADDLOCAL=ALL, T-C4r
     // with the CI-only build's failing action, whose property the package names.
     assert!(legs.contains(
@@ -2001,8 +2016,8 @@ fn the_legs_run_the_elevated_plan_the_adoption_and_a_helper_that_does_not_start(
         "Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server-elevated-plan' '/CIFORCEELEVATEDPLAN=1' -ElevatedPlan"
     ));
     for line in [
-        "The driver plan did not start as the original user; running it elevated",
-        "The driver plan ran elevated: exit code ",
+        "'The ' + Who + ' plan did not start as the original user; running it elevated'",
+        "'The ' + Who + ' plan ran elevated: exit code '",
         "is not the one this setup carries",
     ] {
         assert!(iss.contains(line), "crossfx.iss does not log {line}");
@@ -2141,6 +2156,220 @@ const LOCAL_SCRATCH: [(&str, &str, &str); 5] = [
         "\".{stem}.{}.{}.tmp\"",
     ),
 ];
+
+/// The APO's task: shown by every setup program on every computer, and what it may do there is the
+/// helper's word alone (`crossfx-apo-setup offer`; its lines, reasons and `--apo` words are pinned in
+/// that crate, `offer.rs` and `cli.rs`), which the script asks in the one way it asks a helper before anything is installed.
+#[test]
+fn the_setup_programs_apo_task_is_the_helpers_to_offer() {
+    let iss = text("crossfx.iss");
+    let common = outside_fxvad(&iss);
+    assert!(common.contains(
+        "\nName: \"apo\"; Description: \"{code:ApoTaskText}\"; GroupDescription: \
+         \"{cm:ApoGroup}\"; Flags: unchecked\n"
+    ));
+    assert!(iss.find("\nName: \"fxvad\";") < iss.find("\nName: \"apo\";"));
+    assert!(common.contains(
+        "\nSource: \"{#ApoHelperFile}\"; DestName: \"crossfx-apo-setup.exe\"; Flags: dontcopy \
+         noencryption\n"
+    ));
+
+    // The keys the script reads are the ones the helper writes, about the item of the task's name.
+    let ask = routine(&common, "procedure AskOffer(");
+    assert!(ask.contains("RunPlan(Exe, Sha256, Who, 'offer', Code, Lines) and (Code = 0)"));
+    for key in ["offered", "reason", "installed", "default"] {
+        assert!(
+            ask.contains(&format!("PlanValue(Lines, Offer.Item + '.{key}', 'any')")),
+            "AskOffer does not read {key}"
+        );
+    }
+    assert!(routine(&common, "function ApoTaskText(").contains(
+        "Apo.Item := 'apo';\n    AskOffer('crossfx-apo-setup.exe', ApoHelperSha256, 'APO', Apo);"
+    ));
+    // Every reason has its words, and the script has no condition of its own.
+    let reason = routine(&common, "function OfferTaskText(");
+    for code in [
+        "windows_10",
+        "arm64",
+        "not_x64",
+        "smart_app_control",
+        "console_sid_missing",
+        "no_device",
+    ] {
+        assert!(
+            reason.contains(&format!("Offer.Reason = '{code}'")),
+            "{code}"
+        );
+    }
+    assert!(!iss.contains("22000"));
+
+    // Refused: empty and grey each time the page comes up, whatever ticked it before.
+    let show = routine(&common, "procedure ShowOffer(");
+    let empty = show
+        .find("TasksList.Checked[I] := Ticked and Offer.Offered;")
+        .expect("the box");
+    let grey = show
+        .find("TasksList.ItemEnabled[I] := Offer.Offered;")
+        .expect("the item");
+    assert!(empty < grey);
+    let page = routine(&common, "procedure ShowTasksPage;");
+    assert!(page.ends_with("  end;\n  ShowApoTask;"), "{page}");
+    assert!(
+        routine(&common, "procedure CurPageChanged(")
+            .contains("    SetTaskDefaults;\n    if not WizardSilent then\n      ShowTasksPage;\n")
+    );
+
+    // The choice goes to the helper in its own words, and nothing where nothing was said.
+    let choice = routine(&common, "function ApoChoice: String;");
+    for word in ["on", "off", "keep"] {
+        assert!(choice.contains(&format!("' --apo={word}'")), "{word}");
+    }
+    assert!(choice.contains("begin\n  Result := '';\n  if WizardSilent then"));
+    assert!(choice.contains("else if not Apo.Offered then\n    Result := ' --apo=keep'"));
+    assert!(
+        routine(&common, "procedure ApoInstallStep;").contains("Params := Params + ApoChoice;")
+    );
+    assert!(
+        iss.contains("The effect for a microphone is turned on separately, in CrossFX's Settings."),
+        "the task does not say that the microphone effect is Settings' own"
+    );
+    // What follows that sentence names the effect it means: "it" would be the microphone's.
+    for named in [
+        "\nenglish.ApoStays=The audio effect is installed already;",
+        "\nrussian.ApoStays=Звуковой эффект уже установлен;",
+        "the setup installs the audio effect instead, unless",
+        "вместо него будет установлен звуковой эффект, если",
+    ] {
+        assert!(iss.contains(named), "{named}");
+    }
+}
+
+/// The .msi's APO item: a hidden feature for the command line, in every form, off unless something
+/// names it; the box on a page of its own, after the features, that Windows Installer greys out by
+/// the helper's answer alone; the choice taken before the installation's own actions; the removal
+/// only in a change of an installed CrossFX. (What the words lead to: crossfx-msi-actions' tests.)
+#[test]
+fn the_packages_apo_item_is_the_helpers_to_offer() {
+    let wxs = text("crossfx.wxs");
+    let common = outside_wix_fxvad(&wxs);
+    let feature = tag_with(&common, "Feature", "Id", "ApoEffect");
+    assert_eq!(attribute(feature, "Level"), Some("101"));
+    assert_eq!(attribute(feature, "Display"), Some("hidden"));
+    let block = &common[common.find("<Feature Id=\"ApoEffect\"").expect("ApoEffect")..];
+    let block = &block[..block.find("</Feature>").expect("its end")];
+    assert!(block.contains("<ComponentRef Id=\"ApoEffectState\" />"));
+    // No condition of the package's own: neither a level nor a Windows version.
+    assert!(!block.contains("<Level"));
+    assert!(!wxs.contains("22000"));
+    let marker = tag_with(&common, "RegistryValue", "Name", "ApoEffectFeature");
+    assert_eq!(attribute(marker, "Root"), Some("HKLM"));
+    assert_eq!(attribute(marker, "KeyPath"), Some("yes"));
+
+    let custom = |action: &str| -> &str {
+        let found: Vec<&str> = tags(&common, "Custom")
+            .into_iter()
+            .filter(|tag| attribute(tag, "Action") == Some(action))
+            .collect();
+        assert_eq!(found.len(), 1, "{action}");
+        found[0]
+    };
+    // The first in the wizard's sequence, the second in the installation's.
+    for (action, sequence, condition) in [
+        ("ApoCommandLine", "<InstallUISequence>", None),
+        (
+            "ApoDecide",
+            "<InstallExecuteSequence>",
+            Some("NOT REMOVE~=&quot;ALL&quot;"),
+        ),
+    ] {
+        let tag = custom(action);
+        assert_eq!(attribute(tag, "After"), Some("MigrateFeatureStates"));
+        assert_eq!(attribute(tag, "Condition"), condition);
+        let before = &common[..common
+            .find(&format!("<Custom Action=\"{action}\""))
+            .expect("scheduled")];
+        let open = before.rfind("<Install").expect("a sequence");
+        assert!(before[open..].starts_with(sequence), "{action}");
+    }
+    let removal = "ApoStep = &quot;remove&quot; AND NOT REMOVE~=&quot;ALL&quot; AND WIX_NATIVE_MACHINE &lt;&gt; 43620";
+    let remove = custom("ApoRemove");
+    assert_eq!(attribute(remove, "Before"), Some("InstallFinalize"));
+    assert_eq!(attribute(remove, "Condition"), Some(removal));
+    let set = tag_with(&common, "SetProperty", "Id", "ApoRemove");
+    assert_eq!(attribute(set, "Condition"), Some(removal));
+    assert_eq!(
+        attribute(set, "Value"),
+        Some(
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; remove --render-only --restart-audio"
+        )
+    );
+
+    // The page, in every form, between the features and the last one; Repair passes it by.
+    assert_eq!(tags(&common, "ui:WixUI").len(), 1);
+    tag_with(&common, "ui:WixUI", "Id", "WixUI_FeatureTree");
+    let events: Vec<[&str; 6]> = tags(&common, "Publish")
+        .into_iter()
+        .map(|tag| {
+            ["Dialog", "Control", "Event", "Value", "Order", "Condition"]
+                .map(|name| attribute(tag, name).unwrap_or(""))
+        })
+        .filter(|event| matches!(event[0], "CustomizeDlg" | "VerifyReadyDlg"))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ["CustomizeDlg", "Next", "DoAction", "ApoOffer", "10", ""],
+            ["CustomizeDlg", "Next", "NewDialog", "ApoDlg", "11", ""],
+            [
+                "VerifyReadyDlg",
+                "Back",
+                "NewDialog",
+                "ApoDlg",
+                "12",
+                "NOT Installed OR WixUI_InstallMode = &quot;Change&quot;"
+            ],
+        ]
+    );
+    // An answer given on the page does not reach a repair chosen after going back from it (N6-3),
+    // and the command line's word does, where the page was not opened.
+    let repair: Vec<&str> = tags(&common, "Publish")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Dialog") == Some("MaintenanceTypeDlg"))
+        .collect();
+    assert_eq!(repair.len(), 1);
+    for (name, value) in [
+        ("Control", "RepairButton"),
+        ("Property", "APOCHOICE"),
+        ("Value", "auto"),
+        // Before the standard NewDialog, whose Order is 1.
+        ("Order", "0"),
+        ("Condition", "ApoAsked"),
+    ] {
+        assert_eq!(attribute(repair[0], name), Some(value));
+    }
+    let page = &common[common.find("<Dialog Id=\"ApoDlg\"").expect("ApoDlg")..];
+    let page = &page[..page.find("</Dialog>").expect("its end")];
+    let answer = page
+        .find("Value=\"ApoAnswer\" Order=\"1\"")
+        .expect("ApoAnswer");
+    let leave = page
+        .find("Value=\"VerifyReadyDlg\" Order=\"2\"")
+        .expect("the last page");
+    assert!(answer < leave);
+    let control = tag_with(page, "Control", "Id", "Install");
+    assert_eq!(attribute(control, "Type"), Some("CheckBox"));
+    assert_eq!(attribute(control, "EnableCondition"), Some("ApoOffered"));
+    assert_eq!(
+        attribute(control, "DisableCondition"),
+        Some("NOT ApoOffered")
+    );
+    // The setup program's sentence about the microphone.
+    assert!(
+        page.contains(
+            "The effect for a microphone is turned on separately, in CrossFX's Settings."
+        )
+    );
+}
 
 /// Both installers remove exactly CrossFX's own local files on a real uninstall, keep the user's,
 /// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and

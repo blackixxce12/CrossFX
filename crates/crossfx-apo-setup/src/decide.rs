@@ -11,7 +11,8 @@ use crossfx_core::apo::{
 pub use crossfx_core::apo::{APO_DEFAULT_ON, MODE_DEFAULT};
 use crossfx_core::fxvad::{self, DeviceFacts};
 
-use crate::os::{EndpointSnapshot, FxValue};
+use crate::cli::ItemChoice;
+use crate::os::{EndpointSnapshot, FxValue, HostFacts, NativeArch};
 
 /// The helper's compiled-in names and keys, re-exported from `crossfx_core::apo` so the engine
 /// and the fake never spell a second copy.
@@ -116,6 +117,9 @@ pub enum FromInstallerAction {
     /// SAC enforcing with a previous registration: two-phase unhook (phase 1 lists, no restart),
     /// `EngineState` `Registered=0`, `LastOutcome=nothing`, `LastError=smart_app_control`, exit 2.
     CleanupSac,
+    /// Supported host, and the user unticked the APO in the installer: as `NoopEnsureState`, and
+    /// `RemovedByUser = 1`, so that a later installer does not add what was declined.
+    NoopDeclined,
     /// Register COM + all eligible endpoints (or repoint an existing registration regardless of
     /// the due check), with `EngineState` mirrored last.
     Register,
@@ -222,6 +226,43 @@ pub const fn decide_from_installer(input: FromInstallerInput) -> FromInstallerAc
         FromInstallerAction::Register
     } else {
         FromInstallerAction::NoopEnsureState
+    }
+}
+
+/// [`decide_from_installer`] under the user's word on the installer's APO item. It never lifts a
+/// refusal of the computer, and never takes an existing registration away: an unticked box leaves
+/// what is installed, as the driver's does, and the upgrade still renews it.
+#[must_use]
+pub const fn decide_with_choice(
+    input: FromInstallerInput,
+    choice: ItemChoice,
+) -> FromInstallerAction {
+    use FromInstallerAction::{NoopDeclined, NoopEnsureState, Register};
+    let own = decide_from_installer(input);
+    if !matches!(own, Register | NoopEnsureState) || input.existing_registration {
+        return own;
+    }
+    match choice {
+        ItemChoice::Auto => own,
+        ItemChoice::On => Register,
+        ItemChoice::Off => NoopDeclined,
+        ItemChoice::Keep => NoopEnsureState,
+    }
+}
+
+/// Why this computer cannot run the APO, as a short code, or `None`: the refusals of `register`,
+/// `plan`'s and the installers' page's.
+#[must_use]
+pub fn host_refusal(host: &HostFacts) -> Option<&'static str> {
+    if !is_windows_11(host.windows_build) {
+        return Some("windows_10");
+    }
+    match host.native_arch {
+        NativeArch::Arm64 => Some("arm64"),
+        NativeArch::Other => Some("not_x64"),
+        NativeArch::X64 if host.sac_enforcing => Some("smart_app_control"),
+        NativeArch::X64 if host.console_user_sid.is_none() => Some("console_sid_missing"),
+        NativeArch::X64 => None,
     }
 }
 
@@ -668,7 +709,6 @@ pub fn dll_path(program_files: &std::path::Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
     use crate::cli::parse_record_id;
-    use crate::os::{FxValue, NativeArch};
 
     fn endpoint() -> EndpointSnapshot {
         EndpointSnapshot {
@@ -1017,6 +1057,73 @@ mod tests {
             }),
             FromInstallerAction::Register
         );
+    }
+
+    #[test]
+    fn the_users_choice_is_stronger_than_the_table_but_not_than_the_computer() {
+        use FromInstallerAction::{
+            CleanupSac, NoopDeclined, NoopEnsureState, NoopUnsupported, Register,
+        };
+        let due = FromInstallerInput {
+            win11: true,
+            x64: true,
+            sac: false,
+            driver_outcome: DriverOutcome::NotRun,
+            pnp_fxsound_working: false,
+            existing_registration: false,
+            removed_by_user: false,
+            saved_mode: SavedAudioMode::Auto,
+            default_on: true,
+        };
+        let with_driver = FromInstallerInput {
+            driver_outcome: DriverOutcome::Code(0),
+            ..due
+        };
+        let removed = FromInstallerInput {
+            removed_by_user: true,
+            ..due
+        };
+        let cable = FromInstallerInput {
+            saved_mode: SavedAudioMode::Other,
+            ..due
+        };
+        let existing = FromInstallerInput {
+            existing_registration: true,
+            ..with_driver
+        };
+        let win10 = FromInstallerInput {
+            win11: false,
+            ..due
+        };
+        let arm = FromInstallerInput { x64: false, ..due };
+        let sac = FromInstallerInput { sac: true, ..due };
+        let sac_existing = FromInstallerInput {
+            existing_registration: true,
+            ..sac
+        };
+        for (input, on, off, keep) in [
+            (due, Register, NoopDeclined, NoopEnsureState),
+            (with_driver, Register, NoopDeclined, NoopEnsureState),
+            (removed, Register, NoopDeclined, NoopEnsureState),
+            (cable, Register, NoopDeclined, NoopEnsureState),
+            (existing, Register, Register, Register),
+            (win10, NoopUnsupported, NoopUnsupported, NoopUnsupported),
+            (arm, NoopUnsupported, NoopUnsupported, NoopUnsupported),
+            (sac, NoopUnsupported, NoopUnsupported, NoopUnsupported),
+            (sac_existing, CleanupSac, CleanupSac, CleanupSac),
+        ] {
+            assert_eq!(decide_with_choice(input, ItemChoice::On), on, "{input:?}");
+            assert_eq!(decide_with_choice(input, ItemChoice::Off), off, "{input:?}");
+            assert_eq!(
+                decide_with_choice(input, ItemChoice::Keep),
+                keep,
+                "{input:?}"
+            );
+            assert_eq!(
+                decide_with_choice(input, ItemChoice::Auto),
+                decide_from_installer(input)
+            );
+        }
     }
 
     #[test]
