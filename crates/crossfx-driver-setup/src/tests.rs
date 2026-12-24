@@ -263,12 +263,7 @@ fn t_u3_the_link_flags_are_the_hardening_crates() {
 /// `main.rs` has no tests and calls nothing of newdev.dll, so the harness would warn too.
 #[test]
 fn every_delay_loaded_dll_is_called() {
-    let code = [
-        include_str!("win.rs"),
-        include_str!("win_defaults.rs"),
-        include_str!("../../crossfx-policy/src/lib.rs"),
-    ]
-    .concat();
+    let code = [include_str!("win.rs"), include_str!("win_defaults.rs")].concat();
     let calls = |dll: &str| -> &[&str] {
         match dll {
             "newdev.dll" => &[
@@ -279,7 +274,6 @@ fn every_delay_loaded_dll_is_called() {
             "msi.dll" => &["MsiEnumRelatedProductsW(", "MsiGetProductInfoExW("],
             "cfgmgr32.dll" => &["CM_Locate_DevNodeW(", "CM_Get_DevNode_Status("],
             "wtsapi32.dll" => &["WTSQuerySessionInformationW("],
-            "propsys.dll" => &["PropVariantToStringAlloc("],
             other => panic!("{other} is delay-loaded, but this test names no call of it"),
         }
     };
