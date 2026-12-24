@@ -995,10 +995,10 @@ pub const fn mic_path_pc_sound_requires_cable(facts: &MicApoFacts) -> bool {
     facts.pc_sound_in_mic
 }
 
-/// One of the two microphone input entries (1.2.1): CrossFX microphone (APO) or a virtual cable.
+/// One of the two microphone input entries (1.2.1): APO for the microphone or a virtual cable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputEntry {
-    /// "CrossFX microphone (APO)" (`apo`): the capture APO in Windows' audio engine.
+    /// "APO" (`apo`), as the entry of the Audio output tab is called: the capture APO in Windows' audio engine.
     Apo,
     /// "Virtual cable" (`cable`): the ordinary microphone lane through a virtual cable.
     Cable,
@@ -1026,11 +1026,13 @@ impl InputEntry {
         }
     }
 
-    /// The entry's English label (a translation key).
+    /// The entry's English label (a translation key) on the Audio input tab. Both tabs call the
+    /// mode "APO": the tab says which sound it is about. A text that stands outside the tabs must
+    /// say so itself ("APO for the microphone").
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Apo => "CrossFX microphone (APO)",
+            Self::Apo => "APO",
             Self::Cable => "Virtual cable",
         }
     }

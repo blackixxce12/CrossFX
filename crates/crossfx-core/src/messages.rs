@@ -1166,7 +1166,7 @@ pub enum UiToAudio {
     /// (`crossfx_audio::StartOptions::audio_mode`).
     SetAudioMode(crate::AudioMode),
     /// The microphone's audio input choice under Settings > Experimental > Audio input, or with
-    /// `--audio-input-mode` (Windows only; 1.2.1): `auto`, `apo` ("CrossFX microphone (APO)") or
+    /// `--audio-input-mode` (Windows only; 1.2.1): `auto`, `apo` (APO for the microphone) or
     /// `cable` (virtual cable), independent of the output sound mode. The engine resolves it on
     /// its input facts ([`crate::audio_mode::resolve_input`]) and answers with
     /// [`AudioToUi::AudioInput`] when the resolution changes. Linux takes it and ignores it.

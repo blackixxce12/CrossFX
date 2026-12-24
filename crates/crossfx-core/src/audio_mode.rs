@@ -147,7 +147,7 @@ impl Serialize for AudioMode {
 }
 
 /// The microphone's audio input choice (`audio_input_mode` in `settings.toml`, 1.2.1): `auto`,
-/// `apo` ("CrossFX microphone") or `cable` (virtual cable). It is independent of the output
+/// `apo` (APO for the microphone) or `cable` (virtual cable). It is independent of the output
 /// [`AudioMode`]; `auto` keeps the 1.2.0 rule (a free cable wins; on an APO output the capture
 /// APO is chosen when the selected microphone is eligible), and an explicit `apo` wins over an
 /// installed cable. Unknown values are kept verbatim and run as `auto`.
@@ -156,7 +156,7 @@ pub enum AudioInputMode {
     /// "Choose automatically" (`auto`): no explicit choice.
     #[default]
     Auto,
-    /// "CrossFX microphone (APO)" (`apo`).
+    /// "APO" on the Audio input tab (`apo`).
     Apo,
     /// "Virtual cable" (`cable`).
     Cable,

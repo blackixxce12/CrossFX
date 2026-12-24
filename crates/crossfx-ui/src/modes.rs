@@ -326,7 +326,7 @@ pub const AUDIO_INPUT_DETAILS_TITLE: &str = "Audio input details";
 /// The output panel's Microphone line (1.2.1): the microphone is chosen in the Audio input tab.
 const OUTPUT_INPUT_CHOSEN: &str = "Chosen in Audio input";
 const OUTPUT_INPUT_LONG: &str = "Choose the microphone path in Settings > Experimental > Audio \
-                                 input: CrossFX microphone (APO) or Virtual cable.";
+                                 input: APO or Virtual cable.";
 /// The Audio input details paragraphs and values.
 const INPUT_DETAILS_APO: &str = "CrossFX's microphone effect in Windows' audio engine on the \
                                  selected eligible microphone, independent of the output mode. \
@@ -1432,14 +1432,28 @@ pub fn input_reason_of(reason: InputReason, microphone: Option<&str>) -> String 
 /// Notice N7 for an input choice that cannot run and the entry used instead.
 #[must_use]
 pub fn input_n7(unavailable: InputUnavailable, effective: InputEntry) -> String {
-    let chosen = input_entry_label(unavailable.entry);
-    let instead = input_entry_label(effective);
+    let chosen = input_entry_name(unavailable.entry);
+    let instead = input_entry_name(effective);
     let reason = input_reason_label(unavailable.reason);
     let reason = reason.trim_end_matches('.');
     tr_args(N7, &[&chosen, &instead, reason])
 }
 
 /// One of the Audio input tab's seven captioned lines (1.2.1).
+/// The input entry `apo` outside the Audio input tab, where "APO" alone could be the output's.
+pub const APO_FOR_THE_MICROPHONE: &str = "APO for the microphone";
+/// The input entry `cable` there, for the same reason.
+pub const CABLE_FOR_THE_MICROPHONE: &str = "Virtual cable for the microphone";
+
+/// An input entry's name in a text that stands outside the Audio input tab (a notice), translated.
+#[must_use]
+pub fn input_entry_name(entry: InputEntry) -> String {
+    match entry {
+        InputEntry::Apo => tr(APO_FOR_THE_MICROPHONE),
+        InputEntry::Cable => tr(CABLE_FOR_THE_MICROPHONE),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputLine {
     /// What must be installed.
@@ -2328,7 +2342,8 @@ mod tests {
         }
         assert_eq!(
             input_entry_label(InputEntry::Apo),
-            "CrossFX microphone (APO)"
+            entry_label(Entry::Apo),
+            "both tabs name the mode the same"
         );
         assert_eq!(input_entry_label(InputEntry::Cable), "Virtual cable");
         assert_eq!(
@@ -2337,6 +2352,8 @@ mod tests {
         );
         assert_eq!(
             input_value(InputEntry::Cable, InputLine::EchoReference),
+        // The owner's rule: one name of the mode on both tabs.
+        assert_eq!(input_entry_label(InputEntry::Apo), "APO");
             "As set in Microphone settings"
         );
     }
@@ -3546,8 +3563,11 @@ mod tests {
             },
             InputEntry::Cable,
         );
-        assert!(text.contains("CrossFX microphone (APO)"), "{text}");
-        assert!(text.contains("Virtual cable"), "{text}");
+        assert!(text.contains("“APO for the microphone”"), "{text}");
+        assert!(
+            text.contains("“Virtual cable for the microphone”"),
+            "{text}"
+        );
         assert!(text.contains("Windows 11 only."), "{text}");
         assert!(!text.contains("only.."), "{text}");
 
@@ -3559,7 +3579,7 @@ mod tests {
         let pane = input_pane(&crossfx_core::AudioInputMode::Auto, facts);
         let apo = input_details(InputEntry::Apo, &pane);
         assert_eq!(apo.title, "Audio input details");
-        assert_eq!(apo.heading.as_deref(), Some("CrossFX microphone (APO)"));
+        assert_eq!(apo.heading.as_deref(), Some("APO"));
         assert!(
             apo.blocks[0].text.contains("Windows"),
             "{}",

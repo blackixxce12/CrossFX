@@ -94,15 +94,15 @@ pub enum NoticeLink {
     /// button of the offer after the original FxSound is gone.
     InstallDriver,
     /// "Audio input:": opens Settings > Experimental > Audio input (1.2.1), where the microphone
-    /// path is chosen between CrossFX microphone (APO) and a virtual cable.
+    /// path is chosen between APO for the microphone and a virtual cable.
     AudioInput,
 }
 
 /// The button that opens Settings > Experimental > Audio input ([`NoticeLink::AudioInput`]).
 pub const AUDIO_INPUT_BUTTON: &str = "Audio input:";
 /// What that button does, on hover.
-pub const AUDIO_INPUT_NOTE: &str = "Choose how the microphone is processed: CrossFX microphone \
-                                    (APO) or a virtual cable.";
+pub const AUDIO_INPUT_NOTE: &str = "Choose how the microphone is processed: with APO or \
+                                    through a virtual cable.";
 /// The button that installs the FxSound driver CrossFX's setup carries ([`NoticeLink::InstallDriver`]).
 pub const INSTALL_DRIVER_BUTTON: &str = "Install driver";
 /// What it does, on hover.

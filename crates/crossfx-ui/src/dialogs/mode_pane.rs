@@ -2474,7 +2474,8 @@ mod tests {
         let frame = harness.frame(&output, vec![]);
         assert!(frame.texts.iter().any(|t| t == "Audio output"));
         assert!(frame.texts.iter().any(|t| t == "Audio input"));
-        assert!(!frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"));
+        // Entry 1 of the output list alone: the input one is not drawn on this tab.
+        assert_eq!(frame.texts.iter().filter(|t| *t == "APO").count(), 1);
 
         assert_eq!(
             harness.click(&output, rects.input_tab.center(), PointerButton::Primary),
@@ -2485,11 +2486,7 @@ mod tests {
         let mut input = output.clone();
         input.experimental_audio_tab = crate::dialogs::settings::AudioTab::Input;
         let frame = harness.frame(&input, vec![]);
-        assert!(
-            frame.texts.iter().any(|t| t == "CrossFX microphone (APO)"),
-            "{:?}",
-            frame.texts
-        );
+        assert!(frame.texts.iter().any(|t| t == "APO"), "{:?}", frame.texts);
         assert!(frame.texts.iter().any(|t| t == "Virtual cable"));
         assert!(
             frame

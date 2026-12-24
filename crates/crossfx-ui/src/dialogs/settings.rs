@@ -4269,8 +4269,8 @@ pub fn capture_meters_note(meters: crossfx_core::apo::CaptureMetersState) -> Opt
 
 /// The no-cable notice where the capture APO is supported: APO mode processes the microphone
 /// without a cable.
-pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone through a virtual cable \
-                                               (VB-CABLE) or with CrossFX microphone (APO). \
+pub const MICROPHONE_NEEDS_CABLE_APO: &str = "Process the microphone with APO or through a \
+                                               virtual cable (VB-CABLE). \
                                                Choose in Settings > Experimental > Audio input.";
 
 /// Whether no cable can be chosen for the microphone, preferring the capture APO wording where

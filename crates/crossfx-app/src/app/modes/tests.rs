@@ -3298,7 +3298,7 @@ fn input_n7_is_raised_once_per_unavailable_choice() {
     tell_input(&mut a, &AudioInputMode::Apo, win10);
     let n7 = notices(&a.drain_events());
     assert_eq!(n7.len(), 1, "{n7:?}");
-    assert!(n7[0].contains("CrossFX microphone (APO)"), "{n7:?}");
+    assert!(n7[0].contains("“APO for the microphone”"), "{n7:?}");
     assert!(n7[0].contains("Virtual cable"), "{n7:?}");
     // An unrelated reason moving does not repeat N7; returning to a running choice and back does.
     let mut moved = win10;
