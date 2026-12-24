@@ -324,8 +324,8 @@ fn an_effect_that_works_twice_is_told_once_a_run_after_ten_seconds_in_front() {
     assert_eq!(
         up(&app),
         Some(
-            "Voice Clarity already cleans the microphone Microphone. Switch off either Voice \
-             Clarity or CrossFX's noise reduction."
+            "Windows reports Voice Clarity on for the microphone Microphone, so the voice may be \
+             cleaned twice. Switch Voice Clarity off for it."
         )
     );
     assert_eq!(
