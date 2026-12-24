@@ -10,7 +10,9 @@ use crossfx_core::DeviceDirection;
 use crossfx_core::cable_names::{self, CableNames, Journal, Lanes, Wish};
 use crossfx_core::messages::AudioToUi;
 
-use super::endpoints::{self, Endpoint, VirtualDevice, VirtualKind};
+// Virtual Audio Cable's lines are the user's to name in its own control panel, and are paired by
+// those names: CrossFX names VB-Audio's cables alone.
+use super::endpoints::{self, Endpoint, VirtualDevice, VirtualKind, is_vb_audio};
 use super::{Engine, Lane, System};
 
 /// What the names were last looked at for.
@@ -35,12 +37,6 @@ impl Naming {
         self.wish = Some(wish);
         self.seen = None;
     }
-}
-
-/// Whether a cable of `kind` is one of VB-Audio's, the only ones CrossFX names: Virtual Audio
-/// Cable's lines are the user's to name in its own control panel, and are paired by those names.
-const fn is_vb_audio(kind: VirtualKind) -> bool {
-    matches!(kind, VirtualKind::VbCable | VirtualKind::VbAudioCable)
 }
 
 impl<S: System> Engine<S> {
@@ -391,6 +387,54 @@ mod tests {
         let (mut now, _) = named(&before, &expected, true);
         recognise_by(&mut now, || [Journal::default(), Journal::default()]);
         assert_eq!(chosen(&now), expected);
+    }
+
+    /// The PC's sound never comes into the microphone, whichever endpoints of the speakers' cable
+    /// have lost their adapter's name, their devnode or their record: every combination, with one
+    /// cable and with two.
+    #[test]
+    fn the_microphone_is_never_given_the_speakers_cable() {
+        let mut kept = 0;
+        for second in [false, true] {
+            let mut was = whole_cable();
+            if second {
+                was.extend(second_whole_cable());
+            }
+            let cable_of = |id: &str| {
+                let endpoint = was.iter().find(|e| e.id == id).expect("listed");
+                endpoint.interface_name.clone()
+            };
+            // Which of the first cable's three endpoints has its name hidden, its devnode unread
+            // and its record kept.
+            for bits in 0..512_u32 {
+                let bit = |at: usize| bits & (1 << at) != 0;
+                let mut now = was.clone();
+                let mut journal = Journal::default();
+                for at in 0..3 {
+                    let name = [OUTPUT, OUTPUT, INPUT][at];
+                    if bit(at) {
+                        now[at] = called(&was[at], name, true);
+                    }
+                    if bit(at + 3) {
+                        now[at].parent = None;
+                    }
+                    if bit(at) && bit(at + 6) {
+                        journal.entries.extend(record(&was[at], name, true));
+                    }
+                }
+                recognise_by(&mut now, || [journal, Journal::default()]);
+                let (speakers, microphone) = chosen(&now);
+                if let Some((way_in, way_out)) = microphone {
+                    let speakers = speakers.expect("the speakers choose first");
+                    kept += 1;
+                    let way_out = way_out.expect("a way out");
+                    assert!(second, "{bits:09b}");
+                    assert_ne!(cable_of(&way_in), cable_of(&speakers), "{bits:09b}");
+                    assert_ne!(cable_of(&way_out), cable_of(&speakers), "{bits:09b}");
+                }
+            }
+        }
+        assert!(kept > 400, "a second cable is the microphone's: {kept}");
     }
 
     /// The names and the adapter's gone, as the second switch leaves them, two cables are still two

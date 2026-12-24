@@ -444,6 +444,12 @@ pub(crate) fn device_of(id: &str, endpoints: &[Endpoint]) -> Vec<String> {
     sides
 }
 
+/// Whether a cable of `kind` is one of VB-Audio's, the only ones CrossFX names
+/// (`super::cable_names`).
+pub(crate) const fn is_vb_audio(kind: VirtualKind) -> bool {
+    matches!(kind, VirtualKind::VbCable | VirtualKind::VbAudioCable)
+}
+
 /// Whether two endpoints of VB-Audio's are of one cable: by the devnode behind them, which no name
 /// changes, else by the adapters' names. `None` when neither can say.
 pub(crate) fn one_cable(a: &Endpoint, b: &Endpoint) -> Option<bool> {
@@ -456,19 +462,27 @@ pub(crate) fn one_cable(a: &Endpoint, b: &Endpoint) -> Option<bool> {
 
 /// The recording side of the cable whose playback side is `render`: the recording endpoint of the
 /// same kind and the same adapter — and, when the adapter has several (Virtual Audio Cable's
-/// lines share one), of the same description too. `None` for FxSound's driver, whose recording
-/// endpoints record nothing it plays, and for a cable whose recording side is disabled.
+/// lines share one), of the same description too. VB-Audio's cables are told apart by the devnode
+/// first ([`one_cable`]): their adapter's name may be hidden on one side alone. `None` for FxSound's
+/// driver, whose recording endpoints record nothing it plays, and for a cable whose recording side
+/// is disabled.
 pub(crate) fn capture_twin<'a>(
     render: &Endpoint,
     endpoints: &'a [Endpoint],
 ) -> Option<&'a Endpoint> {
     let kind = render.virtual_kind().filter(|kind| kind.is_cable())?;
+    let same = |endpoint: &Endpoint| {
+        is_vb_audio(kind)
+            .then(|| one_cable(render, endpoint))
+            .flatten()
+            .unwrap_or_else(|| endpoint.adapter().eq_ignore_ascii_case(render.adapter()))
+    };
     let same_adapter: Vec<&Endpoint> = endpoints
         .iter()
         .filter(|endpoint| {
             endpoint.direction == DeviceDirection::Input
                 && endpoint.virtual_kind() == Some(kind)
-                && endpoint.adapter().eq_ignore_ascii_case(render.adapter())
+                && same(endpoint)
         })
         .collect();
     match same_adapter.as_slice() {
@@ -704,14 +718,24 @@ pub(crate) fn plan(
         .map(|device| device.render.clone());
     // The recording side of the cable the output lane is on: another playback endpoint into it is
     // the same cable.
-    let taken_twin = taken.as_deref().and_then(|render| {
-        endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == render)
-            .and_then(|render| capture_twin(render, endpoints))
-            .map(|twin| twin.id.clone())
-    });
-    let other_cable = |twin: &Endpoint| taken_twin.as_deref() != Some(twin.id.as_str());
+    let taken_from = taken
+        .as_deref()
+        .and_then(|render| endpoints.iter().find(|endpoint| endpoint.id == render));
+    let taken_twin = taken_from
+        .and_then(|render| capture_twin(render, endpoints))
+        .map(|twin| twin.id.clone());
+    // Without that side, a cable of VB-Audio's that nothing tells from the output lane's may be it:
+    // the PC's sound in the microphone is worse than no microphone.
+    let in_doubt = |twin: &Endpoint| {
+        taken_twin.is_none()
+            && taken_from.is_some_and(|taken| {
+                taken.virtual_kind().is_some_and(is_vb_audio)
+                    && twin.virtual_kind() == taken.virtual_kind()
+                    && one_cable(taken, twin) != Some(false)
+            })
+    };
+    let other_cable =
+        |twin: &Endpoint| taken_twin.as_deref() != Some(twin.id.as_str()) && !in_doubt(twin);
     let free = |&&(kind, endpoint): &&(VirtualKind, &Endpoint)| {
         kind.is_cable() && taken.as_deref() != Some(endpoint.id.as_str()) && !in_use(&endpoint.id)
     };
