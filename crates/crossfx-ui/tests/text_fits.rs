@@ -2466,7 +2466,7 @@ fn own_pages(
     String,
     crossfx_ui::dialogs::output_calibration::OutputCalibrationView,
 )> {
-    use crossfx_ui::dialogs::output_calibration::{OcPage, subwoofer};
+    use crossfx_ui::dialogs::output_calibration::{OcPage, mic_file, subwoofer};
     let mic = format!("{} (USB)", i18n::tr("Microphone"));
     let mut pages = Vec::new();
     for (index, page) in subwoofer::fullest(&mic).into_iter().enumerate() {
@@ -2474,6 +2474,12 @@ fn own_pages(
         view.message = Some(i18n::tr(subwoofer::SUB_TOO_FAR));
         view.subwoofer_page = Some(page);
         pages.push((format!("subwoofer {index}"), view));
+    }
+    for (index, page) in mic_file::fullest(&mic).into_iter().enumerate() {
+        let mut view = base(OcPage::MicFile);
+        view.message = Some(i18n::tr(mic_file::FULL_NEEDS_FILE));
+        view.mic_file_page = Some(page);
+        pages.push((format!("microphone file {index}"), view));
     }
     pages
 }

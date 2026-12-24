@@ -29,7 +29,7 @@ mod testing;
 
 pub use catalogue::{CatalogueAction, CatalogueView};
 pub use hearing::{HearingAction, HearingView};
-pub use mic_file::{MicFileAction, MicFileView};
+pub use mic_file::{FullRangeResult, FullRangeView, MicFileAction, MicFileInfo, MicFileView};
 pub use subwoofer::{SubwooferAction, SubwooferResult, SubwooferView};
 
 use super::{

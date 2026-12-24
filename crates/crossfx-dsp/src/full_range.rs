@@ -861,7 +861,8 @@ mod tests {
         broken.right_db[30] = f32::NAN;
         assert!(analyse(&[good.clone(), broken], whole).is_none());
         assert!(
-            !analyse(&[good.clone()], |_| Some(f32::NAN)).is_some_and(|found| found.corrects())
+            !analyse(std::slice::from_ref(&good), |_| Some(f32::NAN))
+                .is_some_and(|found| found.corrects())
         );
         assert!(analyse(&[good], whole).is_some_and(|found| !found.corrects()));
     }

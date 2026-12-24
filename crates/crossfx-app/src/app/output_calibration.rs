@@ -370,6 +370,7 @@ impl App {
             ask_socket: cfg!(windows) && !self.has_headphones_sibling(device),
             mics,
             default_mic,
+            mic_files: self.settings.mic_calibrations.clone(),
             muted: params.mute,
             effect_outdated: self.apo_effect_outdated(),
             power_off: self.power_ends_the_lane(),
@@ -419,6 +420,14 @@ impl App {
                         .output_calibrations
                         .retain(|known| !known.is_for(&device, &port));
                     self.output_calibrations_changed();
+                }
+                Command::KeepMicFile(entry) => {
+                    crossfx_core::mic_file::keep(&mut self.settings.mic_calibrations, entry);
+                    self.settings_dirty = true;
+                }
+                Command::RemoveMicFile(device) => {
+                    (self.settings.mic_calibrations).retain(|known| known.device != device);
+                    self.settings_dirty = true;
                 }
                 Command::Close => self.output_calibration = None,
                 Command::Compared(entry, compare) => {

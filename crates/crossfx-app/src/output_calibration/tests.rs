@@ -928,6 +928,7 @@ fn the_pages_still_to_come_are_not_offered() {
     let (mut wizard, now) = open(stereo());
     let made = Offers {
         subwoofer: true,
+        mic_file: true,
         ..Offers::default()
     };
     assert_eq!(wizard.view().offers, made);

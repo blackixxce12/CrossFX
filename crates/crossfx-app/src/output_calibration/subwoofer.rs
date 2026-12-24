@@ -315,8 +315,8 @@ impl Wizard {
         Vec::new()
     }
 
-    /// The entry the alignment goes into: what is saved, not what another page left unsaved.
-    fn sub_entry(&self) -> OutputCalibration {
+    /// The entry the alignment, or the full range, goes into: what is saved, not what another page left unsaved.
+    pub(super) fn sub_entry(&self) -> OutputCalibration {
         let saved = self.saved.as_ref();
         fresh_draft(&self.device, &self.port, saved, &self.context.name)
     }
