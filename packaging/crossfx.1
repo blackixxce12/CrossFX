@@ -919,6 +919,24 @@ again. While no browser script has ever connected the mode stays as it is and
 CrossFX says that the script is needed. Refused while the speed modes are
 hidden, and not together with
 .BR \-\-speed\-mode .
+.TP
+.BI \-\-speed\-rate= RATE
+The speed of a speed mode, such as 0.8 or 1.25: of the one
+.B \-\-speed\-mode
+names on the same line, else of the one in use; saved. Slowed and Slowed + Reverb
+take 0.5 to 0.95 and Speed 1.05 to 1.5, in steps of 0.01; with Settings \(->
+Browser \(-> Wider speed range on, which this option does not turn on, they go
+from 0.25 and up to 4. Anything outside is refused, and so is a speed for Normal,
+which has none of its own. Refused while the speed modes are hidden, and not
+together with
+.BR \-\-next\-speed\-mode .
+.TP
+.BI \-\-keep\-pitch= 0|1|toggle
+Keep voices and music at their own pitch while a speed mode changes the speed
+(also
+.BR on " and " off ),
+as Settings \(-> Browser \(-> Keep the original pitch does; saved. Refused while
+the speed modes are hidden.
 .SS Control
 .TP
 .B \-\-status
@@ -2129,7 +2147,8 @@ ListPresets() \(-> s          ListDevices() \(-> s
 SetAppPreset(s app, s direction, s preset)
 ListApps() \(-> s             ForgetDevice(s)
 SetWindowsParity(s level, b force)
-SetSpeedMode(s)            BrowserInstallUrl() \(-> s
+SetSpeedMode(s)            SetSpeedRate(d)
+SetKeepPitch(b)            BrowserInstallUrl() \(-> s
 .EE
 .RE
 .PP
@@ -2179,7 +2198,14 @@ takes it, and the preset by name, or
 or the empty string to have the application follow the lane again.
 .B SetSpeedMode
 is
-.B \-\-speed\-mode
+.BR \-\-speed\-mode ,
+.B SetSpeedRate
+is
+.B \-\-speed\-rate
+for the mode in use,
+.B SetKeepPitch
+is
+.B \-\-keep\-pitch
 and
 .B BrowserInstallUrl
 answers with what

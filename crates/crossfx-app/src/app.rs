@@ -77,7 +77,8 @@ pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
 };
 pub use speed::{
-    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN, WATCH_INTERVAL,
+    REINSTALL_NOTICE, RETRY_INTERVAL, RateRefusal, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
+    WATCH_INTERVAL,
 };
 pub use updates::UPDATE_QUESTION;
 pub use words::Words;
