@@ -368,6 +368,69 @@ fn a_run_that_changes_nothing_leaves_the_record_as_it_was() {
 }
 
 #[test]
+fn a_failed_run_claims_only_what_the_plan_shows_afterwards() {
+    let _guards = alone();
+    let before = || with_vendor(microphone(MIC_GUID, false), None);
+    let after = |device: Vec<DevicePlan>| {
+        Ok(EffectPlan {
+            version: "1.3.0".to_owned(),
+            refusal: None,
+            settings_record: "present".to_owned(),
+            outputs: Vec::new(),
+            microphones: device,
+        })
+    };
+    let mut switched_on = before();
+    switched_on.offers.exclusive.allowed = Some(false);
+    const AS_IT_WAS: &str = "settings stay as they were";
+    const NOT_SO: &str = "was not set up as you chose";
+    for (what, plan, words) in [
+        ("nothing written", after(vec![before()]), AS_IT_WAS),
+        // Written, and then Windows' audio did not start again: neither unchanged nor done, for
+        // the removal task may still take it back.
+        (
+            "all written",
+            after(vec![with_vendor(
+                microphone(MIC_GUID, true),
+                Some(VendorMode::Instead),
+            )]),
+            NOT_SO,
+        ),
+        ("a part written", after(vec![switched_on]), NOT_SO),
+        ("device gone", after(Vec::new()), NOT_SO),
+        ("no plan", Err(PlanFailure::Unreadable), NOT_SO),
+    ] {
+        for (closed, no_thread) in [(false, false), (true, false), (false, true)] {
+            next_result(ApoHelperResult::Failed(20));
+            set_plan(vec![before()], Vec::new());
+            let mut a = with_microphone("vendor_effects", false, "", &[]);
+            open(&mut a, Side::Microphone);
+            a.tick_effect_setup(INSTEAD);
+            a.apply_effect_setup();
+            *PLAN.lock().expect("plan") = plan.clone();
+            if closed {
+                a.close_effect_setup();
+            }
+            if no_thread {
+                a.effect_setup.spawn = |_| None;
+            }
+            let words = if no_thread { NOT_SO } else { words };
+            wait_for_helper(&mut a);
+            a.poll_effect_setup();
+            let said = notices(&a.drain_events());
+            let about: Vec<_> = said.iter().filter(|text| text.contains("fifine")).collect();
+            assert_eq!(about.len(), 1, "{what}: {said:?}");
+            assert!(about[0].contains(words), "{what}: {said:?}");
+            match note(&a) {
+                Some(SetupNote::Said(text)) => assert!(!closed && text.contains(words), "{what}"),
+                None => assert!(closed, "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_helper_that_is_late_keeps_its_microphone_and_the_others() {
     let _guards = alone();
     next_result(ApoHelperResult::Timeout);

@@ -5,7 +5,8 @@
 //! The helper is asked twice about everything. Before, its `plan --json`, which needs no
 //! administrator and writes nothing, says what can be offered. After a run that ended well it is
 //! asked again, and only what it then shows is called done: the exit code of a run whose
-//! microphone was unplugged meanwhile is "nothing to do".
+//! microphone was unplugged meanwhile is "nothing to do". After a failed one it is asked too: the
+//! helper may have failed at the last step, with what was ticked already in Windows.
 //!
 //! The device is the one the dialog names, from the tick to the end of the run. A default that
 //! Windows moves while the administrator prompt is up neither redirects the run
@@ -16,7 +17,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{MIC_APO, canonical_endpoint_guid};
 use crossfx_core::apo_offers::{
-    Consent, EffectPlan, PlanFailure, PlanReading, Side, same_endpoint,
+    Consent, DevicePlan, EffectPlan, PlanFailure, PlanReading, Side, same_endpoint,
 };
 use crossfx_core::apo_vendor::{KEEP_MAX, next_keep};
 use crossfx_core::audio_mode::{InputEntry, InputReason};
@@ -135,6 +136,17 @@ struct Asked {
     endpoint: String,
     name: String,
     consent: Consent,
+    /// What the helper's plan showed of the device when it was asked for.
+    before: DevicePlan,
+}
+
+/// What the helper has run for, until the next plan says what came of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ran {
+    asked: Asked,
+    /// It ended with a failure. Whatever the plan shows then is not called done: the microphone
+    /// that was due before is due again, and the removal task may take back what was set up.
+    failed: bool,
 }
 
 /// The state behind the dialog.
@@ -150,7 +162,7 @@ pub struct EffectSetups {
     /// The helper runs for this.
     running: Option<Asked>,
     /// The helper has run for this, and the next plan says what came of it.
-    unchecked: Option<Asked>,
+    unchecked: Option<Ran>,
     /// The microphone that is not set up and was looked up for a former port, and the answer.
     port_of: Option<(String, bool)>,
 }
@@ -415,6 +427,7 @@ impl App {
             endpoint: endpoint.clone(),
             name: open.view.name.clone(),
             consent,
+            before: device.clone(),
         };
         if side == Side::Output && !(self.effect_setup.write_output_due)(endpoint) {
             self.raise_notice(named(NOT_POSSIBLE_NOTICE, &asked.name));
@@ -498,9 +511,13 @@ impl App {
                 .and_then(|plan| plan.device(Side::Microphone, endpoint))
                 .is_some_and(|device| device.offers.previous_port.is_some());
         }
-        let asked = self.effect_setup.unchecked.take();
-        // Without a plan nothing is claimed about the run, either way.
-        let met = asked.as_ref().and_then(|asked| {
+        let (asked, failed) = self
+            .effect_setup
+            .unchecked
+            .take()
+            .map_or((None, false), |ran| (Some(ran.asked), ran.failed));
+        // Without a plan nothing is claimed about a run that ended well, either way.
+        let met = asked.as_ref().filter(|_| !failed).and_then(|asked| {
             let plan = answer.as_ref().ok()?;
             Some(
                 plan.device(asked.side, &asked.endpoint)
@@ -524,6 +541,23 @@ impl App {
                 open.view.ticked = Consent::default();
                 open.view.note = Some(SetupNote::Done);
             }
+        }
+        if let Some(asked) = asked.as_ref().filter(|_| failed) {
+            // Only a plan that shows the device as it was can promise that nothing was changed.
+            let untouched = answer
+                .as_ref()
+                .is_ok_and(|plan| plan.device(asked.side, &asked.endpoint) == Some(&asked.before));
+            log::info!(
+                "the APO choices for {}: failed, untouched: {untouched}",
+                asked.endpoint
+            );
+            let words = if untouched {
+                NOT_POSSIBLE_NOTICE
+            } else {
+                NOT_AS_ASKED_NOTICE
+            };
+            self.said_of_effect_setup(words, asked);
+            return;
         }
         let (Some(asked), Some(met)) = (asked, met) else {
             return;
@@ -561,8 +595,8 @@ impl App {
         }
     }
 
-    /// The helper has ended. Returns whether the notice about its result was raised here: a run
-    /// with choices has words of its own for a refusal and a failure.
+    /// The helper has ended. Returns whether the notice about its result is raised from here: a
+    /// run with choices has words of its own for a refusal and, once the plan is read, a failure.
     pub(super) fn effect_run_ended(&mut self, result: &ApoHelperResult) -> bool {
         // Whatever the run did to a microphone, the former port is another question now.
         self.effect_setup.port_of = None;
@@ -570,7 +604,10 @@ impl App {
         let mut said = false;
         if let Some(asked) = asked {
             if result.succeeded() {
-                self.effect_setup.unchecked = Some(asked);
+                self.effect_setup.unchecked = Some(Ran {
+                    asked,
+                    failed: false,
+                });
             } else if !asked.consent.is_empty() {
                 match result {
                     ApoHelperResult::Refused => {
@@ -579,7 +616,10 @@ impl App {
                         said = true;
                     }
                     ApoHelperResult::Failed(20) => {
-                        self.said_of_effect_setup(NOT_POSSIBLE_NOTICE, &asked);
+                        self.effect_setup.unchecked = Some(Ran {
+                            asked,
+                            failed: true,
+                        });
                         said = true;
                     }
                     _ => {}
