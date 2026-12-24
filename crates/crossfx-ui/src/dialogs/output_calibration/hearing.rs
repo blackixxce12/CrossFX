@@ -61,6 +61,8 @@ pub const NO_SOUND_HEARD_HERE: &str = "No sound was heard. CrossFX's volume does
 pub const TURN_BACK: &str = "If you turn the volume up for the check, turn it back down before you \
                              play music.";
 pub const NOTHING_TO_ADJUST: &str = "Nothing to adjust: your answers are close to even.";
+/// After it, when a check was saved before: closing the page leaves that one as it was.
+pub const EARLIER_KEPT: &str = "The hearing check saved earlier is kept until you remove it.";
 pub const AT_MOST: &str = "The adjustment is at most 6 dB, and no frequency gets louder than \
                            before; the sound is a little quieter overall.";
 pub const WITHOUT_PROFILE: &str = "Without a headphone profile this also evens out part of the \
@@ -397,6 +399,9 @@ fn result(page: &mut Page<'_, '_>, view: &HearingView) {
     page.heading(&tr(HEARING_CHECK));
     if view.even {
         page.words(&tr(NOTHING_TO_ADJUST), 2.0);
+        if view.saved {
+            page.words(&tr(EARLIER_KEPT), 2.0);
+        }
     } else {
         graph(page, view);
         page.words(&tr(AT_MOST), 3.0);
@@ -639,7 +644,7 @@ pub fn every_stage() -> Vec<(&'static str, HearingView)> {
 
 /// The words of the page and the lines it gives each, for the test over every language.
 #[cfg(test)]
-pub(super) const WORDS: [(&str, usize); 16] = [
+pub(super) const WORDS: [(&str, usize); 17] = [
     (NOT_MEDICAL, 3),
     (NOT_EACH_EAR, 1),
     (SET_VOLUME, 3),
@@ -652,6 +657,7 @@ pub(super) const WORDS: [(&str, usize); 16] = [
     (ONE_EAR_DONE, 2),
     (TURN_BACK, 2),
     (NOTHING_TO_ADJUST, 2),
+    (EARLIER_KEPT, 2),
     (AT_MOST, 3),
     (WITHOUT_PROFILE, 2),
     (SIDES_DIFFER, 3),
@@ -842,6 +848,23 @@ mod tests {
                     "{name}: {action:?} in {reached:?}"
                 );
             }
+        }
+    }
+
+    /// "Nothing to adjust" with an earlier check saved: closing brings that one back, so the page
+    /// says that it is kept (N14-5).
+    #[test]
+    fn even_answers_say_that_an_earlier_check_is_kept() {
+        let ctx = test_context();
+        for saved in [true, false] {
+            let page = HearingView {
+                saved,
+                ..stage("even")
+            };
+            let (_, texts) = frame(&ctx, &page, Vec::new());
+            let says = |words: &str| texts.iter().any(|(text, _)| text == words);
+            assert!(says(NOTHING_TO_ADJUST));
+            assert_eq!(says(EARLIER_KEPT), saved, "{texts:?}");
         }
     }
 
