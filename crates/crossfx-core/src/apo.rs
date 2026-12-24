@@ -526,12 +526,12 @@ impl ApoControlBlob {
         self.budget_frames.checked_sub(frames)
     }
 
-    /// Whether the effect has to process under it: engaged, and either the power is on or
-    /// something plays without it ([`ApoStages::run_without_power`]). The lease is not looked at:
-    /// see [`Self::published_at`].
+    /// Whether the effect has to process under it: engaged, and the power is on, which switches the
+    /// calibration and a test sound with the presets. The lease is not looked at: see
+    /// [`Self::published_at`].
     #[must_use]
     pub fn wants_processing(&self) -> bool {
-        self.engaged && (self.params.power || self.stages.run_without_power(&self.params))
+        self.engaged && self.params.power
     }
 
     /// The least minor version that carries it whole.

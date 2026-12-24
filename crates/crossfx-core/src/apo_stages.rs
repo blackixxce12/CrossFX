@@ -33,7 +33,6 @@ use crate::calibration::{
     Position, ProbePhase, ProbeReport, ProbeSound, ProfileFilter, ProfileSpec, RoomCut, RoomSpec,
     SpeakerSpec, TIMING_GROUP, TimingSpec,
 };
-use crate::messages::{DspCompat, DspParams};
 
 /// Bytes of the v1.2 extension.
 pub const APO_BLOB_STAGES_EXT_LEN: usize = 548;
@@ -109,20 +108,6 @@ impl ApoStages {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
-    }
-
-    /// Whether the effect has to run although `params` have the power off: the calibration of a
-    /// device plays with the power off too (it is the device's, not the presets'), and so does a
-    /// test sound. "Like the original FxSound LLC" plays no calibration.
-    #[must_use]
-    pub fn run_without_power(&self, params: &DspParams) -> bool {
-        let calibration = &self.calibration;
-        self.probe.is_some()
-            || (params.compat != DspCompat::Windows
-                && (calibration.profile.is_some()
-                    || calibration.speakers.is_some()
-                    || calibration.timing.is_some()
-                    || calibration.room.is_some()))
     }
 
     /// Append the extension, [`APO_BLOB_STAGES_EXT_LEN`] bytes.
@@ -783,31 +768,11 @@ mod tests {
     }
 
     #[test]
-    fn the_power_off_keeps_the_calibration_and_a_test_sound_but_not_the_original_s() {
-        let off = DspParams {
-            power: false,
-            ..DspParams::default()
-        };
-        assert!(!ApoStages::default().run_without_power(&off));
-        let soft = ApoStages {
-            soft_stop: true,
-            ..ApoStages::default()
-        };
-        assert!(
-            !soft.run_without_power(&off),
-            "the soft stop is the power's"
-        );
-        let calibrated = ApoStages {
-            probe: None,
-            ..full()
-        };
-        assert!(calibrated.run_without_power(&off));
-        let original = DspParams {
-            compat: DspCompat::Windows,
-            ..off
-        };
-        assert!(!calibrated.run_without_power(&original));
-        assert!(full().run_without_power(&original), "a test sound plays");
+    fn the_power_off_plays_nothing_whatever_the_stages_hold() {
+        let mut blob = blob(full());
+        assert!(blob.engaged && blob.wants_processing());
+        blob.params.power = false;
+        assert!(!blob.wants_processing());
     }
 
     #[test]

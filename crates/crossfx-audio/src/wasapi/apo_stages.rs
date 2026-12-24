@@ -10,8 +10,9 @@
 //! * **An older effect.** Windows keeps the DLL it has loaded until its audio service restarts, so a
 //!   new CrossFX may find the 1.2 effect running: it ignores the extension and plays the presets
 //!   only. The heartbeat says which blob the effect knows; with one that is too old, a sound or a
-//!   measurement is refused with [`ProbeRefusal::EffectOutdated`], and the effect is never kept
-//!   running with the power off for a calibration it would not play.
+//!   measurement is refused with [`ProbeRefusal::EffectOutdated`].
+//! * **The power.** Off, it hands the sound back to Windows as it does everywhere else: the effect is
+//!   disengaged, and neither the calibration nor a test sound plays.
 //! * **A test sound**, the measurement's included. A silent stream into the real device makes Windows
 //!   run the effect although nothing plays (`super::test_sound`, whose stream goes into the virtual
 //!   device). The request is written into the blob only once the effect has answered since then:
@@ -53,7 +54,6 @@ pub(super) struct StagesLink {
     format: Option<(u32, u32, u32)>,
     /// The effect's last heartbeat on an endpoint, however old: which blob it knows.
     heard: Option<(String, ApoHeartbeat)>,
-    heard_at: Option<Instant>,
     request: Option<Request>,
     /// [`ApoProbeArm::id`] of the last request written.
     last_id: u64,
@@ -157,7 +157,6 @@ impl<S: System> Engine<S> {
         // A renewal wakes an effect that is running, and it answers at once rather than within its
         // second; and that answer is read on the next beat.
         self.apo_session.last_push = None;
-        self.apo_stages.heard_at = None;
         self.apo_last_heartbeat_read = None;
     }
 
@@ -241,8 +240,8 @@ impl<S: System> Engine<S> {
         if let Some(target) = target {
             stages.soft_stop = params.power && params.compat != DspCompat::Windows;
             stages.calibration = *self.calibration.spec();
-            if self.apo_stages.request.is_some() || stages.run_without_power(params) {
-                self.hear_apo(target, now);
+            if self.apo_stages.request.is_some() {
+                self.hear_apo(target);
             }
             self.follow_apo_format(target);
         }
@@ -254,13 +253,7 @@ impl<S: System> Engine<S> {
             .and_then(|request| request.sent)
             .map(|(arm, _)| arm);
         self.apo_session.stages = stages;
-        let Some(target) = target else {
-            return false;
-        };
-        // An older effect would only say that it does nothing.
-        params.power
-            || (stages.run_without_power(params)
-                && self.apo_stages.plays_stages(target) == Some(true))
+        target.is_some() && params.power
     }
 
     /// The calibration's place in APO mode ([`Self::tend_apo_stages`]).
@@ -289,24 +282,11 @@ impl<S: System> Engine<S> {
     }
 
     /// Keep the effect's last heartbeat on `target`: the engaged session's, or read here, while the
-    /// effect is not engaged but may be asked for something.
-    fn hear_apo(&mut self, target: &str, now: Instant) {
+    /// effect is asked for something and its blob could not be written yet.
+    fn hear_apo(&mut self, target: &str) {
         if self.apo_session.engaged {
             return;
         }
-        let every = if self.apo_stages.request.is_some() {
-            Duration::ZERO
-        } else {
-            apo::APO_HEARTBEAT_POLL
-        };
-        if self
-            .apo_stages
-            .heard_at
-            .is_some_and(|at| now.saturating_duration_since(at) < every)
-        {
-            return;
-        }
-        self.apo_stages.heard_at = Some(now);
         let heartbeat = self.system.read_apo_heartbeat(target);
         self.note_apo_heartbeat(target, heartbeat);
     }

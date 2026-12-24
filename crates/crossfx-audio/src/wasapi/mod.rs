@@ -4194,8 +4194,7 @@ impl<S: System> Engine<S> {
             None
         };
         let desired_eligible = self.should_engage_apo();
-        // TECH-4: power off disengages rather than sending engaged + power = false, unless the
-        // effect plays the device's calibration or a test sound, which the power does not switch.
+        // TECH-4: power off disengages rather than sending engaged + power = false.
         let desired = self.tend_apo_stages(target.as_deref(), desired_eligible, &params, now);
         let mut disengaged_now: Vec<String> = Vec::new();
 

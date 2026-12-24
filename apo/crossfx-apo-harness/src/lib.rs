@@ -2063,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn a_calibration_plays_with_the_power_off_and_a_test_sound_is_played_once_and_reported() {
+    fn a_calibration_plays_and_a_test_sound_is_played_once_and_reported() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut blob = ApoControlBlob {
             engaged: true,
@@ -2071,7 +2071,7 @@ mod tests {
             renewed_at: now_ft(),
             lease_ms: APO_LEASE_MS,
             params: DspParams {
-                power: false,
+                power: true,
                 ..DspParams::default()
             },
             ..ApoControlBlob::default()

@@ -1720,6 +1720,26 @@ fn sound(generation: u32, device: &str) -> crossfx_core::calibration::ProbeReque
     }
 }
 
+/// The power switch as the app sends it: the parameters and the word on the default.
+fn power(h: &mut Harness, on: bool, params_first: bool) {
+    let params = DspParams {
+        power: on,
+        ..DspParams::default()
+    };
+    if params_first {
+        h.params.write(params);
+        h.tick(Duration::from_millis(33));
+    }
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: on,
+    });
+    if !params_first {
+        h.params.write(params);
+        h.tick(Duration::from_millis(33));
+    }
+}
+
 fn effect_answers(h: &mut Harness, arm: crossfx_core::apo::ApoProbeArm, phase: ProbePhase) {
     let written_at = h.fake().filetime;
     h.fake().apo_probes.insert(
@@ -1825,38 +1845,33 @@ fn an_older_effect_is_told_apart_and_its_status_claims_no_calibration() {
 }
 
 #[test]
-fn a_calibration_keeps_a_new_effect_running_with_the_power_off_and_an_older_one_not() {
+fn the_power_off_disengages_a_calibrated_device_too_and_the_power_on_brings_it_back() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
-    h.params.write(DspParams {
-        power: false,
-        ..DspParams::default()
-    });
     h.start();
     h.send(UiToAudio::SetOutputCalibrations(vec![calibrated()]));
-    h.tick(Duration::from_millis(250));
-    assert!(
-        !h.engine.apo_session.engaged,
-        "nothing is known of the effect"
-    );
-    let now = h.fake().filetime;
-    effect_says(&mut h, heartbeat(ApoAckState::Disengaged, 1, now));
-    h.tick(Duration::from_millis(250));
-    assert!(!h.engine.apo_session.engaged, "1.2 plays no calibration");
-
-    let heartbeat = new_effect(&mut h, ApoAckState::Disengaged);
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
     effect_says(&mut h, heartbeat);
     h.tick(Duration::from_millis(250));
-    assert!(h.engine.apo_session.engaged);
-    let blob = take_writes(&mut h).pop().expect("engaged").1;
-    assert!(blob.engaged && !blob.params.power && !blob.stages.soft_stop);
-    assert!(blob.stages.calibration.speakers.is_some());
+    let on = take_writes(&mut h).pop().expect("engaged").1;
+    assert!(on.engaged && on.stages.calibration.speakers.is_some());
 
-    // Without a calibration the power off disengages, as before.
-    h.send(UiToAudio::SetOutputCalibrations(Vec::new()));
-    h.tick(Duration::from_millis(40));
-    assert!(!h.engine.apo_session.engaged);
-    let off = take_writes(&mut h).pop().expect("disengaged").1;
-    assert!(!off.engaged && off.stages.is_empty());
+    // The parameters and the word on the default, as the power switch sends them, in either order.
+    for params_first in [true, false] {
+        power(&mut h, false, params_first);
+        let off = take_writes(&mut h);
+        assert!(!off.is_empty() && off.iter().all(|(_, blob)| !blob.engaged));
+        for _ in 0..4 {
+            let heartbeat = new_effect(&mut h, ApoAckState::Disengaged);
+            effect_says(&mut h, heartbeat);
+            h.tick(Duration::from_millis(1_000));
+        }
+        assert!(!h.engine.apo_session.engaged);
+        assert!(take_writes(&mut h).is_empty(), "and nothing renews it");
+
+        power(&mut h, true, params_first);
+        let on = take_writes(&mut h).pop().expect("engaged again").1;
+        assert!(on.engaged && on.stages.calibration.speakers.is_some());
+    }
 }
 
 #[test]
@@ -1975,30 +1990,38 @@ fn a_test_sound_nobody_plays_is_given_up_and_a_lost_target_drops_it() {
 }
 
 #[test]
-fn a_test_sound_plays_with_the_power_off_and_carries_the_devices_volume() {
+fn a_test_sound_is_refused_with_the_power_off_and_silence_is_never_started_for_it() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
-    h.params.write(DspParams {
-        power: false,
-        ..DspParams::default()
-    });
+    h.start();
+    power(&mut h, false, true);
+    let _ = h.messages();
+    take_writes(&mut h);
+    h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
+    assert!(h.messages().contains(&AudioToUi::ProbeRefused {
+        generation: 1,
+        reason: ProbeRefusal::Elsewhere,
+    }));
+    h.tick(Duration::from_millis(33));
+    assert!(h.fake().silences.is_empty());
+    assert!(!h.engine.apo_session.engaged && take_writes(&mut h).is_empty());
+}
+
+#[test]
+fn a_test_sound_carries_the_devices_volume() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();
     h.send(UiToAudio::PlayProbe(sound(1, &speakers().id)));
-    assert!(!h.engine.apo_session.engaged);
-    h.tick(Duration::from_millis(33));
-    let heartbeat = new_effect(&mut h, ApoAckState::Disengaged);
+    let heartbeat = new_effect(&mut h, ApoAckState::Processing);
     effect_says(&mut h, heartbeat);
     h.tick(Duration::from_millis(33));
-    let blob = take_writes(&mut h).pop().expect("engaged for the sound").1;
-    assert!(blob.engaged && !blob.params.power);
+    h.tick(Duration::from_millis(33));
+    let blob = take_writes(&mut h).pop().expect("the request is written").1;
     let arm = blob.stages.probe.expect("asked for");
     let volume = h
         .fake()
         .endpoint_level(&speakers().id)
         .map_or(0.0, |level| level.loudest().min(0.0));
     assert_eq!(arm.volume_db, volume);
-    effect_answers(&mut h, arm, ProbePhase::Ended);
-    h.tick(Duration::from_millis(33));
-    assert!(!h.engine.apo_session.engaged, "and off again after it");
 }
 
 #[test]
