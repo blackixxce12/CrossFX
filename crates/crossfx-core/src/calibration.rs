@@ -1764,6 +1764,11 @@ pub enum MeasureRefusal {
     /// Linux: the real output device's own volume stands above 100 %, which would raise the
     /// measurement signal past its cap. Windows has no such check.
     AboveFull,
+    /// The subwoofer's alignment, on a device that has no channel of its own for the subwoofer (or
+    /// no front pair): what plays there cannot be delayed apart from the speakers.
+    NoSubwooferChannel,
+    /// The subwoofer's alignment, on a Bluetooth output: its delay wanders.
+    BluetoothOutput,
 }
 
 impl MeasureRefusal {
@@ -1782,6 +1787,8 @@ impl MeasureRefusal {
             Self::OutputBusy => "output_busy",
             Self::OutputMuted => "output_muted",
             Self::AboveFull => "above_full",
+            Self::NoSubwooferChannel => "no_subwoofer_channel",
+            Self::BluetoothOutput => "bluetooth_output",
         }
     }
 }
@@ -1904,6 +1911,9 @@ pub enum MeasureFault {
     RepeatMismatch,
     /// The device, port or mute changed mid-burst, or the capture stopped early.
     Interrupted,
+    /// The subwoofer was not heard well enough under 60 Hz: it is silent, or the microphone does not
+    /// hear bass.
+    WeakBass,
 }
 
 impl MeasureFault {
@@ -1919,6 +1929,7 @@ impl MeasureFault {
             Self::GainMoved => "gain_moved",
             Self::RepeatMismatch => "repeat_mismatch",
             Self::Interrupted => "interrupted",
+            Self::WeakBass => "weak_bass",
         }
     }
 }
@@ -1997,11 +2008,36 @@ pub struct BassPosition {
     pub marker_db: f32,
 }
 
+/// One run of the subwoofer's alignment: what the microphone heard of the front pair and of the
+/// subwoofer, at the frequencies of `crossfx_dsp::subwoofer::grid()`. Complex values, `[re, im]`: the
+/// two share one clock, so their phases tell the arrivals and the polarity apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubReading {
+    /// The front pair playing the same signal.
+    pub front: Vec<[f32; 2]>,
+    pub sub: Vec<[f32; 2]>,
+    /// The worse of the two sweeps' signal-to-noise ratios, dB.
+    pub snr_db: f32,
+}
+
+/// One place's full-range response: the power of the left and of the right front speaker, dB, at
+/// the frequencies of `crossfx_dsp::full_range::grid()` or, from a recording of a low rate, at as many
+/// of the first of them as it has. Only its shape counts, not its height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullReading {
+    pub left_db: Vec<f32>,
+    pub right_db: Vec<f32>,
+    /// The worst signal-to-noise ratio of the two sweeps' bands, dB.
+    pub snr_db: f32,
+}
+
 /// What a measurement request produced.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeasureOutcome {
     Timing(TimingResult),
     Bass(BassPosition),
+    Sub(SubReading),
+    Full(FullReading),
 }
 
 #[cfg(test)]

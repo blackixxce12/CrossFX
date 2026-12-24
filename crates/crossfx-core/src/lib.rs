@@ -31,6 +31,7 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod identity;
 pub mod messages;
+pub mod mic_file;
 #[cfg(any(feature = "opra", test))]
 pub mod opra;
 pub mod page_tools;

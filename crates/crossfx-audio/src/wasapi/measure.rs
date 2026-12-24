@@ -171,7 +171,8 @@ impl<S: System> Engine<S> {
         } else if self.system.endpoint_raw_support(&request.mic) == Some(false) {
             Some(MeasureRefusal::MicNotRaw)
         } else {
-            output_effect
+            let bluetooth = self.is_bluetooth(&request.device);
+            (self.calibration.measure_refusal(request.kind, bluetooth)).or(output_effect)
         };
         if let Some(reason) = reason {
             log::info!(

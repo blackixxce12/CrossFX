@@ -38,6 +38,7 @@ use crossfx_core::calibration::{
     level_trim, measure_availability,
 };
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::mic_file::MicCalibration;
 use crossfx_core::profile_file::{self, Refusal};
 use crossfx_dsp::correction;
 use crossfx_dsp::measure::{MAX_GAIN_MOVED_DB, MAX_POSITION_MARKER_DB, SNR_LOUDER_DB};
@@ -98,6 +99,10 @@ pub(crate) enum Command {
     StopMeasure {
         generation: u32,
     },
+    /// Keep this microphone's file, in place of the one it had.
+    KeepMicFile(MicCalibration),
+    /// Drop the file of the microphone with this identifier.
+    RemoveMicFile(String),
 }
 
 /// Where a headphone profile's file is found (design §2): opened in the user's browser, never
@@ -311,6 +316,10 @@ pub(crate) struct Context {
     /// The microphones the measurement page offers, and the default one.
     pub mics: Vec<MicOption>,
     pub default_mic: Option<String>,
+    /// The calibration files of microphones, as saved.
+    pub mic_files: Vec<MicCalibration>,
+    /// The rate the output plays at, Hz, as the engine last said; 0 where it is not known.
+    pub output_rate: u32,
     /// The output lane is muted: measurement is refused (`OutputMuted`).
     pub muted: bool,
     /// APO mode with an effect of an older CrossFX still loaded: calibration and measurement do not
@@ -611,6 +620,11 @@ impl Wizard {
                 MeasureKind::Timing { .. } => {
                     if fault {
                         self.timing_fault = Some(MeasureFault::Interrupted);
+                    }
+                }
+                MeasureKind::Bass if self.page == OcPage::MicFile => {
+                    if fault {
+                        commands.extend(self.full_measured(Err(MeasureFault::Interrupted)));
                     }
                 }
                 MeasureKind::Bass => {
@@ -969,6 +983,10 @@ impl Wizard {
             (MeasureKind::Timing { .. }, Err(fault)) => {
                 return self.fail_timing(fault);
             }
+            // A place of the whole range begins with its bass.
+            (MeasureKind::Bass, outcome) if self.page == OcPage::MicFile => {
+                commands.extend(self.full_measured(outcome));
+            }
             (MeasureKind::Bass, Ok(MeasureOutcome::Bass(position))) => {
                 let Some(place) = pending.place.filter(|place| *place < 5) else {
                     if self.restore_bass_retry() {
@@ -996,6 +1014,7 @@ impl Wizard {
                 if candidate.iter().all(Option::is_some) {
                     let collected: Vec<BassPosition> =
                         candidate.iter().flatten().cloned().collect();
+                    let collected = mic_file::without_the_microphone(collected, self.mic_file());
                     match crossfx_dsp::measure::analyse_room(&collected, 48_000.0) {
                         Ok(analysis) => {
                             self.bass_positions = candidate;
@@ -1054,23 +1073,7 @@ impl Wizard {
     /// and normalisation live in `crossfx_dsp::measure`; this checks the positions one by one so
     /// a conflicting placement can simply be measured again without losing the others.
     fn bass_marker_conflicts(&self, place: usize, marker_db: f32) -> bool {
-        if !marker_db.is_finite() || marker_db <= -119.0 {
-            return true;
-        }
-        let mut markers: Vec<f32> = self
-            .bass_positions
-            .iter()
-            .enumerate()
-            .filter(|(index, position)| *index != place && position.is_some())
-            .filter_map(|(_, position)| position.as_ref().map(|position| position.marker_db))
-            .filter(|marker| marker.is_finite())
-            .collect();
-        if markers.is_empty() {
-            return false;
-        }
-        markers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = markers[markers.len() / 2];
-        (marker_db - median).abs() > MAX_POSITION_MARKER_DB as f32
+        marker_conflicts(&self.bass_positions, place, marker_db)
     }
 
     /// The engine refused a measurement request: show why and stop waiting.
@@ -1101,6 +1104,18 @@ impl Wizard {
         if self.measure_pending.is_some() {
             return Some(tr(MEASURING));
         }
+        if let Some(why) = self.measure_refusal_message() {
+            return Some(why);
+        }
+        match self.measure_stage {
+            MeasureStage::Setup => None,
+            MeasureStage::Timing => self.timing_fault.as_ref().map(measure_fault_text),
+            MeasureStage::Bass => self.bass_fault.as_ref().map(measure_fault_text),
+        }
+    }
+
+    /// Why no measurement starts: by what the window knows, or by the engine's answer to the last.
+    fn measure_refusal_message(&self) -> Option<String> {
         if let Some(reason) = self.measure_refusal_now() {
             if reason == MeasureRefusal::SoundModeUnsupported && self.context.original_sound {
                 return Some(tr(ORIGINAL_SOUND));
@@ -1110,14 +1125,16 @@ impl Wizard {
             }
             return Some(measure_refusal_text(&reason));
         }
-        if let Some(reason) = &self.measure_refusal {
-            return Some(measure_refusal_text(reason));
-        }
-        match self.measure_stage {
-            MeasureStage::Setup => None,
-            MeasureStage::Timing => self.timing_fault.as_ref().map(measure_fault_text),
-            MeasureStage::Bass => self.bass_fault.as_ref().map(measure_fault_text),
-        }
+        self.measure_refusal.as_ref().map(measure_refusal_text)
+    }
+
+    /// The device's own volume, not the step, is what limits the last measurement's level: it would
+    /// play no louder a step up.
+    fn measure_volume_limited(&self) -> bool {
+        self.measure_slider_limits
+            .is_some_and(|(generation, limits)| {
+                generation == self.last_measure_generation && limits
+            })
     }
 
     /// The manual delay page's view (K3): one row per layout position except `Mono`, with what
@@ -1196,15 +1213,10 @@ impl Wizard {
                         && self.bass_last_snr_db.is_some_and(|snr| snr < SNR_LOUDER_DB))
             }
         };
-        let volume_limited = self
-            .measure_slider_limits
-            .is_some_and(|(generation, limits)| {
-                generation == self.last_measure_generation && limits
-            });
         let can_louder = !playing
             && local_refusal.is_none()
             && self.step < self.last_step()
-            && !volume_limited
+            && !self.measure_volume_limited()
             && noisy;
         let can_measure =
             !playing && self.measure_stage == MeasureStage::Setup && local_refusal.is_none();
@@ -1338,6 +1350,9 @@ impl Wizard {
                         if self.restore_timing_baseline() {
                             commands.push(self.preview());
                         }
+                    }
+                    MeasureKind::Bass if self.page == OcPage::MicFile => {
+                        commands.extend(self.full_measured(Err(MeasureFault::Interrupted)));
                     }
                     MeasureKind::Bass => {
                         if self.restore_bass_retry() {
@@ -2423,6 +2438,10 @@ impl Wizard {
             self.measure_message()
         } else if self.page == OcPage::Hearing {
             self.hearing_message()
+        } else if self.page == OcPage::Subwoofer {
+            self.sub_message()
+        } else if self.page == OcPage::MicFile {
+            self.mic_file_message()
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.
@@ -2722,6 +2741,26 @@ fn summary(entry: &OutputCalibration) -> Option<String> {
     parts.extend(hearing::summary(entry));
     parts.extend(mic_file::summary(entry));
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// [`Wizard::bass_marker_conflicts`] for `positions`.
+fn marker_conflicts(positions: &[Option<BassPosition>], place: usize, marker_db: f32) -> bool {
+    if !marker_db.is_finite() || marker_db <= -119.0 {
+        return true;
+    }
+    let mut markers: Vec<f32> = positions
+        .iter()
+        .enumerate()
+        .filter(|(index, position)| *index != place && position.is_some())
+        .filter_map(|(_, position)| position.as_ref().map(|position| position.marker_db))
+        .filter(|marker| marker.is_finite())
+        .collect();
+    if markers.is_empty() {
+        return false;
+    }
+    markers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = markers[markers.len() / 2];
+    (marker_db - median).abs() > MAX_POSITION_MARKER_DB as f32
 }
 
 /// Whether `entry` keeps anything of the speakers: a swap, a polarity, a level.

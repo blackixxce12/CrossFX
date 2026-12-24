@@ -13,6 +13,7 @@ pub mod correction;
 pub mod effects;
 pub mod engine;
 pub mod eq;
+pub mod full_range;
 pub mod hearing;
 pub mod input;
 pub mod leveller;
@@ -25,6 +26,7 @@ pub mod smooth;
 pub mod soft_stop;
 pub mod speakers;
 pub mod spectrum;
+pub mod subwoofer;
 
 pub use biquad::{BiquadCoeffs, Real, Section, cascade_db, magnitude};
 pub use effects::{Chain, Effect};

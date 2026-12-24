@@ -239,7 +239,8 @@ pub(super) fn resolve_mic(shared: &Shared, mic: &str) -> Result<String, MeasureR
 /// [`UiToAudio::Measure`]: refused with the closed reason, or starts the temporary capture
 /// worker and the shared workflow. Refusals here: the output lane not on the request's device
 /// and port ([`MeasureRefusal::OutputBusy`]), and the microphone (Bluetooth, CrossFX's own, a
-/// monitor, or not a known input: [`MeasureRefusal::BluetoothMic`]/[`MeasureRefusal::NoCapture`]).
+/// monitor, or not a known input: [`MeasureRefusal::BluetoothMic`]/[`MeasureRefusal::NoCapture`]),
+/// and an output the kind of measurement does not suit (`CalibrationFeed::measure_refusal`).
 /// The window refuses a non-separate-speakers answer, a built-in microphone for built-in
 /// speakers, active device effects and muted output before asking.
 pub(super) fn start(shared: &mut Shared, request: &MeasureRequest, now: Instant) {
@@ -264,7 +265,14 @@ pub(super) fn start(shared: &mut Shared, request: &MeasureRequest, now: Instant)
     } else if full {
         Some(MeasureRefusal::AboveFull)
     } else {
-        resolve_mic(shared, &request.mic).err()
+        let bluetooth = (shared.devices.iter()).any(|device| {
+            device.direction == DeviceDirection::Output
+                && device.name == request.device
+                && (device.bluez.is_bluetooth() || device.bluez_address.is_some())
+        });
+        (shared.calibration)
+            .measure_refusal(request.kind, bluetooth)
+            .or_else(|| resolve_mic(shared, &request.mic).err())
     };
     if let Some(reason) = refusal {
         log::info!(

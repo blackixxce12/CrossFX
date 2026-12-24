@@ -122,8 +122,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{
-    CalibrationSpec, Compare, Listening, MeasureKind, OutputCalibration, PROBE_FLOWING,
-    PROBE_START_LIMIT, Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound, tone_is_known,
+    CalibrationSpec, Compare, Listening, MeasureKind, MeasureRefusal, OutputCalibration,
+    PROBE_FLOWING, PROBE_START_LIMIT, Position, ProbeArm, ProbePhase, ProbeReport, ProbeSound,
+    tone_is_known,
 };
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
@@ -1848,6 +1849,26 @@ impl CalibrationFeed {
         self.place
             .as_ref()
             .is_some_and(|(at, on)| at == device && on == port)
+    }
+
+    /// Why the output the lane plays on cannot be measured for `kind`, whatever the microphone:
+    /// the subwoofer's alignment needs a channel for it beside a front pair, and a delay that stays
+    /// (`bluetooth`: the output's does not). A layout nobody has told yet refuses nothing: the lane
+    /// drops what it cannot play.
+    pub(crate) fn measure_refusal(
+        &self,
+        kind: MeasureKind,
+        bluetooth: bool,
+    ) -> Option<MeasureRefusal> {
+        if kind != MeasureKind::Sub {
+            None
+        } else if bluetooth {
+            Some(MeasureRefusal::BluetoothOutput)
+        } else {
+            let layout = &self.layout;
+            let both = layout.index_of(Position::Lfe).is_some() && layout.front_pair().is_some();
+            (!layout.is_empty() && !both).then_some(MeasureRefusal::NoSubwooferChannel)
+        }
     }
 
     /// The calibration window's preview: `entry` plays in place of the table's entry for its
@@ -5058,11 +5079,110 @@ pub(crate) mod tests {
             tone(Ear::Both, 100),
             ProbeSound::Measure(MeasureKind::Sub),
             ProbeSound::Measure(MeasureKind::Full {
-                channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+                channels: [Some(Position::FrontLeft), None],
             }),
         ] {
             let (heard, phase) = loudest(None, sound, Listening::Speakers, 0);
             assert_eq!((heard, phase), ([0.0; 2], ProbePhase::Dropped), "{sound:?}");
+        }
+    }
+
+    #[test]
+    fn the_new_measurements_play_in_5_1_past_what_is_saved_and_stop_at_once() {
+        let full = MeasureKind::Full {
+            channels: [Some(Position::FrontLeft), Some(Position::FrontRight)],
+        };
+        let play = |kind: MeasureKind, calibrated: bool, stop_after: usize| {
+            let mut wired = wired();
+            let layout = crate::devices::ChannelMap::parse("FL,FR,FC,LFE,RL,RR").expect("5.1");
+            wired.calibration.set_layout(&layout);
+            wired.lanes.output.set_format(48_000.0, 6);
+            wired.lanes.output.set_layout(&layout);
+            if calibrated {
+                let mut entry = OutputCalibration::new("card", "");
+                entry.speakers_on = true;
+                entry.invert.push("LFE".to_owned());
+                entry.levels_db.insert("LFE".to_owned(), -9.0);
+                entry.timing_on = true;
+                entry.delays_ms.insert("FL".to_owned(), 7.0);
+                entry.response_on = true;
+                entry.response_left = vec!["PK 2000 -6 1".to_owned()];
+                wired.calibration.set_table(vec![entry]);
+            }
+            wired.calibration.set_place(Some(("card", "")));
+            wired.calibration.set_rate(48_000.0);
+            wired.lanes.output.begin_pair();
+            wired.lanes.output.set_volume(&[1.0; CHANNELS]);
+            let silence = vec![0_u8; 480 * 6 * 4];
+            let mut heard = Vec::new();
+            for block in 0..1_000 {
+                let Some(dsp) = wired.lanes.output.as_output_mut() else {
+                    unreachable!();
+                };
+                if block == 5 {
+                    dsp.ask_probe(ProbeArm {
+                        generation: 1,
+                        sound: ProbeSound::Measure(kind),
+                        listening: Listening::Speakers,
+                        step: 0,
+                        asked: Instant::now(),
+                        measure: true,
+                    });
+                }
+                if block == stop_after {
+                    dsp.stop_probe();
+                }
+                wired.lanes.output.refresh();
+                let played = wired.lanes.output.process_bytes(&silence, 6);
+                heard.extend_from_slice(played.expect("a block"));
+            }
+            (heard, probe_report(&wired).phase)
+        };
+        for (kind, channels) in [(MeasureKind::Sub, &[0, 1, 3][..]), (full, &[0, 1])] {
+            let (plain, phase) = play(kind, false, usize::MAX);
+            assert_eq!(phase, ProbePhase::Ended);
+            for channel in 0..6 {
+                let plays = (plain.as_chunks::<6>().0.iter()).any(|frame| frame[channel] != 0.0);
+                assert_eq!(plays, channels.contains(&channel), "{kind:?} {channel}");
+            }
+            assert_eq!(play(kind, true, usize::MAX).0, plain, "{kind:?}");
+            // In the first sweep and in the second: gone within 20 ms.
+            for block in [200, 600] {
+                let (stopped, _) = play(kind, false, block);
+                let end = (block + 3) * 480 * 6;
+                let last = &stopped[(block - 2) * 480 * 6..end];
+                assert!(last.iter().any(|&at| at != 0.0), "{kind:?} {block}");
+                assert!(
+                    stopped[end..].iter().all(|&at| at == 0.0),
+                    "{kind:?} {block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_subwoofer_is_aligned_only_where_it_has_a_channel_and_a_delay_that_stays() {
+        let (mut feed, _reader) = CalibrationFeed::new(Vec::new());
+        let sub = MeasureKind::Sub;
+        assert_eq!(feed.measure_refusal(sub, false), None, "not known yet");
+        for (layout, refused) in [
+            ("FL,FR", true),
+            ("FL,FR,LFE", false),
+            ("FL,FR,FC,LFE,RL,RR", false),
+            ("MONO", true),
+            ("FC,LFE", true),
+        ] {
+            feed.set_layout(&crate::devices::ChannelMap::parse(layout).expect("a layout"));
+            assert_eq!(
+                feed.measure_refusal(sub, false),
+                refused.then_some(MeasureRefusal::NoSubwooferChannel),
+                "{layout}"
+            );
+            assert_eq!(
+                feed.measure_refusal(sub, true),
+                Some(MeasureRefusal::BluetoothOutput)
+            );
+            assert_eq!(feed.measure_refusal(MeasureKind::Bass, true), None);
         }
     }
 

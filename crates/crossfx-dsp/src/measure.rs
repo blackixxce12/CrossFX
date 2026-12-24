@@ -53,17 +53,6 @@ use crossfx_core::calibration::{
 
 use crate::room::RoomDesigned;
 
-/// Whether there is a signal for `kind` yet. The full-range sweeps and the subwoofer's alignment have
-/// their place in the settings, the blob and the lane, but no generator and no decoder: until they
-/// do, a request for one is dropped unheard, by the lane and by the effect alike.
-#[must_use]
-pub const fn plays(kind: MeasureKind) -> bool {
-    match kind {
-        MeasureKind::Timing { .. } | MeasureKind::Bass => true,
-        MeasureKind::Full { .. } | MeasureKind::Sub => false,
-    }
-}
-
 // ---- shared signal constants -----------------------------------------------------------------
 
 /// The RMS level of the sweeps and restart markers, dBFS: the same safe starting level as the
@@ -177,12 +166,12 @@ pub const MIN_CAPTURE_RATE_HZ: f64 = 8_000.0;
 pub const MAX_CAPTURE_RATE_HZ: f64 = 384_000.0;
 
 /// Whether `rate` is a finite capture rate the decoder can index safely.
-fn valid_rate(rate: f64) -> bool {
+pub(crate) fn valid_rate(rate: f64) -> bool {
     rate.is_finite() && (MIN_CAPTURE_RATE_HZ..=MAX_CAPTURE_RATE_HZ).contains(&rate)
 }
 
 /// `seconds` converted to a rounded frame count, refusing overflow and non-finite values.
-fn frames_rounded(seconds: f64, rate: f64) -> Option<usize> {
+pub(crate) fn frames_rounded(seconds: f64, rate: f64) -> Option<usize> {
     if !valid_rate(rate) || !seconds.is_finite() || seconds < 0.0 {
         return None;
     }
@@ -194,7 +183,7 @@ fn frames_rounded(seconds: f64, rate: f64) -> Option<usize> {
 }
 
 /// `seconds` converted to a ceiling frame count, refusing overflow and non-finite values.
-fn frames_ceil(seconds: f64, rate: f64) -> Option<usize> {
+pub(crate) fn frames_ceil(seconds: f64, rate: f64) -> Option<usize> {
     if !valid_rate(rate) || !seconds.is_finite() || seconds < 0.0 {
         return None;
     }
@@ -390,59 +379,59 @@ pub fn bass_burst_sample(position: Position, frame: u64, rate: f64) -> f32 {
 // ---- complex FFT ------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Complex {
-    re: f64,
-    im: f64,
+pub(crate) struct Complex {
+    pub(crate) re: f64,
+    pub(crate) im: f64,
 }
 
 impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    pub(crate) const ZERO: Self = Self { re: 0.0, im: 0.0 };
 
-    const fn new(re: f64, im: f64) -> Self {
+    pub(crate) const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
 
-    fn add(self, other: Self) -> Self {
+    pub(crate) fn add(self, other: Self) -> Self {
         Self::new(self.re + other.re, self.im + other.im)
     }
 
-    fn sub(self, other: Self) -> Self {
+    pub(crate) fn sub(self, other: Self) -> Self {
         Self::new(self.re - other.re, self.im - other.im)
     }
 
-    fn mul(self, other: Self) -> Self {
+    pub(crate) fn mul(self, other: Self) -> Self {
         Self::new(
             self.re * other.re - self.im * other.im,
             self.re * other.im + self.im * other.re,
         )
     }
 
-    fn conj(self) -> Self {
+    pub(crate) fn conj(self) -> Self {
         Self::new(self.re, -self.im)
     }
 
-    fn norm2(self) -> f64 {
+    pub(crate) fn norm2(self) -> f64 {
         self.re * self.re + self.im * self.im
     }
 
-    fn abs(self) -> f64 {
+    pub(crate) fn abs(self) -> f64 {
         self.re.hypot(self.im)
     }
 }
 
-fn next_pow2(n: usize) -> usize {
+pub(crate) fn next_pow2(n: usize) -> usize {
     n.next_power_of_two().max(2)
 }
 
 /// An iterative radix-2 FFT of a fixed power-of-two length, f64.
-struct Fft {
-    n: usize,
+pub(crate) struct Fft {
+    pub(crate) n: usize,
     rev: Vec<u32>,
     roots: Vec<Complex>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let n = next_pow2(n);
         let bits = n.trailing_zeros();
         let rev = (0..n)
@@ -457,7 +446,7 @@ impl Fft {
         Self { n, rev, roots }
     }
 
-    fn run(&self, buffer: &mut [Complex], inverse: bool) {
+    pub(crate) fn run(&self, buffer: &mut [Complex], inverse: bool) {
         debug_assert_eq!(buffer.len(), self.n);
         for (i, &reversed) in self.rev.iter().enumerate() {
             let j = reversed as usize;
@@ -611,10 +600,10 @@ fn marker_candidates(env: &[f64], rate: f64) -> Vec<Peak> {
 /// Where the restart markers were found: the capture position of the first nominal marker and
 /// the capture-to-nominal sample ratio.
 #[derive(Clone, Debug)]
-struct MarkerFit {
-    a: f64,
-    ratio: f64,
-    envs: Vec<f64>,
+pub(crate) struct MarkerFit {
+    pub(crate) a: f64,
+    pub(crate) ratio: f64,
+    pub(crate) envs: Vec<f64>,
 }
 
 /// Find the restart markers expected at `nominal` seconds (first marker's nominal time is the
@@ -629,7 +618,7 @@ struct MarkerFit {
 /// degrees of freedom — the bass burst deliberately has two markers on one path (start and
 /// closing), whose straight-line fit is exact by construction, so for bass only marker presence,
 /// the clock ratio limit and the opening/closing level ratio constrain the fit.
-fn fit_markers(
+pub(crate) fn fit_markers(
     capture: &[f64],
     rate: f64,
     nominal: &[f64],
@@ -778,7 +767,12 @@ fn fit_markers(
     Ok(MarkerFit { a, ratio, envs })
 }
 
-fn resample(capture: &[f64], a: f64, ratio: f64, len: usize) -> Result<Vec<f64>, MeasureFault> {
+pub(crate) fn resample(
+    capture: &[f64],
+    a: f64,
+    ratio: f64,
+    len: usize,
+) -> Result<Vec<f64>, MeasureFault> {
     if len == 0
         || capture.len() < 2
         || !a.is_finite()
@@ -820,7 +814,7 @@ fn resample(capture: &[f64], a: f64, ratio: f64, len: usize) -> Result<Vec<f64>,
 /// (Nfft·Σw²)` over the positive bins of the band (Parseval with the window's power
 /// normalisation; the extra `n/nfft` factor of an earlier version biased SNR by up to
 /// 1.3–1.6 dB for non-power-of-two windows).
-fn band_power(signal: &[f64], rate: f64, low: f64, high: f64) -> f64 {
+pub(crate) fn band_power(signal: &[f64], rate: f64, low: f64, high: f64) -> f64 {
     let n = signal.len();
     if n < 8 || !valid_rate(rate) {
         return 0.0;
@@ -847,7 +841,11 @@ fn band_power(signal: &[f64], rate: f64, low: f64, high: f64) -> f64 {
 /// The transfer spectrum `Y·conj(S) / (|S|² + reg)` at `nfft` bins: the regularised inverse
 /// filter of the ideal sweep applied to the captured segment. `reg` is a water level of 1e-5 of
 /// the sweep's strongest bin.
-fn transfer_spectrum(segment: &[f64], ideal: &[f64], nfft: usize) -> (Vec<Complex>, Fft) {
+pub(crate) fn transfer_spectrum(
+    segment: &[f64],
+    ideal: &[f64],
+    nfft: usize,
+) -> (Vec<Complex>, Fft) {
     let fft = Fft::new(nfft);
     let mut y = vec![Complex::ZERO; fft.n];
     for (slot, &value) in y.iter_mut().zip(segment) {

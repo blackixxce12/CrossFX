@@ -2694,7 +2694,8 @@ impl<'a> Shell<'a> {
             .show(ui, outer, palette, &mut self.rt.app.assets, "main");
         for action in &response.actions {
             if *action == crossfx_ui::dialogs::output_calibration::OcAction::ChooseFile {
-                self.choose_profile_file();
+                let page = crossfx_ui::dialogs::output_calibration::OcPage::MicFile;
+                self.choose_profile_file(view.page == page);
             } else {
                 self.rt.app.handle_output_calibration(*action);
             }
@@ -2705,15 +2706,23 @@ impl<'a> Shell<'a> {
         self.output_calibration = self.rt.app.output_calibration_view();
     }
 
-    /// "Choose the file…" for the headphone profile: the picker opens in Downloads, filtered to
-    /// `.txt` (design §2), on a thread of its own as the folder picker does.
-    fn choose_profile_file(&mut self) {
-        let title = tr("Headphone profile");
+    /// "Choose the file…" for the headphone profile, or for the microphone's file (`microphone`):
+    /// the picker opens in Downloads, filtered to `.txt` and what else makers call their files
+    /// (design §2, R-2), on a thread of its own as the folder picker does.
+    fn choose_profile_file(&mut self, microphone: bool) {
+        use crossfx_ui::dialogs::output_calibration::{HEADPHONE_PROFILE, OPEN_MIC_FILE};
+        let (title, name, kinds): (_, _, &[&str]) = if microphone {
+            let title = tr(OPEN_MIC_FILE);
+            let kinds = &["txt", "cal", "frd", "csv", "TXT", "CAL", "FRD", "CSV"];
+            (title, "*.txt, *.cal, *.frd, *.csv", kinds)
+        } else {
+            (tr(HEADPHONE_PROFILE), "*.txt", &["txt", "TXT"])
+        };
         let start = dirs::download_dir().or_else(dirs::home_dir);
         self.read_profile(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title(title)
-                .add_filter("*.txt", &["txt", "TXT"]);
+                .add_filter(name, kinds);
             if let Some(start) = start {
                 dialog = dialog.set_directory(start);
             }
@@ -3094,11 +3103,15 @@ fn read_profile_file(path: &std::path::Path) -> ProfileRead {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let limit = crossfx_core::profile_file::MOST_BYTES as u64 + 1;
+    // One byte more than the larger of the two kinds of file may have: each reader refuses what is
+    // over its own limit, and never sees a file cut short.
+    const LARGEST: usize = crossfx_core::mic_file::MOST_BYTES;
+    const { assert!(LARGEST >= crossfx_core::profile_file::MOST_BYTES) };
+    let limit = LARGEST as u64 + 1;
     let mut bytes = Vec::new();
     let read = std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes));
     if let Err(err) = &read {
-        log::warn!("could not read the headphone profile: {err}");
+        log::warn!("could not read the chosen file: {err}");
     }
     (name, read.ok().map(|_| bytes))
 }

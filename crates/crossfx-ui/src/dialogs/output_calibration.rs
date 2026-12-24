@@ -24,11 +24,14 @@ pub mod catalogue;
 pub mod hearing;
 pub mod mic_file;
 pub mod subwoofer;
+#[cfg(test)]
+mod testing;
 
 pub use catalogue::{CatalogueAction, CatalogueView, Query};
 pub use hearing::{HearingAction, HearingEar, HearingHint, HearingStage, HearingView};
-pub use mic_file::{MicFileAction, MicFileView};
-pub use subwoofer::{SubwooferAction, SubwooferView};
+pub use mic_file::{FullRangeResult, FullRangeView, MicFileAction, MicFileInfo, MicFileView};
+use subwoofer::{SUB_BLUETOOTH, SUB_NO_CHANNEL, SUB_WEAK_BASS};
+pub use subwoofer::{SubwooferAction, SubwooferResult, SubwooferView};
 
 use super::{
     DialogChrome, DialogResponse, TextButton, draw_truncated, draw_wrapped, normal_font, small_font,
@@ -228,6 +231,8 @@ pub fn measure_refusal_text(reason: &crossfx_core::calibration::MeasureRefusal) 
         R::SoundModeUnsupported | R::OutputBusy => tr(REFUSAL_OUTPUT_BUSY),
         R::OutputMuted => tr(SOUND_MUTED),
         R::AboveFull => tr(ABOVE_FULL),
+        R::NoSubwooferChannel => tr(SUB_NO_CHANNEL),
+        R::BluetoothOutput => tr(SUB_BLUETOOTH),
     }
 }
 
@@ -245,6 +250,7 @@ pub fn measure_fault_text(fault: &crossfx_core::calibration::MeasureFault) -> St
         F::GainMoved => tr(FAULT_GAIN),
         F::RepeatMismatch => tr(FAULT_REPEAT),
         F::Interrupted => tr(FAULT_INTERRUPTED),
+        F::WeakBass => tr(SUB_WEAK_BASS),
     }
 }
 
