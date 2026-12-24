@@ -17,13 +17,23 @@ path = "src/lib.rs"
 [target.'cfg(windows)'.dependencies]
 # `IPolicyConfig` itself (declared with `windows-core`'s `#[interface]`, whose expansion names
 # `::windows_core`), the MMDevice API's enumerator for the default endpoints and the device
-# property of the mix-format read (`Media_Audio`, `System_Com`, `Com_StructuredStorage` for the
-# `PROPVARIANT` in two declared slots), and the property key type (`Foundation`).
+# property of the mix-format read (`Media_Audio`, `System_Com`), the names of the virtual cable
+# (`cable`): the property stores and the `PROPVARIANT` (`Com_StructuredStorage`, `Variant`,
+# `Shell_PropertiesSystem`), the devnode behind an endpoint (`Devices_*`), the helper's journal
+# (`Registry`, `Security`); and the property key type (`Foundation`).
 windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
     "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-core = { workspace = true }
+# The rules of the cable's names and their journal (`crossfx_core::cable_names`).
+crossfx-core = { workspace = true }
+log = { workspace = true }

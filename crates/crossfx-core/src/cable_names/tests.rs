@@ -210,7 +210,13 @@ fn turning_it_off_puts_every_byte_back_and_empties_the_journal() {
     assert_eq!(pc.all(), before);
     pc.run(&lanes(Some(IN), None), BARE);
     let mut journal = pc.journal();
-    let steps = plan_removal(&journal, &Journal::default(), &pc.sides);
+    let steps = plan_thorough(
+        &journal,
+        &Journal::default(),
+        &pc.sides,
+        &Lanes::default(),
+        OFF,
+    );
     carry_out(&mut journal, steps, &mut pc);
     assert_eq!(pc.all(), before);
 }
@@ -386,7 +392,7 @@ fn empty_brackets_are_filled_with_crossfxs_name() {
     assert!(pc.sides.iter().all(|side| side.adapter == "CrossFX"));
     assert_eq!(pc.run(&both, BARE), Outcome::default());
     assert_eq!(
-        pc.journal().adapter_of(IN, "CrossFX"),
+        pc.journal().adapter_of(IN),
         Some(ADAPTER),
         "the cable is still known"
     );
@@ -407,7 +413,13 @@ fn names_with_no_record_are_vb_cables_own() {
     // The uninstall, with no record at all.
     pc.run(&both, BARE);
     let mut journal = Journal::default();
-    let steps = plan_removal(&journal, &Journal::default(), &pc.sides);
+    let steps = plan_thorough(
+        &journal,
+        &Journal::default(),
+        &pc.sides,
+        &Lanes::default(),
+        OFF,
+    );
     carry_out(&mut journal, steps, &mut pc);
     assert_eq!(pc.sides, cable());
 }

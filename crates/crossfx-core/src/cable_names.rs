@@ -156,7 +156,7 @@ pub enum What {
     Adapter,
 }
 
-/// An active endpoint of a cable of VB-Audio's.
+/// An endpoint of a cable of VB-Audio's, active or disabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Side {
     /// The endpoint ID.
@@ -277,12 +277,11 @@ impl Journal {
         self.entries.push(entry);
     }
 
-    /// The adapter's name the endpoint `id` had, where `now` is what CrossFX put in its place: the
-    /// name a cable is recognised by.
+    /// The adapter's name the endpoint `id` had before CrossFX took it away: what a cable is
+    /// recognised by. An endpoint's ID is its own for good, so what stands there now is no matter.
     #[must_use]
-    pub fn adapter_of(&self, id: &str, now: &str) -> Option<&str> {
+    pub fn adapter_of(&self, id: &str) -> Option<&str> {
         self.entry(id, What::Adapter)
-            .filter(|entry| entry.after == now)
             .map(|entry| entry.before.as_str())
     }
 }
@@ -542,21 +541,23 @@ fn step(
     }))
 }
 
-/// Every name of CrossFX's put back, for the uninstall: what the journals say, and VB-CABLE's own
-/// names where neither does.
+/// [`plan`], and every name of CrossFX's that `wish` does not ask for put back though the journal
+/// does not have it — VB-CABLE's own names where neither journal says what it was. For the
+/// uninstall, after which nobody would put them back, and for the helper, which the user has
+/// started for just that.
 #[must_use]
-pub fn plan_removal(journal: &Journal, elsewhere: &Journal, sides: &[Side]) -> Vec<Step> {
-    let mut steps = plan(
-        journal,
-        elsewhere,
-        sides,
-        &Lanes::default(),
-        Wish::default(),
-    );
+pub fn plan_thorough(
+    journal: &Journal,
+    elsewhere: &Journal,
+    sides: &[Side],
+    lanes: &Lanes,
+    wish: Wish,
+) -> Vec<Step> {
+    let mut steps = plan(journal, elsewhere, sides, lanes, wish);
     for side in sides {
         for what in [What::Name, What::Adapter] {
             let now = side.now(what);
-            if journal.entry(&side.id, what).is_some() {
+            if wish.wants(what) || journal.entry(&side.id, what).is_some() {
                 continue;
             }
             let recorded = elsewhere
@@ -862,8 +863,6 @@ pub struct CableNames {
     pub sides: Vec<Named>,
     /// Why the names are not what the switches ask.
     pub refused: Option<Refusal>,
-    /// This run changed "CABLE Input" and the others into CrossFX's names.
-    pub renamed: bool,
 }
 
 impl CableNames {
@@ -891,8 +890,9 @@ impl CableNames {
             .map(|side| {
                 let name = original(side, journal);
                 let adapter = journal
-                    .adapter_of(&side.id, &side.adapter)
-                    .unwrap_or(&side.adapter);
+                    .entry(&side.id, What::Adapter)
+                    .filter(|entry| entry.after == side.adapter)
+                    .map_or(side.adapter.as_str(), |entry| entry.before.as_str());
                 Named {
                     direction: side.direction,
                     now: label(&side.name, &side.adapter),
@@ -913,7 +913,6 @@ impl CableNames {
         Self {
             sides: shown,
             refused: None,
-            renamed: false,
         }
     }
 

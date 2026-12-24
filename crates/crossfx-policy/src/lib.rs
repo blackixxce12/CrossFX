@@ -29,13 +29,19 @@
 //! `SetEndpointVisibility` — which puts `SetDefaultEndpoint` in slot 13 of the vtable (EarTrumpet
 //! declares the first eight as `Unused1`…`Unused8`).
 //!
-//! Only two methods are ever called: `SetDefaultEndpoint`, and `GetMixFormat` in the engine's live
+//! Four methods are ever called: `SetDefaultEndpoint`; `GetMixFormat` in the engine's live
 //! check that the class and the layout are right (`crossfx-audio`'s `wasapi::live`), which reads an
 //! endpoint's mix format through the interface and holds it to what `IAudioClient::GetMixFormat`
-//! says; the size of the vtable is asserted where the interface is declared. The property methods
-//! are declared with the parameters EarTrumpet and the header give them; the crate gives both a
-//! `bFxStore` flag besides. Neither is called, and a slot's signature does not move the slots
-//! after it.
+//! says; and `GetPropertyValue` and `SetPropertyValue` for the names of the virtual cable
+//! ([`cable`]). The size of the vtable is asserted where the interface is declared.
+//!
+//! The two property methods take a `bFxStore` flag after the endpoint's ID: the effects' store, or
+//! the endpoint's own. The crate and Microsoft's own forum (Q&A 669471) have it; EarTrumpet's
+//! declaration and the older headers, which never call them, leave it out. Voxora
+//! (`AudioEndpointNamingService.cs`), which names endpoints this way, found that without it the
+//! call answers `S_OK` and changes nothing. So a write here is never believed: `cable` first reads
+//! the property through the policy and holds it to the endpoint's public property store, and reads
+//! the store again after it has written.
 //!
 //! Every call here changes or reads the machine's audio policy, so nothing in a test suite calls
 //! it: the helper's and the engine's rules are tested through their own fakes, and this crate's
@@ -45,15 +51,20 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod cable;
+
+use windows::Win32::Foundation::{E_OUTOFMEMORY, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     ERole, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCommunications, eConsole,
     eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows_core::{HRESULT, PCWSTR};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree};
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows_core::{HRESULT, PCWSTR, PWSTR};
 
 /// `IPolicyConfig` itself (crate docs), declared in a module of its own: the macro defines the
-/// interface's vtable, its wrapper and the trait an implementation would implement, and only two
+/// interface's vtable, its wrapper and the trait an implementation would implement, and only four
 /// of its methods are ever called.
 #[allow(
     dead_code,
@@ -104,15 +115,17 @@ mod policy {
         fn SetProcessingPeriod(&self, device: PCWSTR, period: *mut i64) -> HRESULT;
         fn GetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
         fn SetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
-        fn GetPropertyValue(
+        pub(super) fn GetPropertyValue(
             &self,
             device: PCWSTR,
+            fx_store: i32,
             key: *const PROPERTYKEY,
             value: *mut PROPVARIANT,
         ) -> HRESULT;
-        fn SetPropertyValue(
+        pub(super) fn SetPropertyValue(
             &self,
             device: PCWSTR,
+            fx_store: i32,
             key: *const PROPERTYKEY,
             value: *mut PROPVARIANT,
         ) -> HRESULT;
@@ -241,6 +254,86 @@ impl PolicyConfig {
         }
         Ok(MixFormatBuffer(format))
     }
+
+    /// The text of the property `key` in the own store of the endpoint `id`, read through the
+    /// policy; "" for one that is not there.
+    ///
+    /// # Errors
+    /// The `HRESULT` the policy answered with.
+    #[allow(unsafe_code)]
+    pub(crate) fn text(&self, id: &str, key: &PROPERTYKEY) -> windows_core::Result<String> {
+        let id = wide(id);
+        let mut value = PROPVARIANT::default();
+        // SAFETY: the object is alive; `id` and `key` outlive the call; `value` is an empty variant
+        // the callee fills, cleared by its own `Drop`.
+        unsafe {
+            self.0
+                .GetPropertyValue(PCWSTR(id.as_ptr()), 0, key, &raw mut value)
+        }
+        .ok()?;
+        Ok(text_of(&value))
+    }
+
+    /// Write `text` as the property `key` in the own store of the endpoint `id`. A success is only
+    /// the policy's word for it (crate docs).
+    ///
+    /// # Errors
+    /// The `HRESULT` the policy refused with.
+    #[allow(unsafe_code)]
+    pub(crate) fn set_text(
+        &self,
+        id: &str,
+        key: &PROPERTYKEY,
+        text: &str,
+    ) -> windows_core::Result<()> {
+        let id = wide(id);
+        let mut value = string_variant(text)?;
+        // SAFETY: the object is alive; `id`, `key` and `value`, a `VT_LPWSTR` that owns its string,
+        // outlive the call, which copies what it keeps.
+        unsafe {
+            self.0
+                .SetPropertyValue(PCWSTR(id.as_ptr()), 0, key, &raw mut value)
+        }
+        .ok()
+    }
+}
+
+/// `text` as a `VT_LPWSTR`, the type the names of an endpoint have; its `Drop` frees the string.
+#[allow(unsafe_code)]
+fn string_variant(text: &str) -> windows_core::Result<PROPVARIANT> {
+    let text = wide(text);
+    let mut value = PROPVARIANT::default();
+    // SAFETY: the allocation holds `text` with its NUL and is written whole before the variant
+    // points at it; the tag and the pointer are set together, and `PropVariantClear`, the variant's
+    // `Drop`, frees a `VT_LPWSTR` with `CoTaskMemFree`.
+    unsafe {
+        let copy = CoTaskMemAlloc(size_of_val(text.as_slice())).cast::<u16>();
+        if copy.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        copy.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        let inner = &mut *value.Anonymous.Anonymous;
+        inner.vt = VT_LPWSTR;
+        inner.Anonymous.pwszVal = PWSTR(copy);
+    }
+    Ok(value)
+}
+
+/// The text a variant holds; "" for an empty one.
+#[allow(unsafe_code)]
+fn text_of(value: &PROPVARIANT) -> String {
+    // SAFETY: `value` is a live variant; the string is `CoTaskMemAlloc`ed for us, read once and
+    // freed once. An empty variant is an error, and reads as "".
+    unsafe {
+        PropVariantToStringAlloc(value).map_or_else(
+            |_| String::new(),
+            |text| {
+                let read = text.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(text.as_ptr().cast_const().cast()));
+                read
+            },
+        )
+    }
 }
 
 /// The id of the default render endpoint for `role`; `None` when the role has none. The calling
@@ -280,6 +373,15 @@ mod tests {
             policy::CLSID_POLICY_CONFIG_CLIENT,
             windows_core::GUID::from_u128(0x870a_f99c_171d_4f9e_af0d_e63d_f40c_2bc9)
         );
+    }
+
+    #[test]
+    fn a_name_goes_into_a_variant_and_out_of_it() {
+        for text in ["", "CrossFX Output", "Кабель — é 🎧"] {
+            let value = string_variant(text).expect("memory for a name");
+            assert_eq!(text_of(&value), text);
+        }
+        assert_eq!(text_of(&PROPVARIANT::default()), "");
     }
 
     #[test]
