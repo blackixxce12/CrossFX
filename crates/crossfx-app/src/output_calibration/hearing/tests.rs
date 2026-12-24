@@ -934,6 +934,36 @@ fn a_swap_after_the_check_takes_the_gains_along_with_the_ears() {
     assert_eq!(sides_of(&on), swapped);
 }
 
+/// VH-2: a side that could not be read goes with its ear in the draft too, and a new check takes
+/// the place of what could not be read. No save has a key twice, which nothing could read back.
+#[test]
+fn a_side_that_was_not_read_never_meets_new_numbers_under_its_key() {
+    let read_back = |entry: &OutputCalibration| -> OutputCalibration {
+        let text = toml::to_string(entry).expect("toml");
+        toml::from_str(&text).unwrap_or_else(|error| panic!("{error}"))
+    };
+    let mut damaged = with_check();
+    damaged.speakers_on = true;
+    damaged.swap_front = true;
+    damaged.hearing_left_db.clear();
+    let odd = toml::Value::String("later".to_owned());
+    damaged.extra.insert("hearing_left_db".to_owned(), odd);
+    let (mut wizard, now) = open_with(with_table(damaged.clone()));
+    let off = saved(&wizard.act(OcAction::ChannelCheck(false), now));
+    assert!(read_back(&off).extra.contains_key("hearing_right_db"));
+    assert_eq!(off.hearing_left_db, damaged.hearing_right_db);
+    let draft = wizard.output_entry();
+    let kept = saved(&wizard.store(draft));
+    assert!(read_back(&kept) == kept);
+    assert!(kept.extra.contains_key("hearing_right_db"), "kept as read");
+
+    let (mut wizard, mut now) = open_with(with_table(damaged));
+    check(&mut wizard, SLOPING, &mut now);
+    let made = saved(&act(&mut wizard, HearingAction::Save, now));
+    assert!(made.extra.is_empty() && made.hearing_spec().is_ok());
+    assert!(read_back(&made) == made);
+}
+
 /// VG-1, through a full-range response: the gains are worked out again there, from thresholds and a
 /// path that went along; and a check made through a swap knows its ears with the swap off.
 #[test]

@@ -561,6 +561,9 @@ impl Wizard {
     pub(super) fn hearing_follows(&mut self, entry: &mut OutputCalibration) {
         self.hearing.rests = self.fit_hearing(entry);
         copy_check(entry, &mut self.draft);
+        // And what of the entry could not be read, a side of the check among it, which goes with
+        // its ear as the numbers do.
+        self.draft.extra.clone_from(&entry.extra);
     }
 
     /// `entry` as a preview plays it: with the check as saving it would leave it. Not for saving

@@ -1179,6 +1179,21 @@ impl OutputCalibration {
         }
     }
 
+    /// Forget what could not be read ([`Self::extra`]) of every key the entry has a value of its own
+    /// for again: the user made that part anew. Both written, the file would have the key twice,
+    /// and the next start would read none of the settings. A key whose field is empty is not
+    /// written from it, and what was read stays.
+    pub fn forget_replaced(&mut self) {
+        if self.extra.is_empty() {
+            return;
+        }
+        let mut read = std::mem::take(&mut self.extra);
+        if let Ok(written) = toml::Table::try_from(&*self) {
+            read.retain(|key, _| !written.contains_key(key));
+        }
+        self.extra = read;
+    }
+
     /// The thresholds the hearing check found, left and right, dB against the loudest tone, or
     /// [`HEARING_NOT_HEARD`]. `None` unless both sides are whole and in range: gains are worked out
     /// again from a sound set only. Whether the part plays does not depend on them.
@@ -1352,10 +1367,12 @@ pub fn read<'de, D: Deserializer<'de>>(
 }
 
 /// Keep at most [`MOST_ENTRIES`] entries and one per device and port, the first; drop entries
-/// without a device; log every damaged part once. For `Settings::sanitise`.
+/// without a device; write no key twice ([`OutputCalibration::forget_replaced`]); log every damaged
+/// part once. For `Settings::sanitise`.
 pub fn sanitise(table: &mut Vec<OutputCalibration>) {
     let mut kept: Vec<OutputCalibration> = Vec::with_capacity(table.len().min(MOST_ENTRIES));
-    for entry in std::mem::take(table) {
+    for mut entry in std::mem::take(table) {
+        entry.forget_replaced();
         if entry.device.is_empty() {
             log::warn!("settings: a calibration without a device; dropped");
             continue;
@@ -2591,6 +2608,38 @@ response_right = ["PK 900 1.1 0.5"]
             entry(&FULL.replace("levels_db = { FL = -1.5 }", "levels_db = { FL = \"x\" }"));
         assert_eq!(damaged.spec().speakers, None);
         assert!(damaged.spec().profile.is_some());
+    }
+
+    /// VH-2: what could not be read goes once its part is made anew, and only then: the key written
+    /// twice, the next start read none of the settings.
+    #[test]
+    fn a_key_that_was_not_read_is_never_written_beside_its_new_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let mut settings = crate::Settings::default();
+        settings.output_calibrations.push(entry(
+            "device = \"d\"\nhearing_left_db = \"later\"\nhearing_right_db = \"later\"\n\
+             swap_front = \"later\"\ndistance_m = 2\n",
+        ));
+        let kept = |settings: &crate::Settings| {
+            settings.save_to(&path).expect("saved");
+            let read = crate::Settings::load_from(&path).output_calibrations;
+            assert_eq!(read.len(), 1, "the file is read");
+            read.into_iter().next().expect("one")
+        };
+        let read = kept(&settings);
+        for key in ["hearing_left_db", "hearing_right_db", "swap_front"] {
+            assert_eq!(read.extra[key].as_str(), Some("later"), "{key}");
+        }
+        let made = &mut settings.output_calibrations[0];
+        made.hearing_left_db = vec![1.0; HEARING_BANDS];
+        made.swap_front = true;
+        let read = kept(&settings);
+        assert_eq!(read.hearing_left_db, vec![1.0; HEARING_BANDS]);
+        assert!(read.swap_front);
+        let left: Vec<_> = read.extra.keys().map(String::as_str).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.contains(&"hearing_right_db") && left.contains(&"distance_m"));
     }
 
     #[test]
