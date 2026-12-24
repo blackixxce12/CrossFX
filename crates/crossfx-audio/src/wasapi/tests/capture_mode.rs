@@ -526,13 +526,19 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
     let _ = take_capture_writes(&mut h);
     // An active capture stream (another process) on the non-RAW microphone.
     h.fake().playing.insert(microphone().id.clone(), vec![9001]);
-    for (state, code) in [
-        (ApoAckState::UnsupportedFormat, "unsupported_format"),
-        (ApoAckState::OutOfMemory, "out_of_memory"),
-        (ApoAckState::ReferenceFormat, "reference_format"),
+    // Without a usable reference, the effect of 1.2 processed nothing; since 1.3.0 only the echo
+    // cancelling is lost, which the count of processed frames tells.
+    for (state, code, processed) in [
+        (ApoAckState::UnsupportedFormat, "unsupported_format", 0),
+        (ApoAckState::OutOfMemory, "out_of_memory", 0),
+        (ApoAckState::ReferenceFormat, "reference_format", 0),
+        (ApoAckState::ReferenceFormat, "reference_format", 480),
     ] {
-        let written = h.fake().filetime;
-        let hb = heartbeat(state, 1, 1, written);
+        let beat = |written| ApoCaptureHeartbeat {
+            processed_frames: processed,
+            ..heartbeat(state, 1, 1, written)
+        };
+        let hb = beat(h.fake().filetime);
         h.fake()
             .capture_heartbeats
             .insert(microphone().id.clone(), hb);
@@ -540,7 +546,7 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
         // Step through the watchdog interval with fresh heartbeats: never negative.
         for _ in 0..30 {
             h.tick(Duration::from_millis(200));
-            let fresh = heartbeat(state, 1, 1, h.fake().filetime);
+            let fresh = beat(h.fake().filetime);
             h.fake()
                 .capture_heartbeats
                 .insert(microphone().id.clone(), fresh);
@@ -550,7 +556,7 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
         let snapshot = h.engine.capture_status_snapshot();
         assert_eq!(snapshot.state, code);
         assert!(snapshot.fresh);
-        assert!(!snapshot.processing);
+        assert_eq!(snapshot.processing, processed > 0);
     }
 }
 
@@ -852,9 +858,14 @@ fn capture_calibration_measurement_uses_a_real_capture_only_stream_in_raw_and_af
         "the real capture-only stream was started: {:?}",
         h.did()
     );
+    let writes = take_capture_writes(&mut h);
     assert!(
-        take_capture_writes(&mut h).is_empty(),
-        "RAW measurement leaves the capture blob engaged"
+        writes.iter().all(|(_, blob)| blob.engaged) && h.engine.capture_session.engaged,
+        "RAW measurement leaves the capture blob engaged: {writes:?}"
+    );
+    assert!(
+        writes.last().is_none_or(|(_, blob)| !blob.meters),
+        "the live meters give way to the measurement: {writes:?}"
     );
     h.send(UiToAudio::CaptureMeasurement(false));
     assert!(h.engine.lanes.input.stream.is_none());
@@ -2136,4 +2147,409 @@ fn a_microphone_moved_to_the_cable_after_a_sleep_on_the_capture_apo_is_heard() {
         .as_ref()
         .map(|stream| stream.shared().system_muted());
     assert_eq!(muted, Some(false));
+}
+
+/// The object of the RAW mode has a heartbeat of its own: the status speaks of the one at work,
+/// and it is evidence that the effect is loaded.
+#[test]
+fn a_raw_stream_is_seen_beside_and_without_an_ordinary_one() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let raw = |h: &mut Harness, state| {
+        let beat = ApoCaptureHeartbeat {
+            mode: crossfx_core::apo::APO_CAPTURE_MODE_RAW,
+            ..heartbeat(state, 1, 2, h.fake().filetime)
+        };
+        h.fake()
+            .capture_raw_heartbeats
+            .insert(microphone().id.clone(), beat);
+    };
+    raw(&mut h, ApoAckState::Processing);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert!(snapshot.fresh && snapshot.processing);
+    assert_eq!(snapshot.heartbeat.map(|hb| hb.mode), Some(3));
+    assert!(h.engine.capture_load_evidence);
+
+    // An ordinary stream that is passed through does not hide it; one at work leads.
+    for (state, mode) in [(ApoAckState::PassThrough, 3), (ApoAckState::Processing, 0)] {
+        let beat = heartbeat(state, 1, 3, h.fake().filetime);
+        h.fake()
+            .capture_heartbeats
+            .insert(microphone().id.clone(), beat);
+        raw(&mut h, ApoAckState::Processing);
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        let snapshot = h.engine.capture_status_snapshot();
+        assert!(snapshot.processing);
+        assert_eq!(snapshot.heartbeat.map(|hb| hb.mode), Some(mode));
+    }
+}
+
+/// The wizard may measure only when neither object processes any more, and either of them may be
+/// the one its own stream runs through.
+#[test]
+fn the_wizards_hold_waits_for_both_objects() {
+    for (ordinary, raw, expected) in [
+        // The wizard's stream is the RAW one, and an ordinary one runs on, no longer processed.
+        (
+            (ApoAckState::Disengaged, 1),
+            (ApoAckState::Disengaged, 9),
+            CaptureApoHoldOutcome::Confirmed,
+        ),
+        // The other way round.
+        (
+            (ApoAckState::Disengaged, 9),
+            (ApoAckState::Disengaged, 2),
+            CaptureApoHoldOutcome::Confirmed,
+        ),
+        // Another program's RAW stream is still processed.
+        (
+            (ApoAckState::Disengaged, 9),
+            (ApoAckState::Processing, 2),
+            CaptureApoHoldOutcome::MicrophoneInUse,
+        ),
+    ] {
+        let mut h = capture_harness();
+        start_capture(&mut h);
+        let beats = |h: &mut Harness, ordinary: (ApoAckState, u32), raw: (ApoAckState, u32)| {
+            let now = h.fake().filetime;
+            let id = microphone().id.clone();
+            let beat = heartbeat(ordinary.0, u32::MAX / 4, ordinary.1, now);
+            h.fake().capture_heartbeats.insert(id.clone(), beat);
+            let beat = ApoCaptureHeartbeat {
+                mode: crossfx_core::apo::APO_CAPTURE_MODE_RAW,
+                ..heartbeat(raw.0, u32::MAX / 4, raw.1, now)
+            };
+            h.fake().capture_raw_heartbeats.insert(id, beat);
+        };
+        let works = ApoAckState::Processing;
+        beats(&mut h, (works, 1), (works, 2));
+        h.tick(apo::APO_HEARTBEAT_POLL);
+        h.forget();
+        h.send(UiToAudio::HoldCaptureApo {
+            token: 5,
+            hold: true,
+        });
+        let mut outcome = None;
+        for _ in 0..12 {
+            beats(&mut h, ordinary, raw);
+            h.tick(Duration::from_millis(250));
+            outcome = outcome.or(h.messages().into_iter().find_map(|message| match message {
+                AudioToUi::CaptureApoHold { token: 5, outcome }
+                    if outcome != CaptureApoHoldOutcome::Pending =>
+                {
+                    Some(outcome)
+                }
+                _ => None,
+            }));
+        }
+        assert_eq!(outcome, Some(expected), "{ordinary:?} {raw:?}");
+    }
+}
+
+// ---- the live meters -----------------------------------------------------------------------------
+
+use crate::wasapi::capture_meters::{ListenRefusal, Listening};
+use crossfx_core::apo::{ApoCaptureMeters, CaptureAlignment, CaptureMetersState};
+
+/// The control loop's beat in the APO modes.
+const BEAT: Duration = Duration::from_millis(33);
+
+fn meters_at(written_at: u64, band: f32) -> ApoCaptureMeters {
+    let mut spectrum = [0.0; crossfx_core::NUM_SPECTRUM_BARS];
+    spectrum[3] = band;
+    ApoCaptureMeters {
+        pid: 4242,
+        lock_serial: 1,
+        written_at,
+        echo_cancel: true,
+        meters: Meters {
+            active: true,
+            sample_rate: 48_000,
+            noise_floor_db: -61.0,
+            spectrum,
+            ..Meters::default()
+        },
+        alignment: CaptureAlignment {
+            stamps_used: true,
+            packets: 7,
+            ..CaptureAlignment::default()
+        },
+        ..ApoCaptureMeters::default()
+    }
+}
+
+/// `beats` beats of the loop, with an effect of version `minor` at work that writes meters whose
+/// band is `band` whenever the last blob asks for them and `heard` says that somebody records.
+fn beats(h: &mut Harness, beats: u32, minor: u16, heard: impl Fn(&Harness) -> bool) {
+    for _ in 0..beats {
+        h.tick(BEAT);
+        if !heard(h) {
+            continue;
+        }
+        let now = h.fake().filetime;
+        let beat = ApoCaptureHeartbeat {
+            applied_minor: minor,
+            ..heartbeat(ApoAckState::Processing, 1, 1, now)
+        };
+        h.fake()
+            .capture_heartbeats
+            .insert(microphone().id.clone(), beat);
+        let asked = h.engine.capture_session.last_blob.is_some_and(|b| b.meters);
+        if asked && minor >= 1 {
+            h.fake().capture_meters = Some(meters_at(now, 0.5));
+        }
+    }
+}
+
+fn somebody(_: &Harness) -> bool {
+    true
+}
+
+fn nobody(_: &Harness) -> bool {
+    false
+}
+
+/// What CrossFX's own stream makes Windows run the effect for.
+fn only_crossfx(h: &Harness) -> bool {
+    h.engine.system.capture_listeners.load(Ordering::Relaxed) > 0
+}
+
+fn open_now(h: &Harness) -> u64 {
+    h.engine.system.capture_listeners.load(Ordering::Relaxed)
+}
+
+fn meters_state(h: &Harness) -> CaptureMetersState {
+    h.engine.capture_status_snapshot().meters
+}
+
+/// The microphone's page in sight, with the effect engaged.
+fn page_open() -> Harness {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.tick(BEAT);
+    h.forget();
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::KeepInputAwake(true));
+    h
+}
+
+#[test]
+fn live_meters_are_asked_for_at_once_shown_and_no_longer_asked_for() {
+    let mut h = page_open();
+    let asked = take_capture_writes(&mut h);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].1.engaged && asked[0].1.meters);
+    assert_eq!(meters_state(&h), CaptureMetersState::Waiting);
+
+    beats(&mut h, 20, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+    assert!(h.fake().capture_listened.is_empty(), "somebody records");
+    let shown = *h.meters.get_mut(IN).read();
+    assert_eq!(shown.spectrum[3], 0.5, "the spectrum, not the levels alone");
+    assert_eq!(shown.noise_floor_db, -61.0);
+    let messages = h.messages();
+    let status = messages.iter().rev().find_map(|message| match message {
+        AudioToUi::Status {
+            direction: IN,
+            status,
+        } => Some(*status),
+        _ => None,
+    });
+    let status = status.expect("the lane's status");
+    assert!(status.processing);
+    assert_eq!((status.sample_rate, status.channels), (48_000, 1));
+    assert_eq!(status.capture_raw, None, "CrossFX captured nothing");
+    assert!(messages.contains(&AudioToUi::EchoCancel {
+        running: true,
+        detail: String::new(),
+    }));
+    let alignment = h.engine.capture_status_snapshot().alignment;
+    assert!(alignment.is_some_and(|alignment| alignment.stamps_used && alignment.packets == 7));
+
+    // The page goes: silence at once, and the effect is told.
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::KeepInputAwake(false));
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
+    let told = take_capture_writes(&mut h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.engaged && !told[0].1.meters);
+    h.tick(BEAT);
+    assert_eq!(meters_state(&h), CaptureMetersState::Off);
+    assert!(h.messages().iter().any(|message| matches!(
+        message,
+        AudioToUi::Status { direction: IN, status } if !status.processing
+    )));
+}
+
+#[test]
+fn old_meters_are_silence_and_the_ordinary_stream_leads_the_raw_one() {
+    let mut h = page_open();
+    let now = h.fake().filetime;
+    h.fake().capture_raw_meters = Some(meters_at(now, 0.25));
+    h.tick(BEAT);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.25);
+    h.fake().capture_meters = Some(meters_at(now, 0.75));
+    h.tick(BEAT);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.75);
+    beats(&mut h, 12, 1, nobody);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.75, "not yet old");
+    beats(&mut h, 4, 1, nobody);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
+    assert_eq!(meters_state(&h), CaptureMetersState::Waiting);
+}
+
+#[test]
+fn the_microphone_is_opened_for_the_meters_only_while_nobody_records() {
+    let mut h = page_open();
+    beats(&mut h, 20, 1, only_crossfx);
+    assert!(h.fake().capture_listened.is_empty(), "not at once");
+    beats(&mut h, 10, 1, only_crossfx);
+    assert_eq!(h.fake().capture_listened, [microphone().id]);
+    assert_eq!(meters_state(&h), CaptureMetersState::Listening);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.5);
+    beats(&mut h, 300, 1, only_crossfx);
+    assert_eq!(h.fake().capture_listened.len(), 1, "once");
+    assert!(
+        h.engine.lanes.input.stream.is_none(),
+        "not a stream of the lane"
+    );
+
+    h.send(UiToAudio::KeepInputAwake(false));
+    assert_eq!(open_now(&h), 0);
+    beats(&mut h, 100, 1, nobody);
+    assert_eq!(
+        h.fake().capture_listened.len(),
+        1,
+        "never in the background"
+    );
+}
+
+/// Everything that takes the page out of sight or the microphone away closes it at once.
+#[test]
+fn whatever_ends_the_meters_closes_the_microphone() {
+    type End = fn(&mut Harness);
+    let ends: [(&str, End); 9] = [
+        ("the page", |h| h.send(UiToAudio::KeepInputAwake(false))),
+        ("sleep", |h| h.send(UiToAudio::SystemSleeping(true))),
+        ("the lock screen", |h| h.event(Event::Locked(true))),
+        ("another session", |h| {
+            h.fake().console = false;
+            h.event(Event::Console);
+        }),
+        ("the calibration's hold", |h| {
+            h.send(UiToAudio::HoldCaptureApo {
+                token: 9,
+                hold: true,
+            });
+        }),
+        ("its measurement", |h| {
+            h.send(UiToAudio::CaptureMeasurement(true));
+        }),
+        ("the effect's removal", |h| h.send(UiToAudio::DisengageApo)),
+        ("the power", |h| {
+            h.send(UiToAudio::SetAsDefault {
+                direction: IN,
+                want: false,
+            });
+        }),
+        ("the exit", |h| h.engine.shutdown()),
+    ];
+    for (what, end) in ends {
+        let mut h = page_open();
+        beats(&mut h, 40, 1, only_crossfx);
+        assert_eq!(open_now(&h), 1, "{what}");
+        end(&mut h);
+        assert_eq!(open_now(&h), 0, "{what}");
+        if what != "the exit" {
+            beats(&mut h, 60, 1, nobody);
+            assert_eq!(h.fake().capture_listened.len(), 1, "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_meters_come_back_when_the_session_is_unlocked() {
+    let mut h = page_open();
+    beats(&mut h, 40, 1, only_crossfx);
+    h.event(Event::Locked(true));
+    beats(&mut h, 40, 1, only_crossfx);
+    assert_eq!(meters_state(&h), CaptureMetersState::Off);
+    h.event(Event::Locked(false));
+    beats(&mut h, 40, 1, only_crossfx);
+    assert_eq!(meters_state(&h), CaptureMetersState::Listening);
+}
+
+#[test]
+fn a_refused_microphone_is_said_and_tried_again_every_five_seconds() {
+    let mut h = page_open();
+    *h.fake().capture_listening.lock().unwrap() = Listening::Refused(ListenRefusal::Denied);
+    beats(&mut h, 40, 1, nobody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Denied);
+    assert_eq!(open_now(&h), 0);
+    assert_eq!(h.meters.get_mut(IN).read().spectrum[3], 0.0);
+    assert!(!h.engine.lanes.input.last_status.processing);
+    // Half a minute: the first and at most one in every five seconds.
+    beats(&mut h, 909, 1, nobody);
+    let tried = h.fake().capture_listened.len();
+    assert!((6..=7).contains(&tried), "{tried}");
+    // Nor does opening the page again and again have it tried any sooner.
+    for _ in 0..8 {
+        h.send(UiToAudio::KeepInputAwake(false));
+        h.send(UiToAudio::KeepInputAwake(true));
+        beats(&mut h, 25, 1, nobody);
+    }
+    let again = h.fake().capture_listened.len() - tried;
+    assert!(again <= 2, "{again} in 6.6 s");
+    // Allowed: heard at the next.
+    *h.fake().capture_listening.lock().unwrap() = Listening::Open;
+    beats(&mut h, 200, 1, only_crossfx);
+    assert_eq!(meters_state(&h), CaptureMetersState::Listening);
+}
+
+#[test]
+fn the_effect_of_an_earlier_version_is_recognised_and_the_microphone_let_go() {
+    let mut h = page_open();
+    beats(&mut h, 60, 0, only_crossfx);
+    assert_eq!(meters_state(&h), CaptureMetersState::OldEffect);
+    assert_eq!(open_now(&h), 0);
+    assert!(!h.engine.lanes.input.last_status.processing);
+    beats(&mut h, 600, 0, only_crossfx);
+    assert_eq!(h.fake().capture_listened.len(), 1, "it is believed");
+    // Not even for a page opened anew.
+    h.send(UiToAudio::KeepInputAwake(false));
+    h.send(UiToAudio::KeepInputAwake(true));
+    beats(&mut h, 60, 0, only_crossfx);
+    assert_eq!(h.fake().capture_listened.len(), 1);
+    assert_eq!(meters_state(&h), CaptureMetersState::OldEffect);
+    // The new one speaks up.
+    beats(&mut h, 20, 1, somebody);
+    assert_eq!(meters_state(&h), CaptureMetersState::Live);
+}
+
+#[test]
+fn a_microphone_without_an_effect_is_not_kept_open() {
+    let mut h = page_open();
+    beats(&mut h, 220, 1, nobody);
+    assert_eq!(meters_state(&h), CaptureMetersState::NoAnswer);
+    assert_eq!(open_now(&h), 0);
+    beats(&mut h, 600, 1, nobody);
+    assert_eq!(h.fake().capture_listened.len(), 1);
+}
+
+/// The cable's lane has a stream of its own: nothing is asked of an effect there.
+#[test]
+fn the_lane_through_a_cable_asks_nothing_of_the_effect() {
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with(
+        vec![speakers(), microphone(), cable_in, cable_out],
+        AudioMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    start_capture(&mut h);
+    assert!(capture_is_cable(&h));
+    h.send(UiToAudio::KeepInputAwake(true));
+    beats(&mut h, 100, 1, nobody);
+    assert!(h.fake().capture_listened.is_empty());
+    assert_eq!(meters_state(&h), CaptureMetersState::Off);
 }

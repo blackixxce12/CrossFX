@@ -1166,7 +1166,7 @@ impl InputReason {
             Self::EnhancementsOff => "Audio enhancements are off",
             Self::VendorEffects => "Has the maker's own effects",
             Self::EffectPack => "An effect pack of Windows is in use",
-            Self::DeviceFormat => "Format outside 16–192 kHz, 1–2 channels",
+            Self::DeviceFormat => "Format outside 8–384 kHz, 1–8 channels",
             Self::Ineligible => "Not a device CrossFX's effect can use",
             Self::InputOff => "Microphone processing is off",
             Self::NoMicrophone => "No microphone is selected.",

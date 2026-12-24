@@ -195,8 +195,9 @@
 //! application holding a running capture session on its recording side — or while the app holds
 //! it awake ([`UiToAudio::KeepInputAwake`]: the calibration, the meters), and for
 //! [`RECORDER_LINGER`] after: the Linux lane's capture is passive in the same way. In the
-//! capture APO path there is no lane stream: the meters' `KeepInputAwake` opens nothing there,
-//! and the calibration wizard opens its capture-only measurement stream through
+//! capture APO path there is no lane stream: for the meters' `KeepInputAwake` the effect is asked
+//! for its live meters, and while nobody records the microphone is kept open unread
+//! ([`capture_meters`]), and the calibration wizard opens its capture-only measurement stream through
 //! [`UiToAudio::CaptureMeasurement`] only while measuring
 //! (`docs/spec/12-audio-io.md` §19.8), and the original stops its stream "to allow PC to sleep if
 //! no audio is playing" (§10). Meanwhile the lane is attached and holds the recording default on
@@ -246,6 +247,7 @@ mod app_names;
 mod apps;
 mod browsers;
 mod capture_apo;
+mod capture_meters;
 mod capture_mode;
 mod coexist;
 #[allow(unsafe_code)]
@@ -524,6 +526,8 @@ pub(crate) enum Event {
     /// A session change (`WM_WTSSESSION_CHANGE`, the engine's one session handler, K7): which
     /// session is the console's may have changed ([`coexist`], the console rule).
     Console,
+    /// This session was locked, or unlocked: behind the lock screen no window is in sight.
+    Locked(bool),
 }
 
 /// Start the WASAPI engine with `options` and hand back the GUI's handle to it.
@@ -1000,12 +1004,25 @@ pub(crate) trait System {
     /// Write the encoded capture control blob into the endpoint's CAPX `User` store (capture
     /// FMTID, PID 2).
     fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
-    /// Read the capture heartbeat from the endpoint's CAPX `Volatile` store (capture FMTID,
-    /// PID 3).
-    fn read_capture_heartbeat(
+    /// Read the capture heartbeats from the endpoint's CAPX `Volatile` store (capture FMTID,
+    /// PID 3 and, of the RAW mode, 5).
+    fn read_capture_heartbeats(
         &mut self,
         endpoint_id: &str,
-    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat>;
+    ) -> crossfx_core::apo::CaptureHeartbeats;
+    /// Read the live meters of the ordinary or, with `raw`, the RAW capture object from the
+    /// endpoint's CAPX `Volatile` store (capture FMTID, PID 4 and 6).
+    fn read_capture_meters(
+        &mut self,
+        endpoint_id: &str,
+        raw: bool,
+    ) -> Option<crossfx_core::apo::ApoCaptureMeters>;
+    /// Keep the microphone open, unread, until the value returned is dropped ([`capture_meters`]).
+    /// `None` when that could not be begun.
+    fn listen_to_capture(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<Box<dyn capture_meters::CaptureListener>>;
     /// Path U for capture: remove the capture CLSID from the endpoint's composite MFX list
     /// without elevation.
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool;
@@ -1759,11 +1776,27 @@ impl System for Windows {
         apo::write_capture_blob_with(&self.enumerator, endpoint_id, bytes)
     }
 
-    fn read_capture_heartbeat(
+    fn read_capture_heartbeats(
         &mut self,
         endpoint_id: &str,
-    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat> {
-        apo::read_capture_heartbeat_with(&self.enumerator, endpoint_id)
+    ) -> crossfx_core::apo::CaptureHeartbeats {
+        apo::read_capture_heartbeats_with(&self.enumerator, endpoint_id)
+    }
+
+    fn read_capture_meters(
+        &mut self,
+        endpoint_id: &str,
+        raw: bool,
+    ) -> Option<crossfx_core::apo::ApoCaptureMeters> {
+        apo::read_capture_meters_with(&self.enumerator, endpoint_id, raw)
+    }
+
+    fn listen_to_capture(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<Box<dyn capture_meters::CaptureListener>> {
+        capture_meters::Listener::start(endpoint_id)
+            .map(|listener| Box::new(listener) as Box<dyn capture_meters::CaptureListener>)
     }
 
     fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
@@ -2359,6 +2392,8 @@ pub(crate) struct Engine<S: System> {
     /// The capture control blob writer's session state.
     capture_session: capture_apo::CaptureApoSession,
     /// The last capture heartbeat read, its derived view and when it was read.
+    capture_heartbeats: crossfx_core::apo::CaptureHeartbeats,
+    /// The one of [`Self::capture_heartbeats`] that speaks for the microphone.
     capture_last_heartbeat: Option<crossfx_core::apo::ApoCaptureHeartbeat>,
     capture_hb_view: capture_apo::CaptureHeartbeatView,
     capture_last_hb_read: Option<Instant>,
@@ -2377,9 +2412,12 @@ pub(crate) struct Engine<S: System> {
     capture_restart_verified: bool,
     /// The calibration wizard asked for the capture-only measurement stream
     /// ([`UiToAudio::CaptureMeasurement`]): deliberately separate from
-    /// [`UiToAudio::KeepInputAwake`] so the meters' keep-awake never opens a stream in the
-    /// capture APO path.
+    /// [`UiToAudio::KeepInputAwake`], which is for [`Self::capture_meters`].
     capture_measurement: bool,
+    /// The effect's live meters while the microphone's page is in sight.
+    capture_meters: capture_meters::CaptureMetersView,
+    /// This Windows session is locked ([`Event::Locked`]).
+    locked: bool,
     /// The capture-only calibration measurement stream failed to start (honest failure; reset
     /// when the measurement session ends or the wizard retries).
     capture_measurement_failed: bool,
@@ -2569,6 +2607,7 @@ impl<S: System> Engine<S> {
             capture_probe: capture_apo::CaptureProbe::default(),
             capture_path: None,
             capture_session: capture_apo::CaptureApoSession::default(),
+            capture_heartbeats: crossfx_core::apo::CaptureHeartbeats::default(),
             capture_last_heartbeat: None,
             capture_hb_view: capture_apo::CaptureHeartbeatView::default(),
             capture_last_hb_read: None,
@@ -2579,6 +2618,8 @@ impl<S: System> Engine<S> {
             capture_load_evidence: false,
             capture_restart_verified: false,
             capture_measurement: false,
+            capture_meters: capture_meters::CaptureMetersView::default(),
+            locked: false,
             capture_measurement_failed: false,
             capture_disengage_retry: Vec::new(),
             capture_disengage_retry_at: None,
@@ -3354,6 +3395,9 @@ impl<S: System> Engine<S> {
                 let recording = self.recorders.recording;
                 self.recorders.set(awake, recording, now);
                 self.follow_recorders(now);
+                if !awake {
+                    self.leave_capture_meters("nobody looks at them any more");
+                }
             }
             // Windows does not move a stream onto a route of its own: the output-lane entries
             // naming a preset are the rules of the chooser (item 3.6, design S), applied at once.
@@ -4539,7 +4583,18 @@ impl<S: System> Engine<S> {
             processed_secs: frames / u64::from(rate.max(1)),
             ..AudioStatus::default()
         };
-        let lane = &mut self.lanes.output;
+        self.publish_effect_status(DeviceDirection::Output, status, now);
+    }
+
+    /// A lane's status as an effect inside Windows has it, when it changed: the seconds alone at
+    /// most every [`LIVE_STATUS_EVERY`].
+    fn publish_effect_status(
+        &mut self,
+        direction: DeviceDirection,
+        status: AudioStatus,
+        now: Instant,
+    ) {
+        let lane = self.lanes.get_mut(direction);
         let due = lane
             .last_status_at
             .is_none_or(|at| now.saturating_duration_since(at) >= LIVE_STATUS_EVERY);
@@ -4550,10 +4605,7 @@ impl<S: System> Engine<S> {
         if status != lane.last_status && (!live_only || due) || lane.last_status_at.is_none() {
             lane.last_status = status;
             lane.last_status_at = Some(now);
-            self.notify(AudioToUi::Status {
-                direction: DeviceDirection::Output,
-                status,
-            });
+            self.notify(AudioToUi::Status { direction, status });
         }
     }
 
@@ -5119,6 +5171,12 @@ impl<S: System> Engine<S> {
                 endpoint,
             } => self.exclusive_override(direction, generation, &endpoint, now),
             Event::Console => self.console_changed(now),
+            Event::Locked(locked) => {
+                self.locked = locked;
+                if locked {
+                    self.leave_capture_meters("the session is locked");
+                }
+            }
         }
     }
 
@@ -7078,7 +7136,11 @@ impl<S: System> Engine<S> {
 
     /// Where echo cancellation stands, as the GUI is told it ([`echo::report`]).
     fn echo_report(&self, now: Instant) -> (bool, String) {
+        let effect = self.capture_meters.live();
         let microphone = match self.lanes.input.stream.as_ref() {
+            None if effect.is_some_and(|meters| meters.echo_cancel) => {
+                echo::Microphone::Cancelling(stream::EchoState::Running)
+            }
             None => echo::Microphone::Closed,
             Some(stream) if stream.plan().echo.is_none() => echo::Microphone::Plain,
             Some(stream) => echo::Microphone::Cancelling(stream.shared().echo_state()),
@@ -7872,6 +7934,12 @@ impl<S: System> Engine<S> {
             // heartbeat and its post-DSP meters (R4-D39/D42; TECH-10 status/meters).
             self.publish_apo_status(now, false);
             self.publish_apo_lane_status(now);
+            return;
+        }
+        if direction == DeviceDirection::Input
+            && let Some(status) = self.capture_lane_status()
+        {
+            self.publish_effect_status(direction, status, now);
             return;
         }
         if direction == DeviceDirection::Output

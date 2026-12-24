@@ -257,8 +257,8 @@ pub enum Command {
     KeepInputAwake(bool),
     /// Send `UiToAudio::CaptureMeasurement(bool)` (capture APO path only): `true` while this
     /// wizard run wants the capture-only measurement stream, `false` when the run ends
-    /// (analysing, failure, Cancel). Deliberately separate from `KeepInputAwake`: the meters'
-    /// keep-awake must never open the microphone in the capture APO path.
+    /// (analysing, failure, Cancel). Deliberately separate from `KeepInputAwake`, for
+    /// which that path shows the live meters of the processed microphone: this one is measured.
     CaptureMeasurement(bool),
     /// Send `DspEvent::ResetCaptureStats` to the input lane.
     ResetCaptureStats,

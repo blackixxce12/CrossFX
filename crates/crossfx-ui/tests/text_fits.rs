@@ -2682,6 +2682,7 @@ fn every_language_fits_the_capture_microphone_pane_in_its_states() {
         load_failed: false,
         reason: reason.map(str::to_owned),
         pc_sound_in_mic_blocked: false,
+        ..ApoMicrophoneSnapshot::default()
     };
     let _ = EchoVerdict::Unknown;
     let facts = ModeFacts {

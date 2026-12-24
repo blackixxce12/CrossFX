@@ -40,6 +40,7 @@
 //! preset list as a departure of CrossFX's (0.4.0 audit R7, `views::preset_combo`).
 
 use crate::assets::{AssetCache, FxImage};
+use crate::dialogs::settings::capture_meters_note;
 use crate::layout;
 use crate::state::{NoticeLink, RULE_BY_APP_TOOLTIP, UiAction, UiResponse, UiState};
 use crate::theme::{self, FxColor, Palette};
@@ -51,6 +52,7 @@ use crate::widgets::slider::Fidelity;
 use crate::widgets::{
     EqualizerWidget, FESTIVE_FRAME_INTERVAL, FxSlider, IconButton, VisualizerWidget, festive,
 };
+use crossfx_core::apo::CaptureMetersState;
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::{Effect, ViewMode, WindowsLook, scale};
 use egui::text::{LayoutJob, TextWrapping};
@@ -739,6 +741,10 @@ pub fn strip_slots(state: &UiState) -> [Slot; STRIP_SLOTS] {
         deesser.text = format!("{}  →{:.1} kHz", deesser.text, state.deesser_hz / 1000.0);
     }
 
+    if state.capture_meters == CaptureMetersState::Listening {
+        // The microphone is on for this strip alone, and Windows shows that it is.
+        unslotted.extend(capture_meters_note(state.capture_meters));
+    }
     if !unslotted.is_empty() {
         let mut lines = denoise.tip.take().into_iter().collect::<Vec<_>>();
         lines.extend(unslotted);
@@ -754,6 +760,17 @@ pub fn strip_slots(state: &UiState) -> [Slot; STRIP_SLOTS] {
         }
     }
     slots
+}
+
+/// What the strip says in place of six dashes when the effect inside Windows gives no readings and
+/// it is known why.
+#[must_use]
+pub fn strip_note(state: &UiState) -> Option<String> {
+    (state.input_enabled()
+        && !state.input_active
+        && state.capture_meters != CaptureMetersState::Listening)
+        .then(|| capture_meters_note(state.capture_meters))
+        .flatten()
 }
 
 /// Whether a noise floor is a measurement. The floor is a running minimum that starts at full
@@ -818,6 +835,26 @@ fn input_meters(ui: &Ui, state: &UiState, palette: Palette, strip: Rect) {
     let label_colour = palette.color(FxColor::DefaultText);
     let bar_colour = palette.color(FxColor::HighlightedText);
     let font = caption_font(METER_FONT_PX);
+
+    if let Some(note) = strip_note(state) {
+        let mut job =
+            LayoutJob::single_section(note.clone(), egui::TextFormat::simple(font, label_colour));
+        job.wrap = TextWrapping::truncate_at_width(strip.width());
+        let galley = ui.painter().layout_job(job);
+        let cut = galley.elided;
+        ui.painter().galley(
+            pos2(strip.left(), strip.center().y - galley.size().y / 2.0),
+            galley,
+            label_colour,
+        );
+        if cut {
+            // Words longer than the strip are the message itself, not a help tip.
+            let _ = ui
+                .interact(strip, Id::unique("fx_strip_note"), Sense::hover())
+                .on_hover_text(note);
+        }
+        return;
+    }
 
     for (index, slot) in strip_slots(state).into_iter().enumerate() {
         let area = strip_slot_rect(strip, index);
@@ -3081,6 +3118,49 @@ mod tests {
             }
         })
         .drop_without_applying_deltas();
+    }
+
+    /// Six dashes say nothing of an effect inside Windows that gives no readings: the reason does.
+    #[test]
+    fn the_strip_says_why_the_effect_gives_no_readings() {
+        use CaptureMetersState as Meters;
+        let state = |capture_meters, input_active| UiState {
+            capture_meters,
+            input_active,
+            hide_tooltips: false,
+            ..strip_state()
+        };
+        for meters in [
+            Meters::OldEffect,
+            Meters::Denied,
+            Meters::InUse,
+            Meters::NoMicrophone,
+            Meters::NoAnswer,
+        ] {
+            let note = strip_note(&state(meters, false)).expect("said");
+            assert_eq!(strip_note(&state(meters, true)), None, "{note}");
+            let ctx = test_context();
+            ctx.run_ui(raw_input(Vec::new()), |ui| {
+                let galley = ui.painter().layout_no_wrap(
+                    note.clone(),
+                    caption_font(METER_FONT_PX),
+                    egui::Color32::PLACEHOLDER,
+                );
+                let strip = layout::pro::input_meters();
+                assert!(galley.size().x <= strip.width(), "{note}");
+            })
+            .drop_without_applying_deltas();
+        }
+        for meters in [Meters::Off, Meters::Waiting, Meters::Live] {
+            assert_eq!(strip_note(&state(meters, false)), None);
+        }
+        // CrossFX keeps the microphone open: the readings stay, and the first one's tip says it.
+        let listening = state(Meters::Listening, true);
+        assert_eq!(strip_note(&listening), None);
+        let tip = strip_slots(&listening)[0].tip.clone().expect("a tip");
+        assert!(tip.contains("microphone icon"), "{tip}");
+        let live = state(Meters::Live, true);
+        assert_ne!(strip_slots(&live)[0].tip.as_deref(), Some(tip.as_str()));
     }
 
     #[test]

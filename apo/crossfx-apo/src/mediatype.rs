@@ -30,12 +30,17 @@ struct Mt {
 
 /// Allocate a float32 `IAudioMediaType` (caller owns 1 ref) for `S_FALSE` format suggestions.
 pub(crate) fn new_float(channels: u32, rate: f32) -> *mut c_void {
-    let ch = channels.max(1);
-    let mask = match ch {
-        1 => SPEAKER_FRONT_CENTER,
+    let mask = match channels {
+        0 | 1 => SPEAKER_FRONT_CENTER,
         2 => SPEAKER_STEREO,
         _ => 0,
     };
+    new_float_masked(channels, rate, mask)
+}
+
+/// [`new_float`] with the channel mask of the format it is suggested for.
+pub(crate) fn new_float_masked(channels: u32, rate: f32, mask: u32) -> *mut c_void {
+    let ch = channels.max(1);
     let rate_u32 = if rate.is_finite() && rate > 0.0 {
         rate.round() as u32
     } else {

@@ -33,6 +33,7 @@ mod capture;
 mod capture_shell;
 mod dsp_shell;
 mod mediatype;
+mod resample;
 mod watcher;
 
 #[cfg(feature = "test-hooks")]

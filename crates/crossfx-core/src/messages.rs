@@ -1225,8 +1225,10 @@ pub enum UiToAudio {
     /// capture APO path only): `true` while the wizard is measuring (the capture-only stream
     /// opens on the selected microphone, RAW where supported, otherwise after the hold
     /// disengaged the capture blob); `false` when the wizard stops measuring. Separate from
-    /// [`UiToAudio::KeepInputAwake`] so viewing the microphone meters never opens the capture
-    /// stream in that path. Linux takes it and ignores it.
+    /// [`UiToAudio::KeepInputAwake`], for which the engine in that path asks the effect for its
+    /// live meters and, while nobody records, keeps the microphone open without reading it: what
+    /// the meters show is processed, and the wizard measures the unprocessed sound. Linux takes it
+    /// and ignores it.
     CaptureMeasurement(bool),
 }
 

@@ -2,43 +2,57 @@
 //! plan W12-B).
 //!
 //! One persistent shell per COM object. Non-RT (`LockForProcess`) builds or keeps the heavy state
-//! (the `EchoCanceller` once per microphone format, the `InputEngine`, the `Presence` test, the
-//! `FarFifo`, the delay lines) with fallible allocations; `APOProcess` never allocates, locks,
-//! logs or makes a syscall.
+//! (the `EchoCanceller` once per format, the `InputEngine`, the `Presence` test, the `FarFifo`,
+//! the delay lines) with fallible allocations; `APOProcess` never allocates, locks, logs or makes
+//! a syscall.
 //!
+//! * The canceller and the voice chain always run at 48 kHz ([`CORE_RATE`]), where the noise
+//!   suppression exists and the thresholds were voiced. A microphone at another rate goes through
+//!   a [`RateBridge`] there and back, whose latency is constant and part of the one reported. At
+//!   48 kHz there is no bridge and the sound is that of 1.2.2 to the bit.
 //! * Engaged lock (blob live and `engaged && power` at `LockForProcess`, format in scope): the
 //!   locked latency is `EchoCanceller::latency_frames() + InputEngine::latency_frames()`, constant
 //!   for the lock. Sources switched with the dip (10 ms out / 20 ms in): full (canceller + presence
-//!   + voice chain, `echo_cancel` on), voice-only (voice chain, no canceller, `echo_cancel` off)
-//!     and delayed bit-exact pass-through at the same latency (disengaged, budget expired, mid-lock
-//!     disengage, or a wrong-format reference while `echo_cancel` is on). All three have the same
-//!     locked latency.
+//!   + voice chain, `echo_cancel` on), voice-only (voice chain, no canceller: `echo_cancel` off, or
+//!     a reference stream in a format the canceller does not take) and delayed bit-exact
+//!     pass-through at the same latency (disengaged, budget expired, mid-lock disengage). All
+//!     three have the same latency at any moment. It is the one told to Windows at the lock,
+//!     unless the denoiser or the dereverberation is switched within the lock.
 //! * Disengaged/stale lock: direct bit-exact pass-through with latency 0 for the whole lock; an
 //!   engage arriving during it takes effect at the next lock.
-//! * Out-of-scope formats (not float32 16–192 kHz 1–2 channels) and non-processing modes: direct
+//! * Out-of-scope formats (not float32 8–384 kHz 1–8 channels) and non-processing modes: direct
 //!   bit-exact pass-through with latency 0 (the lock is accepted S_OK).
 
 #![allow(dead_code)]
 
-use crossfx_aec::lane::far_end::{FarFeed, FarFifo, delay_hint_ms};
+use crossfx_aec::lane::far_end::{FarFeed, FarFifo, FarStats, delay_hint_ms};
 use crossfx_aec::lane::presence::{Presence, Verdict};
 use crossfx_aec::{AecConfig, EchoCanceller};
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, ApoCaptureBlob, EchoVerdict,
+    APO_CAPTURE_BLOB_KNOWN_MINOR, APO_CAPTURE_BLOB_MAJOR, APO_CAPTURE_MAX_CHANNELS,
+    APO_CAPTURE_MAX_RATE, APO_CAPTURE_MIN_RATE, ApoCaptureBlob, ApoCaptureMeters, CaptureAlignment,
+    EchoVerdict,
 };
 use crossfx_core::messages::{ECHO_GAIN_POLICY, InputDspParams};
 use crossfx_dsp::input::InputEngine;
 
+use crate::resample::RateBridge;
+
 /// Largest frames per APOProcess chunk the shell processes in one pass.
 pub(crate) const MAX_QUANTUM_FRAMES: usize = 2048;
 /// Largest microphone channel count in scope.
-pub(crate) const MAX_MIC_CHANNELS: usize = 2;
-/// Largest delay line depth accepted (frames).
-pub(crate) const MAX_LATENCY_FRAMES: usize = 16_384;
+pub(crate) const MAX_MIC_CHANNELS: usize = APO_CAPTURE_MAX_CHANNELS as usize;
+/// The most channels the voice is taken from and processed in.
+const MAX_VOICE_CHANNELS: usize = 2;
+/// The most frames a delay line holds: the canceller and every stage of the chain take under
+/// 60 ms together, which is 23 000 frames at 384 kHz.
+pub(crate) const MAX_LATENCY_FRAMES: usize = 32_768;
 /// Smallest accepted microphone sample rate.
-pub(crate) const MIN_RATE: f32 = 16_000.0;
+pub(crate) const MIN_RATE: f32 = APO_CAPTURE_MIN_RATE as f32;
 /// Largest accepted microphone sample rate.
-pub(crate) const MAX_RATE: f32 = 192_000.0;
+pub(crate) const MAX_RATE: f32 = APO_CAPTURE_MAX_RATE as f32;
+/// The rate the canceller and the voice chain run at, whatever the microphone's.
+pub(crate) const CORE_RATE: u32 = 48_000;
 
 const FADE_OUT_SECONDS: f32 = 0.010;
 const FADE_IN_SECONDS: f32 = 0.020;
@@ -53,7 +67,7 @@ const CAPTURE_RENDER_LATENCY: core::time::Duration = core::time::Duration::from_
 /// Format state of the locked stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FormatState {
-    /// Float32 16–192 kHz, 1–2 channels.
+    /// Float32 8–384 kHz, 1–8 channels.
     #[default]
     InScope,
     /// Outside the supported scope: direct pass-through, latency 0, `unsupported_format`.
@@ -68,7 +82,152 @@ enum Source {
     Full,
 }
 
-/// An interleaved fixed-capacity delay line (`depth` frames).
+/// `SPEAKER_FRONT_LEFT`, `SPEAKER_FRONT_RIGHT` and `SPEAKER_FRONT_CENTER` of a channel mask.
+const FRONT_LEFT: u32 = 0x1;
+const FRONT_RIGHT: u32 = 0x2;
+pub(crate) const FRONT_CENTER: u32 = 0x4;
+
+/// Which of a device's channels the voice is taken from: one, or a left and a right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoiceChannels {
+    left: usize,
+    right: Option<usize>,
+}
+
+impl VoiceChannels {
+    /// One and two channels are the voice themselves. Of more, the front pair the channel mask
+    /// names, or the one front channel it names; without either, the first two.
+    fn of(channels: usize, mask: u32) -> Self {
+        // A mask's bits stand for the channels in their order.
+        let place = |speaker: u32| {
+            let index = (mask & (speaker - 1)).count_ones() as usize;
+            (mask & speaker != 0 && index < channels).then_some(index)
+        };
+        if channels <= 2 {
+            return Self {
+                left: 0,
+                right: (channels == 2).then_some(1),
+            };
+        }
+        match (place(FRONT_LEFT), place(FRONT_RIGHT), place(FRONT_CENTER)) {
+            (Some(left), Some(right), _) => Self {
+                left,
+                right: Some(right),
+            },
+            (_, _, Some(only)) | (Some(only), None, None) | (None, Some(only), None) => Self {
+                left: only,
+                right: None,
+            },
+            (None, None, None) => Self {
+                left: 0,
+                right: Some(1),
+            },
+        }
+    }
+
+    const fn count(self) -> usize {
+        if self.right.is_some() { 2 } else { 1 }
+    }
+
+    /// Whether the voice is the whole device, channel for channel.
+    const fn is_all_of(self, channels: usize) -> bool {
+        self.count() == channels
+    }
+
+    /// Take the voice out of a device's interleaved frames.
+    fn take(self, channels: usize, device: &[f32], voice: &mut [f32]) {
+        let count = self.count();
+        let frames = device.chunks_exact(channels);
+        for (from, to) in frames.zip(voice.chunks_exact_mut(count)) {
+            to[0] = from[self.left];
+            if let Some(right) = self.right {
+                to[1] = from[right];
+            }
+        }
+    }
+
+    /// Put the voice into every channel of the device: whichever of them a program records, it
+    /// gets the voice. Left and right keep their own; the others get the middle of the two.
+    fn put(self, channels: usize, voice: &[f32], device: &mut [f32]) {
+        let count = self.count();
+        let frames = device.chunks_exact_mut(channels);
+        for (to, from) in frames.zip(voice.chunks_exact(count)) {
+            match self.right {
+                Some(right) => {
+                    to.fill((from[0] + from[1]) * 0.5);
+                    to[self.left] = from[0];
+                    to[right] = from[1];
+                }
+                None => to.fill(from[0]),
+            }
+        }
+    }
+}
+
+/// The oldest a packet's time stamp is believed to be, in seconds.
+const OLDEST_STAMP: f64 = 0.5;
+/// How far in the future a packet may seem to end: the reading of the clock and the rounding.
+const STAMP_SLACK: f64 = 1e-3;
+/// This many implausible stamps in a row, or one before any plausible, and the stream's stamps
+/// are not used any more in this lock.
+const BAD_STAMPS: u32 = 3;
+
+/// One stream's time stamps (`APO_CONNECTION_PROPERTY_V2::u64QPCTime`), checked before use.
+///
+/// Microsoft documents the stamp as that "for an audio buffer" and does not say of which frame.
+/// Taken for the first one, as in WASAPI, a buffer that has been recorded ends before now. A
+/// stamp that meant the last frame would put that end in the future, and is caught here.
+#[derive(Debug, Clone, Copy, Default)]
+struct StampedStream {
+    /// Whether a plausible stamp has come in this lock.
+    seen: bool,
+    /// Implausible or missing stamps in a row.
+    bad: u32,
+    /// How long before now the packets' first frames lie by their stamps, in seconds, averaged:
+    /// for the diagnostics, implausible stamps included.
+    age: Option<f64>,
+}
+
+impl StampedStream {
+    /// The stamp of a packet's first frame, if its last one, `length` seconds later, lies in a
+    /// time the packet can have been recorded in.
+    fn check(&mut self, now: f64, first: Option<f64>, length: f64) -> Option<f64> {
+        let first = first.filter(|at| at.is_finite());
+        if let Some(first) = first {
+            let age = now - first;
+            self.age = Some(self.age.map_or(age, |old| old + (age - old) * 0.01));
+        }
+        let plausible = first.filter(|first| {
+            let ended = now - (first + length);
+            (-STAMP_SLACK..=OLDEST_STAMP).contains(&ended)
+        });
+        if plausible.is_some() {
+            self.seen = true;
+            self.bad = 0;
+        } else {
+            self.bad = self.bad.saturating_add(1);
+        }
+        plausible
+    }
+
+    const fn given_up(&self) -> bool {
+        self.bad >= BAD_STAMPS || (self.bad > 0 && !self.seen)
+    }
+}
+
+/// How the reference and the microphone meet, for `--status` and the live check of the stamps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct FarDiagnostics {
+    /// Both streams are placed by their stamps; otherwise by when they came, as in 1.2.
+    pub(crate) stamps_used: bool,
+    /// Seconds between the stamp of a packet and the time it was processed, averaged.
+    pub(crate) mic_age: Option<f64>,
+    pub(crate) far_age: Option<f64>,
+    pub(crate) stats: FarStats,
+}
+
+/// An interleaved delay line of `depth` frames, which may change while it runs: the line keeps
+/// everything of the last [`MAX_LATENCY_FRAMES`], so a new depth reads real sound at once.
 struct DelayLine {
     buf: Vec<f32>,
     channels: usize,
@@ -88,32 +247,28 @@ impl DelayLine {
         })
     }
 
+    /// Start a stream of `channels`, at most as many as the line was made for.
     fn clear(&mut self, channels: usize, depth: usize) {
-        self.channels = channels.clamp(1, MAX_MIC_CHANNELS);
-        self.depth = depth.min(MAX_LATENCY_FRAMES);
+        self.channels = channels.clamp(1, self.buf.len() / MAX_LATENCY_FRAMES);
+        self.set_depth(depth);
         self.frame = 0;
         self.buf.fill(0.0);
+    }
+
+    /// Change the depth within a stream, keeping what the line holds.
+    fn set_depth(&mut self, depth: usize) {
+        self.depth = depth.min(MAX_LATENCY_FRAMES - 1);
     }
 
     /// Transform `frames` interleaved frames in place into the signal delayed by `depth` frames.
     fn process_in_place(&mut self, data: &mut [f32], frames: usize) {
         let ch = self.channels;
-        if self.depth == 0 || ch == 0 {
-            return;
-        }
-        let depth = self.depth.min(MAX_LATENCY_FRAMES);
-        for f in 0..frames {
-            let idx = self.frame * ch;
-            let pos = f * ch;
-            for c in 0..ch {
-                if pos + c < data.len() {
-                    std::mem::swap(&mut data[pos + c], &mut self.buf[idx + c]);
-                }
-            }
-            self.frame += 1;
-            if self.frame >= depth {
-                self.frame = 0;
-            }
+        for frame in data.chunks_exact_mut(ch).take(frames) {
+            let write = self.frame * ch;
+            let read = (self.frame + MAX_LATENCY_FRAMES - self.depth) % MAX_LATENCY_FRAMES * ch;
+            self.buf[write..write + ch].copy_from_slice(frame);
+            frame.copy_from_slice(&self.buf[read..read + ch]);
+            self.frame = (self.frame + 1) % MAX_LATENCY_FRAMES;
         }
     }
 }
@@ -141,22 +296,42 @@ struct RtBlobState {
 
 pub(crate) struct CaptureShell {
     channels: usize,
+    voice: VoiceChannels,
     sample_rate: f32,
     in_scope: bool,
     processing_mode: bool,
     locked_engaged: bool,
     locked_latency: usize,
     canceller: Option<EchoCanceller>,
-    canceller_format: Option<(u32, usize)>,
+    /// The voice's channels and the reference stream's rate the canceller was built for.
+    canceller_format: Option<(usize, u32)>,
     engine: Option<InputEngine>,
-    engine_format: Option<(u32, usize)>,
+    engine_channels: Option<usize>,
+    /// The way to 48 kHz and back; `None` for a microphone that is there already.
+    bridge: Option<RateBridge>,
     presence: Option<Presence>,
     fifo: Option<FarFifo>,
     far_feed: FarFeed,
+    far_rate: u32,
+    mic_stamps: StampedStream,
+    far_stamps: StampedStream,
+    /// The stamps are not used in this lock any more: one of the streams has none to rely on,
+    /// and one stream placed by its stamps and the other by its arrival would not meet.
+    stamps_off: bool,
+    /// When the next microphone frame was recorded, while its stream is stamped.
+    mic_next: Option<f64>,
     ref_bad: bool,
+    /// Whether this lock can cancel echo at all: see [`Self::can_cancel`].
+    can_cancel: bool,
+    reference_expected: bool,
     ref_present: bool,
+    /// The microphone as it came, at the device's rate.
     raw_buf: Vec<f32>,
-    proc_buf: Vec<f32>,
+    /// The voice at 48 kHz: what the canceller and the chain work on.
+    core_buf: Vec<f32>,
+    /// The processed voice back at the device's rate.
+    voice_buf: Vec<f32>,
+    /// What leaves, at the device's rate.
     out_buf: Vec<f32>,
     bypass: DelayLine,
     voice_pad: DelayLine,
@@ -187,14 +362,17 @@ fn fade_frames(rate: f32, seconds: f32) -> usize {
 impl CaptureShell {
     /// Allocate the RT-only buffers (non-RT, fallible).
     pub(crate) fn try_new() -> Result<Self, ()> {
-        let len = MAX_QUANTUM_FRAMES * MAX_MIC_CHANNELS;
+        // For more channels, `make_room` allocates at the lock that needs it.
+        let len = MAX_QUANTUM_FRAMES * MAX_VOICE_CHANNELS;
         let raw_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
-        let proc_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+        let core_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+        let voice_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
         let out_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
-        let bypass = DelayLine::try_new(MAX_MIC_CHANNELS)?;
-        let voice_pad = DelayLine::try_new(MAX_MIC_CHANNELS)?;
+        let bypass = DelayLine::try_new(MAX_VOICE_CHANNELS)?;
+        let voice_pad = DelayLine::try_new(MAX_VOICE_CHANNELS)?;
         Ok(Self {
             channels: 2,
+            voice: VoiceChannels::of(2, 0),
             sample_rate: 48_000.0,
             in_scope: true,
             processing_mode: false,
@@ -203,14 +381,23 @@ impl CaptureShell {
             canceller: None,
             canceller_format: None,
             engine: None,
-            engine_format: None,
+            engine_channels: None,
+            bridge: None,
             presence: None,
             fifo: None,
             far_feed: FarFeed::new(48_000, 48_000),
+            far_rate: CORE_RATE,
+            mic_stamps: StampedStream::default(),
+            far_stamps: StampedStream::default(),
+            stamps_off: false,
+            mic_next: None,
             ref_bad: false,
+            can_cancel: true,
+            reference_expected: true,
             ref_present: false,
             raw_buf,
-            proc_buf,
+            core_buf,
+            voice_buf,
             out_buf,
             bypass,
             voice_pad,
@@ -241,7 +428,7 @@ impl CaptureShell {
         &mut self,
         rate: f32,
         channels: usize,
-        _mask: u32,
+        mask: u32,
         processing_mode: bool,
         locked_engaged: bool,
         blob: Option<&ApoCaptureBlob>,
@@ -256,7 +443,11 @@ impl CaptureShell {
         };
         let rate_u32 = rate.round().max(1.0) as u32;
         let channels = channels.clamp(1, MAX_MIC_CHANNELS);
-        self.channels = channels;
+        let room = self.make_room(channels);
+        // Without the room this lock ends below, before anything is processed.
+        self.channels = if room { channels } else { 1 };
+        self.voice = VoiceChannels::of(self.channels, mask);
+        let voice_channels = self.voice.count();
         self.sample_rate = rate;
         self.processing_mode = processing_mode;
         self.in_scope = rate_ok && channels_ok;
@@ -276,10 +467,12 @@ impl CaptureShell {
         self.fifo = None;
         self.presence = None;
         self.raw_buf.fill(0.0);
-        self.proc_buf.fill(0.0);
+        self.core_buf.fill(0.0);
+        self.voice_buf.fill(0.0);
+        self.bridge = None;
         self.out_buf.fill(0.0);
-        self.bypass.clear(channels, 0);
-        self.voice_pad.clear(channels, 0);
+        self.bypass.clear(self.channels, 0);
+        self.voice_pad.clear(voice_channels, 0);
         self.current = Source::Bypass;
         self.target = Source::Bypass;
         self.gain = 1.0;
@@ -290,14 +483,19 @@ impl CaptureShell {
 
         let (ref_present, ref_float32, ref_rate, ref_channels) = ref_info;
         self.ref_present = ref_present;
-        self.far_feed = FarFeed::new(
-            if ref_present {
-                ref_rate.max(1)
-            } else {
-                rate_u32
-            },
-            rate_u32,
-        );
+        // The stream is asked for at 48 kHz in one channel. Another rate the canceller can take
+        // is no loss; anything else never reaches it.
+        let ref_usable =
+            ref_present && ref_float32 && ref_channels == 1 && crossfx_aec::takes_rate(ref_rate);
+        self.ref_bad = ref_present && !ref_usable;
+        self.can_cancel = !self.ref_bad && (ref_present || self.reference_expected);
+        let far_rate = if ref_usable { ref_rate } else { CORE_RATE };
+        self.far_feed = FarFeed::new(far_rate, CORE_RATE);
+        self.far_rate = far_rate;
+        self.mic_stamps = StampedStream::default();
+        self.far_stamps = StampedStream::default();
+        self.stamps_off = false;
+        self.mic_next = None;
 
         if !self.in_scope {
             return LockInfo {
@@ -309,8 +507,15 @@ impl CaptureShell {
             return LockInfo::default();
         }
 
-        // Build/reuse the echo canceller once per microphone format (headroom probe first).
-        if self.canceller_format != Some((rate_u32, channels)) {
+        if !room {
+            return LockInfo {
+                out_of_memory: true,
+                ..LockInfo::default()
+            };
+        }
+
+        // Build/reuse the echo canceller once per format (headroom probe first).
+        if self.canceller_format != Some((voice_channels, far_rate)) {
             #[cfg(feature = "test-hooks")]
             if crate::test_hooks::take_oom_arm() {
                 return LockInfo {
@@ -324,10 +529,14 @@ impl CaptureShell {
                     ..LockInfo::default()
                 };
             }
-            match EchoCanceller::new(AecConfig::new(rate_u32, channels, 1)) {
+            let config = AecConfig {
+                render_sample_rate: far_rate,
+                ..AecConfig::new(CORE_RATE, voice_channels, 1)
+            };
+            match EchoCanceller::new(config) {
                 Ok(c) => {
                     self.canceller = Some(c);
-                    self.canceller_format = Some((rate_u32, channels));
+                    self.canceller_format = Some((voice_channels, far_rate));
                 }
                 Err(_) => {
                     self.canceller = None;
@@ -339,15 +548,27 @@ impl CaptureShell {
                 }
             }
         }
-        if self.engine_format != Some((rate_u32, channels)) {
-            match InputEngine::try_new(rate, MAX_QUANTUM_FRAMES, channels) {
+        if self.engine_channels != Some(voice_channels) {
+            match InputEngine::try_new(CORE_RATE as f32, MAX_QUANTUM_FRAMES, voice_channels) {
                 Ok(e) => {
                     self.engine = Some(e);
-                    self.engine_format = Some((rate_u32, channels));
+                    self.engine_channels = Some(voice_channels);
                 }
                 Err(()) => {
                     self.engine = None;
-                    self.engine_format = None;
+                    self.engine_channels = None;
+                    return LockInfo {
+                        out_of_memory: true,
+                        ..LockInfo::default()
+                    };
+                }
+            }
+        }
+        if rate_u32 != CORE_RATE {
+            let most = MAX_QUANTUM_FRAMES;
+            match RateBridge::try_new(rate_u32, CORE_RATE, voice_channels, most, most) {
+                Ok(bridge) => self.bridge = Some(bridge),
+                Err(()) => {
                     return LockInfo {
                         out_of_memory: true,
                         ..LockInfo::default()
@@ -365,27 +586,16 @@ impl CaptureShell {
             self.applied_params = Some(params);
             self.applied_capped = true;
         }
-        let engine_latency = self.engine.as_ref().map_or(0, InputEngine::latency_frames);
-        let total_latency = aec_latency.saturating_add(engine_latency);
-        if total_latency > MAX_LATENCY_FRAMES {
+        let total_latency = self.chain_latency();
+        if total_latency >= MAX_LATENCY_FRAMES {
             return LockInfo {
                 unsupported_format: true,
                 ..LockInfo::default()
             };
         }
-        let far_rate = if ref_present {
-            ref_rate.max(1)
-        } else {
-            rate_u32
-        };
-        let far_channels = if ref_present {
-            ref_channels.clamp(1, 8)
-        } else {
-            1
-        };
-        let packet = ((far_rate / 100) as usize).max(1);
-        let read = ((rate_u32 / 100) as usize).max(1);
-        let far_fifo = match FarFifo::try_new(far_channels, far_rate, packet, read, false) {
+        let packet = (far_rate / 100) as usize;
+        let read = (CORE_RATE / 100) as usize;
+        let far_fifo = match FarFifo::try_new(1, far_rate, packet, read, false) {
             Ok(f) => f,
             Err(()) => {
                 return LockInfo {
@@ -400,18 +610,11 @@ impl CaptureShell {
         let hint = delay_hint_ms(
             CAPTURE_RENDER_LATENCY,
             far_fifo.set_point() / self.far_feed.nominal(),
-            rate_u32,
+            CORE_RATE,
         );
         if let Some(canceller) = self.canceller.as_mut() {
             canceller.set_stream_delay_ms(hint);
-            match Presence::try_new(
-                rate_u32,
-                channels,
-                far_rate,
-                far_channels,
-                aec_latency,
-                hint,
-            ) {
+            match Presence::try_new(CORE_RATE, voice_channels, far_rate, 1, aec_latency, hint) {
                 Ok(p) => self.presence = Some(p),
                 Err(()) => {
                     return LockInfo {
@@ -422,23 +625,15 @@ impl CaptureShell {
             }
         }
         self.fifo = Some(far_fifo);
-        self.ref_bad = ref_present && !(ref_float32 && ref_channels == 1 && ref_rate == rate_u32);
         self.echo_cancel_on = false;
-        self.cap_held = !self.ref_bad;
+        self.cap_held = self.can_cancel;
         self.echo_verdict = EchoVerdict::Unknown;
         self.bypass.clear(channels, total_latency);
-        self.voice_pad.clear(channels, aec_latency);
+        self.voice_pad.clear(voice_channels, aec_latency);
         self.locked_latency = total_latency;
         self.locked_engaged = true;
         self.current = match blob {
-            Some(b) if b.echo_cancel => {
-                if self.ref_bad {
-                    Source::Bypass
-                } else {
-                    Source::Full
-                }
-            }
-            Some(_) => Source::VoiceOnly,
+            Some(b) => self.source_for(b.echo_cancel),
             None => Source::Bypass,
         };
         self.target = self.current;
@@ -451,7 +646,55 @@ impl CaptureShell {
         }
     }
 
-    /// Run one chunk of up to [`MAX_QUANTUM_FRAMES`] frames from `input` to `output` through the
+    /// Buffers for a device of `channels` channels (non-RT); `false` when there is no memory.
+    fn make_room(&mut self, channels: usize) -> bool {
+        let len = MAX_QUANTUM_FRAMES * channels;
+        if self.raw_buf.len() >= len {
+            return true;
+        }
+        let room = (|| {
+            let raw_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+            let out_buf = crossfx_aec::lane::try_filled(len, 0.0_f32)?;
+            Ok::<_, ()>((raw_buf, out_buf, DelayLine::try_new(channels)?))
+        })();
+        let Ok((raw_buf, out_buf, bypass)) = room else {
+            return false;
+        };
+        (self.raw_buf, self.out_buf, self.bypass) = (raw_buf, out_buf, bypass);
+        true
+    }
+
+    /// The latency of the canceller, of the voice chain as it is set now and of the way to their
+    /// rate and back, in frames of the device.
+    fn chain_latency(&self) -> usize {
+        let canceller = self.canceller.as_ref();
+        let engine = self.engine.as_ref();
+        let core = canceller.map_or(0, EchoCanceller::latency_frames)
+            + engine.map_or(0, InputEngine::latency_frames);
+        match self.bridge.as_ref() {
+            Some(bridge) => bridge.latency() + bridge.device_frames(core),
+            None => core,
+        }
+    }
+
+    /// The source an engaged blob asks for. A reference stream that is missing or that the
+    /// canceller cannot take costs the echo cancelling only: the voice chain runs without it.
+    const fn source_for(&self, echo_cancel: bool) -> Source {
+        if echo_cancel && self.can_cancel {
+            Source::Full
+        } else {
+            Source::VoiceOnly
+        }
+    }
+
+    /// The most frames one [`Self::process_raw`] takes at the locked rate.
+    pub(crate) fn most_frames(&self) -> usize {
+        self.bridge
+            .as_ref()
+            .map_or(MAX_QUANTUM_FRAMES, RateBridge::max_device)
+    }
+
+    /// Run one chunk of up to [`Self::most_frames`] frames from `input` to `output` through the
     /// engaged lock. The caller guarantees the buffers hold `frames * channels` f32 samples and
     /// that this is an engaged, in-scope lock (`locked_engaged()`), so the chunk is processed
     /// internally and the output written without aliasing input. Returns whether any output
@@ -497,21 +740,13 @@ impl CaptureShell {
         } else if want_processing {
             self.rt.budget_left = 0;
         }
-        self.echo_cancel_on = desired && blob.echo_cancel && !self.ref_bad;
-        if self.ref_bad {
+        self.echo_cancel_on = desired && blob.echo_cancel && self.can_cancel;
+        if !self.can_cancel {
             self.cap_held = false;
             self.echo_verdict = EchoVerdict::Unknown;
         }
         let target = if desired {
-            if blob.echo_cancel {
-                if self.ref_bad {
-                    Source::Bypass
-                } else {
-                    Source::Full
-                }
-            } else {
-                Source::VoiceOnly
-            }
+            self.source_for(blob.echo_cancel)
         } else {
             Source::Bypass
         };
@@ -528,20 +763,11 @@ impl CaptureShell {
             self.applied_params = Some(params);
             self.applied_capped = cap;
         }
-
-        // Feed the far end for this microphone block before the microphone reaches the canceller.
-        if (self.current == Source::Full || target == Source::Full)
-            && let Some(fifo) = self.fifo.as_mut()
-        {
-            self.far_feed.pieces(frames, |now_frames, behind| {
-                let far = fifo.read(now_secs, Some(now_secs - behind), now_frames);
-                if let Some(presence) = self.presence.as_mut() {
-                    presence.far(far);
-                }
-                if let Some(canceller) = self.canceller.as_mut() {
-                    canceller.analyze_render(far);
-                }
-            });
+        // The denoiser and the dereverberation add to the chain's latency when they are switched
+        // on. Windows was told the latency of the lock and cannot be told another, but the
+        // unprocessed sound can stay in step with the processed: it moves while it is not heard.
+        if self.current != Source::Bypass {
+            self.bypass.set_depth(self.chain_latency());
         }
 
         // Load the raw input into `raw_buf` (zeros when the input is silent or null).
@@ -551,6 +777,48 @@ impl CaptureShell {
             // SAFETY: caller guarantees `frames * channels` readable f32 samples at `input`.
             unsafe { core::ptr::copy_nonoverlapping(input, self.raw_buf.as_mut_ptr(), total) };
         }
+        let voice_ch = self.voice.count();
+        let voice_total = frames * voice_ch;
+        let raw = &self.raw_buf[..total];
+        if self.voice.is_all_of(ch) {
+            self.voice_buf[..total].copy_from_slice(raw);
+        } else {
+            self.voice.take(ch, raw, &mut self.voice_buf[..voice_total]);
+        }
+        // The bridge runs whatever is heard, so that its frame counts never start anew.
+        let voice = &self.voice_buf[..voice_total];
+        let (core_frames, core_behind) = match self.bridge.as_mut() {
+            Some(bridge) => (
+                bridge.enter(voice, frames, &mut self.core_buf),
+                bridge.core_behind(),
+            ),
+            None => {
+                self.core_buf[..voice_total].copy_from_slice(voice);
+                (frames, 0.0)
+            }
+        };
+        let core_total = core_frames * voice_ch;
+        // When this chunk's last frame was recorded: by its stamp, or taken for now.
+        self.mic_next = self
+            .mic_next
+            .map(|first| first + frames as f64 / f64::from(self.sample_rate));
+        let mic_end = self.mic_next.unwrap_or(now_secs);
+
+        // Feed the far end for this microphone block before the microphone reaches the canceller.
+        if (self.current == Source::Full || target == Source::Full)
+            && let Some(fifo) = self.fifo.as_mut()
+        {
+            self.far_feed.pieces(core_frames, |now_frames, behind| {
+                let recorded = mic_end - behind - core_behind;
+                let far = fifo.read(now_secs, Some(recorded), now_frames);
+                if let Some(presence) = self.presence.as_mut() {
+                    presence.far(far);
+                }
+                if let Some(canceller) = self.canceller.as_mut() {
+                    canceller.analyze_render(far);
+                }
+            });
+        }
 
         // Bypass path: always advance the locked-latency delay line with the raw input.
         self.out_buf[..total].copy_from_slice(&self.raw_buf[..total]);
@@ -558,33 +826,48 @@ impl CaptureShell {
             .process_in_place(&mut self.out_buf[..total], frames);
 
         let producing = self.current;
-        if producing != Source::Bypass {
-            self.proc_buf[..total].copy_from_slice(&self.raw_buf[..total]);
+        if producing == Source::Bypass {
+            self.core_buf[..core_total].fill(0.0);
+        } else {
             if producing == Source::Full {
                 if let Some(presence) = self.presence.as_mut() {
-                    presence.capture_in(&self.raw_buf[..total]);
+                    presence.capture_in(&self.core_buf[..core_total]);
                 }
                 if let Some(canceller) = self.canceller.as_mut() {
-                    canceller.process_capture(&mut self.proc_buf[..total]);
+                    canceller.process_capture(&mut self.core_buf[..core_total]);
                 }
                 if let Some(presence) = self.presence.as_mut() {
-                    presence.capture_out(&self.proc_buf[..total]);
+                    presence.capture_out(&self.core_buf[..core_total]);
                 }
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(true);
-                    engine.process(&mut self.proc_buf[..total], ch);
+                    engine.process(&mut self.core_buf[..core_total], voice_ch);
                 }
                 self.processed_frames = self.processed_frames.saturating_add(frames as u64);
             } else {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.set_behind_canceller(false);
-                    engine.process(&mut self.proc_buf[..total], ch);
+                    engine.process(&mut self.core_buf[..core_total], voice_ch);
                 }
                 self.voice_pad
-                    .process_in_place(&mut self.proc_buf[..total], frames);
+                    .process_in_place(&mut self.core_buf[..core_total], core_frames);
                 self.processed_frames = self.processed_frames.saturating_add(frames as u64);
             }
-            self.out_buf[..total].copy_from_slice(&self.proc_buf[..total]);
+        }
+        match self.bridge.as_mut() {
+            Some(bridge) => {
+                let core = &self.core_buf[..core_total];
+                bridge.leave(core, core_frames, &mut self.voice_buf[..voice_total]);
+            }
+            None => self.voice_buf[..voice_total].copy_from_slice(&self.core_buf[..voice_total]),
+        }
+        if producing != Source::Bypass {
+            let voice = &self.voice_buf[..voice_total];
+            if self.voice.is_all_of(ch) {
+                self.out_buf[..total].copy_from_slice(voice);
+            } else {
+                self.voice.put(ch, voice, &mut self.out_buf[..total]);
+            }
             // Mute ramp on processed sources only (bypass stays bit-exact).
             let want_muted = blob.params.mute;
             for f in 0..frames {
@@ -639,7 +922,7 @@ impl CaptureShell {
         }
         self.frames_total = self.frames_total.saturating_add(frames as u64);
 
-        if !self.ref_bad
+        if self.can_cancel
             && let (Some(canceller), Some(presence)) =
                 (self.canceller.as_ref(), self.presence.as_mut())
         {
@@ -652,20 +935,81 @@ impl CaptureShell {
         any_nonzero
     }
 
-    /// Feed one drained reference packet into the `FarFifo` (RT).
+    /// Start one `APOProcess` of `frames` microphone frames whose first was recorded at `first`,
+    /// as far as Windows says (RT). Comes before the reference packets that wait for it.
+    pub(crate) fn begin_block(&mut self, now_secs: f64, first: Option<f64>, frames: usize) {
+        let length = frames as f64 / f64::from(self.sample_rate);
+        let first = self.mic_stamps.check(now_secs, first, length);
+        self.stamps_off |= self.mic_stamps.given_up();
+        self.mic_next = first.filter(|_| !self.stamps_off);
+    }
+
+    /// Feed one drained reference packet, its first frame recorded at `first_secs`, into the
+    /// `FarFifo` (RT).
     pub(crate) fn arrived_far(
         &mut self,
         now_secs: f64,
-        recorded_secs: Option<f64>,
+        first_secs: Option<f64>,
         frames: usize,
         samples: Option<&[u8]>,
     ) {
         if self.ref_bad {
             return;
         }
-        if let Some(fifo) = self.fifo.as_mut() {
-            fifo.arrived(now_secs, recorded_secs, frames, samples, false);
+        let length = frames as f64 / f64::from(self.far_rate);
+        let first = self.far_stamps.check(now_secs, first_secs, length);
+        if self.far_stamps.given_up() {
+            self.stamps_off = true;
+            self.mic_next = None;
         }
+        // The FIFO wants the last frame's time.
+        let recorded = first
+            .filter(|_| self.mic_next.is_some())
+            .map(|first| first + length);
+        if let Some(fifo) = self.fifo.as_mut() {
+            fifo.arrived(now_secs, recorded, frames, samples, false);
+        }
+    }
+
+    /// How the two streams meet so far in this lock.
+    pub(crate) fn far_diagnostics(&self) -> FarDiagnostics {
+        FarDiagnostics {
+            stamps_used: !self.stamps_off && self.mic_stamps.seen && self.far_stamps.seen,
+            mic_age: self.mic_stamps.age,
+            far_age: self.far_stamps.age,
+            stats: self.fifo.as_ref().map(FarFifo::stats).unwrap_or_default(),
+        }
+    }
+
+    /// What the voice chain measures, or `None` while it is not heard (RT). `pid`, `lock_serial`
+    /// and `written_at` are the writer's.
+    pub(crate) fn meters(&self) -> Option<ApoCaptureMeters> {
+        let engine = self.engine.as_ref()?;
+        if !self.locked_engaged || self.current == Source::Bypass {
+            return None;
+        }
+        let mut meters = engine.meters();
+        // The delay of the whole effect, not of the voice chain alone, at the rate they are in.
+        let latency = self.locked_latency as f64 * f64::from(CORE_RATE);
+        meters.latency_frames = (latency / f64::from(self.sample_rate)).round() as u32;
+        let far = self.far_diagnostics();
+        let micros = |age: Option<f64>| (age.unwrap_or(0.0) * 1e6) as i32;
+        Some(ApoCaptureMeters {
+            echo_verdict: self.echo_verdict,
+            echo_cancel: self.echo_cancel_on,
+            meters,
+            alignment: CaptureAlignment {
+                stamps_used: far.stamps_used,
+                mic_age_us: micros(far.mic_age),
+                reference_age_us: micros(far.far_age),
+                packets: far.stats.packets,
+                gap_frames: far.stats.gap_frames,
+                late_frames: far.stats.late_frames,
+                dropped_frames: far.stats.dropped_frames,
+                jumps: far.stats.jumps,
+            },
+            ..ApoCaptureMeters::default()
+        })
     }
 
     /// Clear per-lock state at unlock; the canceller and engine stay for the next lock.
@@ -724,6 +1068,17 @@ impl CaptureShell {
     }
     pub(crate) const fn reference_bad(&self) -> bool {
         self.ref_bad
+    }
+    /// Whether the next locks may count on a reference stream even where none was added yet. The
+    /// object of a RAW mode may not: Windows gives RAW streams none, which is no fault, and
+    /// without echo cancelling there is no reason to hold the makeup gain back for it.
+    pub(crate) const fn expect_reference(&mut self, expected: bool) {
+        self.reference_expected = expected;
+    }
+    /// Whether this lock can cancel echo, if asked: it has a reference stream the canceller can
+    /// take, or may still count on one.
+    pub(crate) const fn can_cancel(&self) -> bool {
+        self.can_cancel
     }
     pub(crate) const fn reference_present(&self) -> bool {
         self.ref_present
@@ -790,6 +1145,7 @@ mod tests {
                 ..InputDspParams::default()
             },
             minor: 0,
+            meters: false,
             budget_frames: 480_000,
         }
     }
@@ -807,7 +1163,7 @@ mod tests {
     #[test]
     fn unsupported_format_is_flagged_in_scope_false() {
         let mut shell = CaptureShell::try_new().expect("shell");
-        let info = shell.lock_format(8_000.0, 1, 4, true, false, None, (false, false, 0, 1));
+        let info = shell.lock_format(7_999.0, 1, 4, true, false, None, (false, false, 0, 1));
         assert!(info.unsupported_format);
         assert_eq!(info.latency_frames, 0);
         assert!(!shell.in_scope());
@@ -883,10 +1239,10 @@ mod tests {
             true,
             true,
             Some(&eff),
-            (true, true, 44_100, 2),
+            (true, true, 44_100, 1),
         );
         assert!(info.locked_engaged, "{info:?}");
-        let fifo = FarFifo::try_new(2, 44_100, 441, 480, false).expect("fifo");
+        let fifo = FarFifo::try_new(1, 44_100, 441, 480, false).expect("fifo");
         let feed = FarFeed::new(44_100, 48_000);
         let new_hint = delay_hint_ms(
             CAPTURE_RENDER_LATENCY,
@@ -895,7 +1251,8 @@ mod tests {
         );
         assert_eq!(shell.delay_hint_ms(), Some(new_hint));
         assert_eq!(shell.presence_lag_ms(), new_hint);
-        assert!(shell.reference_bad());
+        // The canceller takes a reference at another rate than its own.
+        assert!(!shell.reference_bad());
     }
 
     #[test]
@@ -911,7 +1268,7 @@ mod tests {
             true,
             true,
             Some(&eff),
-            (true, true, 44_100, 1),
+            (true, true, 48_000, 2),
         );
         assert!(info.locked_engaged, "{info:?}");
         assert!(shell.reference_bad());
@@ -1028,5 +1385,224 @@ mod tests {
         assert!(output.iter().all(|s| s.is_finite()));
         assert!(shell.in_scope());
         assert_eq!(locked_latency, info.latency_frames);
+    }
+
+    /// R1-8: the denoiser delays the voice by 20 ms more once it is switched on, and the
+    /// unprocessed sound that takes its place on a disengage must be as late, or it jumps.
+    #[test]
+    fn the_unprocessed_sound_follows_the_chains_latency_within_a_lock() {
+        let mut shell = CaptureShell::try_new().expect("shell");
+        let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+        eff.budget_frames = u64::MAX;
+        let info = shell.lock_format(48_000.0, 1, 4, true, true, Some(&eff), (false, false, 0, 1));
+        assert!(info.locked_engaged, "{info:?}");
+        let mut time = 1.0;
+        let mut sent = Vec::new();
+        let mut got = Vec::new();
+        let mut run = |shell: &mut CaptureShell, blob: &ApoCaptureBlob, blocks: usize| {
+            for _ in 0..blocks {
+                // Every sample is another number: a delay is seen to the frame.
+                let start = sent.len();
+                sent.extend((start..start + 480).map(|n| n as f32 * 1e-6));
+                let mut output = [0.0_f32; 480];
+                let input = &sent[start..];
+                time += 0.01;
+                let _ = unsafe {
+                    shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, blob, time)
+                };
+                got.extend_from_slice(&output);
+            }
+        };
+        run(&mut shell, &eff, 10);
+        eff.params.rnnoise = true;
+        run(&mut shell, &eff, 20);
+        eff.engaged = false;
+        run(&mut shell, &eff, 20);
+        let last = sent.len() - 1;
+        assert_eq!(got[last], sent[last - info.latency_frames - 960]);
+        assert_eq!(
+            shell.latency_frames(),
+            info.latency_frames,
+            "as told at the lock"
+        );
+    }
+
+    /// Lock for echo cancelling at 48 kHz with a reference stream at 48 kHz.
+    fn locked_with_reference() -> (CaptureShell, ApoCaptureBlob) {
+        let mut shell = CaptureShell::try_new().expect("shell");
+        let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+        eff.echo_cancel = true;
+        eff.budget_frames = u64::MAX;
+        let reference = (true, true, 48_000, 1);
+        let info = shell.lock_format(48_000.0, 1, 4, true, true, Some(&eff), reference);
+        assert!(info.locked_engaged, "{info:?}");
+        (shell, eff)
+    }
+
+    /// One 10 ms block of both streams, whose stamps lie `mic_age` and `far_age` before now.
+    fn stamped_block(
+        shell: &mut CaptureShell,
+        blob: &ApoCaptureBlob,
+        now: f64,
+        mic_age: Option<f64>,
+        far_age: Option<f64>,
+    ) {
+        shell.begin_block(now, mic_age.map(|age| now - age), 480);
+        shell.arrived_far(now, far_age.map(|age| now - age), 480, Some(&[0; 480 * 4]));
+        let mut output = [0.0_f32; 480];
+        let input = [0.0_f32; 480];
+        unsafe {
+            shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, blob, now);
+        }
+    }
+
+    /// R1-3: a gap in the stamped reference is filled, which only the stamps can tell.
+    #[test]
+    fn a_gap_in_the_stamped_reference_is_filled() {
+        let (mut shell, blob) = locked_with_reference();
+        for block in 0..100 {
+            let now = 1.0 + f64::from(block) * 0.01;
+            // Two packets are lost, their time with them.
+            if (50..52).contains(&block) {
+                shell.begin_block(now, Some(now - 0.018), 480);
+                let mut output = [0.0_f32; 480];
+                let input = [0.0_f32; 480];
+                let _ = unsafe {
+                    shell.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, false, &blob, now)
+                };
+                continue;
+            }
+            stamped_block(&mut shell, &blob, now, Some(0.018), Some(0.012));
+        }
+        let told = shell.far_diagnostics();
+        assert!(told.stamps_used, "{told:?}");
+        assert!((told.mic_age.expect("microphone") - 0.018).abs() < 1e-6);
+        assert!((told.far_age.expect("reference") - 0.012).abs() < 1e-6);
+        assert_eq!(told.stats.packets, 98);
+        assert_eq!(told.stats.dropped_frames, 0, "{told:?}");
+        assert!(
+            told.stats.gap_frames + told.stats.late_frames > 0,
+            "{told:?}"
+        );
+    }
+
+    /// Stamps that cannot be true leave everything as it was in 1.2: both streams are placed by
+    /// when they came.
+    #[test]
+    fn implausible_stamps_fall_back_to_the_time_of_arrival() {
+        for (mic_age, far_age) in [
+            // The end of the packet in the future: the stamp is not the first frame's.
+            (Some(0.002), Some(0.012)),
+            (Some(0.018), Some(-0.020)),
+            // Seconds old, not a time at all, none.
+            (Some(0.018), Some(5.0)),
+            (Some(f64::NAN), Some(0.012)),
+            (None, Some(0.012)),
+            (Some(0.018), None),
+        ] {
+            let (mut shell, blob) = locked_with_reference();
+            let (mut plain, _) = locked_with_reference();
+            for block in 0..40 {
+                let now = 1.0 + f64::from(block) * 0.01;
+                stamped_block(&mut shell, &blob, now, mic_age, far_age);
+                stamped_block(&mut plain, &blob, now, None, None);
+            }
+            let told = shell.far_diagnostics();
+            assert!(!told.stamps_used, "{mic_age:?} {far_age:?}: {told:?}");
+            assert_eq!(told.stats, plain.far_diagnostics().stats);
+        }
+    }
+
+    /// One odd stamp among good ones costs that packet's place, not the stamps.
+    #[test]
+    fn a_single_odd_stamp_does_not_give_the_stamps_up() {
+        let (mut shell, blob) = locked_with_reference();
+        for block in 0..60 {
+            let far_age = if block == 30 { -1.0 } else { 0.012 };
+            let now = 1.0 + f64::from(block) * 0.01;
+            stamped_block(&mut shell, &blob, now, Some(0.018), Some(far_age));
+        }
+        let told = shell.far_diagnostics();
+        assert!(told.stamps_used, "{told:?}");
+        assert_eq!(told.stats.dropped_frames, 0);
+    }
+
+    #[test]
+    fn the_voice_is_the_front_of_the_channel_mask() {
+        let of = VoiceChannels::of;
+        let pair = |left, right| VoiceChannels {
+            left,
+            right: Some(right),
+        };
+        let one = |left| VoiceChannels { left, right: None };
+        // One and two channels are taken as they are, whatever the mask says.
+        assert_eq!(of(1, 0), one(0));
+        assert_eq!(of(2, FRONT_CENTER), pair(0, 1));
+        // 7.1 and quadraphonic masks, and none at all.
+        assert_eq!(of(8, 0x63f), pair(0, 1));
+        assert_eq!(of(4, 0x33), pair(0, 1));
+        assert_eq!(of(6, 0), pair(0, 1));
+        // Only a centre, after a channel below it or first.
+        assert_eq!(of(3, 0x0004 | 0x0008 | 0x0010), one(0));
+        assert_eq!(of(3, FRONT_RIGHT | 0x0010 | 0x0020), one(0));
+        // Back channels alone say nothing of a voice.
+        assert_eq!(of(4, 0x0630), pair(0, 1));
+    }
+
+    /// The voice reaches every channel, the left and the right one their own, and a disengaged
+    /// device keeps all of its channels to the bit.
+    #[test]
+    fn more_than_two_channels_get_the_voice_in_all_of_them() {
+        for (channels, rate) in [(3, 48_000.0), (4, 48_000.0), (6, 44_100.0), (8, 96_000.0)] {
+            let mut stereo = CaptureShell::try_new().expect("shell");
+            let mut shell = CaptureShell::try_new().expect("shell");
+            let mut eff = blob(true, 48_000).published_at(100_000_000, 48_000);
+            eff.budget_frames = u64::MAX;
+            let none = (false, false, 0, 1);
+            let two = stereo.lock_format(rate, 2, 3, true, true, Some(&eff), none);
+            let all = shell.lock_format(rate, channels, 0, true, true, Some(&eff), none);
+            assert!(all.locked_engaged, "{all:?}");
+            assert_eq!(two.latency_frames, all.latency_frames);
+            let mut noise = 1_u32;
+            let mut sent = Vec::new();
+            let mut got = Vec::new();
+            for block in 0..60_usize {
+                // The last blocks are disengaged, long enough for the fades to end.
+                eff.engaged = block < 30;
+                let time = 1.0 + block as f64 * 0.01;
+                let input: Vec<f32> = (0..480 * channels)
+                    .map(|_| {
+                        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (noise >> 8) as f32 / 1e8
+                    })
+                    .collect();
+                let pair: Vec<f32> = input
+                    .chunks_exact(channels)
+                    .flat_map(|frame| [frame[0], frame[1]])
+                    .collect();
+                let mut output = vec![0.0_f32; 480 * channels];
+                let mut expected = [0.0_f32; 480 * 2];
+                unsafe {
+                    let to = output.as_mut_ptr();
+                    shell.process_raw(input.as_ptr(), to, 480, false, &eff, time);
+                    let to = expected.as_mut_ptr();
+                    stereo.process_raw(pair.as_ptr(), to, 480, false, &eff, time);
+                }
+                if block < 30 {
+                    let frames = output.chunks_exact(channels);
+                    for (frame, pair) in frames.zip(expected.as_chunks::<2>().0) {
+                        assert_eq!(&frame[..2], pair, "{channels} channels, block {block}");
+                        let middle = (pair[0] + pair[1]) * 0.5;
+                        assert!(frame[2..].iter().all(|sample| *sample == middle));
+                    }
+                }
+                sent.extend_from_slice(&input);
+                got.extend_from_slice(&output);
+            }
+            let end = got.len();
+            let late = all.latency_frames * channels;
+            let last = end - 480 * channels * 4;
+            assert_eq!(got[last..], sent[last - late..end - late]);
+        }
     }
 }

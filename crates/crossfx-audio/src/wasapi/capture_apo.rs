@@ -8,8 +8,9 @@
 use std::time::{Duration, Instant};
 
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_MINOR, APO_LEASE_MS, APO_RENEW_MS, ApoAckState, ApoCaptureBlob,
-    ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, MIC_APO, MicApo, REF_ROLE,
+    APO_CAPTURE_BLOB_MINOR, APO_CAPTURE_MODE_RAW, APO_LEASE_MS, APO_RENEW_MS, ApoAckState,
+    ApoCaptureBlob, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, BROWSER_RAW, CaptureMetersState,
+    MIC_APO, MicApo, REF_ROLE,
 };
 use crossfx_core::audio_mode::{MicApoPath, SelectedMicrophone};
 use crossfx_core::messages::InputDspParams;
@@ -86,12 +87,14 @@ pub(crate) struct CaptureApoSession {
 }
 
 impl CaptureApoSession {
-    /// Next engaged/disengaged blob: generation bumped, lease stamped, params sanitised.
+    /// Next engaged/disengaged blob: generation bumped, lease stamped, params sanitised. `meters`
+    /// asks an engaged effect for its live meters.
     pub(crate) fn next_blob(
         &self,
         engaged: bool,
         mut params: InputDspParams,
         echo_cancel: bool,
+        meters: bool,
         now_ft: u64,
     ) -> ApoCaptureBlob {
         params.sanitise();
@@ -104,12 +107,14 @@ impl CaptureApoSession {
             echo_cancel: engaged && echo_cancel,
             params,
             minor: APO_CAPTURE_BLOB_MINOR,
+            meters: engaged && meters,
             budget_frames: 0,
         }
     }
 
-    /// Whether another blob must be written now for `target`: a transition, a parameter or
-    /// `echo_cancel` change (at most every 33 ms), or the 2 s lease renewal. A disengaged session
+    /// Whether another blob must be written now for `target`: a transition, the live meters asked
+    /// for or no longer, a parameter or `echo_cancel` change (at most every 33 ms), or the 2 s
+    /// lease renewal. A disengaged session
     /// writes nothing periodically.
     pub(crate) fn write_due(
         &self,
@@ -117,6 +122,7 @@ impl CaptureApoSession {
         desired_engaged: bool,
         params: &InputDspParams,
         echo_cancel: bool,
+        meters: bool,
         now: Instant,
     ) -> bool {
         if self.engaged != desired_engaged {
@@ -131,6 +137,9 @@ impl CaptureApoSession {
         let Some(last) = self.last_blob else {
             return true;
         };
+        if last.meters != meters {
+            return true;
+        }
         let mut current = *params;
         current.sanitise();
         if last.params != current || last.echo_cancel != echo_cancel {
@@ -168,7 +177,8 @@ impl CaptureApoSession {
 pub(crate) struct CaptureHeartbeatView {
     /// Fresh at `now`: non-zero pid, written_at non-zero, not future, at most 5 s old.
     pub fresh: bool,
-    /// Load evidence: fresh, processing mode and `state == Processing`.
+    /// Load evidence: fresh, processing mode, and the voice chain runs
+    /// ([`ApoCaptureHeartbeat::chain_runs`]).
     pub processing: bool,
     /// Fresh terminal state (`unsupported_format`, `out_of_memory`, `reference_format`): loaded,
     /// deliberately not processing (not negative load evidence).
@@ -185,6 +195,16 @@ pub(crate) const fn processing_mode_code(mic_apo: MicApo) -> u32 {
     }
 }
 
+/// Whether an object of the heartbeat's mode is one that processes under `mic_apo`.
+#[must_use]
+pub(crate) const fn heartbeat_mode_matches(
+    heartbeat: &ApoCaptureHeartbeat,
+    mic_apo: MicApo,
+) -> bool {
+    heartbeat.mode == processing_mode_code(mic_apo)
+        || (matches!(mic_apo, MicApo::Default) && heartbeat.mode == APO_CAPTURE_MODE_RAW)
+}
+
 /// Derive the heartbeat view at `now_ft` for the build's `mic_apo`.
 #[must_use]
 pub(crate) fn heartbeat_view(
@@ -193,9 +213,10 @@ pub(crate) fn heartbeat_view(
     mic_apo: MicApo,
 ) -> CaptureHeartbeatView {
     let fresh = heartbeat.fresh_at(now_ft);
-    let expected = processing_mode_code(mic_apo);
-    let processing = heartbeat.processing_at_mode(now_ft, expected);
+    let processing = heartbeat_mode_matches(heartbeat, mic_apo)
+        && heartbeat.processing_at_mode(now_ft, heartbeat.mode);
     let terminal = fresh
+        && !heartbeat.chain_runs()
         && matches!(
             heartbeat.state,
             ApoAckState::UnsupportedFormat
@@ -222,6 +243,7 @@ pub(crate) fn heartbeat_acknowledges_disengage(
     let reached = heartbeat.applied_generation.wrapping_sub(generation) < 0x8000_0000;
     heartbeat.fresh_at(now_ft)
         && reached
+        && !heartbeat.chain_runs()
         && matches!(
             heartbeat.state,
             ApoAckState::PassThrough
@@ -230,15 +252,6 @@ pub(crate) fn heartbeat_acknowledges_disengage(
                 | ApoAckState::OutOfMemory
                 | ApoAckState::ReferenceFormat
         )
-}
-
-/// Whether the heartbeat is in the processing mode at all (or any mode when `mic_apo` None).
-#[must_use]
-pub(crate) const fn heartbeat_mode_matches(
-    heartbeat: &ApoCaptureHeartbeat,
-    mic_apo: MicApo,
-) -> bool {
-    heartbeat.mode == processing_mode_code(mic_apo)
 }
 
 /// The capture APO load watchdog (design §4.4, D31): negative path-U evidence only when **all**
@@ -487,6 +500,9 @@ pub(crate) fn status_snapshot(
         load_failed,
         reason: decision.reason.map(str::to_owned),
         pc_sound_in_mic_blocked: decision.pc_sound_unavailable,
+        // The engine's, which has them ([`super::capture_meters`]).
+        meters: CaptureMetersState::Off,
+        alignment: None,
     }
 }
 
@@ -509,6 +525,7 @@ pub(crate) fn disengage_capture_blob(now_ft: u64) -> ApoCaptureBlob {
         echo_cancel: false,
         params: InputDspParams::default(),
         minor: APO_CAPTURE_BLOB_MINOR,
+        meters: false,
         budget_frames: 0,
     }
 }
@@ -626,8 +643,8 @@ mod tests {
         let params = InputDspParams::default();
         let t0 = Instant::now();
         let ft = 134_000_000_000_000_000_u64;
-        assert!(s.write_due("mic", true, &params, true, t0));
-        let blob = s.next_blob(true, params, true, ft);
+        assert!(s.write_due("mic", true, &params, true, false, t0));
+        let blob = s.next_blob(true, params, true, false, ft);
         assert_eq!(blob.generation, 1);
         assert!(blob.engaged && blob.echo_cancel);
         assert_eq!(blob.lease_ms, APO_LEASE_MS);
@@ -635,21 +652,58 @@ mod tests {
         s.record_write(Some("mic".into()), decode_capture_blob(&bytes).unwrap(), t0);
         assert!(s.engaged);
         assert_eq!(s.active_endpoint.as_deref(), Some("mic"));
-        assert!(!s.write_due("mic", true, &params, true, t0 + Duration::from_secs(1)));
-        assert!(s.write_due("mic", true, &params, true, t0 + Duration::from_secs(2)));
+        assert!(!s.write_due(
+            "mic",
+            true,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(s.write_due(
+            "mic",
+            true,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(2)
+        ));
         // Parameter change coalesced to 33 ms.
         let mut changed = params;
         changed.makeup_db = 3.0;
-        assert!(s.write_due("mic", true, &changed, true, t0 + Duration::from_millis(40)));
+        assert!(s.write_due(
+            "mic",
+            true,
+            &changed,
+            true,
+            false,
+            t0 + Duration::from_millis(40)
+        ));
         // Target switch / disengage immediate.
-        assert!(s.write_due("other", true, &params, true, t0));
-        assert!(s.write_due("mic", false, &params, true, t0));
-        let off = s.next_blob(false, params, true, ft + 1);
+        assert!(s.write_due("other", true, &params, true, false, t0));
+        // The live meters are asked for, and no longer, at once.
+        assert!(s.write_due("mic", true, &params, true, true, t0));
+        let asking = s.next_blob(true, params, true, true, ft);
+        assert!(asking.meters);
+        let mut asked = s.clone();
+        asked.record_write(Some("mic".to_owned()), asking, t0);
+        assert!(!asked.write_due("mic", true, &params, true, true, t0));
+        assert!(asked.write_due("mic", true, &params, true, false, t0));
+        assert!(!s.next_blob(false, params, true, true, ft).meters);
+        assert!(s.write_due("mic", false, &params, true, false, t0));
+        let off = s.next_blob(false, params, true, false, ft + 1);
         assert!(!off.engaged && !off.echo_cancel);
         assert!(off.generation >= 2);
         s.record_write(Some("mic".into()), off, t0);
         assert!(!s.engaged);
-        assert!(!s.write_due("mic", false, &params, true, t0 + Duration::from_secs(10)));
+        assert!(!s.write_due(
+            "mic",
+            false,
+            &params,
+            true,
+            false,
+            t0 + Duration::from_secs(10)
+        ));
         assert_eq!(s.disengage_generation, Some(off.generation));
         let guarded =
             decode_capture_blob(&encode_capture_blob(&disengage_capture_blob(ft))).unwrap();
@@ -693,12 +747,21 @@ mod tests {
             (ApoAckState::Disengaged, false),
         ] {
             hb.state = state;
+            // The effect of 1.2 processed nothing in any of these.
+            hb.processed_frames = 0;
             let v = heartbeat_view(&hb, ft, MicApo::Default);
             assert!(
                 v.fresh && !v.processing && v.terminal == terminal,
                 "{state:?}"
             );
         }
+        // Since 1.3.0 an unusable reference costs the echo cancelling, not the voice chain: the
+        // microphone is processed, and a hold must not take it for untouched.
+        hb.state = ApoAckState::ReferenceFormat;
+        hb.processed_frames = 50;
+        let v = heartbeat_view(&hb, ft, MicApo::Default);
+        assert!(v.fresh && v.processing && !v.terminal);
+        assert!(!heartbeat_acknowledges_disengage(&hb, ft, 0));
         hb.state = ApoAckState::Processing;
         assert!(!heartbeat_acknowledges_disengage(
             &ApoCaptureHeartbeat {

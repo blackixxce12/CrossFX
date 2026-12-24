@@ -1597,6 +1597,11 @@ impl App {
             // `mic_apo_due` record; a change of the due microphone wakes the removal task.
             AudioToUi::ApoMicrophone(snapshot) => {
                 if self.apo_microphone != snapshot {
+                    self.state.capture_meters = snapshot
+                        .as_ref()
+                        .filter(|snapshot| snapshot.path == "apo")
+                        .map(|snapshot| snapshot.meters)
+                        .unwrap_or_default();
                     self.apo_microphone = snapshot;
                     self.clear_apo_completion_when_resolved();
                     self.refresh_microphone_cable();
@@ -7453,7 +7458,15 @@ impl App {
                 raw: facts.and_then(|facts| facts.raw),
                 level_db: facts.and_then(|facts| facts.level_db),
             },
-            processing: self.state.input_active,
+            // In the capture APO path the lane also counts as processing while the effect's live
+            // meters are shown: only a stream of CrossFX's own says how it opened the microphone,
+            // and only that one is measured.
+            processing: self.state.input_active
+                && (capture_apo.is_none()
+                    || self
+                        .audio_status_for(DeviceDirection::Input)
+                        .capture_raw
+                        .is_some()),
             channels: self.audio_status_for(DeviceDirection::Input).channels,
             meters,
             playing,
@@ -14691,6 +14704,32 @@ mod tests {
             NONE,
             "the meters are still in sight, so KeepInputAwake stays held"
         );
+    }
+
+    /// The live meters of the effect inside Windows show the processed microphone: the wizard
+    /// begins only on a stream of CrossFX's own.
+    #[test]
+    fn the_wizard_does_not_measure_the_live_meters_of_the_capture_effect() {
+        let (mut app, _engine, _dir, _) = calibrating(IN);
+        let heard = Meters::default();
+        assert!(app.state.input_active);
+        assert!(app.calibration_lane(&heard, false).processing);
+        app.apo_microphone = Some(crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        });
+        assert!(!app.calibration_lane(&heard, false).processing);
+        for raw in [true, false] {
+            app.receive(AudioToUi::Status {
+                direction: IN,
+                status: crossfx_core::AudioStatus {
+                    capture_raw: Some(raw),
+                    ..status(true)
+                },
+            });
+            assert!(app.calibration_lane(&heard, false).processing);
+        }
     }
 
     #[test]
