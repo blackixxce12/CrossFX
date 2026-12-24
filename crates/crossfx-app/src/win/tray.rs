@@ -95,7 +95,7 @@ const WM_QUIT_TRAY: u32 = WM_APP + 2;
 /// Posted to the tray thread's window by [`record`]: something is waiting in [`Pending`].
 const WM_WAKE: u32 = WM_APP + 3;
 
-/// tray-icon's callback message for its icon (`WM_USER_TRAYICON` in tray-icon 0.28), which
+/// tray-icon's callback message for its icon (`WM_USER_TRAYICON` in tray-icon 0.29), which
 /// carries the notification area's mouse message in `lParam`. Should a later tray-icon number it
 /// otherwise, the moves [`icon_window`] keeps from it reach it again, and its hover timer with
 /// them.

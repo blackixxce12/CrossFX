@@ -834,7 +834,7 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         );
     }
     for needed in [
-        "egui 0.38.0 (standard text)",
+        "egui 0.38.1 (standard text)",
         "epaint_default_fonts 0.38.0 (fonts/OFL.txt)",
         "epaint_default_fonts 0.38.0 (fonts/UFL.txt)",
         "windows-sys ",
