@@ -118,7 +118,7 @@ other crate of the workspace; the rest build on `crossfx-core`.
 
 | Crate | What it is |
 |---|---|
-| `crossfx-core` | the shared vocabulary: units and scales, the settings and their file, the application store, the translations, the platform's capabilities, and the pure rules both systems share, among them the sound-mode resolver (`audio_mode`) and what is known of FxSound LLC's driver (`fxvad`: the devnode classifier, the ownership rule, the record's reader, the bundled driver's constants) |
+| `crossfx-core` | the shared vocabulary: units and scales, the settings and their file, the application store, the translations, the platform's capabilities, and the pure rules both systems share, among them the sound-mode resolver (`audio_mode`), what is known of FxSound LLC's driver (`fxvad`: the devnode classifier, the ownership rule, the record's reader, the bundled driver's constants) and, since 1.3.0, what stands between a device and the APO effect (`microphone_fit`, `apo_offers`), CrossFX's names on the virtual cable (`cable_names`), the speed modes' site rules and page tools, and the readers of OPRA's list and of a measurement microphone's file (`opra`, `mic_file`) |
 | `crossfx-dsp` | the engine ported from the original: biquads, the graphic equalizer, the five effects, the limiter, the volume leveller, the spectrum, the voice chain; nothing allocates, locks or blocks once constructed |
 | `crossfx-rnnoise` | RNNoise, vendored from `nnnoiseless`, with an in-place reset and its band gains exposed (BSD-3-Clause) |
 | `crossfx-aec` | the echo canceller of the Windows microphone lane: WebRTC's AEC3 through `sonora`, a pure-Rust port (BSD-3-Clause, from crates.io), with only the canceller switched on |
@@ -127,15 +127,16 @@ other crate of the workspace; the rest build on `crossfx-core`.
 | `crossfx-ui` | the egui front end: palettes, geometry, widgets, views and dialogs, among them the sound-mode and audio-input panes; it has no audio dependency and renders what it is handed |
 | `crossfx-app` | the application: controller, command line, the control socket or pipe, D-Bus (Linux), the event stream, tray, notifications, the window shell, the browser script's server, the self-test, the crash guard |
 | `crossfx-hardening` | Windows only: what an elevated helper needs ([the driver helper](#the-driver-helper)) |
-| `crossfx-policy` | Windows only: `IPolicyConfig` and the default render endpoints, shared by the engine and the helper |
-| `crossfx-driver-setup` | Windows only: `crossfx-driver-setup.exe`, the elevated helper the installers run to install and remove the driver |
-| `crossfx-apo-setup` | Windows only: `crossfx-apo-setup.exe`, the elevated helper that registers, repairs and removes CrossFX's render APO ([the APO helper](#the-apo-helper)) |
+| `crossfx-policy` | Windows only: `IPolicyConfig` for the default render endpoints and for the virtual cable's names, shared by the engine and the helper |
+| `crossfx-driver-setup` | Windows only: `crossfx-driver-setup.exe`, the elevated helper the installers run to install and remove the driver; it also gives the virtual cable CrossFX's names and restores them where that needs administrator rights (`cable-names`) |
+| `crossfx-apo-setup` | Windows only: `crossfx-apo-setup.exe`, the elevated helper that registers, repairs and removes CrossFX's APO effects ([the APO helper](#the-apo-helper)) |
 | `crossfx-msi-actions` | Windows only: `crossfx_msi_actions.dll`, the custom actions the `.msi` needs besides what the helpers do, including the APO registration and rollback |
 
-Besides the workspace, `apo/` is a standalone Cargo workspace for the Windows 11 render effect:
+Besides the workspace, `apo/` is a standalone Cargo workspace for the Windows 11 APO effects:
 `crossfx-apo` (the `crossfx_apo.dll` cdylib loaded by `audiodg.exe`: COM aggregation, the render
-EFX interfaces, the RT block around `crossfx_dsp::Engine`, the watcher thread and CAPX heartbeat and
-meters; `+crt-static`, `/DEPENDENTLOADFLAG:0x800`, `panic = "unwind"`) and `crossfx-apo-harness`
+EFX and capture interfaces, the RT blocks around `crossfx_dsp`'s engines, the watcher threads and
+CAPX heartbeats and meters; `+crt-static`, `/DEPENDENTLOADFLAG:0x800`, `panic = "unwind"`) and
+`crossfx-apo-harness`
 (its out-of-process COM and DSP tests). Its dependency tree is its own `apo/Cargo.lock`, included
 in `THIRD-PARTY-NOTICES.txt`.
 
@@ -289,11 +290,10 @@ On Windows applications normally play into a virtual playback device; the **soun
 CrossFX processes that sound. In the APO mode there is no virtual device for the output: CrossFX's
 own effect runs inside Windows' audio engine on the chosen speakers or headphones. The APO is the
 only mode that does not use a virtual playback device. Application presets (Preset by
-application) work in the virtual-device modes and are not available in APO mode; the selector's
-application-presets line is captioned **Preset by application** (W0), reads **One at a time**
-(W7) and its Details long form is **The application's preset applies to all the sound** (W8) on
-those modes, while APO's Details text says they are not available in APO mode and work in the
-other sound modes. `crossfx_core::audio_mode` holds the whole of the selector as pure code that
+application) work in every mode, the APO mode since 1.3.0; the selector's application-presets
+line is captioned **Preset by application** (W0), reads **One at a time** (W7) and its Details long
+form is **The application's preset applies to all the sound** (W8).
+`crossfx_core::audio_mode` holds the whole of the selector as pure code that
 the engine, the window, `--status` and `--self-test` share:
 
 | Entry | `audio_mode` value | What it is |
@@ -372,7 +372,8 @@ written while the helper removes the registration and restarts Windows Audio, an
 stays engaged. The legacy `UiToAudio::DisengageApo` disengages both. The saved `audio_mode` stays as
 it was; a pending removal is told after a restart. The output tab's Remove APO runs `remove --render-only`; its Set
 up runs the full path E (`register --restart-audio`), which also syncs a due capture microphone.
-On **Audio input** the pane draws two rows — **CrossFX microphone (APO)** and **Virtual cable** —
+On **Audio input** the pane draws two rows — **APO** (1.3.0; "CrossFX microphone (APO)" before)
+and **Virtual cable** —
 a status line (In use, Chosen automatically, Microphone processing is off, or the hovered row's
 honest reason), the "Choose automatically" link and right-click reset when the choice is explicit,
 seven detail lines (Needs, Windows 10, Echo reference, PC sound, Voice Clarity, Default device,
@@ -390,6 +391,12 @@ capture paragraphs, the RAW and Voice Clarity limits and the remedy for the inpu
 explicit pick on either tab the link "Choose automatically" appears under the status line; it, and
 a right click on a row, put the choice back to `auto`. The Audio output tab's Microphone line
 reads "Chosen in Audio input".
+
+Since 1.3.0 the Audio input tab and the Microphone page also say of the selected microphone whether
+the APO works on it, needs the user's consent or cannot be used and why, name the connected
+microphones that suit it, and mark the others "no APO". That is a first look, taken without
+administrator rights (`crossfx_core::microphone_fit`); what can be agreed to in detail is the
+elevated helper's answer ([consent](#the-apo-mode-windows-11)).
 
 The **Audio input resolver** (`audio_mode::resolve_input`, `InputFacts`, `InputResolution`) is
 independent of `AudioMode` and takes plain facts: whether a cable is installed, free and in use,
@@ -461,7 +468,9 @@ under schema 1:
   (the internal snapshot stays for the UI and the due record); `state` is the endpoint reason
   code or `engaged`/`disengaged`/`not_set_up`/`not_registered`/`not_loaded`/`restart_pending`/
   `enhancements_off`/`effect_pack`/`device_format`/`unsupported_format`/`out_of_memory`/
-  `reference_format`; the capture heartbeat has the 620-byte `CFXJ` fields 1:1 (`pid`,
+  `reference_format`; since 1.3.0 it also has `meters` (`off`, `waiting`, `live`, `listening`,
+  `old_effect`, `denied`, `in_use`, `no_microphone`, `no_answer`, `null` outside `apo`) and
+  `alignment` (how the echo reference meets the microphone, `null` without live meters); the capture heartbeat has the 620-byte `CFXJ` fields 1:1 (`pid`,
   `lock_serial`, `mode`, `applied_generation`, `applied_major`, `applied_minor`, `state`,
   `sample_rate`, `channels`, `echo_cancel`, `reference_id`, `echo_verdict`, `cap_held`,
   `reference_packets`, `frames_total`, `processed_frames`, `written_at`, `budget_left_frames`);
@@ -516,14 +525,15 @@ are fixed in `crossfx_core::apo`: the render class
 `{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}`, the CAPX property-store context
 `{26D96DA3-889A-428C-AF87-43F63C8EAB7A}`, the discovery context
 `{E8BCF830-411E-4E16-8B82-EA21E4BDDE84}`, the blob format/property ids
-`{A25D3749-77F6-4870-A404-01E60533DB2B}` PIDs 2 (control blob), 3 (heartbeat), 4 (meters); the
+`{A25D3749-77F6-4870-A404-01E60533DB2B}` PIDs 2 (control blob), 3 (heartbeat), 4 (meters) and,
+since 1.3.0, 5 (the answer about a test sound); the
 DLL is `crossfx_apo.dll`, the helper `crossfx-apo-setup.exe`. The endpoints carry the class in the
 composite EFX list `{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15` and the mode list
 `{d3993a3f-99c2-4402-b5ec-a92a0367664b},7` containing `{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}`
 (DEFAULT); the classification and list rules are mirrored by the helper and the engine's read-only
 probe so the selector and the helper agree. EFX is used everywhere for render in 1.2.0: there is
-no MFX/pin path. The same DLL and helper also carry the **capture APO** "CrossFX microphone"
-(D31, rev 5): its own fixed identifiers in `crossfx_core::apo` are the capture class
+no MFX/pin path. The same DLL and helper also carry the **capture APO** for the microphone
+("CrossFX microphone" in the registry, "APO" in the window; D31, rev 5): its own fixed identifiers in `crossfx_core::apo` are the capture class
 `{7C4E2A91-5B63-4D8F-9E12-A6D3F0C4B8E7}`, discovery GUID
 `{6F2B8C14-3E7A-4D95-A1C6-2B9E5D7F0A38}`, capture FMTID `{B6E2C4D1-9A57-4F38-8C20-5D1E7A9B3F64}`
 with PID 2 (control blob) and PID 3 (heartbeat), the shared `APO_CONTEXT_GUID` for context keys,
@@ -543,9 +553,8 @@ pass-through with latency 0 for the object's life. The device is the collection 
 id yields a valid CrossFX context key; where that is not exactly one it falls back to the last item
 (what E1b observed) and an object with no valid endpoint id stays pass-through with no
 watcher/heartbeat. A locked DEFAULT object processes 2–8 channels and 16–192 kHz through
-`crossfx_dsp::Engine` (the music chain only: speaker calibration, the channel-check probe, speaker
-delays, room bass cuts, microphone measurement and the soft stop are lane-mode stages and do not
-run here in 1.2.0). Out-of-scope formats accept the lock
+`crossfx_dsp::Engine` and, since 1.3.0, the stages the output lane has beside it (below).
+Out-of-scope formats accept the lock
 as direct pass-through with latency 0 and heartbeat `unsupported_format`; an allocation failure in
 `LockForProcess` accepts pass-through and reports `out_of_memory`. `GetLatency` is the engine's
 look-ahead latency when in scope (constant per lock, also during pass-through), 0 for non-DEFAULT
@@ -578,6 +587,21 @@ pass-through heartbeat and inactive meters; the engine treats freshness as `writ
 not in the future and at most 5 s old, and `processing` as fresh + mode 0 + `Processing`. The RT
 block never allocates, locks, reads a clock or makes a syscall; the watcher, CAPX and registry
 calls are non-RT.
+
+**Calibration, soft stop and test sound in the effect (1.3.0).** Blob minor 1 adds a custom
+reverb; minor 2 appends a fixed 756-byte extension with the soft stop, the output calibration
+(headphone profile, speakers, delays, room cuts, the hearing check's gains, the full-range
+response) and the request for a test sound; the table of offsets is in the header of
+`crossfx_core::apo_stages`, and the largest blob is 1,160 bytes of the 4,096 the property may hold.
+Every part is read fail-closed on its own, and a writer uses minor 2 only when there is something
+in it, so an older DLL plays the presets as before. The effect runs soft stop → chain → mute →
+hearing → test sound → speakers → response → room; the filters are designed on the watcher thread
+and reach the RT block through a triple buffer. A test sound plays at most once: its id is the
+request's `FILETIME`, and an id older than the lock or than 3 s is not played. Its gain is worked
+out by the effect itself, under the same ceilings as the lane's, whatever the blob says. The
+heartbeat adds `known_minor` and `channel_mask`; an older DLL leaves them 0, and with something
+saved to play the window and `--status` then say `effect_outdated` (Windows loads the new DLL after
+a restart).
 
 **The engine side.** The Windows engine (`crossfx-audio/src/wasapi/apo.rs` and `mod.rs`) probes the
 read-only facts: Windows build, architecture, installed edition, Smart App Control, console session,
@@ -616,16 +640,21 @@ DisengageApo` does both for older callers.
 `target`, `load_failed`; output status and meters are synthesized from the heartbeat and CAPX
 meters.
 
-**The capture effect (CrossFX microphone).** The capture object is a second COM class in
+**The capture effect (the microphone's APO).** The capture object is a second COM class in
 `crossfx-apo` (`capture.rs`, `capture_shell.rs`), with non-delegating inner/outer `IUnknown`,
 `IApoAcousticEchoCancellation` + `IApoAcousticEchoCancellation2` (desired reference
 `POST_VOLUME_LOOPBACK`; Windows may grant NONE), `IApoAuxiliaryInputConfiguration` and
-`IApoAuxiliaryInputRT` (render exposes none of the four AEC interfaces). It accepts 1–2 channel
-float32 microphones at 16–192 kHz, else `S_FALSE` with a float32 suggestion and channel clamp; a
-lock outside scope is bit-exact pass-through with latency 0 and heartbeat `unsupported_format`.
-It processes only its selected mode (DEFAULT; or COMMUNICATIONS with DEFAULT pass-through in the
-communications-only build); other modes, RAW and unknown are bit-exact pass-through latency 0.
-`GetLatency` is fixed per lock: the canceller + voice-chain latency while engaged at lock, 0 for a
+`IApoAuxiliaryInputRT` (render exposes none of the four AEC interfaces). Since 1.3.0 it accepts
+float32 microphones of 1–8 channels at 8–384 kHz (1–2 channels at 16–192 kHz before), else
+`S_FALSE` with a float32 suggestion and channel clamp; a lock outside scope is bit-exact
+pass-through with latency 0 and heartbeat `unsupported_format`. The canceller and the voice chain
+always run at 48 kHz: any other rate is resampled on the way in and out (`resample.rs`), and of
+more than two channels the voice is taken from the front pair or the centre as the channel mask
+says (the first channel where there is no mask) and written to all. It processes its selected mode
+(DEFAULT; or COMMUNICATIONS with DEFAULT pass-through in the communications-only build) and, where
+the user agreed to it, RAW, with a heartbeat and meters of its own (PIDs 5 and 6); other and
+unknown modes are bit-exact pass-through latency 0. `GetLatency` is fixed per lock: the canceller
++ voice-chain (and resampler) latency while engaged at lock, 0 for a
 lock taken disengaged; mid-lock disengage/budget expiry uses the 10 ms/20 ms dip into delayed
 bit-exact pass-through at the locked latency. Blob magic is **`CFXC`** (16-byte header, major 1,
 minor 0, body length, body: engaged, generation, renewed_at FILETIME, lease_ms 2–30 s, echo_cancel,
@@ -655,7 +684,9 @@ canceller bypassed (voice chain runs). The delay hint is set at creation and on 
 change with `set_stream_delay_ms` without resetting the canceller; the presence test uses the same
 hint. The capture watcher (one thread per locked capture object, epoch-guarded, bounded join,
 detached cap, `DllCanUnloadNow` refuses while alive) reads User blob changes and writes the
-Volatile heartbeat; no meters value is written. `Initialize` accepts structures 3/2/1, rejects a
+Volatile heartbeat and, while a v1.1 blob asks for them (somebody is looking at the microphone's
+page, or a `--watch --meters` stream is open), the live meters and spectrum (PID 4) with how the
+echo reference meets the microphone. `Initialize` accepts structures 3/2/1, rejects a
 repeat call with `APOERR_ALREADY_INITIALIZED`, selects the context-keyed collection item as own
 endpoint (fallback last, invalid id => pass-through with no watcher), and a discovery-only call
 never locks or watches.
@@ -666,8 +697,9 @@ as in 1.2.0 (hardware PnP devnode working, not FxSound, not combined Bluetooth, 
 present, every capture CLSID list `{d04e05a6…}` 1,2,5..20 absent/empty, `,14` absent or exactly
 our CLSID alone (duplicates rejected), `Disable_SysFx` not 1, effect pack absent/inactive or the
 exact Windows default microphone pack allowlist (Voice Clarity; Enabled=1 without a name and any
-unknown active pack fail closed), device format ≤ 2 channels and REG_BINARY WAVEFORMATEX ≥ 18
-bytes, mode list well-formed). The capture resolver is now `resolve_input` (1.2.1) and is
+unknown active pack fail closed), device format of 1–8 channels and REG_BINARY WAVEFORMATEX ≥ 18
+bytes, mode list well-formed). Since 1.3.0 two of these are questions to the user instead of
+refusals: disabled enhancements and a maker's effects (**Consent**, below). The capture resolver is now `resolve_input` (1.2.1) and is
 independent of the output mode: explicit `apo` runs the capture effect even with an installed
 cable and whatever output mode; explicit `cable` requires a free cable and never falls back to the
 APO; `auto` keeps 1.2.0 (free cable first; capture APO only with an APO output and no free cable;
@@ -784,23 +816,37 @@ states; the Audio input tab's Details carries the capture paragraphs (independen
 Windows choosing the echo reference, possible virtual reference when output is on a driver or
 cable, RAW/Voice Clarity notes); the no-cable notice names both paths and links to Settings >
 Experimental > Audio input when the host and selected microphone support the capture APO,
-keeping the VB-CABLE wording and link otherwise. There is no live
-microphone meter in the capture path (the meters' keep-awake opens no stream there; the
-wizard-only stream opens only while calibrating); Windows' Voice Clarity is likely off on that microphone
-while the effect is set up there and returns when removed; the crash guard disengages capture
-blobs on exit like render; `disengage_apo_all_registered` covers capture endpoints too.
+keeping the VB-CABLE wording and link otherwise. The live meters (1.3.0) come from the effect's
+heartbeat while some program records from the microphone; with the Microphone page in sight and
+nobody recording, CrossFX keeps a capture stream of its own open for them
+(`crossfx_core::apo::CaptureMetersState`: `live` or `listening`), neither reading nor storing the
+sound, and Windows shows its microphone icon. A `--watch --meters` stream asks the effect for its
+meters (`UiToAudio::WatchInputMeters`) but, unlike `KeepInputAwake`, never opens the microphone.
+Windows' Voice Clarity is likely off on that microphone while the effect is set up there and
+returns when removed; the crash guard disengages capture blobs on exit like render;
+`disengage_apo_all_registered` covers capture endpoints too.
 
-**What the APO does not do in 1.2.0.** Exclusive-mode streams, calls on devices with a separate
-communications mode where Windows bypasses the render effect, RAW render streams and unknown
-playback modes play unprocessed; formats outside 16–192 kHz / 2–8 channels play unprocessed; there
-are no application presets and no lane calibration, soft-stop, channel-check, speaker-delay (K3),
-room-cut (K5) or microphone-measurement stages in APO render mode; the effect is unsigned, so
-Smart App Control blocks it and the selector shows `smart_app_control` with the driver/cable
-fallback; a same-user process can write the CAPX User/Volatile values of a device it owns, which
-is accepted as bounded by the compiled-in DSP and lease and documented in the design's threat
-model. On the capture path a microphone with maker effects, an exclusive-mode app, RAW apps where
-supported, a wrong-format reference (canceller bypassed) and unsupported formats are not processed
-by the effect; PC-sound-in-mic is unavailable in the capture path. The release gate and live
+**Consent (1.3.0).** The helper's `plan --json`, read without rights, says for one device what
+stands against the effect and what would be changed; `crossfx_core::apo_offers` turns the user's
+ticks into the switches of one `repair`. Each is a separate consent, none ticked in advance, asked
+with one administrator prompt, and "Remove APO…" puts back what was there: audio enhancements on;
+a microphone maker's effects **beside** CrossFX's (ours first, in the composite list) or
+**instead** of them (the maker's stream and endpoint effects keep running); CrossFX's effect for
+RAW streams too (not beside a maker's effects); exclusive control of the device forbidden; and
+setting a known microphone up again on another port. Settings the plain journal could not restore
+exactly are journalled in `HKLM\SOFTWARE\CrossFX\EndpointSettings`, which every account may read
+and only administrators may write. A helper older than 1.3.0 is not given the switches.
+
+**What the APO does not do.** Exclusive-mode streams (unless the user forbade exclusive control of
+the device), calls on devices with a separate communications mode where Windows bypasses the
+render effect, RAW render streams and unknown playback modes play unprocessed, and so do render
+formats outside 16–192 kHz / 2–8 channels; the effect is unsigned, so Smart App Control blocks it
+and the selector shows `smart_app_control` with the driver/cable fallback; a same-user process can
+write the CAPX User/Volatile values of a device it owns, which is accepted as bounded by the
+compiled-in DSP and lease and documented in the design's threat model. On the capture path the
+effect does not process exclusive-mode streams, RAW streams it was not set up for, or unsupported
+formats, a wrong-format reference bypasses the canceller, and PC-sound-in-mic is unavailable. The
+release gate and live
 E1b/L11 and capture M1/M4/M7/M8/M9 record is described below; the capture M rows passed the product
 live check on the owner's PC on 2026-12-21.
 
@@ -815,7 +861,25 @@ tag it wrote on the devnode say so, another program's otherwise (the original Fx
 machines); the helper and the application call the same function. No endpoint GUID of FxSound's is
 kept anywhere: FxSound re-creates its endpoint with a new one when it reinstalls its device.
 Cables are recognised by their adapter's name, which their drivers set and Windows does not
-translate.
+translate; VB-Audio's also by the service and hardware id of the parent devnode, and by CrossFX's
+journal of the names it changed.
+
+**CrossFX's names on the virtual cable (1.3.0).** While CrossFX stands on VB-Audio's virtual cable,
+the playback device the speakers' lane uses is called **CrossFX Output** and the recording side of
+the cable the microphone's lane uses **CrossFX Input**; the cable's other devices keep VB-Audio's
+names (`crossfx_core::cable_names`, `wasapi/cable_names.rs`). A second setting
+(`cable_names_bare`, off) also takes "(VB-Audio Virtual Cable)" off those devices. The names are
+properties of the endpoint written through `IPolicyConfig` without restarting the audio service;
+where that is refused, the window offers to do it through `crossfx-driver-setup.exe cable-names`
+with an administrator prompt. Nothing is written that cannot be put back: what a property held is
+journalled before it is written (`cable-names.toml`; `HKLM\SOFTWARE\CrossFX\CableNames` for the
+helper), a name the user gave is left alone, and a refused name undoes the ones given before it.
+The names go back when the switch is turned off, when neither lane needs the cable any more (the
+speakers through the APO or the FxSound driver and the microphone not through the cable), and at
+uninstall (`crossfx.exe --uninstalling`, then the helper's
+`--restore`). Which of the cable's two playback devices a lane takes does not change with the
+names: the order is the one of the names they had before. A program that remembers a device by its
+name rather than its id sees each of these changes as a new device.
 
 The output lane makes the virtual device the default of the two playback roles, console and
 multimedia, while it runs, captures it with WASAPI loopback, runs the music chain and plays the
@@ -842,8 +906,10 @@ runs. The lane then uses the FxSound device for music and system sounds while it
 
 With no virtual device on the machine CrossFX processes nothing and says so in the window, which
 offers a **Get VB-CABLE…** button; Settings > Audio offers it too for as long as no virtual cable is
-installed (one row, with "No virtual cable installed" beside the button and the rest in its
-tooltip), and so does the cable's entry under Settings > Experimental > Audio output. It opens
+installed and the sound output could go through one (not while it runs through the APO or the
+FxSound driver; 1.3.0)
+(one row, with "No virtual cable installed" beside the button and the rest in its tooltip), and so
+does the cable's entry under Settings > Experimental > Audio output. It opens
 VB-Audio's own page, <https://vb-audio.com/Cable/>, in the browser. The user downloads and installs
 VB-CABLE there, under VB-Audio's terms: CrossFX does not bundle, download or install it, and never
 will. When it is installed, CrossFX picks it up without a restart.
@@ -871,8 +937,8 @@ independent input resolution decides whether the microphone runs through this or
 (`cable`), through CrossFX's capture effect in Windows' audio engine (`apo`), or not at all with
 an honest reason ([the APO mode](#the-apo-mode-windows-11): the capture effect, eligibility,
 helper registration, task C and the calibration stream). In 1.2.1 explicit **CrossFX microphone
-(APO)** runs the capture effect whatever the output mode and even when a virtual cable is
-installed; explicit **Virtual cable** needs a free cable (a second one when the output claims the
+(APO)** (named **APO** since 1.3.0) runs the capture effect whatever the output mode and even
+when a virtual cable is installed; explicit **Virtual cable** needs a free cable (a second one when the output claims the
 only one) and never falls back to the APO; `auto` keeps 1.2.0's rule (a free cable installed wins;
 otherwise the capture APO only with an APO output and no free cable; a non-APO output with no free
 cable leaves the microphone unprocessed with the cable reason). In the capture path the lane is
@@ -887,8 +953,8 @@ input can use or set it up (explicit APO, or auto with an APO output). Sets
 it stands, the microphones are grey in the Pro and the Lite view, in Settings > Microphone (the
 whole list: its order picks a microphone too) and in the tray, the lists say Off, and every way to
 pick one, `App::select_device` included, ends in `App::say_microphone_needs_cable`: the notice for
-12 seconds. Where the capture APO can run the notice names both paths (virtual cable or CrossFX
-microphone (APO)) and links to Settings > Experimental > Audio input (`NoticeLink::AudioInput`);
+12 seconds. Where the capture APO can run the notice names both paths (virtual cable or APO for the
+microphone) and links to Settings > Experimental > Audio input (`NoticeLink::AudioInput`);
 otherwise it keeps the VB-CABLE wording with the button "Get VB-CABLE…" (`NoticeLink::VbCable`).
 The tray menu cannot take a click on a grey row, so `TrayCommand::GetVbCable` is a row of its own
 under the microphones, as the speed modes have theirs; Settings > Microphone has the button beside
@@ -992,7 +1058,9 @@ generation applied and a new lock (2 s bound; a fresh old-lock Processing report
 is using the microphone...", otherwise "CrossFX could not confirm that the microphone's sound is
 unprocessed..."); the stream closes on end/cancel/error/power/sleep/device/cable/path change and
 the blob re-engages exactly once on release. The output calibration's microphone measurement
-(K3/K5) is separate and unavailable in APO render mode ([the output calibration](#the-output-calibration-114)).
+(K3/K5) is separate ([the output calibration](#the-output-calibration-114)); where the effect also
+processes RAW streams, CrossFX switches it off on that microphone while either measurement runs,
+so what it records is unprocessed.
 
 Where the microphone supports it, CrossFX captures it in RAW mode, without Windows' own capture
 processing (Voice Clarity, the driver's noise suppression or gain): nothing of Windows' stands in
@@ -1261,7 +1329,8 @@ the helper and package are available.
 ### The APO helper
 
 `crossfx-apo-setup.exe` (`crates/crossfx-apo-setup`) is the elevated helper that registers, repairs
-and removes the render APO and the capture APO "CrossFX microphone". It runs only as
+and removes the render APO and the capture APO for the microphone ("CrossFX microphone" in the
+registry). It runs only as
 `<Program Files>\CrossFX\crossfx-apo-setup.exe` with administrator rights, uses the hardening
 crate's place check, DLL search order, private single-run lock and bounded run time, and acts on
 compiled-in identifiers only: both CLSIDs, context GUID, property keys, Registry paths and
@@ -1274,6 +1343,15 @@ entries (`flow = "capture"`) strictly, with fixed capture keys and `context_crea
 `context_prior_existed`; tampered capture entries refuse mutation. `plan`/`status` JSON/text
 include `capture_endpoints` and a `microphone` document (eligibility, listed, planned, due when
 readable), and the fake OS covers the capture paths with fault injection.
+
+Since 1.3.0 `repair` also takes the user's consents, from `--capture-only` runs
+`--microphone-effects=beside|instead`, `--microphone-raw=on|off`,
+`--microphone-enhancements=on`, `--microphone-exclusive=block|allow` and
+`--microphone-previous-port`, and for the output `--output-enhancements=on` and
+`--output-exclusive=block|allow` ([consent](#the-apo-mode-windows-11)); `plan --json` offers each
+one only where `repair`'s own planner would carry it out. The verbs `offer` (read only, no
+elevation: may this PC have the output's APO, for the installers' item) and
+`register --from-installer --apo=on|off|keep` carry the installers' APO item (below).
 
 | Verb | What it does |
 |---|---|
@@ -1365,9 +1443,18 @@ carry neither APO file:
 | `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it. The package files are in the main feature `CrossFX` (not on ARM64), so they remain when `FxvadDriver` is removed and `Install driver` can install it later; the feature carries a registry-only marker component (`FxvadDriverFeature` = 1) so Windows Installer keeps its state across maintenance runs |
 | `crossfx-<version>-windows-x64.zip` | the stage | none: portable; no APO files |
 
+Since 1.3.0 both have an item for the APO of the sound output, a task in the setup program and a
+page of its own after the features in the `.msi` (also in a build without the driver): ticked
+where no driver was chosen, greyed with the reason where the PC cannot have it (Windows 10, ARM64,
+Smart App Control). A silent install says `/MERGETASKS="apo"` or `"!apo"` to the setup program and
+`APOCHOICE=on` or `APOCHOICE=off` to `msiexec` (or `ADDLOCAL` / `REMOVE` of the hidden feature
+`ApoEffect`); unticked, the effect is not set up and an installed one is not removed, except by
+the `.msi`'s Modify, which removes the output's APO (`remove --render-only`) and keeps the
+microphone's. The installers never set up the microphone's effect.
+
 Both x64 edition installers run `crossfx-apo-setup.exe register --from-installer
---driver-outcome=<the driver step's outcome or not_run> --record-id=<run id>` after the driver
-step (`ApoInstallStep` in `crossfx.iss`; `ApoRunInit` / `ApoOutcomeInit` / `ApoRegister` in
+--driver-outcome=<the driver step's outcome or not_run> --record-id=<run id>` (with the item's
+`--apo=`) after the driver step (`ApoInstallStep` in `crossfx.iss`; `ApoRunInit` / `ApoOutcomeInit` / `ApoRegister` in
 `crossfx.wxs` with `WixQuietExec` as LocalSystem), and neither runs it on ARM64. The `.msi`'s
 `ApoRegisterRollback` calls `unhook --record-id=<run id>` (no restart) if the install rolls back,
 and its `.msi` components for the helper and DLL are `Permanent="yes"` so a major upgrade cannot
@@ -1676,7 +1763,8 @@ Settings > Audio has the row about all this always (1.1.3), under the list of de
 up to three lines of the small font, 396 points wide, and one button under it (`Quiet::room`,
 `Quiet::bypassed`, `level_row` in `app/device_notices.rs`). "Level" is offered when more than 1 dB
 is left to raise the device by (`FULL_WITHIN`), whatever the slider's position; the notice that
-comes by itself keeps its 50 %. Otherwise the button is grey and the text says why, in this order:
+comes by itself keeps its 50 %. In the APO mode it stays grey (1.3.0): there is no virtual device,
+and Windows' slider sets the whole volume. Otherwise the button is grey and the text says why, in this order:
 CrossFX keeps the device ("Stop"); the sound does not go through CrossFX now (the power is off, no
 lane runs, the original FxSound stands in front, or Windows' default is elsewhere, `bypassed`); the
 volume cannot be read; the device is muted or at 0 %; a Bluetooth device that sets its volume itself
@@ -1788,7 +1876,9 @@ Settings and applications are in `%APPDATA%\CrossFX` (`settings.toml`, `apps.tom
 presets in `%APPDATA%\CrossFX\presets`, fonts you add in `%APPDATA%\CrossFX\fonts`, and what CrossFX
 keeps only for this machine in `%LOCALAPPDATA%\CrossFX`: `browser.toml`, `claimed-defaults.toml`,
 `fxvad-defaults-done.toml`, `fxsound-level.toml`, `guard-restart.toml`, `guard.log`,
-`last-panic.txt`, `update-check.toml` and the notifications' icon. A running CrossFX answers every option of `crossfx`
+`last-panic.txt`, `update-check.toml`, `opra.jsonl` and `opra.toml` (the headphone list, when you
+have downloaded it), `cable-names.toml` (while the virtual cable carries CrossFX's names) and the
+notifications' icon. A running CrossFX answers every option of `crossfx`
 over the named pipe `\\.\pipe\crossfx-<user SID>`, which only your account can open and which is
 also the single-instance lock, so `crossfx --status --json`, `--watch`, `--power=off` and the rest
 work as on Linux. There is no D-Bus on Windows.
@@ -2153,7 +2243,8 @@ without a run of more than an eighth of a millisecond of zeros (six frames at 48
 the last 2 ms went over -60 dBFS; so a wave that crosses zero, a train of clicks of 20 Hz or more,
 gated noise with short bursts and a sound that died away stay bit for bit. It does nothing while the
 power is off or where "Like the original FxSound LLC" asks for the original's sound
-(`DspCompat::Windows`). It leaves alone a cut while another program plays (the mix has no digital
+(`DspCompat::Windows`). Since 1.3.0 the APO effect runs the same stage
+(`crossfx_dsp::soft_stop`). It leaves alone a cut while another program plays (the mix has no digital
 silence), a sound cut less than 60 ms after it began, and a source that dithers its silence. On
 Linux a cut between two blocks over -40 dBFS is faded in the ring already (`CutWatch`), and it
 resets this stage, so the two never act together. A lane that wakes from idle starts its next sound
@@ -2168,12 +2259,14 @@ channels are the front pair.
 
 Each real output device, and on Linux each port of it, can carry a calibration
 (`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile, the
-speakers' sides, polarity and levels, per-position delays (`timing_on`, `delays_ms`, K3) and room
-bass cuts (`room_on`, `room_cuts`, K5). The stages in `crossfx-dsp` play it, on Linux and Windows:
+speakers' sides, polarity and levels, per-position delays (`timing_on`, `delays_ms`, K3), room
+bass cuts (`room_on`, `room_cuts`, K5) and, since 1.3.0, the hearing check's gains and a
+full-range correction. The stages in `crossfx-dsp` play it, on Linux and Windows, and since 1.3.0
+in the APO effect too ([the APO mode](#the-apo-mode-windows-11)):
 
 ```
-decode → soft stop → boost → [ profile → the chain above ] → mute → volume/fade → test sound
-       → speakers (swap, polarity, level, delays) → room (bass cuts) → ring
+decode → soft stop → boost → [ profile → the chain above ] → mute → volume/fade → hearing
+       → test sound → speakers (swap, polarity, level, delays) → response → room (bass cuts) → ring
 ```
 
 A microphone measurement's probe takes a split path in the lane: `Probe::process_split` keeps the
@@ -2269,16 +2362,17 @@ The measurement signal generator and decoder are pure in `crossfx_dsp::measure`:
   accumulation; zero trim removes an old trim; failure/rollback restores baseline; Back to Start
   ends the preview).
 - **Limits and availability.** K3/K5 need separate speakers (no headphones or built-in-speaker
-  measurement), are unavailable in APO render mode and in «Like the original FxSound LLC» with
-  sound, and need a RAW microphone on Windows (Windows 10/absent property = honest `MicNotRaw`).
-  The wizard and `--status --json` (`output.calibration.measurement: {available, reason}`) share
-  one pure `measure_availability` policy; in APO render mode it reports
-  `sound_mode_unsupported`. The engine repeats the authoritative checks it knows (listening
+  measurement), are unavailable in «Like the original FxSound LLC» with sound, and need a RAW
+  microphone on Windows (Windows 10/absent property = honest `MicNotRaw`). The wizard and
+  `--status --json` (`output.calibration.measurement: {available, reason}`) share one pure
+  `measure_availability` policy; in «Like the original» and while the original FxSound runs it
+  reports `sound_mode_unsupported`, and while Windows still runs an older APO effect
+  `effect_outdated`. The engine repeats the authoritative checks it knows (listening
   answer, lane/place, mute/sleep, APO/original, device effects, Bluetooth, Linux echo-cancel and
   virtual (`Audio/Source/Virtual`) nodes, Windows RAW property). Built-in microphone refusal only
   applies when the user answered "Speakers in a laptop or monitor", since localized endpoint names
   cannot prove an output is built in. No full-range microphone correction without a calibrated
-  file, no dips boosted, no subwoofer arrival measurement by microphone. Presets and preset files
+  file, and no dips boosted in the bass. Presets and preset files
   are unchanged; with calibration inactive the parity script stays bit-exact. The ordinary
   microphone calibration wizard for the voice chain is a separate measurement and still works in
   the capture APO path through its temporary capture-only stream ([the microphone lane](#the-microphone-lane)).
@@ -2324,9 +2418,34 @@ under the headphones' cap until the user answers
 CrossFX keeps headphones at the first two. The phase page offers the polarity correction only after
 five picks of the inverted sound out of five, which a guesser makes once in 32 runs.
 
-**The headphone profile** is a page of the same window. CrossFX distributes no profile and opens no
-connection for one: the page opens `https://autoeq.app/` in the user's browser, and the file the
-user downloads there ("EqualizerAPO ParametricEq") is chosen with a picker that starts in Downloads,
+**The hearing check (1.3.0)** (`crossfx_dsp::hearing`, *Hearing check…*) is for headphones: pure
+tones of 500 Hz to 8 kHz in each ear, the usual down-10/up-5 search with silent trials, at most
+8 minutes, no tone above −42 dBFS RMS, every one through the probe's own limit. Its result is a
+bounded raise of 0 to 6 dB (0.3 of what stands more than 10 dB out), placed behind the volume and
+in front of the test sounds; nothing gets louder than before. One volume holds for the whole
+check: if it, mute, the mode or the lane's rate changes, the answers are thrown away. It is off
+until saved, it is not a medical test, and its numbers are kept in `settings.toml`
+(`hearing_*` in `[[output_calibrations]]`) and, in the APO mode, the gains alone in the device's
+properties; they are never logged or put in `--status`.
+
+**A measurement microphone's file and the full range (1.3.0).** `crossfx_core::mic_file` reads the
+microphone's own calibration file whole or refuses it (at most 16 are kept, `mic_calibrations`);
+it is subtracted from what the microphone hears, in the room-bass pages too. With it, **Full
+range** (`crossfx_dsp::full_range`, sound `Full`: 8 s, 150 Hz–16 kHz on each front speaker in
+turn) corrects the front pair from 350 Hz to 10 kHz with at most six wide filters a side, −6 to
++3 dB, at five places; where the places differ much nothing is done, and if the result is not
+better it is not offered. **Subwoofer alignment** (`crossfx_dsp::subwoofer`, sound `Sub`: 7.8 s,
+20–300 Hz on the front pair and then on the LFE channel) needs an LFE channel beside FL and FR
+and no Bluetooth; it finds delay, polarity and level and stores them in the existing delays,
+polarity and LFE level. Both have been checked on simulated rooms only.
+
+**The headphone profile** is a page of the same window. CrossFX distributes no profile. *Find your
+headphones…* (1.3.0) searches OPRA's open list (CC BY-SA 4.0): `opra.jsonl`, about 2 MB
+compressed, is fetched from `opra.roonlabs.net` over HTTPS only when the user presses the button,
+with no redirects or cookies, `If-None-Match` for updates, at most 32 MiB unpacked, by WinHTTP on
+Windows and `curl` on Linux (`crossfx-app/src/catalogue.rs`); the file is untrusted input
+(`crossfx_core::opra`) and Rtings' measurements in it are left out. The page also opens
+`https://autoeq.app/` in the user's browser, and the file the user downloads there ("EqualizerAPO ParametricEq") is chosen with a picker that starts in Downloads,
 dropped on the window or pasted as text; the shell reads it on a thread of its own, at most 64 kB
 and one byte. `crossfx_core::profile_file` reads it all or nothing: `Preamp:` and `Filter n: ON|OFF`
 with peaks and shelves with `Fc`, `Gain` and `Q`, comments, byte-order marks, UTF-16 and a decimal
@@ -2664,7 +2783,11 @@ and unreadable windows leave the previous answer in place. A listing failure hol
 for 3 s, then means nobody. The lane is enabled only while the output lane processes with a
 virtual device and is not power-off, detached, yielded to the original FxSound, another user's
 console or APO; it is frozen while asleep, for `RETURN_WAIT`, a vanished device, held or
-reconnecting. `SetAppRoutes` keeps every output-lane entry in store order with whether its preset
+reconnecting. In the APO mode (1.3.0) the watched device is the one the effect is engaged on, and
+"nobody" when the lane, the power or the console says so or the APO is suspended; a short
+disengagement holds the choice for 3 s, and while the effect's heartbeat is not fresh and
+processing no rule comes into force. Other CrossFX processes are not counted as applications.
+`SetAppRoutes` keeps every output-lane entry in store order with whether its preset
 is non-empty and ignores a resend whose rules did not change (parameter changes); `AudioToUi::
 AppInForce` is sent when the choice changes, and `AppStreams` when the active set changes.
 `--self-test` adds `session_meters`, a read-only check on a thread of its own in the multithreaded
@@ -2741,8 +2864,8 @@ its preset while it is in force, even during a hand pick, matching `app_routed`;
 its `preset` and `app_routed` events, the latter meaning that application's preset is in force.
 Programs sharing one executable (`javaw.exe`, a browser's web apps) are one application;
 applications with their own executable are separate. Game and player cannot have different presets
-at the same time, a background application never takes over while something else sounds, and APO
-mode has no application presets. The live checks of design §11 (meters, two players, notification
+at the same time, and a background application never takes over while something else sounds. The
+live checks of design §11 (meters, two players, notification
 over music, volumes before and after a kill, echo-cancelled microphone during switches, owner's
 listening for clicks) have not been run on a real PC yet.
 
@@ -2778,7 +2901,15 @@ theme (on there, off otherwise), while an explicit choice overrides it. The Chri
 pane says so. **Less motion** (`reduced_motion`, written only when on) turns snow, garland and the
 rainbow wordmark off and uses the Classic visualizer. Snow and garland animate only while sound is
 active or in its fade tail and request no frames in silence; their phases stay continuous across
-audio changes and the hour boundary. At «Like the original FxSound LLC» = Interface and Interface
+audio changes and the hour boundary.
+**Animate without sound too** (`animate_without_sound`, 1.3.0, written only when on) lifts that
+rule: the decorations then move in silence and with the power off, lit as with sound. Both views
+ask for their frames in one place (`widgets::festive::request_frame`), 33 ms apart, and for none
+under Less motion or while the window is out of sight: minimised, in the tray, behind the lock
+screen (Windows' session change, logind's `LockedHint`) or on another virtual desktop on Windows.
+Their clocks go by the time between frames, so a pointer moving over the window does not speed
+them up. On Windows CrossFX draws the window's frame and shadow itself, in place of the ones
+Windows would draw (`win/frame.rs`). At «Like the original FxSound LLC» = Interface and Interface
 and sound the Appearance pane is one line disabling the themes and Less motion, and it is hidden
 at Everything. None of this changes how presets sound.
 
@@ -2786,7 +2917,8 @@ at Everything. None of this changes how presets sound.
 
 The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up"
 versions of songs are made: **Normal**, **Slowed** (0.85×), **Speed** (1.25×) and **Slowed +
-Reverb** (0.85× with a reverb), the pitch moving with the speed. A live output stream cannot be
+Reverb** (0.85× with a reverb), the pitch moving with the speed unless **Keep the original pitch**
+is on. A live output stream cannot be
 slowed down, so the tempo changes where the track is played, in the browser's own player, through a
 small script CrossFX gives the browser. The reverb is added in the tab itself where the browser
 allows it, and by CrossFX otherwise.
@@ -2881,7 +3013,7 @@ allows it, and by CrossFX otherwise.
   the script skips them), the game portals itch.io, Poki and CrazyGames, native players, live
   streams, and web players and games that play through Web Audio. A game on any other site that
   plays through an ordinary audio or video element ten seconds or longer is slowed like any
-  player. To keep a site at normal speed, turn the script off for that site in the manager's menu.
+  player. To keep a site at normal speed, add a rule for it in Settings > Browser > Sites.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. The modes leave the
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
 - **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows
@@ -2897,7 +3029,8 @@ allows it, and by CrossFX otherwise.
 computer. In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that
 port. The script sends CrossFX only anonymous counts and flags (how many players play, whether a
 reverb is needed, which manager and browser engine, the script's version, a random id for each frame
-it runs in), never an address, a title or a page. Web pages can tell that the script is installed
+it runs in) and, only while there is a rule for some site, keyed fingerprints of the frame's site
+name; never an address, a title or a page. Web pages can tell that the script is installed
 and which mode is on: they can read the playback rate of their own media, and on Spotify,
 SoundCloud and Apple Music the script's hooks are visible. A web page may also be able to tell
 that the port is open. While the script sleeps, or on a page without media, a page cannot detect
@@ -2976,6 +3109,32 @@ has the details under `speed_mode.browser`:
 - `other_users` counts connections from other accounts of the PC, dropped; on Windows
   `unidentified_clients` counts connections whose program could not be confirmed as yours (above).
 
+### Speeds, rules and page tools (1.3.0)
+
+All of these need browser script revision 8; Settings > Browser offers the update.
+
+- **Range.** With **Wider speed range (0.25×–4×)** the slowed modes go down to 0.25× and Speed up
+  to 4×; an older script is answered with 0.5 to 2. A player that cannot keep up goes back to its
+  own speed. **Also add the reverb in** Normal or Speed gives those modes Slowed + Reverb's reverb.
+- **Site rules** (`[[speed_site_rules]]`, `crossfx_core::site_rules`, at most 64): a site with a
+  speed mode of its own, whatever mode CrossFX is in, its subdomains and its players embedded in
+  other pages included; the rule goes by the frame that holds the player. With the power off none
+  applies. While there is a rule the script sends a keyed fingerprint (SipHash-2-4) of its frame's
+  site name, and of up to three shorter forms of it, to 127.0.0.1; CrossFX can tell from it only
+  whether that site has a rule, pages never see the list, and no site name is logged or put in the
+  status.
+- **Page tools** (`[page_tools]`, `crossfx_core::page_tools`, nothing on by default): keys for
+  slower, faster, normal speed, hold for a speed and A–B repeat, each one physical key with or
+  without Shift, never with Ctrl, Alt or Win, acting in the frame that has the focus; and the CFX
+  badge on players of at least 300×150.
+- **The speed as it is heard.** The script compares `currentTime` with the clock and writes the rate
+  again, at most three times a source, where another speed plays than the one written; the status
+  counts it (`rate_retries`, `rate_cured`, `rate_failed`).
+- **Command line.** `--speed-rate` sets the speed of the mode `--speed-mode` names on the same
+  line, else of the one in use, and refuses a speed outside the mode's range instead of moving it
+  to the nearest end; `--keep-pitch` takes `--power`'s values. D-Bus has `SetSpeedRate` and
+  `SetKeepPitch`.
+
 ### The local server
 
 The script gets its mode from a small HTTP server inside CrossFX (`crates/crossfx-app/src/browser/`:
@@ -3013,7 +3172,8 @@ local server and its protocol, the reverb and the security checks.
 ## Assistant (MCP)
 
 CrossFX 1.2 adds an opt-in assistant bridge for AI clients that speak the Model Context Protocol
-(`crates/crossfx-app/src/mcp/` and `src/app/mcp.rs`). It is off by default: `Settings::mcp_enabled`
+(`crates/crossfx-app/src/mcp/` and `src/app/mcp.rs`; `set_speed_mode` since 1.3.0). It is off by
+default: `Settings::mcp_enabled`
 is a lenient boolean that reads missing or malformed values as false, and while it is false every
 tool call is refused with code `disabled` and a message naming Settings > Assistant (MCP). The
 Settings window has an Assistant (MCP) tab with the consent switch, the direct data warning, the
@@ -3025,7 +3185,7 @@ uses the same command under `servers` with `"type": "stdio"`.
   `--help` and `--version` still print and exit; combining `--mcp` with any other option is a
   command-line error (exit code 2). It is a stdio JSON-RPC 2.0 server (newline
   delimited, at most 1 MiB per line) built from `mod.rs` (shared limits, `McpOp`, cleaning),
-  `schema.rs` (the eleven tools and strict argument parsing), `bridge.rs` (framing, version
+  `schema.rs` (the twelve tools and strict argument parsing), `bridge.rs` (framing, version
   negotiation and error mapping) and `governor.rs` (the output-lane envelope). It opens no window
   or console of its own, takes no lock, reads no settings and starts no engine. Stdout carries
   protocol lines only; diagnostics go to stderr. There is no network transport, no listening
@@ -3036,17 +3196,22 @@ uses the same command under `servers` with `"type": "stdio"`.
 - **Protocol.** `initialize` negotiates protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`
   and `2024-11-05` (echoing a known one, otherwise answering the newest); `ping` and notifications
   are handled, `server/discover` answers `-32601` for clients that try modern discovery first, and
-  `tools/list` returns the eleven tools in fixed order. Versions from `2025-06-18` on receive
+  `tools/list` returns the twelve tools in fixed order. Versions from `2025-06-18` on receive
   `structuredContent` beside the text content. The tools are `get_status`, `list_presets`,
   `list_devices`, `list_apps`, `set_power`, `select_preset`, `select_output_device`,
-  `set_master_gain`, `set_bass`, `set_effects` and `set_eq_band`; unknown arguments and
-  out-of-range values are refused, and the echoed names of unknown fields are cleaned of control
+  `set_master_gain`, `set_bass`, `set_effects`, `set_eq_band` and `set_speed_mode`; unknown
+  arguments and out-of-range values are refused, and the echoed names of unknown fields are cleaned of control
   and invisible characters (Unicode Cc, Cf, Zl, Zp) and capped.
 - **Control channel v2.** Every valid `tools/call` crosses the existing IPC channel as protocol v2:
   `Request.mcp` carries an `McpOp`, `Response.mcp` carries an `McpResult`, with `argv`, `watch` and
   `meters` empty/off. Protocol v1 frames carrying `mcp` are refused by `read_request` and by
   `dispatch`, so they never reach the GUI thread; a v2 frame without an `mcp` operation is refused
-  too. The bridge uses `ipc::mcp_call` (5 s timeout) and the primary hands the operation to the GUI
+  too. `set_speed_mode` was added in 1.3.0 within protocol v2: a CrossFX 1.2 refuses the frame as an
+  unknown operation, and the bridge reports that the running CrossFX is older than it. It chooses
+  the browser speed mode and, if asked, its speed, by the command line's limits; it is refused
+  while the modes are hidden and, for any mode but Normal, while the browser script has never
+  connected or cannot connect, and it moves no level control. `get_status` also says what carries
+  the output (`sound_mode`) and the speed mode (`speed_mode`). The bridge uses `ipc::mcp_call` (5 s timeout) and the primary hands the operation to the GUI
   thread under the existing `HANDLER_TIMEOUT`; a closing instance answers an internal refusal and
   a timed-out call is marked abandoned and never retried. The application re-validates every
   `McpOp` inside `App::mcp_call`. Errors have the categories `disabled`, `not_running`, `invalid`,
@@ -3141,7 +3306,10 @@ point says otherwise; what is different on Windows is in
   only, and is held to 15 seconds and 1 MiB: WinHTTP with the system's proxy on Windows, the
   `curl` program on Linux. A newer stable version is told once, with a button that opens its page;
   nothing is downloaded. The time, the ETag and the version last told are in `update-check.toml` in
-  `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`. Nothing else contacts the network. The
+  `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`. The one other request is the headphone
+  list, from `opra.roonlabs.net`, when the user presses *Find your headphones…* and asks for it
+  ([the output calibration](#the-output-calibration-114)); it does not name any headphones.
+  Nothing else contacts the network. The
   speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
   CrossFX nor the supported script managers check that script for updates. The original's keys
   for the update check, the hotkey chords, the window position and always-on-top are read from an
@@ -3408,7 +3576,7 @@ Settings tabs among them, stay as they are.
 | `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device, the sound modes' facts, echo cancellation in the microphone lane, the ring that follows the clocks' drift (`docs/1.1.0-windows-audio.md`) | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what `docs/1.0.0-windows-port.md` lists, with 1.1's changes; the end-to-end checks on a live machine are run by hand, not in CI |
 | `crossfx-app` — controller, CLI, IPC, D-Bus (Linux), event stream, tray, notifications, window shell, the browser script's server, the crash guard | complete on both systems |
 | `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; CI exercises the helper and the installers in CI-only builds of both, with FxSound LLC's real package, which Windows Server does not load; the release gate records the checks that the driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
-| `crossfx-apo-setup` and the standalone `apo/` workspace — the APO helper, render and capture effects and their harness | complete for 1.2.0 (render EFX and capture APO "CrossFX microphone"; capture M rows passed the product live checks on 2026-12-21); unit, FakeOs and COM/DSP harness tests in CI; the live E1b, P10′ and L11 checks (and capture M1/M4/M7/M8/M9 for `mic_apo != none`) with their record gate the 1.2.0 release ([the APO mode](#the-apo-mode-windows-11), [the APO helper](#the-apo-helper)) |
+| `crossfx-apo-setup` and the standalone `apo/` workspace — the APO helper, render and capture effects and their harness | complete (render EFX and the microphone's capture APO, with 1.3.0's calibration, soft stop and consents; the live checks recorded are those of 1.2.0, the capture M rows passed on 2026-12-21); unit, FakeOs and COM/DSP harness tests in CI; the live E1b, P10′ and L11 checks (and capture M1/M4/M7/M8/M9 for `mic_apo != none`) with their record gate the 1.2.0 release ([the APO mode](#the-apo-mode-windows-11), [the APO helper](#the-apo-helper)) |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
 run on Linux. On Windows the tests that open a stream on the machine's own devices (a loopback
@@ -3449,8 +3617,9 @@ nodes, rather than trusting a monitor capture.
 
 ### Known limitation: no second window
 
-`eframe` 0.36's glow multi-viewport path (found on 0.36; not re-tested since) creates a child toplevel and its GL surface on Wayland and
-then never composites anything into it — confirmed here on Hyprland 0.56 with the NVIDIA driver,
+`eframe` 0.36's glow multi-viewport path (found on 0.36; the code of 0.38.1 was read again on
+2026-12-24 and nothing in it was found to fix this; not tried on hardware since) creates a child
+toplevel and its GL surface on Wayland and then never composites anything into it — confirmed here on Hyprland 0.56 with the NVIDIA driver,
 where the Settings window appeared in `hyprctl clients` at the right size while even a solid fill
 over its whole area stayed invisible. Settings is therefore drawn inside the main window over a
 dimmed backdrop, and the window grows to fit it. Worth re-testing against the wgpu backend and
@@ -3555,7 +3724,10 @@ copyright notices and licence texts (MIT, and Apache-2.0 for Tokyo Night) are re
 
 The interface artwork in `assets/images` is FxSound LLC's, from the original's repository and under
 its licence, apart from `microphone.svg`, `applications.svg`, `experimental.svg`, `browser.svg`,
-`customization.svg` and `assistant.svg`, which CrossFX drew to match. CrossFX's icon - the application icon in `assets/icons/apps`, the
+`customization.svg` and `assistant.svg`, which CrossFX drew to match. `assets/opra` holds the logo of OPRA, the open headphone-profile
+project (`opra_logo.png`): it is the OPRA project's, shown beside its list as the project asks of
+programs that show it, and the list itself (CC BY-SA 4.0) is downloaded, not shipped. CrossFX's
+icon - the application icon in `assets/icons/apps`, the
 tray's status icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own,
 under CrossFX's licence: none of it is FxSound LLC's.
 
