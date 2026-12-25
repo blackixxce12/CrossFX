@@ -17,6 +17,8 @@
 //!
 //! - what a property held is in the journal, on the disk, **before** it is written ([`carry_out`]);
 //!   a run that ends in between leaves an entry that is not `done`, and the next goes on from it;
+//!   an entry is likewise no longer `done` before its name goes back, so that a run cut off there
+//!   is not taken for the user's own hand;
 //! - a name that is neither what CrossFX wrote nor what it found is the user's: it is left, and
 //!   left for good until the switch is turned on anew;
 //! - a name that is refused undoes the ones given before it, so a cable never keeps half its names;
@@ -305,7 +307,8 @@ pub struct Entry {
     pub before: String,
     /// What CrossFX wrote.
     pub after: String,
-    /// The write was read back. An entry without it was cut off, or refused.
+    /// The write was read back. An entry without it was cut off, or refused, or its name is on its
+    /// way back.
     #[serde(default)]
     pub done: bool,
     /// The user has changed it since: theirs.
@@ -348,6 +351,12 @@ impl Journal {
     fn entry(&self, id: &str, what: What) -> Option<&Entry> {
         self.entries
             .iter()
+            .find(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))
+    }
+
+    fn entry_mut(&mut self, id: &str, what: What) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
             .find(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))
     }
 
@@ -738,15 +747,19 @@ pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Mach
                 what,
                 after,
                 before,
-            } => match put_back(&id, what, &after, &before, machine) {
-                Ok(changed) => {
-                    journal.remove(&id, what);
-                    let _ = machine.keep(journal);
-                    outcome.changes.extend(changed);
+            } => {
+                unsettle(journal, [(id.as_str(), what)], machine);
+                match put_back(&id, what, &after, &before, machine) {
+                    Ok(changed) => {
+                        journal.remove(&id, what);
+                        let _ = machine.keep(journal);
+                        outcome.changes.extend(changed);
+                    }
+                    // The entry stays, for another try — or for the helper's, whose work is then
+                    // not the user's hand either.
+                    Err(refusal) => outcome.refused = outcome.refused.or(Some(refusal)),
                 }
-                // The entry stays, for another try.
-                Err(refusal) => outcome.refused = outcome.refused.or(Some(refusal)),
-            },
+            }
             Step::Set {
                 id,
                 what,
@@ -783,6 +796,26 @@ pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Mach
     }
     prune(journal);
     outcome
+}
+
+/// Have the journal say that these names are going back, before they do: a run cut off between the
+/// name and the journal would else leave what looks like the user's own change back, and CrossFX
+/// would never name that device again. A journal that cannot be written keeps no name from going
+/// back: what it was matters more than what CrossFX calls it.
+fn unsettle<'a>(
+    journal: &mut Journal,
+    going: impl IntoIterator<Item = (&'a str, What)>,
+    machine: &mut dyn Machine,
+) {
+    let mut changed = false;
+    for (id, what) in going {
+        if let Some(entry) = journal.entry_mut(id, what) {
+            changed |= std::mem::replace(&mut entry.done, false);
+        }
+    }
+    if changed {
+        let _ = machine.keep(journal);
+    }
 }
 
 /// Write `before` where `after` stands. Nothing to change where it no longer does.
@@ -894,6 +927,10 @@ fn undo(
     given: Vec<(Change, Option<Entry>)>,
     machine: &mut dyn Machine,
 ) {
+    let going = given
+        .iter()
+        .map(|(change, _)| (change.id.as_str(), change.what));
+    unsettle(journal, going, machine);
     for (change, earlier) in given.into_iter().rev() {
         if put_back(&change.id, change.what, &change.to, &change.from, machine).is_ok() {
             restore_entry(journal, &change.id, change.what, earlier);

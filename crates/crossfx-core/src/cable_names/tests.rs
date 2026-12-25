@@ -36,6 +36,9 @@ struct Pc {
     /// The run is killed before the write of this number, counted from 0.
     killed_at: Option<usize>,
     writes: usize,
+    /// The run is killed once this many more changes, of the journal or of a name, have been made:
+    /// also between a name and the journal, where `killed_at` never does.
+    left: Option<usize>,
 }
 
 impl Pc {
@@ -64,6 +67,25 @@ impl Pc {
         self.disk.clone().unwrap_or_default()
     }
 
+    /// Whether the run still lives to make one more change.
+    fn lives(&mut self) -> bool {
+        match &mut self.left {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
+
+    /// A run that is killed after `changes` changes.
+    fn run_cut(&mut self, lanes: &Lanes, wish: Wish, changes: usize) {
+        self.left = Some(changes);
+        self.run(lanes, wish);
+        self.left = None;
+    }
+
     fn run(&mut self, lanes: &Lanes, wish: Wish) -> Outcome {
         let mut journal = self.journal();
         let steps = plan(&journal, &Journal::default(), &self.sides, lanes, wish);
@@ -76,7 +98,7 @@ impl Machine for Pc {
         if self.no_disk {
             return Err("the disk is full".into());
         }
-        if self.killed_at.is_some_and(|at| self.writes > at) {
+        if self.killed_at.is_some_and(|at| self.writes > at) || !self.lives() {
             return Ok(());
         }
         self.log.push("keep".into());
@@ -109,6 +131,9 @@ impl Machine for Pc {
         }
         if let Some(refusal) = self.refuse.get(&(id.to_owned(), what == What::Name)) {
             return Err(refusal.clone());
+        }
+        if !self.lives() {
+            return Ok(());
         }
         self.log.push(format!("write {value}"));
         if self.deaf {
@@ -414,6 +439,55 @@ fn a_run_killed_at_any_write_is_finished_or_undone_by_the_next() {
             }
         }
     }
+}
+
+/// A name that went back and a journal that was not written any more: nobody but CrossFX touched
+/// the device, so it is named again once a lane is back (VI-1).
+#[test]
+fn a_return_cut_off_anywhere_is_not_taken_for_the_user_s_hand() {
+    let both = lanes(Some(WIDE), Some(OUT));
+    for own in ["CABLE In 16ch", "Mine"] {
+        for wish in [NAMES, BARE] {
+            for cut in 0..16 {
+                let mut pc = pc();
+                pc.side(WIDE).name = own.into();
+                let before = pc.all();
+                pc.run(&both, wish);
+                let named = pc.all();
+                pc.run_cut(&Lanes::UNUSED, wish, cut);
+                pc.run(&both, wish);
+                assert_eq!(pc.all(), named, "{own}, cut after {cut}");
+                assert!(pc.journal().entries.iter().all(|e| e.done && !e.users));
+                pc.run(&both, OFF);
+                assert_eq!(pc.all(), before, "{own}, cut after {cut}");
+            }
+        }
+    }
+    // Likewise what a refusal of the second name takes back of the first.
+    for cut in 0..8 {
+        let mut pc = pc();
+        pc.refuse.insert((OUT.into(), true), Refusal::AccessDenied);
+        pc.run_cut(&both, NAMES, cut);
+        pc.refuse.clear();
+        pc.run(&both, NAMES);
+        assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT], "{cut}");
+    }
+}
+
+/// Windows refuses the engine the way back, and the elevated helper does it in its place.
+#[test]
+fn a_name_the_helper_put_back_is_not_taken_for_the_user_s_hand() {
+    let mut pc = pc();
+    let speakers = lanes(Some(WIDE), None);
+    pc.run(&speakers, NAMES);
+    pc.refuse.insert((WIDE.into(), true), Refusal::AccessDenied);
+    let refused = pc.run(&Lanes::UNUSED, NAMES).refused;
+    assert_eq!(refused, Some(Refusal::AccessDenied));
+    assert_eq!(pc.name(WIDE), OUTPUT);
+    pc.refuse.clear();
+    pc.side(WIDE).name = "CABLE In 16ch".into();
+    pc.run(&speakers, NAMES);
+    assert_eq!(pc.name(WIDE), OUTPUT);
 }
 
 #[test]
