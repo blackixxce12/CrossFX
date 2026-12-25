@@ -879,7 +879,11 @@ The names go back when the switch is turned off, each one when its lane no longe
 uninstall (`crossfx.exe --uninstalling`, then the helper's
 `--restore`). Which of the cable's two playback devices a lane takes does not change with the
 names: the order is the one of the names they had before. A program that remembers a device by its
-name rather than its id sees each of these changes as a new device.
+name rather than its id sees each of these changes as a new device. An entry of the journal
+stops being `done` before its name goes back, so a return that was cut short is not taken for the
+user's own change; and a name whose original is only inferred, because neither journal has it
+(another account gave it), is marked `guessed` and goes back only when the switch is turned off or
+at uninstall.
 
 The output lane makes the virtual device the default of the two playback roles, console and
 multimedia, while it runs, captures it with WASAPI loopback, runs the music chain and plays the
