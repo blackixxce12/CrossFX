@@ -54,7 +54,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crossfx-aec"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "crossfx-core",
  "sonora",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-apo"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "crossfx-aec",
  "crossfx-core",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-apo-harness"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "crossfx-apo",
  "crossfx-core",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-core"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "arc-swap",
  "dirs",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-dsp"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "crossfx-core",
  "crossfx-rnnoise",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "crossfx-rnnoise"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "once_cell",
  "realfft",
