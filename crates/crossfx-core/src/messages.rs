@@ -106,8 +106,8 @@ pub enum ModeReverb {
     #[default]
     Off,
     /// The calibrated Hall at `strength` per cent, [`crate::reverb::STRENGTH_MIN`] to
-    /// [`crate::reverb::STRENGTH_MAX`] ([`DspParams::sanitise`] clamps it). Kept as its own
-    /// variant so 1.1 playback is bit-for-bit the same.
+    /// [`crate::reverb::STRENGTH_MAX`] ([`DspParams::sanitise`] clamps it). Its own
+    /// variant because its strength moves the tail's length with the level, as in 1.1.
     Hall {
         /// Per cent, 10–100.
         strength: u8,

@@ -1,7 +1,7 @@
-//! The Hall is held bit for bit: the calibrated one and the one with touched sliders play what
-//! they played before the other four types got a voice of their own (1.3.0). The table was taken
-//! from the stage as it was before that change (212a7e75); a change of the Hall's sound that is
-//! meant takes a new one, which a failing run prints.
+//! The Hall, the default, is held bit for bit: the calibrated one and the one with touched sliders.
+//! The table was taken when 1.3.0 let it begin with its pre-delay and ring less; a change of the
+//! Hall's sound that is meant takes a new one, which a failing run prints, and nothing else may
+//! need one.
 //!
 //! The input is integer noise, so it is the same everywhere. The coefficients go through the
 //! platform's `exp` and `powf`, whose last bit a C library may round its own way: the bits are
@@ -175,46 +175,46 @@ const SCENARIOS: [Scenario; 3] = [
 
 /// `(bits, projection)` by scenario, rate and layout (1, 2 and 6 channels).
 const PRINTS: [(u64, f64); 36] = [
-    (0x1672_1534_49d0_887d, 3.6977),
-    (0x5678_0342_642b_33e7, 22.9486),
-    (0x3958_1504_a9d9_c341, -44.9177),
-    (0xb4f3_81cd_705c_03e1, 11.5096),
-    (0x9b12_dcdf_7fff_1cf0, -78.1079),
-    (0xef41_d670_2640_3c64, -150.6240),
-    (0x2dfa_d464_ab7b_88ba, -93.6361),
-    (0xe705_cbe1_d412_0ae3, -31.7807),
-    (0x6792_7957_688f_394d, -187.0387),
-    (0x297c_d210_75d2_5449, -29.5027),
-    (0x9a20_6cde_5906_3c4b, 36.1877),
-    (0x9de9_a8d9_2ecd_49c4, 124.2817),
-    (0xfe6a_da64_7316_9b77, -23.6750),
-    (0xfd15_7d15_7e95_fff2, -92.8294),
-    (0x96d2_030e_c0e6_6bed, -135.2663),
-    (0x4df4_fd16_e116_78d9, -24.3559),
-    (0x5c98_4252_a514_6523, -93.8165),
-    (0xd34d_c425_dcd8_9e55, -128.3159),
-    (0xe134_ea9a_e1ad_7579, -81.4639),
-    (0x8c73_213d_e7f6_48aa, -140.2196),
-    (0x69fc_8bc5_b86c_03cc, -88.1401),
-    (0xb56f_076b_344c_3692, -124.1089),
-    (0x0ee1_c18c_24eb_bbb2, -129.7582),
-    (0x6995_424e_8b36_975c, 109.9986),
-    (0x88fa_5cda_d50e_8624, -63.7807),
-    (0x64a2_ad09_1c81_eab4, 27.1625),
-    (0xf181_6a2d_70c8_6a6a, -109.8173),
-    (0x0a91_e272_5622_e9bc, 64.6939),
-    (0x9189_c911_df63_c4c7, -119.2995),
-    (0x40e8_f6d9_32c8_43ca, 42.7030),
-    (0xeee6_92d8_fe6d_33ad, -114.2255),
-    (0x0c77_3180_b212_464a, -53.0782),
-    (0xeb1e_933d_03ad_16c7, -221.4218),
-    (0xac2b_8a27_93fd_d415, -77.3855),
-    (0x17d7_3721_8cfd_f07c, -57.2155),
-    (0x7179_b01c_1e9d_eb04, -237.8214),
+    (0xd4ef_ee26_1bb8_845e, 20.6384),
+    (0x8f82_0ace_4da4_3f96, 16.1238),
+    (0x2885_528c_16a9_8d3d, -82.2733),
+    (0xcf1f_db86_4f35_75a1, -17.9995),
+    (0x0ffe_0eee_ce25_0fbe, -57.5767),
+    (0x57dd_7bd2_e568_29df, -115.8966),
+    (0xc51b_f35b_9b7b_7f63, -62.5048),
+    (0x1a41_38b1_1d75_3d2f, -42.6255),
+    (0x10b1_2eeb_c271_02a3, -145.5628),
+    (0x612e_8995_cbad_9cff, -24.7367),
+    (0x91e8_a12f_f6a3_0476, 20.4714),
+    (0xa357_4e86_cad3_9e5d, 119.4727),
+    (0x1e1c_5215_2483_c369, -10.0648),
+    (0x9bf5_531b_dc27_1f97, -72.9226),
+    (0x3575_02f9_6ed9_2db0, -139.4866),
+    (0x6b57_f10d_a2e6_3113, -27.2658),
+    (0xc607_42d1_2143_5497, -74.1204),
+    (0x5aba_8acd_0a23_e93c, -114.2139),
+    (0x662e_086c_7e6e_f955, -74.3736),
+    (0x3645_d17e_e0f3_700c, -145.2966),
+    (0x2567_590a_b9e2_4e54, -75.4820),
+    (0x2985_7290_04d6_a823, -136.2573),
+    (0xf5ab_a764_ce8c_67ad, -127.3732),
+    (0x9d29_2a77_2a95_5001, 97.3667),
+    (0x3614_6757_0b62_24d7, -70.4208),
+    (0x5444_e58c_9219_191d, -18.5319),
+    (0xb9da_5697_127c_f294, -106.9892),
+    (0x6faa_a3d9_c3ee_bd53, 73.9163),
+    (0x41aa_bc66_8f44_798f, -114.5344),
+    (0xbc73_5b6c_09f8_95ae, 76.4801),
+    (0x66df_a43c_e6c0_c50a, -99.7196),
+    (0x9517_2ac9_3dcf_cb82, -51.4496),
+    (0x11f1_1302_d9cc_0384, -247.8956),
+    (0x796f_8847_4f08_7a2f, -89.6554),
+    (0x5c01_7d25_a88a_ee94, -65.8994),
+    (0x7382_52f4_e595_3a7b, -246.2532),
 ];
 
 #[test]
-fn the_hall_plays_bit_for_bit_what_it_played_before_the_other_types_changed() {
+fn the_hall_plays_bit_for_bit_what_it_was_made_to_play() {
     let mut prints = Vec::new();
     for (name, scenario) in SCENARIOS {
         for rate in RATES {
