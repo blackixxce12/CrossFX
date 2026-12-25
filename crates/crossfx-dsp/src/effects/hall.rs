@@ -202,7 +202,23 @@ const DD2: usize = 9;
 const D3: usize = 10;
 const AP8: usize = 11;
 const D4: usize = 12;
-const NUM_LINES: usize = 13;
+/// The four types' output diffusers, left and right by turns; the Hall leaves them empty.
+const FRONT: usize = 13;
+const FRONT_STAGES: usize = 4;
+const NUM_LINES: usize = FRONT + 2 * FRONT_STAGES;
+
+/// One output diffuser: its length on the left and on the right, ms, and its coefficient.
+type FrontStage = (f64, f64, Real);
+
+/// The output diffusers of the types whose sound starts at once.
+const SHORT_FRONT: [FrontStage; 3] = [(1.31, 1.73, 0.6), (3.37, 2.83, 0.6), (6.11, 7.27, 0.6)];
+/// Of the two that open slowly.
+const LONG_FRONT: [FrontStage; FRONT_STAGES] = [
+    (1.31, 1.73, 0.6),
+    (3.37, 2.83, 0.6),
+    (8.11, 9.27, 0.6),
+    (17.9, 19.7, 0.5),
+];
 
 /// Dattorro's output taps at 29 761 Hz, `(line, samples, sign)`: seven per side, each side read
 /// mostly from the other half of the tank, which is what decorrelates the two.
@@ -376,6 +392,23 @@ impl Layout {
         for (line, ms) in [D2, D4].into_iter().zip(TANK_DELAY_2_MS) {
             lengths[line] = cap_frames(ms);
         }
+        for (stage, lines) in lengths[FRONT..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let longest = |side: fn(&FrontStage) -> f64| {
+                [SHORT_FRONT.get(stage), LONG_FRONT.get(stage)]
+                    .into_iter()
+                    .flatten()
+                    .map(side)
+                    .fold(0.0, f64::max)
+            };
+            for (cap, ms) in lines.iter_mut().zip([longest(|s| s.0), longest(|s| s.1)]) {
+                *cap = (ms_to_frames(ms, sample_rate).ceil() as usize).max(2);
+            }
+        }
         Self {
             lengths,
             dd_centre: [0.0; 2],
@@ -397,26 +430,47 @@ impl Layout {
 struct Geometry {
     /// Every tank line's length against Dattorro's.
     scale: f64,
+    /// The same of the four input diffusers.
+    input_scale: f64,
     /// The modulation's depth on decay diffusion 1 and on decay diffusion 2, as shares of
     /// [`EXCURSION_MS`]. The Hall's second pair stands still.
     mod_scale: f64,
     ap_mod_scale: f64,
+    front: &'static [FrontStage],
 }
 
 impl Geometry {
     const HALL: Self = Self {
         scale: 1.0,
+        input_scale: 1.0,
         mod_scale: 1.0,
         ap_mod_scale: 0.0,
+        front: &[],
     };
 
-    const fn voiced(scale: f64, ap_mod_scale: f64) -> Self {
+    const fn voiced(
+        scale: f64,
+        input_scale: f64,
+        ap_mod_scale: f64,
+        front: &'static [FrontStage],
+    ) -> Self {
         Self {
             scale,
+            input_scale,
             mod_scale: VOICED_MOD_SCALE,
             ap_mod_scale,
+            front,
         }
     }
+}
+
+/// What one of the four types that are not the Hall puts around the tank ([`Hall::tick_voiced`]).
+#[derive(Clone, Copy, Debug)]
+struct Voice {
+    /// How much of the diffused input goes to the output diffusers at once, before it has been
+    /// through the tank: what makes the sound begin when the pre-delay ends and not when the tank
+    /// lets the first of it out.
+    onset: Real,
 }
 
 /// Acoustic profile of one of the five types: the Dattorro tank's topology constants plus the
@@ -424,9 +478,9 @@ impl Geometry {
 #[derive(Clone, Copy, Debug)]
 struct AlgorithmProfile {
     geometry: Geometry,
-    /// One of the four types that are not the Hall: they run [`Hall::tick_voiced`], the Hall
-    /// [`Hall::tick`], whose sound is held bit for bit.
-    voiced: bool,
+    /// `None` for the Hall, which runs [`Hall::tick`] and whose sound is held bit for bit; the
+    /// other four run [`Hall::tick_voiced`].
+    voice: Option<Voice>,
     input_diff: [Real; 4],
     decay_diffusion_1: Real,
     decay_diffusion_2: Real,
@@ -441,8 +495,8 @@ struct AlgorithmProfile {
 const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
     match algorithm {
         ReverbAlgorithm::Room => AlgorithmProfile {
-            geometry: Geometry::voiced(0.52, 0.7),
-            voiced: true,
+            geometry: Geometry::voiced(0.52, 0.52, 0.7, &SHORT_FRONT),
+            voice: Some(Voice { onset: 0.60 }),
             input_diff: [0.55, 0.55, 0.45, 0.45],
             decay_diffusion_1: 0.60,
             decay_diffusion_2: 0.42,
@@ -453,7 +507,7 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
         },
         ReverbAlgorithm::Hall => AlgorithmProfile {
             geometry: Geometry::HALL,
-            voiced: false,
+            voice: None,
             input_diff: INPUT_DIFFUSER_G,
             decay_diffusion_1: DECAY_DIFFUSION_1,
             decay_diffusion_2: DECAY_DIFFUSION_2,
@@ -463,8 +517,8 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             level_trim_db: -0.08,
         },
         ReverbAlgorithm::Plate => AlgorithmProfile {
-            geometry: Geometry::voiced(0.72, 0.7),
-            voiced: true,
+            geometry: Geometry::voiced(0.72, 0.45, 0.7, &SHORT_FRONT),
+            voice: Some(Voice { onset: 0.80 }),
             input_diff: [0.78, 0.78, 0.66, 0.66],
             decay_diffusion_1: 0.75,
             decay_diffusion_2: 0.58,
@@ -474,8 +528,8 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             level_trim_db: -0.13,
         },
         ReverbAlgorithm::Ambient => AlgorithmProfile {
-            geometry: Geometry::voiced(1.00, 1.0),
-            voiced: true,
+            geometry: Geometry::voiced(1.00, 1.00, 1.0, &LONG_FRONT),
+            voice: Some(Voice { onset: 0.45 }),
             input_diff: [0.78, 0.78, 0.68, 0.68],
             decay_diffusion_1: 0.74,
             decay_diffusion_2: 0.56,
@@ -485,8 +539,8 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             level_trim_db: -0.11,
         },
         ReverbAlgorithm::Cathedral => AlgorithmProfile {
-            geometry: Geometry::voiced(1.08, 0.7),
-            voiced: true,
+            geometry: Geometry::voiced(1.08, 1.08, 0.7, &LONG_FRONT),
+            voice: Some(Voice { onset: 0.45 }),
             input_diff: [0.66, 0.66, 0.56, 0.56],
             decay_diffusion_1: 0.76,
             decay_diffusion_2: 0.60,
@@ -791,8 +845,8 @@ pub struct Hall {
     pre_delay_mix: Ramp,
     pre_delay_pending: Option<Real>,
     geometry: Geometry,
-    /// The configured type runs [`Hall::tick_voiced`].
-    voiced: bool,
+    /// The configured type's voice; `None` for either Hall.
+    voice: Option<Voice>,
     use_custom_pre_delay: bool,
 
     bandwidth_z: Real,
@@ -917,7 +971,7 @@ impl Hall {
             pre_delay_mix: Ramp::new(1.0),
             pre_delay_pending: None,
             geometry: Geometry::HALL,
-            voiced: false,
+            voice: None,
             use_custom_pre_delay: false,
             bandwidth_z: 0.0,
             damp1_z: 0.0,
@@ -1090,7 +1144,7 @@ impl Hall {
             };
             start += cap;
         }
-        self.voiced = false;
+        self.voice = None;
         self.apply_geometry(Geometry::HALL);
         let pre = ms_to_frames(f64::from(self.tuning.pre_ms), fs).round() as usize;
         self.pre_delay = pre.clamp(1, self.lines[PRE].len);
@@ -1108,7 +1162,18 @@ impl Hall {
         self.geometry = geometry;
         self.lines[PRE].len = self.lines[PRE].cap.max(1);
         for (line, ms) in [AP1, AP2, AP3, AP4].into_iter().zip(INPUT_DIFFUSER_MS) {
-            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+            let len = (ms_to_frames(ms * geometry.input_scale, fs).round() as usize).max(1);
+            self.lines[line].len = len.clamp(1, self.lines[line].cap);
+        }
+        for (pair, &(left, right, _)) in self.lines[FRONT..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(geometry.front)
+        {
+            for (line, ms) in pair.iter_mut().zip([left, right]) {
+                line.len = (ms_to_frames(ms, fs).round() as usize).clamp(1, line.cap);
+            }
         }
         for (half, (line, ms)) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS).enumerate() {
             let centre = ms_to_frames(ms * scale, fs);
@@ -1155,7 +1220,7 @@ impl Hall {
     fn apply_legacy_preset(&mut self) {
         let fs = self.sample_rate;
         self.use_custom_pre_delay = false;
-        self.voiced = false;
+        self.voice = None;
         self.apply_geometry(Geometry::HALL);
         self.high_pass.coeffs = calc_butterworth_highpass(fs, self.tuning.hp_hz);
         self.bandwidth = one_pole(BANDWIDTH_HZ, fs);
@@ -1180,7 +1245,7 @@ impl Hall {
     fn apply_profile_and_filters(&mut self, params: ReverbDspParams, immediate: bool) {
         let fs = self.sample_rate;
         let profile = algorithm_profile(params.algorithm);
-        self.voiced = profile.voiced;
+        self.voice = profile.voice;
         self.bandwidth = one_pole(profile.bandwidth_hz, fs);
         self.one_minus_bandwidth = 1.0 - self.bandwidth;
         self.input_diff = profile.input_diff;
@@ -1198,8 +1263,15 @@ impl Hall {
         };
         let damp_pole = one_pole(f64::from(params.damping_hz), fs);
         let cap = self.pre_delay_ring.len().max(2);
-        let pre_frames =
+        let mut pre_frames =
             ms_to_frames(f64::from(params.pre_delay_ms), fs).clamp(0.0, (cap - 2) as f64) as Real;
+        if profile.voice.is_some() {
+            // A whole number of frames: the interpolation of a fractional one is a low-pass, up to
+            // 3 dB at 16 kHz where the rate does not divide the slider's milliseconds (44.1 kHz).
+            // A slider's move is a crossfade of two taps, so nothing needs the fraction. The
+            // Hall keeps it.
+            pre_frames = pre_frames.round();
+        }
         if immediate {
             self.hp_smooth.set_immediate(hp);
             self.low_pass.set_immediate(lp);
@@ -1849,16 +1921,17 @@ impl Hall {
     }
 
     /// One frame of a type other than the Hall: the same tank with all four of its all-passes
-    /// modulated.
+    /// modulated, and each side's sum of taps, single arrivals at first, blurred by the output
+    /// diffusers, which the diffused input reaches at once as well.
     #[inline]
-    fn tick_voiced(&mut self, input: Real, decay: Real) -> (Real, Real) {
+    fn tick_voiced(&mut self, input: Real, decay: Real, voice: Voice) -> (Real, Real) {
         let (left, right) = self.output_taps();
         let banded = self.band_limited(input);
         self.write_pre_delay(banded);
-        let mut pre = self.read_pre_delay(self.pre_delay_tap);
+        let mut pre = self.pre_delay_at(self.pre_delay_tap as usize);
         if self.pre_delay_mix.is_gliding() {
             let t = self.pre_delay_mix.advance();
-            let previous = self.read_pre_delay(self.pre_delay_previous);
+            let previous = self.pre_delay_at(self.pre_delay_previous as usize);
             pre = previous + (pre - previous) * t;
         }
         let diffused = self.diffused(pre);
@@ -1893,7 +1966,14 @@ impl Hall {
         b = self.modulated_allpass_2(AP8, b * decay, ap_centre[1] + ap_excursion * c2);
         self.right_out = self.delay(D4, b);
 
-        (left * OUTPUT_SCALE, right * OUTPUT_SCALE)
+        let onset = diffused * voice.onset;
+        let mut left = left * OUTPUT_SCALE + onset;
+        let mut right = right * OUTPUT_SCALE + onset;
+        for (stage, &(_, _, g)) in self.geometry.front.iter().enumerate() {
+            left = self.allpass(FRONT + 2 * stage, left, g);
+            right = self.allpass(FRONT + 2 * stage + 1, right, g);
+        }
+        (left, right)
     }
 
     /// The once-a-block work: the decay's step, and keeping the phasor on the unit circle.
@@ -2000,8 +2080,8 @@ impl Hall {
                     .hp_smooth
                     .tick_general(0, dry * self.gains.feed.value())
                     + DENORM_BIAS;
-                let (l, r) = if self.voiced {
-                    self.tick_voiced(fed, decay)
+                let (l, r) = if let Some(voice) = self.voice {
+                    self.tick_voiced(fed, decay, voice)
                 } else {
                     self.tick(fed, decay)
                 };
@@ -2033,8 +2113,8 @@ impl Hall {
                     .hp_smooth
                     .tick_general(0, mono * self.gains.feed.value())
                     + DENORM_BIAS;
-                let (l, r) = if self.voiced {
-                    self.tick_voiced(fed, decay)
+                let (l, r) = if let Some(voice) = self.voice {
+                    self.tick_voiced(fed, decay, voice)
                 } else {
                     self.tick(fed, decay)
                 };
