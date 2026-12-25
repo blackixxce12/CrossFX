@@ -2146,6 +2146,8 @@ fn above_the_tone(signal: &[f32]) -> Vec<f32> {
 #[test]
 fn no_slider_of_any_type_clicks() {
     use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    /// Puts one slider to its lowest or its highest.
+    type Change = fn(&mut ReverbConfig, bool);
     // Faded in, so that no tail of the tone's own beginning is mistaken for a click.
     let tone: Vec<f32> = peak_tone(48_000 * 2)
         .iter()
@@ -2166,12 +2168,12 @@ fn no_slider_of_any_type_clicks() {
     assert!(click > 5.0 * heard(&tone), "{click}");
     for algorithm in ReverbAlgorithm::ALL {
         let base = ReverbConfig::for_algorithm(algorithm);
-        let with = |change: fn(&mut ReverbConfig, bool), high| {
+        let with = |change: Change, high| {
             let mut config = base;
             change(&mut config, high);
             config
         };
-        let sliders: [(&str, fn(&mut ReverbConfig, bool)); 6] = [
+        let sliders: [(&str, Change); 6] = [
             ("rt60", |c, high| c.rt60_s = if high { 6.0 } else { 0.2 }),
             ("pre-delay", |c, high| {
                 c.pre_delay_ms = if high { 200.0 } else { 0.0 }
@@ -2287,10 +2289,11 @@ fn ringing(side: &[f32], sample_rate: f32, rt60: f64) -> f64 {
     let bin_hz = rate / size as f64;
     let edge = 2.0_f64.powf(1.0 / 6.0);
     let (mut first, mut second, mut count) = (0.0, 0.0, 0.0);
-    for n in (200.0 / bin_hz) as usize..(5_000.0 / bin_hz) as usize {
+    let (from, to) = ((200.0 / bin_hz) as usize, (5_000.0 / bin_hz) as usize);
+    for (n, bin) in spectrum.iter().enumerate().take(to).skip(from) {
         let (a, b) = ((n as f64 / edge) as usize, (n as f64 * edge) as usize);
         let mean = (sums[b] - sums[a]) / (b - a) as f64;
-        let share = spectrum[n].norm_sqr() / mean;
+        let share = bin.norm_sqr() / mean;
         first += share;
         second += share * share;
         count += 1.0;
