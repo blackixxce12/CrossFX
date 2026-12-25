@@ -5,7 +5,7 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.3.0] - 2026-12-26
+## [1.3.0] - 2026-12-25
 
 CrossFX 1.3.0 lifts many limits of the **APO mode** on Windows 11: calibration and **Preset by
 application** now work there, and the microphone effect takes far more microphones, has a live

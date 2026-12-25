@@ -67,7 +67,7 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
-    <release version="1.3.0" date="2026-12-26">
+    <release version="1.3.0" date="2026-12-25">
       <description>
         <p>
           Fewer limits of the APO mode on Windows 11: the output calibration and Preset by
