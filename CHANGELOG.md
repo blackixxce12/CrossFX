@@ -5,6 +5,13 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Choosing a virtual cable that is not there no longer takes the microphone's effect off (APO
+  mode).** It used to go at once, and choosing APO again did not bring it back without another
+  set-up. It now goes only when a cable does carry the microphone.
+
 ## [1.3.0] - 2026-12-25
 
 CrossFX 1.3.0 lifts many limits of the **APO mode** on Windows 11: calibration and **Preset by

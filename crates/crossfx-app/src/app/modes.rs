@@ -349,6 +349,20 @@ impl App {
         {
             return None;
         }
+        // The cable was chosen, but there is none that could take the microphone: nothing stands in
+        // the effect's place, and a look at the other entry is no reason to take it off, since only
+        // another set-up would put it back. It goes once a cable does carry the microphone; until
+        // then it is not engaged and passes the voice on as it is.
+        if resolution.chosen.chosen() == AudioInputMode::Cable
+            && matches!(
+                resolution.path,
+                InputPath::None(
+                    InputReason::NoCable | InputReason::NeedsSecondCable | InputReason::CableInUse
+                )
+            )
+        {
+            return None;
+        }
         let setting_up_input = self.apo_input_setup || self.apo_input_completion;
         let chosen_apo = self.settings.audio_input_mode.chosen() == AudioInputMode::Apo
             || resolution.chosen.chosen() == AudioInputMode::Apo;

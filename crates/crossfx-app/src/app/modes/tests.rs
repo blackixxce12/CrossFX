@@ -2854,7 +2854,7 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     // free cable under `auto`, another output under `auto`, the PC's sound along with the
     // microphone, and the processing switched off.
     for (mode, away) in [
-        (AudioInputMode::Cable, unplugged),
+        (AudioInputMode::Cable, unplugged_with_cable),
         (AudioInputMode::Auto, unplugged_with_cable),
         (
             AudioInputMode::Auto,
@@ -2897,6 +2897,82 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     tell_input(&mut a, &AudioInputMode::Apo, unplugged);
     a.settings.input_enabled = false;
     assert_eq!(a.mic_apo_due(), Some(String::new()));
+}
+
+/// The cable's entry can be chosen with no cable installed, and the owner of 1.3.0 did, out of
+/// curiosity: his microphone's effect went at once and did not come back with the APO chosen again.
+#[test]
+fn choosing_a_cable_that_is_not_there_leaves_the_microphones_effect_set_up() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let stored = |a: &App| {
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.clone())
+            .unwrap_or_default()
+    };
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let working = InputFacts {
+        output_apo: true,
+        ..base_input_facts()
+    };
+    let shown = |a: &mut App, path: &InputPath| {
+        let state = path.reason().map_or("engaged", InputReason::code);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            path.key(),
+            state,
+            None,
+        ))));
+    };
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.audio_input_mode = AudioInputMode::Apo;
+    a.settings.input_enabled = true;
+    a.settings.power = true;
+    tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+    let path = tell_input(&mut a, &AudioInputMode::Apo, working).path;
+    shown(&mut a, &path);
+    assert_eq!(stored(&a), mic_guid);
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    // No cable at all; then one that another program holds.
+    for (facts, reason) in [
+        (working, InputReason::NoCable),
+        (
+            InputFacts {
+                cable_installed: true,
+                cable_in_use: true,
+                ..working
+            },
+            InputReason::CableInUse,
+        ),
+    ] {
+        a.settings.audio_input_mode = AudioInputMode::Cable;
+        let path = tell_input(&mut a, &AudioInputMode::Cable, facts).path;
+        assert_eq!(path.reason(), Some(reason));
+        shown(&mut a, &path);
+        assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{reason:?}");
+        // Back to the APO, which works at once.
+        a.settings.audio_input_mode = AudioInputMode::Apo;
+        let path = tell_input(&mut a, &AudioInputMode::Apo, facts).path;
+        assert_eq!(path, InputPath::Apo);
+        shown(&mut a, &path);
+        assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{reason:?}");
+    }
+    // A cable that does carry the microphone takes the effect's place, as before.
+    a.settings.audio_input_mode = AudioInputMode::Cable;
+    let free = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..working
+    };
+    let path = tell_input(&mut a, &AudioInputMode::Cable, free).path;
+    assert_eq!(path, InputPath::Cable);
+    shown(&mut a, &path);
+    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
 }
 
 /// A copy no installer made shares the record with an installed CrossFX: tried out beside it, with
@@ -3527,20 +3603,17 @@ fn the_input_tab_actions_save_choose_and_run_the_capture_only_helper() {
 
 #[cfg(windows)]
 #[test]
-fn the_capture_due_is_empty_for_explicit_cable_without_cable_and_input_off() {
+fn the_capture_due_is_unknown_for_a_chosen_cable_that_is_not_there_and_empty_with_input_off() {
     let mut a = app(Some(UpgradeNotice::Checked));
     a.settings.audio_input_mode = AudioInputMode::Cable;
+    a.settings.input_enabled = true;
     a.settings.power = true;
     let mut snap = capture_snapshot("none", "not_set_up", None);
     snap.endpoint = Some("{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}".to_owned());
     let no_cable = base_input_facts();
     tell_input(&mut a, &AudioInputMode::Cable, no_cable);
     a.receive(AudioToUi::ApoMicrophone(Some(snap.clone())));
-    assert_eq!(
-        a.mic_apo_due(),
-        Some(String::new()),
-        "explicit cable without a cable"
-    );
+    assert_eq!(a.mic_apo_due(), None, "explicit cable without a cable");
     // Input off with a stale APO path: never due, no helper.
     a.settings.input_enabled = false;
     a.settings.audio_input_mode = AudioInputMode::Apo;
