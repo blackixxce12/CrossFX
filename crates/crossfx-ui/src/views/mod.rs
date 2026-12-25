@@ -11,7 +11,8 @@
 //! egui's `Layout`: the original is a pixel-exact `setBounds` design and reproducing it means
 //! computing the same rectangles every frame and painting into them. The one concession to
 //! immediate mode is [`at`], which moves those window-local rectangles to wherever the root
-//! [`Ui`] actually begins — `(0, 0)` in the real application, something else in a test.
+//! [`Ui`] actually begins — `(0, 0)` on Linux, past the shadow's band on Windows
+//! ([`window_frame`]), something else in a test.
 //!
 //! ## What a view is
 //!
@@ -35,6 +36,7 @@ use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
 use crate::widgets::{
     EqInteraction, FestiveAnimation, FxComboBox, IconButton, VisualizerAnimation, combo,
+    window_frame,
 };
 use crossfx_core::i18n::tr;
 use crossfx_core::{AudioDevice, DeviceDirection, ViewMode, WindowsLook};
@@ -95,6 +97,9 @@ pub struct ViewScratch {
     /// Elapsed time of the ambient decorations (snowfall, garland, rainbow wordmark). It
     /// advances only while they move ([`UiState::ambient_motion_active`]), and holds still at rest.
     pub festive: FestiveAnimation,
+    /// CrossFX frames its window itself: the view draws the line along its edge
+    /// ([`window_frame::paint_edge`]). Set by whoever owns the surface, for each frame.
+    pub framed: bool,
 }
 
 impl ViewScratch {
@@ -133,8 +138,9 @@ pub fn window_rect(origin: Pos2, view: ViewMode) -> Rect {
 /// Move a window-local rectangle to where this window actually starts.
 ///
 /// `layout`'s rectangles are written in the original's window coordinates, which have their origin
-/// at the window's top-left corner. In the shipping application that is `(0, 0)` and this is the
-/// identity; in a test — or inside any [`Ui`] that does not start at the origin — it is not.
+/// at the window's top-left corner. Where the surface is the window that is `(0, 0)` and this is the
+/// identity; on Windows, inside the band of the window's shadow ([`window_frame`]), and inside any
+/// other [`Ui`] that does not start at the origin, it is not.
 #[must_use]
 pub fn at(origin: Pos2, rect: Rect) -> Rect {
     rect.translate(origin.to_vec2())
@@ -144,6 +150,22 @@ pub fn at(origin: Pos2, rect: Rect) -> Rect {
 #[must_use]
 pub fn window_origin(ui: &Ui) -> Pos2 {
     ui.max_rect().min
+}
+
+/// The window's body: its rounded background and, where CrossFX frames the window itself
+/// ([`ViewScratch::framed`]), the line along its edge. Everything else goes over both.
+///
+/// `setOpaque(false)` plus a rounded fill is what makes the corners round instead of black
+/// (`FxWindow.cpp:131-139`); the backend clear colour must be transparent for it to show.
+fn paint_body(ui: &Ui, window: Rect, framed: bool, palette: Palette) {
+    ui.painter().rect_filled(
+        window,
+        CornerRadius::same(layout::WINDOW_CORNER_RADIUS as u8),
+        palette.window_background(),
+    );
+    if framed {
+        window_frame::paint_edge(ui.painter(), window, palette);
+    }
 }
 
 /// Draw whichever window [`UiState::view`] selects.

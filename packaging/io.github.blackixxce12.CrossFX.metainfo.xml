@@ -67,6 +67,26 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.3.0" date="2026-12-26">
+      <description>
+        <p>
+          Fewer limits of the APO mode on Windows 11: the output calibration and Preset by
+          application work there, and the microphone effect takes 1 to 8 channels at 8 to 384 kHz,
+          has a live meter and can be set up beside or instead of the maker's effects, each option
+          only with your consent. The installers have an item for the audio effect.
+        </p>
+        <p>
+          New everywhere: a hearing check for headphones, correction with a measurement
+          microphone's calibration file, subwoofer alignment (both checked on simulated rooms only),
+          a search of OPRA's list of headphone profiles, and speed modes that can keep the pitch,
+          run from 0.25 to 4 times, follow rules for sites and be controlled by keys and a badge on
+          the page. Also CrossFX's names on the virtual cable on Windows, and new command line
+          options and an assistant tool for the speed modes. Presets and their sound are unchanged.
+          The virtual USB microphone is not part of this release.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.2.2" date="2026-12-22">
       <description>
         <p>

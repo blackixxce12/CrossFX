@@ -8,7 +8,10 @@
 //! window showed, a notch in every corner. [`plain_edges`] takes that second frame away.
 //!
 //! The shadow goes with it. Windows draws one round the window's rectangle only, so with corners
-//! rounder than Windows' it would leave the same notch.
+//! rounder than Windows' it would leave the same notch. What the window has instead is CrossFX's
+//! own, line and shadow both, in a transparent band of the window that is kept for them
+//! (`crossfx_ui::widgets::window_frame`). To Windows that band is a part of the window: a click on
+//! it goes to CrossFX, which does nothing with it, and not to what shows through.
 
 use std::ffi::c_void;
 
@@ -19,7 +22,7 @@ use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::Window;
 
 /// Leave the window's edges to what CrossFX paints: no shadow, no border line, no rounding of
-/// Windows' own.
+/// Windows' own, which would be drawn round the band of CrossFX's shadow and not round the window.
 ///
 /// Called once for each window, as it is made and before it is first shown. It holds for the
 /// window's life: in winit 0.30 only `set_undecorated_shadow` changes the shadow, and in

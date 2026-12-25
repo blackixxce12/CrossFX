@@ -1447,6 +1447,51 @@ fn input_off_clears_path_target_and_unavailability_but_keeps_the_saved_choice() 
     }
 }
 
+/// What the lists of microphones ask while the microphone is off: whether one can be picked without
+/// a cable. As it was with the microphone on, or "Off" would be a way in with no way out.
+#[test]
+fn a_microphone_switched_off_wants_the_apo_as_it_did_when_on() {
+    let on = InputFacts {
+        output_apo: true,
+        ..input_ready()
+    };
+    let ineligible = InputFacts {
+        selected: SelectedMicrophone::Ineligible {
+            reason: "ineligible",
+        },
+        ..on
+    };
+    let pc_sound = InputFacts {
+        pc_sound_in_mic: true,
+        ..on
+    };
+    let not_shipped = InputFacts {
+        mic_apo: crate::apo::MicApo::None,
+        ..on
+    };
+    let (auto, cable) = (crate::AudioInputMode::Auto, crate::AudioInputMode::Cable);
+    for (mode, facts, wants) in [
+        (&auto, on, true),
+        (&auto, ineligible, true),
+        (&auto, input_ready(), false),
+        (&cable, on, false),
+        (&auto, pc_sound, false),
+        (&auto, not_shipped, false),
+    ] {
+        for input_enabled in [true, false] {
+            let facts = InputFacts {
+                input_enabled,
+                ..facts
+            };
+            assert_eq!(
+                resolve_input(mode, &facts).wants_the_apo(),
+                wants,
+                "{mode:?} {facts:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn unknown_input_values_are_kept_verbatim_and_run_as_auto() {
     let facts = InputFacts {

@@ -3,8 +3,8 @@
 //! the uninstall. It has nothing to do with FxSound's driver; it is a verb of this helper because
 //! this is the elevated program every installer of CrossFX brings and every uninstall runs.
 //!
-//! The two endpoint IDs a caller may pass only say which cable a lane stands on. What is named is
-//! found here, among the endpoints this process itself takes to be VB-Audio's, and the names are
+//! The two endpoint IDs a caller may pass only say which side of a cable is to have a name: the one
+//! programs play into, and the one they record from. What is named is found here, among the endpoints this process itself takes to be VB-Audio's, and the names are
 //! the compiled-in ones.
 
 use std::time::Duration;

@@ -1373,9 +1373,18 @@ impl InputResolution {
     }
 
     /// Whether the microphone goes through the APO, or would but for what stands in its way: the
-    /// question is then which microphone can have it, not whether there is a cable.
+    /// question is then which microphone can have it, not whether there is a cable. With the
+    /// microphone switched off it is what choosing one would lead to: that is how it is switched
+    /// on again.
     #[must_use]
     pub fn wants_the_apo(&self) -> bool {
+        if self.path == InputPath::None(InputReason::InputOff) {
+            let on = InputFacts {
+                input_enabled: true,
+                ..self.facts
+            };
+            return resolve_input(&self.chosen, &on).wants_the_apo();
+        }
         self.effective == Some(InputEntry::Apo)
             || self.intended == Some(InputEntry::Apo)
             || matches!(self.path, InputPath::None(reason) if reason.is_of_the_microphone())

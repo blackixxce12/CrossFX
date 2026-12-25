@@ -577,17 +577,26 @@ Test-Case 'T-B5: the reference lists are FxSound LLC''s old files (16 by bytes, 
 if ($HelperExe) {
     $helperDelay = @(Get-HardeningDelayLoaded $root)
     Test-Case 'T-B6: crossfx_hardening::dll::DELAY_LOADED is read whole' {
-        if ($helperDelay.Count -ne 5 -or $helperDelay -notcontains 'newdev.dll' -or $helperDelay -notcontains 'wtsapi32.dll' -or $helperDelay -notcontains 'propsys.dll') { throw "read: $($helperDelay -join ', ')" }
+        if ($helperDelay.Count -ne 4 -or $helperDelay -notcontains 'newdev.dll' -or $helperDelay -notcontains 'wtsapi32.dll') { throw "read: $($helperDelay -join ', ')" }
     }
     Test-Case 'T-B6: the helper''s link flags: DependentLoadFlags 0x800, newdev.dll delay-loaded and not static' {
         if ((Get-DependentLoadFlags $HelperExe) -ne 0x800) { throw ("DependentLoadFlags 0x{0:x}" -f (Get-DependentLoadFlags $HelperExe)) }
         $delayed = @(Get-DelayLoadedDlls $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
         $static = @(Get-ImportedDlls $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
-        foreach ($dll in @('newdev.dll', 'cfgmgr32.dll', 'msi.dll', 'wtsapi32.dll', 'propsys.dll')) {
+        foreach ($dll in @('newdev.dll', 'cfgmgr32.dll', 'msi.dll', 'wtsapi32.dll')) {
             if ($delayed -notcontains $dll) { throw "$dll is not delay-loaded: $($delayed -join ', ')" }
             if ($static -contains $dll) { throw "$dll is a static import" }
         }
         if ($static -notcontains 'kernel32.dll') { throw "no kernel32.dll among $($static -join ', ')" }
+    }
+    # This helper is `cargo test`'s, whose C runtime is a DLL; everything else it imports, the
+    # shipped one does. So a call of a DLL that is no KnownDLL fails here, before the installers.
+    Test-Case 'T-B6: nothing but the C runtime is imported statically beyond the allowed DLLs' {
+        $runtime = @(Get-RuntimeImports $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
+        $static = @(Get-ImportedDlls $HelperExe | ForEach-Object { $_.ToLowerInvariant() })
+        $stray = @(Get-StrayImports $static | Where-Object { $runtime -notcontains $_ })
+        if ($stray.Count -gt 0) { throw "$($stray -join ', ') of $($static -join ', ')" }
+        if (@(Get-StrayImports @('kernel32.dll', 'propsys.dll')) -join ',' -ne 'propsys.dll') { throw 'propsys.dll is let through' }
     }
     Test-Case 'T-B6: a copy without the link flag fails' {
         $copy = Join-Path $WorkDir 'helper-no-flag.exe'

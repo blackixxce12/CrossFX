@@ -14,6 +14,7 @@ pub mod icon_button;
 pub mod power_button;
 pub mod slider;
 pub mod visualizer;
+pub mod window_frame;
 pub mod wordmark;
 
 pub use cadence::Refresh;

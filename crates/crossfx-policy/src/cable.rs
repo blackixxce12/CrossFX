@@ -450,14 +450,15 @@ fn log_outcome(outcome: &Outcome) {
     }
 }
 
-/// Give the cable of `lanes` the names `wish` asks for, or put back what they were, as this user;
-/// and how the names stand after it.
+/// Give the sides of the cables `lanes` stand on the names `wish` asks for, or put back what they
+/// were, as this user; and how the names stand after it.
 #[must_use]
 pub fn apply(lanes: &Lanes, wish: Wish) -> CableNames {
     let refused = |refused: Refusal| {
         log::warn!("the virtual cable's names: {refused}");
         CableNames {
             refused: Some(refused),
+            lanes: lanes.clone(),
             ..CableNames::default()
         }
     };

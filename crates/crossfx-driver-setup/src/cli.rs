@@ -3,7 +3,7 @@
 //! passes is a `RecordId`, a GUID checked as one — and, to `cable-names`, the endpoints the lanes
 //! stand on, which only choose between cables the helper has found itself (`crate::cable_names`).
 
-use crossfx_core::cable_names::{Lanes, Wish};
+use crossfx_core::cable_names::{Lanes, Stand, Wish};
 
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub enum Command {
     /// `cable-names (--restore | --give [--output <ID>] [--input <ID>] [--bare])`: the names of
     /// VB-Audio's cable, given or put back.
     CableNames {
-        /// The cables' playback endpoints the lanes stand on.
+        /// The endpoints that are to have CrossFX's names; a side that is not given is put back.
         lanes: Lanes,
         /// What the user wants; nothing with `--restore`.
         wish: Wish,
@@ -73,7 +73,7 @@ fn cable_names(args: &[String]) -> Result<Command, String> {
     else {
         return Err("cable-names needs --restore or --give".into());
     };
-    let mut lanes = Lanes::default();
+    let mut lanes = Lanes::UNUSED;
     let mut bare = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -90,7 +90,7 @@ fn cable_names(args: &[String]) -> Result<Command, String> {
             .next()
             .filter(|id| crate::cable_names::is_endpoint_id(id))
             .ok_or_else(|| format!("{arg} needs an endpoint's ID"))?;
-        if lane.replace(id.clone()).is_some() {
+        if std::mem::replace(lane, Stand::On(id.clone())) != Stand::Unused {
             return Err(format!("{arg} given twice"));
         }
     }
@@ -259,28 +259,34 @@ mod tests {
     #[test]
     fn the_cable_s_names_take_endpoints_and_nothing_else() {
         const IN: &str = "{0.0.0.00000000}.{da28be9b-345d-4dd8-92be-ea1f9fcc7c74}";
-        let names = |output: Option<&str>, input: Option<&str>, names: bool, bare: bool| {
+        const OUT: &str = "{0.0.1.00000000}.{78196f6d-11e9-4be4-a58d-f2e4de5f0216}";
+        // A side that is not given is one no lane has a use for: its name goes back.
+        let stand = |id: Option<&str>| id.map_or(Stand::Unused, |id| Stand::On(id.to_owned()));
+        let names = |output: Option<&str>, input: Option<&str>, bare: bool| {
             Ok(Command::CableNames {
                 lanes: Lanes {
-                    output: output.map(str::to_owned),
-                    input: input.map(str::to_owned),
+                    output: stand(output),
+                    input: stand(input),
                 },
-                wish: Wish { names, bare },
+                wish: Wish { names: true, bare },
             })
         };
         assert_eq!(
             line("cable-names --restore"),
-            names(None, None, false, false)
+            Ok(Command::CableNames {
+                lanes: Lanes::default(),
+                wish: Wish::default()
+            })
         );
         assert_eq!(
             line(&format!(
-                "cable-names --give --output {IN} --input {IN} --bare"
+                "cable-names --give --output {IN} --input {OUT} --bare"
             )),
-            names(Some(IN), Some(IN), true, true)
+            names(Some(IN), Some(OUT), true)
         );
         assert_eq!(
-            line(&format!("cable-names --give --input {IN}")),
-            names(None, Some(IN), true, false)
+            line(&format!("cable-names --give --input {OUT}")),
+            names(None, Some(OUT), false)
         );
         for bad in [
             "cable-names".to_owned(),

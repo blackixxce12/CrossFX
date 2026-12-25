@@ -2352,7 +2352,7 @@ fn device_effects_pane() -> DeviceEffectsPane {
 
 /// The dialog "Cable names" with everything it can say at once.
 fn cable_names_pane() -> CableNamesPane {
-    use crossfx_core::cable_names::{CableNames, INPUT, Named, OUTPUT, OUTPUT_16CH, Refusal, Wish};
+    use crossfx_core::cable_names::{CableNames, INPUT, Named, OUTPUT, Refusal, Wish};
     let side = |direction, now: &str, before: &str, users| Named {
         id: String::new(),
         name: now.to_owned(),
@@ -2369,8 +2369,8 @@ fn cable_names_pane() -> CableNamesPane {
         },
         names: CableNames {
             sides: vec![
-                side(DeviceDirection::Output, OUTPUT, "CABLE Input", false),
-                side(DeviceDirection::Output, OUTPUT_16CH, "CABLE In 16ch", true),
+                side(DeviceDirection::Output, OUTPUT, "CABLE In 16ch", false),
+                side(DeviceDirection::Output, "Games", "CABLE Input", true),
                 side(DeviceDirection::Input, INPUT, "CABLE Output", false),
             ],
             refused: Some(Refusal::AccessDenied),

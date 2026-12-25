@@ -29,17 +29,10 @@ pub const DEPENDENT_LOAD_FLAG: u32 = 0x800;
 /// The DLLs a helper delay-loads because they are not KnownDLLs (rev 2 §3.2.1; the KnownDLLs list
 /// read on the owner's PC has `setupapi`, `advapi32`, `ole32`, `combase` and `shell32`, and none of
 /// these). `wtsapi32.dll` is the driver helper's session-user read for the first defaults (driver
-/// design rev 3 §3.2 item 9, D28); `propsys.dll` reads a cable's name out of its property store, for
-/// the removal that puts Windows' own names back (`crossfx_policy`). Every one is imported by the driver helper: a listed DLL it calls
+/// design rev 3 §3.2 item 9, D28). Every one is imported by the driver helper: a listed DLL it calls
 /// nothing of makes the linker warn (LNK4199) and drop the flag, so `wintrust.dll` and `crypt32.dll`
 /// are not listed (1.2.0's APO helper adds what it calls; wave 5).
-pub const DELAY_LOADED: [&str; 5] = [
-    "newdev.dll",
-    "msi.dll",
-    "cfgmgr32.dll",
-    "wtsapi32.dll",
-    "propsys.dll",
-];
+pub const DELAY_LOADED: [&str; 4] = ["newdev.dll", "msi.dll", "cfgmgr32.dll", "wtsapi32.dll"];
 
 /// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`: from here on this process loads DLLs
 /// from System32 only. A helper's first call; a failure refuses the run (exit 10), because the

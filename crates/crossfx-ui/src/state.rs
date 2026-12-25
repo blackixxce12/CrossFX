@@ -141,10 +141,10 @@ pub const DEVICE_EFFECTS_BUTTON: &str = "Device effects…";
 
 /// The button that opens the dialog of [`crate::dialogs::cable_names`].
 pub const CABLE_NAMES_BUTTON: &str = "Cable names…";
-/// The one notice of the virtual cable's new names: the old one of the device the user picks in
-/// other programs, and the new.
-pub const CABLE_NAMED: &str = "The virtual cable has new names: %s is now %s. To have the old \
-                               names back, open Settings > Audio > Cable names…";
+/// The one notice of the virtual cable's names: the old one of the device that has a new one — of
+/// the one programs record from, where both sides have — and the new.
+pub const CABLE_NAMED: &str = "The virtual cable has a new name: %s is now %s. To have the old \
+                               name back, open Settings > Audio > Cable names…";
 
 /// The notice that the real device is muted, while there is sound to be heard from it.
 pub const SILENT_MUTED: &str = "No sound: %s is muted in Windows.";

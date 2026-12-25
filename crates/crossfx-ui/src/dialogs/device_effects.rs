@@ -55,8 +55,10 @@ pub const CLARITY_FOR_OTHERS: &str =
 pub const CLARITY_ON: &str = "Voice Clarity is on";
 
 pub const SPATIAL_TWICE: &str = "Spatial sound is on at both %s and %s. Switch it off at %s.";
-pub const VOICE_TWICE: &str = "Voice Clarity already cleans the microphone %s. Switch off either \
-                               Voice Clarity or CrossFX's noise reduction.";
+/// What Windows reports, and no more: whether Voice Clarity runs in a stream CrossFX's effect is
+/// on is not known.
+pub const VOICE_TWICE: &str = "Windows reports Voice Clarity on for the microphone %s, so the \
+                               voice may be cleaned twice. Switch Voice Clarity off for it.";
 pub const SPATIAL_OTHER_PLACE: &str = "Spatial sound is on at %s. If you don't like the sound, \
                                        switch it off there and on at %s.";
 pub const VOICE_CABLE: &str = "Voice Clarity is on at %s, so the voice may be cleaned twice.";

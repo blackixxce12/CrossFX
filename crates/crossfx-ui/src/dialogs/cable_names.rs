@@ -21,12 +21,18 @@ use egui::{
 pub const CABLE_NAMES_TITLE: &str = "Cable names";
 /// The first switch.
 pub const NAMES_SWITCH: &str = "Name the virtual cable CrossFX";
-pub const NAMES_NOTE: &str = "What programs play into is then called CrossFX Output, and what they \
-                              record from CrossFX Input.";
+/// Each side by itself: with the microphone on no cable there is no "CrossFX Input" to look for.
+pub const NAMES_NOTE: &str = "The device programs play into is called CrossFX Output while CrossFX \
+                              uses the cable for the sound, and the one they record from CrossFX \
+                              Input while it uses the cable for the microphone.";
+/// The names follow the sound mode, and a program may keep a device by its name.
+pub const BY_NAME_NOTE: &str =
+    "When a name changes, choose the device once more in programs that remember it by its name.";
 /// The second.
 pub const BARE_SWITCH: &str = "Hide “VB-Audio Virtual Cable” too (not recommended)";
 pub const BARE_NOTE: &str = "Programs that look for the cable by that name, CrossFX 1.2 and older \
-                             among them, then no longer find it.";
+                             among them, then no longer find it. Cables A to D and the Hi-Fi Cable \
+                             keep that name.";
 /// A device that has a new name: the new one and the old one.
 pub const NOW_AND_BEFORE: &str = "%s, before: %s";
 /// One whose name the user has changed since.
@@ -191,11 +197,11 @@ impl<'a> CableNamesDialog<'a> {
         let strong = palette.color(FxColor::HighlightedText);
         let plain = palette.color(FxColor::DefaultText);
         let wish = pane.wish;
-        for (salt, label, note, on, enabled, turned) in [
+        for (salt, label, notes, on, enabled, turned) in [
             (
                 "names",
                 tr(NAMES_SWITCH),
-                tr(NAMES_NOTE),
+                vec![tr(NAMES_NOTE), tr(BY_NAME_NOTE)],
                 wish.names,
                 !pane.busy,
                 Wish {
@@ -206,7 +212,7 @@ impl<'a> CableNamesDialog<'a> {
             (
                 "bare",
                 tr(BARE_SWITCH),
-                tr(BARE_NOTE),
+                vec![tr(BARE_NOTE)],
                 wish.bare,
                 !pane.busy && wish.names,
                 Wish {
@@ -219,7 +225,9 @@ impl<'a> CableNamesDialog<'a> {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let toggle = toggle_response(ui, rect, &label, on, enabled, palette, id.with(salt));
             response.push_if(toggle.clicked(), SettingsAction::SetCableNames(turned));
-            paragraph(ui, note, plain);
+            for note in notes {
+                paragraph(ui, note, plain);
+            }
             ui.add_space(8.0);
         }
         if let Some(refusal) = pane.refusal() {

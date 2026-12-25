@@ -299,6 +299,14 @@ impl Palette {
         self.color(FxColor::WindowBackground)
     }
 
+    /// The line along the window's edge where CrossFX draws it: the background a little towards the
+    /// palette's text, so that it shows against the window in every palette without standing out.
+    #[must_use]
+    pub fn window_edge(self) -> Color32 {
+        self.window_background()
+            .lerp_to_gamma(self.color(FxColor::HighlightedText), 0.18)
+    }
+
     /// The rounded content panel behind the controls (`PanelBackground` at α 0.2).
     #[must_use]
     pub fn panel_background(self) -> Color32 {
