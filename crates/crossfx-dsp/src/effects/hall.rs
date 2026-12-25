@@ -487,6 +487,34 @@ fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProf
     (db_to_gain(params.wet_db - tank) * DRY_GAIN).clamp(0.0, 4.0)
 }
 
+/// The highest corner of [`wet_low_pass`], as a share of the rate: beyond it there is next to
+/// nothing left to cut, and the poles close in on the unit circle.
+const LOW_PASS_MAX_SHARE: f64 = 0.47;
+
+/// The low-pass of the four types' wet: a second-order Butterworth whose −3 dB point is the corner
+/// the slider names, at every rate. [`calc_butterworth_lowpass`] transforms without prewarping,
+/// which is the original's and stays so for everything that is built on it, the Hall included, but
+/// it puts "14 kHz" at 11.3 kHz on a 48 kHz device and somewhere else on every other one. A corner
+/// at the end of the band is a bypass.
+fn wet_low_pass(sample_rate: Real, hz: Real) -> BiquadCoeffs {
+    let share = f64::from(hz) / f64::from(sample_rate);
+    if !(share > 0.0 && share < LOW_PASS_MAX_SHARE) {
+        return BiquadCoeffs::UNITY;
+    }
+    let w = (std::f64::consts::PI * share).tan();
+    let w2 = w * w;
+    let a0 = 1.0 + std::f64::consts::SQRT_2 * w + w2;
+    let gain = (w2 / a0) as Real;
+    BiquadCoeffs {
+        b0: gain,
+        b1: 2.0 * gain,
+        b2: gain,
+        a1: (2.0 * (w2 - 1.0) / a0) as Real,
+        a2: ((1.0 - std::f64::consts::SQRT_2 * w + w2) / a0) as Real,
+        on: true,
+    }
+}
+
 fn coefficients_finite(coeffs: &BiquadCoeffs) -> bool {
     coeffs.b0.is_finite()
         && coeffs.b1.is_finite()
@@ -1097,8 +1125,10 @@ impl Hall {
         let hp = calc_butterworth_highpass(fs, params.hp_hz);
         let lp = if params.lp_hz >= reverb::LOW_PASS_OFF_HZ {
             BiquadCoeffs::UNITY
-        } else {
+        } else if params.algorithm == ReverbAlgorithm::Hall {
             calc_butterworth_lowpass(fs, params.lp_hz)
+        } else {
+            wet_low_pass(fs, params.lp_hz)
         };
         let damp_pole = one_pole(f64::from(params.damping_hz), fs);
         let cap = self.pre_delay_ring.len().max(2);
@@ -2093,6 +2123,39 @@ mod tests {
         hall.set_mode(ModeReverb::Off);
         hall.drop_tail();
         assert!(!hall.is_engaged());
+    }
+
+    /// `|H|` of a section at `hz`, dB.
+    fn response_db(c: &BiquadCoeffs, sample_rate: Real, hz: Real) -> f64 {
+        let w = std::f64::consts::TAU * f64::from(hz) / f64::from(sample_rate);
+        let power = |k0: Real, k1: Real, k2: Real| {
+            let (k0, k1, k2) = (f64::from(k0), f64::from(k1), f64::from(k2));
+            let re = k0 + k1 * w.cos() + k2 * (2.0 * w).cos();
+            let im = k1 * w.sin() + k2 * (2.0 * w).sin();
+            re * re + im * im
+        };
+        10.0 * (power(c.b0, c.b1, c.b2) / power(1.0, c.a1, c.a2)).log10()
+    }
+
+    #[test]
+    fn the_wets_low_pass_cuts_where_the_slider_says_at_every_rate() {
+        for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for hz in [2_000.0, 5_200.0, 10_500.0, 14_000.0, 16_000.0, 19_499.0] {
+                let design = wet_low_pass(rate, hz);
+                assert!(design.on);
+                let at_corner = response_db(&design, rate, hz);
+                assert!(
+                    (at_corner + 3.01).abs() < 0.02,
+                    "{hz} Hz at {rate}: {at_corner:.2} dB"
+                );
+                assert!(response_db(&design, rate, 100.0).abs() < 0.01);
+            }
+        }
+        // A corner a low rate cannot hold, and values no slider has.
+        assert!(!wet_low_pass(16_000.0, 8_000.0).on);
+        assert!(!wet_low_pass(16_000.0, 14_000.0).on);
+        assert!(!wet_low_pass(48_000.0, Real::NAN).on);
+        assert!(!wet_low_pass(48_000.0, 0.0).on);
     }
 
     #[test]
