@@ -1042,3 +1042,5 @@ countries: pt
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "O Windows indica que o Voice Clarity está ativado no microfone «%s», pelo que a voz pode ser limpa duas vezes. Desative o Voice Clarity nele."
 "Visualizer intensity" = "Intensidade do visualizador"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "A força com que o visualizador se move com o som. O som em si não muda."
+"Click again to choose the reverb" = "Clique novamente para escolher a reverberação"
+"The strength and the type of the reverb are the same in every mode." = "A intensidade e o tipo de reverberação são os mesmos em todos os modos."

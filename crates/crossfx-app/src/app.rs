@@ -2266,6 +2266,9 @@ impl App {
             }
             UiAction::SetSpeedRate(mode, rate) => self.set_speed_rate(mode, rate),
             UiAction::SetReverbStrength(percent) => self.set_reverb_strength(percent),
+            UiAction::SetReverbAlgorithm(algorithm) => {
+                self.set_reverb_config(crossfx_core::ReverbConfig::for_algorithm(algorithm));
+            }
             UiAction::SetSpeedRemember(on) => self.set_speed_mode_remember(on),
             UiAction::SetSpeedModesShown(shown) => self.set_speed_modes_off(!shown),
 

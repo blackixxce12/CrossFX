@@ -1304,6 +1304,7 @@ impl App {
         state.speed_wide_range = self.settings.speed_wide_range;
         state.speed_reverb_in_normal = self.settings.speed_reverb_in_normal;
         state.speed_reverb_in_speed = self.settings.speed_reverb_in_speed;
+        state.reverb_algorithm = self.settings.reverb_config().algorithm;
         state.speed_effective = effective;
         state.browser = browser;
     }

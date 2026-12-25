@@ -1041,3 +1041,5 @@ countries: ba
 "Another program's FxSound driver is installed. CrossFX does not install its own driver beside it. Use “%s” if it works, or remove that program's driver." = "Instaliran je FxSound drajver drugog programa. CrossFX ne instalira svoj drajver uz njega. Koristite „%s“ ako radi ili uklonite drajver tog programa."
 "Visualizer intensity" = "Intenzitet vizualizatora"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "Koliko se snažno vizualizator pomjera uz zvuk. Sam zvuk se ne mijenja."
+"Click again to choose the reverb" = "Kliknite ponovo da odaberete reverb"
+"The strength and the type of the reverb are the same in every mode." = "Jačina i vrsta reverba iste su u svim načinima."

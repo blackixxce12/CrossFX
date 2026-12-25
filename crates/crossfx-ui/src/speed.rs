@@ -302,6 +302,8 @@ pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> St
     lines.extend(status_lines_in(tr, state));
     if mode.is_rate_mode() {
         lines.push(tr("Click again to choose the speed"));
+    } else if state.speed_popup_offered(mode) {
+        lines.push(tr("Click again to choose the reverb"));
     }
     lines.join("\n")
 }

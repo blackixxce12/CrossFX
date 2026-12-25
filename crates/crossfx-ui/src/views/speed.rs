@@ -5,8 +5,9 @@
 //! one per mode, the selected one filled. A click on a segment that is not selected selects that
 //! mode, so one click still switches. A click on the selected rate segment, or a secondary click
 //! on any rate segment, opens the popup under the title bar: the mode's quick values, the
-//! «Скорость» slider, for a mode with the reverb the «Сила реверберации» slider, and «По умолчанию».
-//! Normal has no popup. The popup closes on a click outside it and on Esc.
+//! «Скорость» slider, for a mode with the reverb its strength and its type, and «По умолчанию».
+//! Normal has a popup only while the reverb is added to it ([`UiState::speed_popup_offered`]), and
+//! no speed there. The popup closes on a click outside it and on Esc.
 //!
 //! While no browser script has ever connected, the three rate segments are greyed
 //! ([`UiState::speed_mode_greyed`]): no highlight, no pointing hand and no keyboard focus, as the
@@ -31,7 +32,7 @@ use crate::theme::{self, FxColor, Palette};
 use crate::views::at;
 use crate::widgets::icon_button;
 use crossfx_core::i18n::tr;
-use crossfx_core::{SpeedMode, ViewMode};
+use crossfx_core::{ReverbAlgorithm, SpeedMode, ViewMode};
 use egui::{
     Align2, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
@@ -62,11 +63,21 @@ pub const POPUP_MARGIN: f32 = 8.0;
 /// The popup's inner margin.
 const POPUP_PADDING: f32 = 12.0;
 
-/// The open popup: which rate mode it edits, and whether it opened this frame (the click that
+/// Under the reverb types, while more modes than Slowed + Reverb have the reverb.
+const REVERB_IS_SHARED: &str =
+    "The strength and the type of the reverb are the same in every mode.";
+
+/// The reverb types in one row of the popup: five side by side would leave their names no room.
+const REVERB_TYPES_IN_A_ROW: usize = 3;
+
+/// A reverb type's button.
+const REVERB_TYPE_HEIGHT: f32 = 24.0;
+
+/// The open popup: which mode it edits, and whether it opened this frame (the click that
 /// opened it is no click outside it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeedPopup {
-    /// The mode whose rate (and strength) the popup edits.
+    /// The mode whose rate and reverb the popup edits.
     pub mode: SpeedMode,
     /// Opened this frame.
     pub just_opened: bool,
@@ -199,7 +210,7 @@ pub fn show(
             if !selected {
                 *popup = None;
                 response.push(UiAction::SetSpeedMode(mode));
-            } else if mode.is_rate_mode() {
+            } else if state.speed_popup_offered(mode) {
                 *popup = match popup {
                     Some(open) if open.mode == mode => None,
                     _ => Some(SpeedPopup {
@@ -209,7 +220,7 @@ pub fn show(
                 };
             }
         }
-        if hit.secondary_clicked() && mode.is_rate_mode() {
+        if hit.secondary_clicked() && state.speed_popup_offered(mode) {
             *popup = Some(SpeedPopup {
                 mode,
                 just_opened: true,
@@ -223,6 +234,8 @@ pub fn show(
         StrokeKind::Inside,
     );
 
+    // The reverb taken out of Normal meanwhile leaves its popup nothing to show.
+    *popup = popup.filter(|open| state.speed_popup_offered(open.mode));
     if let Some(open) = *popup {
         let segment = segments(selector)
             .into_iter()
@@ -292,8 +305,9 @@ fn show_popup(
     close
 }
 
-/// What the popup holds (design §5.2): the mode's name, its quick values, the speed slider, the
-/// strength slider for a mode with the reverb ([`UiState::mode_has_reverb`]), and «По умолчанию».
+/// What the popup holds (design §5.2): the mode's name; its quick values and the speed slider for a
+/// mode with a speed; the reverb's strength and type for a mode with the reverb
+/// ([`UiState::mode_has_reverb`]); and «По умолчанию».
 #[allow(clippy::too_many_arguments)]
 fn popup_contents(
     ui: &mut Ui,
@@ -306,10 +320,6 @@ fn popup_contents(
 ) {
     let text = palette.color(FxColor::DefaultText);
     let strong = palette.color(FxColor::HighlightedText);
-    let wide = state.speed_wide_range;
-    let Some(rate) = state.speed_rates.rate(mode) else {
-        return;
-    };
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
     ui.label(
         egui::RichText::new(tr(mode.label()))
@@ -317,6 +327,67 @@ fn popup_contents(
             .color(strong),
     );
 
+    ui.spacing_mut().slider_width = width;
+
+    if let Some(rate) = state.speed_rates.rate(mode) {
+        popup_speed(ui, state, mode, rate, width, palette, response, tr);
+    }
+
+    // «Сила реверберации», for a mode with the reverb.
+    let reverb = state.mode_has_reverb(mode);
+    if reverb {
+        let percent = state.reverb_strength.percent();
+        labelled_value(
+            ui,
+            &tr("Reverb strength"),
+            &percent_text_in(tr, percent),
+            width,
+            text,
+            strong,
+        );
+        let mut strength = percent;
+        let slider = egui::Slider::new(&mut strength, strength_range())
+            .step_by(f64::from(crossfx_core::speed::STRENGTH_STEP))
+            .show_value(false);
+        if ui.add(slider).changed() && strength != percent {
+            response.push(UiAction::SetReverbStrength(strength));
+        }
+        popup_reverb_type(ui, state, width, palette, response, tr);
+    }
+
+    // «По умолчанию»: the mode's rate, and with the reverb the strength.
+    let defaults = egui::Button::new(
+        egui::RichText::new(tr("Default"))
+            .font(theme::semibold(12.0))
+            .color(text),
+    );
+    if ui.add(defaults).clicked() {
+        if let Some(rate) = mode.default_rate() {
+            response.push(UiAction::SetSpeedRate(mode, rate));
+        }
+        if reverb {
+            response.push(UiAction::SetReverbStrength(
+                crossfx_core::ReverbStrength::DEFAULT.percent(),
+            ));
+        }
+    }
+}
+
+/// The popup's quick values and its speed slider, for a mode at `rate`.
+#[allow(clippy::too_many_arguments)]
+fn popup_speed(
+    ui: &mut Ui,
+    state: &UiState,
+    mode: SpeedMode,
+    rate: f64,
+    width: f32,
+    palette: Palette,
+    response: &mut UiResponse,
+    tr: Translate<'_>,
+) {
+    let text = palette.color(FxColor::DefaultText);
+    let strong = palette.color(FxColor::HighlightedText);
+    let wide = state.speed_wide_range;
     // The quick values, the current one highlighted.
     ui.horizontal(|ui| {
         let current = crate::speed::hundredths(rate);
@@ -348,50 +419,56 @@ fn popup_contents(
     let Some(slider) = rate_slider(&mut value, mode, wide) else {
         return;
     };
-    ui.spacing_mut().slider_width = width;
     // Only a move to another step: the slider's own rounding of 0.85 to 0.8500000000000001 is
     // none.
     if ui.add(slider).changed() && crate::speed::hundredths(value) != crate::speed::hundredths(rate)
     {
         response.push(UiAction::SetSpeedRate(mode, value));
     }
+}
 
-    // «Сила реверберации», for a mode with the reverb.
-    let reverb = state.mode_has_reverb(mode);
-    if reverb {
-        let percent = state.reverb_strength.percent();
-        labelled_value(
-            ui,
-            &tr("Reverb strength"),
-            &percent_text_in(tr, percent),
-            width,
-            text,
-            strong,
-        );
-        let mut strength = percent;
-        let slider = egui::Slider::new(&mut strength, strength_range())
-            .step_by(f64::from(crossfx_core::speed::STRENGTH_STEP))
-            .show_value(false);
-        if ui.add(slider).changed() && strength != percent {
-            response.push(UiAction::SetReverbStrength(strength));
-        }
+/// The popup's reverb types, the one in use highlighted, and, where another mode has the reverb
+/// too, the word that they and the strength are every mode's.
+fn popup_reverb_type(
+    ui: &mut Ui,
+    state: &UiState,
+    width: f32,
+    palette: Palette,
+    response: &mut UiResponse,
+    tr: Translate<'_>,
+) {
+    let text = palette.color(FxColor::DefaultText);
+    let strong = palette.color(FxColor::HighlightedText);
+    labelled_value(ui, &tr("Reverb type"), "", width, text, strong);
+    let gap = ui.spacing().item_spacing.x;
+    let room = (width - gap * (REVERB_TYPES_IN_A_ROW - 1) as f32) / REVERB_TYPES_IN_A_ROW as f32;
+    for row in ReverbAlgorithm::ALL.chunks(REVERB_TYPES_IN_A_ROW) {
+        ui.horizontal(|ui| {
+            for &algorithm in row {
+                let on = algorithm == state.reverb_algorithm;
+                let button = egui::Button::new(
+                    egui::RichText::new(tr(algorithm.label()))
+                        .font(theme::semibold(12.0))
+                        .color(if on { strong } else { text }),
+                )
+                .truncate()
+                .selected(on);
+                let hit = ui.add_sized(vec2(room.floor(), REVERB_TYPE_HEIGHT), button);
+                if hit.clicked() && !on {
+                    response.push(UiAction::SetReverbAlgorithm(algorithm));
+                }
+            }
+        });
     }
-
-    // «По умолчанию»: the mode's rate, and with the reverb the strength.
-    let defaults = egui::Button::new(
-        egui::RichText::new(tr("Default"))
-            .font(theme::semibold(12.0))
-            .color(text),
-    );
-    if ui.add(defaults).clicked() {
-        if let Some(rate) = mode.default_rate() {
-            response.push(UiAction::SetSpeedRate(mode, rate));
-        }
-        if reverb {
-            response.push(UiAction::SetReverbStrength(
-                crossfx_core::ReverbStrength::DEFAULT.percent(),
-            ));
-        }
+    if state.mode_has_reverb(SpeedMode::Original) || state.mode_has_reverb(SpeedMode::Speed) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr(REVERB_IS_SHARED))
+                    .font(theme::regular(12.0))
+                    .color(palette.color(FxColor::HintText)),
+            )
+            .wrap(),
+        );
     }
 }
 
@@ -658,7 +735,7 @@ mod tests {
         assert_eq!(popup.map(|p| p.mode), Some(SpeedMode::Slowed));
         let _ = click(&ctx, &state, &mut popup, at, PointerButton::Primary);
         assert_eq!(popup, None);
-        // Normal has none.
+        // Normal has none while it has no reverb.
         let normal = UiState {
             speed_mode: SpeedMode::Original,
             ..pro()
@@ -1093,5 +1170,195 @@ mod tests {
         state.speed_reverb_in_speed = true;
         assert!(has(&state, SpeedMode::Speed, "Reverb strength"));
         assert!(!has(&state, SpeedMode::Slowed, "Reverb strength"));
+        assert!(!has(&state, SpeedMode::Slowed, "Reverb type"));
+    }
+
+    #[test]
+    fn normal_with_the_reverb_opens_a_popup_with_its_strength_and_type_and_no_speed() {
+        let ctx = context();
+        let mut state = UiState {
+            speed_mode: SpeedMode::Original,
+            speed_reverb_in_normal: true,
+            ..pro()
+        };
+        let at = segment(SpeedMode::Original).center();
+        for which in [PointerButton::Primary, PointerButton::Secondary] {
+            let mut popup = None;
+            let actions = click(&ctx, &state, &mut popup, at, which);
+            assert!(actions.is_empty(), "{actions:?}");
+            assert_eq!(
+                popup.map(|p| p.mode),
+                Some(SpeedMode::Original),
+                "{which:?}"
+            );
+        }
+        let shown = popup_texts(&state, SpeedMode::Original);
+        let has = |text: &str| shown.iter().any(|shown| shown == text);
+        assert!(has("Reverb strength") && has("Reverb type"), "{shown:?}");
+        assert!(has(REVERB_IS_SHARED), "{shown:?}");
+        assert!(!has("Playback speed"), "{shown:?}");
+        for algorithm in ReverbAlgorithm::ALL {
+            assert!(has(algorithm.label()), "{algorithm:?}: {shown:?}");
+        }
+        assert!(
+            segment_tip(&state, SpeedMode::Original).ends_with("Click again to choose the reverb")
+        );
+
+        // The reverb taken out of it, in Settings or by a rule of another window: nothing to show.
+        state.speed_reverb_in_normal = false;
+        let mut popup = Some(SpeedPopup {
+            mode: SpeedMode::Original,
+            just_opened: false,
+        });
+        let _ = frame(&ctx, &state, &mut popup, Vec::new());
+        assert_eq!(popup, None);
+        assert!(!segment_tip(&state, SpeedMode::Original).contains("Click again"));
+    }
+
+    #[test]
+    fn slowed_reverb_alone_does_not_speak_of_other_modes() {
+        let shown = popup_texts(&pro(), SpeedMode::SlowedReverb);
+        assert!(shown.iter().any(|text| text == "Reverb type"), "{shown:?}");
+        assert!(!shown.iter().any(|text| text == REVERB_IS_SHARED));
+    }
+
+    /// The popup of `mode` open, and where `label` is drawn in it.
+    fn place_in_popup(ctx: &egui::Context, state: &UiState, mode: SpeedMode, label: &str) -> Pos2 {
+        let mut found = None;
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    crate::views::window_size(ViewMode::Pro),
+                )),
+                ..Default::default()
+            };
+            let mut popup = Some(SpeedPopup {
+                mode,
+                just_opened: false,
+            });
+            let output = ctx.run_ui(input, |ui| {
+                show(
+                    ui,
+                    state,
+                    &mut popup,
+                    Palette::new(crossfx_core::ThemeMode::Dark),
+                    Pos2::ZERO,
+                    &mut UiResponse::default(),
+                );
+            });
+            found = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+            output.drop_without_applying_deltas();
+        }
+        found.expect("drawn in the popup")
+    }
+
+    #[test]
+    fn a_reverb_type_is_chosen_in_the_popup_of_every_mode_that_has_the_reverb() {
+        for mode in [
+            SpeedMode::Original,
+            SpeedMode::Speed,
+            SpeedMode::SlowedReverb,
+        ] {
+            let ctx = context();
+            let state = UiState {
+                speed_mode: mode,
+                speed_reverb_in_normal: true,
+                speed_reverb_in_speed: true,
+                ..pro()
+            };
+            let open = Some(SpeedPopup {
+                mode,
+                just_opened: false,
+            });
+            let mut popup = open;
+            let plate = place_in_popup(&ctx, &state, mode, "Plate");
+            let actions = click(&ctx, &state, &mut popup, plate, PointerButton::Primary);
+            assert_eq!(
+                actions,
+                vec![UiAction::SetReverbAlgorithm(ReverbAlgorithm::Plate)],
+                "{mode:?}"
+            );
+            assert_eq!(popup, open, "a click in the popup keeps it open");
+            // The one in use asks for nothing: a click on it would throw its sliders away.
+            let hall = place_in_popup(&ctx, &state, mode, "Hall");
+            let actions = click(&ctx, &state, &mut popup, hall, PointerButton::Primary);
+            assert!(actions.is_empty(), "{mode:?}: {actions:?}");
+            // «По умолчанию»: no speed of Normal's is asked for.
+            let default = place_in_popup(&ctx, &state, mode, "Default");
+            let actions = click(&ctx, &state, &mut popup, default, PointerButton::Primary);
+            let strength = crossfx_core::ReverbStrength::DEFAULT.percent();
+            let mut expected = Vec::new();
+            if let Some(rate) = mode.default_rate() {
+                expected.push(UiAction::SetSpeedRate(mode, rate));
+            }
+            expected.push(UiAction::SetReverbStrength(strength));
+            assert_eq!(actions, expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_popups_reverb_types_fit_in_every_language_and_the_popup_fits_the_window() {
+        let ctx = context();
+        let window = Rect::from_min_size(Pos2::ZERO, crate::views::window_size(ViewMode::Pro));
+        let state = UiState {
+            speed_mode: SpeedMode::Speed,
+            speed_reverb_in_speed: true,
+            ..pro()
+        };
+        let mut problems = Vec::new();
+        for language in &LANGUAGES {
+            let catalogue = Catalogue::for_language(language);
+            let tr = |text: &str| catalogue.get(text).unwrap_or(text).to_owned();
+            for _ in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(window),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    show_popup(
+                        ui,
+                        &state,
+                        SpeedPopup {
+                            mode: SpeedMode::Speed,
+                            just_opened: false,
+                        },
+                        popup_pos(segment(SpeedMode::Speed), window),
+                        Palette::new(crossfx_core::ThemeMode::Dark),
+                        &mut UiResponse::default(),
+                        &tr,
+                    );
+                });
+                let elided: Vec<String> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.elided => {
+                            Some(text.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !elided.is_empty() {
+                    problems.push(format!("{}: cut short: {elided:?}", language.code));
+                }
+                output.drop_without_applying_deltas();
+            }
+            let area = ctx
+                .memory(|memory| memory.area_rect(Id::unique("crossfx.speed.popup")))
+                .expect("the popup");
+            if !window.shrink(POPUP_MARGIN).contains_rect(area) {
+                problems.push(format!("{}: {area:?} is not in {window:?}", language.code));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

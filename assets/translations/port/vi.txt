@@ -1042,3 +1042,5 @@ countries: vn
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows báo Voice Clarity đang bật cho micrô “%s”, nên giọng nói có thể bị lọc hai lần. Hãy tắt Voice Clarity cho micrô đó."
 "Visualizer intensity" = "Cường độ trình hiển thị"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "Trình hiển thị chuyển động mạnh đến mức nào theo âm thanh. Bản thân âm thanh không thay đổi."
+"Click again to choose the reverb" = "Nhấp lại để chọn độ vang"
+"The strength and the type of the reverb are the same in every mode." = "Cường độ và loại độ vang giống nhau ở mọi chế độ."

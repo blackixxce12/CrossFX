@@ -1043,3 +1043,5 @@ countries: sl
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows sporoča, da je Voice Clarity za mikrofon «%s» vklopljena, zato se glas lahko čisti dvakrat. Izklopite Voice Clarity zanj."
 "Visualizer intensity" = "Intenzivnost vizualizatorja"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "Kako močno se vizualizator premika z zvokom. Sam zvok se ne spremeni."
+"Click again to choose the reverb" = "Znova kliknite za izbiro odmeva"
+"The strength and the type of the reverb are the same in every mode." = "Moč in vrsta odmeva sta enaki v vseh načinih."

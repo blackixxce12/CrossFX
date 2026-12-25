@@ -1042,3 +1042,5 @@ countries: cn sg
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows 报告麦克风“%s”已开启 Voice Clarity，声音可能被处理两次。请为它关闭 Voice Clarity。"
 "Visualizer intensity" = "可视化强度"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "可视化效果随声音变化的幅度。声音本身不会改变。"
+"Click again to choose the reverb" = "再次点击以选择混响"
+"The strength and the type of the reverb are the same in every mode." = "混响的强度和类型在所有模式中都相同。"

@@ -1042,3 +1042,5 @@ countries: id
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows melaporkan Voice Clarity aktif untuk mikrofon “%s”, jadi suara mungkin dibersihkan dua kali. Matikan Voice Clarity untuknya."
 "Visualizer intensity" = "Intensitas visualisasi"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "Seberapa kuat visualisasi bergerak mengikuti suara. Suaranya sendiri tidak berubah."
+"Click again to choose the reverb" = "Klik lagi untuk memilih gaung"
+"The strength and the type of the reverb are the same in every mode." = "Kekuatan dan jenis gaung sama di semua mode."

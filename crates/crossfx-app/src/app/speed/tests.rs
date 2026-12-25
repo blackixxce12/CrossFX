@@ -1902,6 +1902,18 @@ fn the_window_shows_what_each_speed_action_set() {
         70,
         "snapped to the step"
     );
+    // A type comes with its own sliders, as in Settings ▸ Browser, and the window shows it.
+    app.handle(&[UiAction::SetReverbAlgorithm(
+        crossfx_core::ReverbAlgorithm::Plate,
+    )]);
+    assert_eq!(
+        app.settings.reverb_config(),
+        crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Plate)
+    );
+    assert_eq!(
+        app.state.reverb_algorithm,
+        crossfx_core::ReverbAlgorithm::Plate
+    );
     app.handle(&[UiAction::SetSpeedRemember(true)]);
     assert!(app.state.speed_mode_remember);
     app.handle(&[UiAction::SetSpeedModesShown(false)]);

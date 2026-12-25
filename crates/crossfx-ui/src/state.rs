@@ -11,8 +11,8 @@ use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, LaterFeature,
-    ReverbStrength, SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ThemePreset, ViewMode,
-    VisualizerStyle, WindowsLook, WindowsParity,
+    ReverbAlgorithm, ReverbStrength, SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ThemePreset,
+    ViewMode, VisualizerStyle, WindowsLook, WindowsParity,
 };
 use std::time::{Duration, Instant};
 
@@ -863,6 +863,8 @@ pub struct UiState {
     /// «Also add the reverb in: Normal» and «… Speed» ([`UiState::mode_has_reverb`]).
     pub speed_reverb_in_normal: bool,
     pub speed_reverb_in_speed: bool,
+    /// The type of the reverb, one for every mode that has it.
+    pub reverb_algorithm: ReverbAlgorithm,
     /// What the window knows of the browser script.
     pub browser: BrowserSummary,
 }
@@ -949,6 +951,7 @@ impl Default for UiState {
             speed_wide_range: false,
             speed_reverb_in_normal: false,
             speed_reverb_in_speed: false,
+            reverb_algorithm: ReverbAlgorithm::default(),
             browser: BrowserSummary::default(),
         }
     }
@@ -1056,6 +1059,13 @@ impl UiState {
             SpeedMode::Speed => self.speed_reverb_in_speed,
             SpeedMode::Slowed | SpeedMode::SlowedReverb => mode.has_reverb(),
         }
+    }
+
+    /// Whether `mode` has anything to choose in the speed popup of the Pro window: a speed, or the
+    /// reverb. Normal has none until the reverb is added to it.
+    #[must_use]
+    pub const fn speed_popup_offered(&self, mode: SpeedMode) -> bool {
+        mode.is_rate_mode() || self.mode_has_reverb(mode)
     }
 
     /// [`Self::crossfx_tips_shown`] for a control of the lane on screen: the level sliders, the
@@ -1426,8 +1436,11 @@ pub enum UiAction {
     SetSpeedMode(SpeedMode),
     /// Set a rate mode's rate; the application snaps it to the step and the range.
     SetSpeedRate(SpeedMode, f64),
-    /// Set Slowed + Reverb's reverb strength, per cent; snapped likewise.
+    /// Set the reverb's strength, per cent, for every mode that has it; snapped likewise.
     SetReverbStrength(u8),
+    /// Set the reverb's type, for every mode that has it, at that type's own sliders, as a click
+    /// on it in Settings ▸ Browser does.
+    SetReverbAlgorithm(ReverbAlgorithm),
     /// «Запоминать режим скорости после перезапуска».
     SetSpeedRemember(bool),
     /// «Показывать режимы скорости».

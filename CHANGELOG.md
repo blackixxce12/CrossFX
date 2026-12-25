@@ -11,6 +11,9 @@ whose entries keep the names of their time. The format follows
 - **Visualizer intensity (Settings > Appearance).** A slider from 50 to 400 % says how strongly the
   visualizer moves, for the speakers and the microphone and in every style. Quiet sound gains the
   most, and loud sound keeps its shape. What you hear does not change; 100 % is as before.
+- **The reverb in the speed popup.** The popup under the speed modes now also has the reverb's
+  type (Room, Hall, Plate, Ambient, Cathedral), and it opens for Normal too while the reverb is
+  added to Normal in Settings > Browser. Click the chosen mode once more, or right-click any.
 
 ### Removed
 - **"Less motion" (Settings > Appearance).** It only held off what has switches of its own beside

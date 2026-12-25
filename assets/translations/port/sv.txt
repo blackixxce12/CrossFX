@@ -1042,3 +1042,5 @@ countries: se
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows uppger att Voice Clarity är på för mikrofonen ”%s”, så rösten kan rensas två gånger. Stäng av Voice Clarity för den."
 "Visualizer intensity" = "Visualiserarens intensitet"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "Hur kraftigt visualiseraren rör sig med ljudet. Själva ljudet ändras inte."
+"Click again to choose the reverb" = "Klicka igen för att välja efterklang"
+"The strength and the type of the reverb are the same in every mode." = "Efterklangens styrka och typ är desamma i alla lägen."

@@ -1041,3 +1041,5 @@ countries: th
 "Disabled by «%s»" = "ปิดใช้งานโดย «%s»"
 "Visualizer intensity" = "ความแรงของตัวแสดงคลื่นเสียง"
 "How strongly the visualizer moves with the sound. The sound itself does not change." = "ตัวแสดงคลื่นเสียงจะขยับตามเสียงแรงแค่ไหน ตัวเสียงเองไม่เปลี่ยนแปลง"
+"Click again to choose the reverb" = "คลิกอีกครั้งเพื่อเลือกรีเวิร์บ"
+"The strength and the type of the reverb are the same in every mode." = "ความแรงและประเภทของรีเวิร์บเหมือนกันในทุกโหมด"
