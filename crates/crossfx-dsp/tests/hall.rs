@@ -2425,11 +2425,11 @@ fn the_four_types_keep_their_time_over_the_slider_and_at_every_rate() {
 #[test]
 fn the_four_types_are_as_loud_as_the_hall_at_every_time_and_rate() {
     use crossfx_core::ReverbConfig;
-    let hall = wet_level_db(48_000.0, 50, HallTuning::DEFAULT, 14.0);
+    let hall = wet_level_db(48_000.0, 50, HallTuning::DEFAULT, 10.0);
     for algorithm in VOICED {
         let own = ReverbConfig::for_algorithm(algorithm);
         for rt60_s in [0.2, 0.7, 1.5, 3.0, 6.0] {
-            let level = custom_wet_level_db(48_000.0, ReverbConfig { rt60_s, ..own }, 50, 14.0);
+            let level = custom_wet_level_db(48_000.0, ReverbConfig { rt60_s, ..own }, 50, 10.0);
             println!(
                 "{algorithm:?} at {rt60_s} s: {:+.2} dB to the Hall",
                 level - hall

@@ -21,6 +21,25 @@
 //! setting and the browser script use too; the pre-delay, the high-pass and the damping come from
 //! the [`HallTuning`] the stage is built with (`CROSSFX_HALL_TUNE`, read once per process).
 //!
+//! # The four other types
+//!
+//! Room, Plate, Ambient and Cathedral run the same tank at their own lengths and diffusion, and
+//! since 1.3.0 a frame of their own around it ([`Hall::tick_voiced`]; the Hall, calibrated or with
+//! touched sliders, keeps the path above bit for bit, which `tests/hall_exact.rs` holds):
+//!
+//! ```text
+//! … → pre-delay ─┬→ 4 input diffusers ─┬→ tank, all 4 of its all-passes modulated ─→ 7 taps ─┐
+//!                │                     └→ × onset ───────────────────────────────────────────┴→ +
+//!                │                         + → 3 or 4 output diffusers per side ─→ + → low-pass → wet
+//!                └→ the Room's 9 early reflections per side ──────────────────────┘
+//! ```
+//!
+//! The tap from in front of the tank makes the sound begin when the pre-delay ends; the output
+//! diffusers blur Dattorro's single first arrivals and change neither spectrum nor decay; the
+//! second modulator keeps the resonances from ringing. Their low-pass cuts where its slider says
+//! at every rate ([`wet_low_pass`]), and their level follows the Hall's over the time slider
+//! ([`Level`]).
+//!
 //! # Switching
 //!
 //! - **Engage** ([`Hall::set_mode`] with [`ModeReverb::Hall`]): the tank is emptied before it next
@@ -80,7 +99,8 @@
 //! touched in an audio callback. A rate change re-slices it. Clearing it is deferred to the next
 //! block the stage runs, and covers only as much of it as has been written since it was last
 //! clear: a reset of a stage that never engaged writes nothing. Nothing per sample allocates, locks, divides or calls
-//! a transcendental function: the two LFOs are one rotating phasor, renormalised once a block;
+//! a transcendental function (but for the width matrix's norm, a root, while that slider moves):
+//! each pair of LFOs is one rotating phasor, renormalised once a block;
 //! the decay's glide and the gate's bookkeeping run once a block. The crate forbids `unsafe`, so
 //! there is no flush-to-zero: [`DENORM_BIAS`] on the tank's input keeps every recursion above the
 //! subnormal range, as [`super::Ambience`] does, and the high-pass carries the biquad's own bias.
@@ -130,6 +150,11 @@ pub const PARAM_GLIDE_SECONDS: Real = 0.060;
 pub const SWITCH_FADE_SECONDS: Real = 0.050;
 /// `DSP_DENORM_BIAS`, the value [`super::Ambience`] adds to its tank's input for the same reason.
 pub const DENORM_BIAS: Real = 1.0e-36;
+
+/// The four types' own bias, −480 dBFS. A short tail falls all the way to the bias, and there two
+/// neighbours in a line differ by a last bit or by nothing: of 1e-30 a last bit is 1e-37, and the
+/// interpolation's fraction of it is subnormal. Of this one it is far from that.
+const VOICED_BIAS: Real = 1.0e-24;
 
 /// The rate Dattorro gives his sample counts at.
 const DATTORRO_RATE: f64 = 29_761.0;
@@ -2194,9 +2219,12 @@ impl Hall {
         self.begin_block(frames);
         // The Hall takes a gliding decay in one step per block, the four types across the block:
         // from their longest tail to their shortest a block's step is large enough to be heard.
-        let (mut decay, decay_step) = match self.voice {
-            Some(_) => (previous, (self.decay - previous) / frames.max(1) as Real),
-            None => (self.decay, 0.0),
+        let (mut decay, decay_step, bias) = match self.voice {
+            Some(_) => {
+                let step = (self.decay - previous) / frames.max(1) as Real;
+                (previous, step, VOICED_BIAS)
+            }
+            None => (self.decay, 0.0, DENORM_BIAS),
         };
         let mut wet_peak: Real = 0.0;
 
@@ -2256,7 +2284,7 @@ impl Hall {
                     .hp_smooth
                     .tick_general(0, dry * self.gains.feed.value())
                     * self.makeup.advance()
-                    + DENORM_BIAS;
+                    + bias;
                 decay += decay_step;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
@@ -2291,7 +2319,7 @@ impl Hall {
                     .hp_smooth
                     .tick_general(0, mono * self.gains.feed.value())
                     * self.makeup.advance()
-                    + DENORM_BIAS;
+                    + bias;
                 decay += decay_step;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
