@@ -298,6 +298,12 @@ fn ms_to_frames(ms: f64, sample_rate: Real) -> f64 {
     ms * 0.001 * f64::from(sample_rate)
 }
 
+/// The custom pre-delay ring's length at a rate: the longest pre-delay, the reflections after it,
+/// and a frame to interpolate with.
+fn pre_delay_ring_len(sample_rate: Real) -> usize {
+    ms_to_frames(CUSTOM_PRE_DELAY_MAX_MS + REFLECTIONS_MAX_MS, sample_rate).ceil() as usize + 2
+}
+
 fn dattorro_to_frames(samples: f64, sample_rate: Real) -> f64 {
     samples * f64::from(sample_rate) / DATTORRO_RATE
 }
@@ -369,22 +375,27 @@ struct Line {
 }
 
 impl Line {
-    /// The sample written `delay` frames ago, `1..=len`, read before this frame's write.
+    /// Where in the arena the sample written `delay` frames ago sits, `1..=len`, before this
+    /// frame's write: every delay is clamped to its line when it is worked out, never here.
     #[inline(always)]
-    fn read(&self, arena: &[Real], mut delay: usize) -> Real {
-        let len = self.len.max(1);
-        if delay == 0 {
-            delay = 1;
-        }
-        if delay > len {
-            delay = len;
-        }
+    fn at(&self, delay: usize) -> usize {
+        debug_assert!((1..=self.len).contains(&delay) && self.write < self.len);
         let offset = if delay <= self.write {
             self.write - delay
         } else {
-            self.write + len - delay
+            (self.write + self.len).saturating_sub(delay)
         };
-        arena.get(self.start + offset).copied().unwrap_or(0.0)
+        self.start + offset
+    }
+
+    /// The slot this frame writes, which until then holds the line's oldest sample, `len` frames
+    /// old; the line moves on to the next.
+    #[inline(always)]
+    fn turn(&mut self) -> usize {
+        let slot = self.start + self.write;
+        let next = self.write + 1;
+        self.write = if next >= self.len { 0 } else { next };
+        slot
     }
 }
 
@@ -651,10 +662,25 @@ fn pink_filter_db(hp_hz: f32, lp_hz: f32) -> Real {
     (10.0 * (sum / BANDS as f64).log10()) as Real
 }
 
-fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
+/// What the cut sliders take from the wet's level against the type's own cuts, dB: the part that
+/// is made good in front of the tank, and the part that is behind it.
+///
+/// The high-pass stands in front. For the four types so does its share: made good behind, a corner
+/// moved up would raise what the tank still holds of the sound before it, a swell as long as the
+/// tail. The Hall has all of it behind, as it always had.
+fn cuts_db(params: ReverbDspParams, profile: &AlgorithmProfile) -> (Real, Real) {
     let defaults = crossfx_core::ReverbConfig::for_algorithm(params.algorithm);
-    let filter_delta =
-        pink_filter_db(params.hp_hz, params.lp_hz) - pink_filter_db(defaults.hp_hz, defaults.lp_hz);
+    let own = pink_filter_db(defaults.hp_hz, defaults.lp_hz);
+    let both = pink_filter_db(params.hp_hz, params.lp_hz) - own;
+    if profile.voice.is_none() {
+        return (0.0, both);
+    }
+    let front = pink_filter_db(params.hp_hz, defaults.lp_hz) - own;
+    (front, both - front)
+}
+
+fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
+    let (_, filter_delta) = cuts_db(params, profile);
     let tank = custom_tank_gain_db(decay) + profile.level_trim_db + filter_delta;
     (db_to_gain(params.wet_db - tank) * DRY_GAIN).clamp(0.0, 4.0)
 }
@@ -871,12 +897,16 @@ impl Gains {
 /// The legacy default Hall keeps its calibrated path; the other four types and any custom Hall
 /// use the same tank with a per-type profile and the custom parameter controls.
 pub struct Hall {
-    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~600 kB plus the custom pre-delay ring. Empty
+    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~685 kB plus the custom pre-delay ring. Empty
     /// for a stage built without one ([`Hall::absent`]), which never engages.
     arena: Box<[Real]>,
     pre_delay_ring: Box<[Real]>,
+    /// How much of the ring this rate runs round in.
+    pre_delay_len: usize,
     pre_delay_write: usize,
-    pre_delay_dirty: bool,
+    /// How much of the ring, from its start, may hold anything but zeros, as `dirty_len` says of
+    /// the arena.
+    pre_delay_dirty: usize,
     lines: [Line; NUM_LINES],
     layout: Layout,
 
@@ -895,6 +925,10 @@ pub struct Hall {
     decay_diffusion_2: Real,
     custom_damping: Ramp,
     stereo_width: Ramp,
+    /// What makes the high-pass's loss good in front of the tank ([`cuts_db`]); 1 for the Hall.
+    makeup: Ramp,
+    /// The constant-power norm of the width matrix, and the width it was worked out for.
+    width_norm: (Real, Real),
     /// Custom pre-delay taps (frames): the active target, the tap it was moving from while the
     /// crossfade runs, the 0→1 crossfade itself, and the next target asked for mid-fade. Moving a
     /// single read pointer would sweep the delay at several samples per frame and chirp; reading
@@ -978,9 +1012,8 @@ impl Hall {
         let arena_len = Layout::for_rate(MAX_SAMPLE_RATE).total();
         let mut arena = vec![0.0; arena_len].into_boxed_slice();
         prefault(&mut arena);
-        let pre_ms = CUSTOM_PRE_DELAY_MAX_MS + REFLECTIONS_MAX_MS;
-        let pre_len = ms_to_frames(pre_ms, MAX_SAMPLE_RATE).ceil() as usize + 2;
-        let mut pre_delay_ring = vec![0.0; pre_len].into_boxed_slice();
+        let ring_len = pre_delay_ring_len(MAX_SAMPLE_RATE);
+        let mut pre_delay_ring = vec![0.0; ring_len].into_boxed_slice();
         prefault(&mut pre_delay_ring);
         Self::build(sample_rate, tuning, arena, pre_delay_ring)
     }
@@ -1008,7 +1041,8 @@ impl Hall {
             arena,
             pre_delay_ring,
             pre_delay_write: 0,
-            pre_delay_dirty: false,
+            pre_delay_len: 0,
+            pre_delay_dirty: 0,
             lines: [Line::default(); NUM_LINES],
             layout: Layout::for_rate(sample_rate),
             tuning,
@@ -1026,6 +1060,8 @@ impl Hall {
             decay_diffusion_2: DECAY_DIFFUSION_2,
             custom_damping: Ramp::new(0.0),
             stereo_width: Ramp::new(1.0),
+            makeup: Ramp::new(1.0),
+            width_norm: (1.0, 1.0),
             pre_delay_tap: 0.0,
             pre_delay_previous: 0.0,
             pre_delay_mix: Ramp::new(1.0),
@@ -1193,6 +1229,8 @@ impl Hall {
             return;
         }
         self.layout = Layout::for_rate(fs);
+        self.pre_delay_len = pre_delay_ring_len(fs).min(self.pre_delay_ring.len());
+        self.pre_delay_write = 0;
         debug_assert!(self.layout.total() <= self.arena.len());
         let mut start = 0;
         for (line, cap) in self.lines.iter_mut().zip(self.layout.lengths) {
@@ -1322,7 +1360,8 @@ impl Hall {
             wet_low_pass(fs, params.lp_hz)
         };
         let damp_pole = one_pole(f64::from(params.damping_hz), fs);
-        let cap = self.pre_delay_ring.len().max(2);
+        let makeup = db_to_gain(-cuts_db(params, &profile).0);
+        let cap = self.pre_delay_len.max(2);
         let mut pre_frames =
             ms_to_frames(f64::from(params.pre_delay_ms), fs).clamp(0.0, (cap - 2) as f64) as Real;
         if profile.voice.is_some() {
@@ -1340,6 +1379,7 @@ impl Hall {
             self.one_minus_damping = 1.0 - damp_pole;
             self.settle_pre_delay(pre_frames);
             self.stereo_width = Ramp::new(params.stereo_width);
+            self.makeup = Ramp::new(makeup);
         } else {
             self.hp_smooth.set_design(hp, self.param_glide_frames);
             self.low_pass.set_design(lp, self.param_glide_frames);
@@ -1348,6 +1388,7 @@ impl Hall {
             self.set_pre_delay_target(pre_frames);
             self.stereo_width
                 .glide_to(params.stereo_width, self.param_glide_frames);
+            self.makeup.glide_to(makeup, self.param_glide_frames);
         }
         self.use_custom_pre_delay = true;
     }
@@ -1393,7 +1434,7 @@ impl Hall {
         let index = if back <= self.pre_delay_write {
             self.pre_delay_write - back
         } else {
-            (self.pre_delay_write + self.pre_delay_ring.len()).saturating_sub(back)
+            (self.pre_delay_write + self.pre_delay_len).saturating_sub(back)
         };
         self.pre_delay_ring.get(index).copied().unwrap_or(0.0)
     }
@@ -1402,7 +1443,7 @@ impl Hall {
     /// this frame; the call runs just after that write and the write index has advanced past it).
     #[inline(always)]
     fn read_pre_delay(&self, delay: Real) -> Real {
-        let cap = self.pre_delay_ring.len();
+        let cap = self.pre_delay_len;
         let delay = if delay.is_finite() {
             delay.clamp(0.0, (cap.saturating_sub(2)) as Real)
         } else {
@@ -1651,6 +1692,7 @@ impl Hall {
         self.settle_pre_delay(self.pre_delay_tap);
         self.custom_damping.settle();
         self.stereo_width.settle();
+        self.makeup.settle();
         self.hp_smooth.settle();
         self.low_pass.settle();
         self.gains.wet = Ramp::new(0.0);
@@ -1735,6 +1777,7 @@ impl Hall {
         self.settle_pre_delay(pending);
         self.custom_damping.settle();
         self.stereo_width.settle();
+        self.makeup.settle();
         self.hp_smooth.settle();
         self.low_pass.settle();
     }
@@ -1781,10 +1824,11 @@ impl Hall {
         if let Some(tank) = self.arena.get_mut(..dirty) {
             tank.fill(0.0);
         }
-        if self.pre_delay_dirty {
-            self.pre_delay_ring.fill(0.0);
-            self.pre_delay_dirty = false;
+        let dirty = self.pre_delay_dirty.min(self.pre_delay_ring.len());
+        if let Some(ring) = self.pre_delay_ring.get_mut(..dirty) {
+            ring.fill(0.0);
         }
+        self.pre_delay_dirty = 0;
         self.dirty_len = 0;
         self.clear_state();
         self.clear_pending = false;
@@ -1810,43 +1854,39 @@ impl Hall {
 
     #[inline(always)]
     fn read(&self, line: usize, delay: usize) -> Real {
-        self.lines[line].read(&self.arena, delay)
+        let slot = self.lines[line].at(delay);
+        self.arena.get(slot).copied().unwrap_or(0.0)
     }
 
-    #[inline(always)]
-    fn read_oldest(&self, line: usize) -> Real {
-        self.read(line, self.lines[line].len)
-    }
-
-    /// The line's content `delay` frames ago, `delay` fractional, by linear interpolation.
+    /// The line's content `delay` frames ago, `delay` fractional and at least one, by linear
+    /// interpolation.
     #[inline(always)]
     fn read_fractional(&self, line: usize, delay: Real) -> Real {
         let whole = delay as usize;
         let fraction = delay - whole as Real;
-        let a = self.read(line, whole.max(1));
+        let a = self.read(line, whole);
         let b = self.read(line, whole + 1);
         a + (b - a) * fraction
     }
 
     #[inline(always)]
     fn write(&mut self, line: usize, value: Real) {
-        let Line {
-            start, len, write, ..
-        } = self.lines[line];
-        let len = len.max(1);
-        if let Some(slot) = self.arena.get_mut(start + write) {
+        let slot = self.lines[line].turn();
+        if let Some(slot) = self.arena.get_mut(slot) {
             *slot = value;
         }
-        let next = write + 1;
-        self.lines[line].write = if next >= len { 0 } else { next };
     }
 
-    /// `y = d + g·(x − g·d)`, the input diffusers' and decay diffusion 2's lattice.
+    /// `y = d + g·(x − g·d)`, the input and output diffusers' and decay diffusion 2's lattice.
     #[inline(always)]
     fn allpass(&mut self, line: usize, x: Real, g: Real) -> Real {
-        let delayed = self.read_oldest(line);
+        let slot = self.lines[line].turn();
+        let Some(slot) = self.arena.get_mut(slot) else {
+            return x;
+        };
+        let delayed = *slot;
         let fed = x - g * delayed;
-        self.write(line, fed);
+        *slot = fed;
         delayed + g * fed
     }
 
@@ -1873,9 +1913,11 @@ impl Hall {
     /// A plain delay: what went in `len` frames ago.
     #[inline(always)]
     fn delay(&mut self, line: usize, x: Real) -> Real {
-        let out = self.read_oldest(line);
-        self.write(line, x);
-        out
+        let slot = self.lines[line].turn();
+        let Some(slot) = self.arena.get_mut(slot) else {
+            return x;
+        };
+        std::mem::replace(slot, x)
     }
 
     /// The sum of Dattorro's output taps for either side, read before the frame writes anything.
@@ -1913,12 +1955,7 @@ impl Hall {
             *slot = banded;
         }
         let next = write + 1;
-        self.pre_delay_write = if next >= self.pre_delay_ring.len() {
-            0
-        } else {
-            next
-        };
-        self.pre_delay_dirty = true;
+        self.pre_delay_write = if next >= self.pre_delay_len { 0 } else { next };
     }
 
     /// The four input diffusers.
@@ -1986,14 +2023,14 @@ impl Hall {
         let Some(table) = voice.reflections else {
             return (0.0, 0.0);
         };
-        let side = |side: usize| -> Real {
-            table[side]
-                .iter()
-                .zip(&self.layout.reflections[side])
-                .map(|(&(_, gain), &after)| gain * self.pre_delay_at(tap + after))
-                .sum()
-        };
-        (side(0), side(1))
+        let [left_gains, right_gains] = table;
+        let [left_after, right_after] = &self.layout.reflections;
+        let (mut left, mut right) = (0.0, 0.0);
+        for n in 0..left_gains.len() {
+            left += left_gains[n].1 * self.pre_delay_at(tap + left_after[n]);
+            right += right_gains[n].1 * self.pre_delay_at(tap + right_after[n]);
+        }
+        (left, right)
     }
 
     /// One frame of a type other than the Hall: the same tank with all four of its all-passes
@@ -2104,6 +2141,9 @@ impl Hall {
         }
         // What this block's ticks are about to write.
         self.dirty_len = self.dirty_len.max(self.layout.total());
+        if self.use_custom_pre_delay {
+            self.pre_delay_dirty = self.pre_delay_dirty.max(self.pre_delay_len);
+        }
         self.begin_block(frames);
         let decay = self.decay;
         let mut wet_peak: Real = 0.0;
@@ -2163,6 +2203,7 @@ impl Hall {
                 let fed = self
                     .hp_smooth
                     .tick_general(0, dry * self.gains.feed.value())
+                    * self.makeup.advance()
                     + DENORM_BIAS;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
@@ -2196,6 +2237,7 @@ impl Hall {
                 let fed = self
                     .hp_smooth
                     .tick_general(0, mono * self.gains.feed.value())
+                    * self.makeup.advance()
                     + DENORM_BIAS;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
@@ -2208,7 +2250,11 @@ impl Hall {
                 let (wl, wr) = if (w - 1.0).abs() < 1.0e-5 {
                     (wl, wr)
                 } else {
-                    let norm = (0.5 * (1.0 + w * w)).sqrt().recip();
+                    if self.width_norm.0 != w {
+                        // Only while the slider moves.
+                        self.width_norm = (w, (0.5 * (1.0 + w * w)).sqrt().recip());
+                    }
+                    let norm = self.width_norm.1;
                     let mid = (wl + wr) * 0.5;
                     let side = (wl - wr) * 0.5 * w;
                     ((mid + side) * norm, (mid - side) * norm)

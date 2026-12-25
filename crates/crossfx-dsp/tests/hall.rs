@@ -959,8 +959,9 @@ fn full_feed_for_ten_seconds_at_full_strength_does_not_run_away() {
 fn the_arena_is_sized_for_the_highest_rate_and_never_grows() {
     let mut hall = Hall::new(16_000.0);
     let floats = hall.arena_len();
-    // About 600 kB of floats, the design's figure.
-    assert!((140_000..170_000).contains(&floats), "{floats}");
+    // About 685 kB of floats: the design's 600 kB, the four types' output diffusers and the room
+    // their second modulation takes.
+    assert!((160_000..180_000).contains(&floats), "{floats}");
     for rate in [192_000.0, 44_100.0, 96_000.0, 8_000.0, 500_000.0, f32::NAN] {
         hall.set_sample_rate(rate);
         hall.set_mode(ModeReverb::Hall { strength: 100 });
@@ -2099,7 +2100,9 @@ fn custom_modes_cost_a_small_share_of_a_block() {
 
     let input = interleave(&pink(48_000, 48_000.0, 0.2, 43), 2);
     let mut block = vec![0.0; 960];
-    let budget = if cfg!(debug_assertions) { 50.0 } else { 1.0 };
+    // The Room, the dearest, takes about 100 ns a frame (0.5 %) on a quiet development PC and
+    // twice that while the other tests keep both threads of every core busy.
+    let budget = if cfg!(debug_assertions) { 50.0 } else { 1.5 };
     for (label, mode) in modes {
         let mut hall = engaged_params(48_000.0, mode);
         let mut times = Vec::new();
