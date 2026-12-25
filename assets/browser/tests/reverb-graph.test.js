@@ -413,6 +413,110 @@ test('reverb graph: custom algorithms rebuild the impulse; Hall impulse stays th
   assert.equal(el.playbackRate, 0.85);
 });
 
+// FNV-1a over the bits of an impulse's two channels.
+function impulsePrint(buffer) {
+  var hash = 0x811c9dc5;
+  for (var ch = 0; ch < 2; ch++) {
+    var data = buffer.getChannelData(ch);
+    var bytes = new Uint8Array(data.buffer, data.byteOffset, data.length * 4);
+    for (var i = 0; i < bytes.length; i++) hash = Math.imul(hash ^ bytes[i], 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+test('reverb graph: the Hall\'s impulse is bit for bit what it was before the other types changed', function () {
+  // Math.exp may round its last bit another way in
+  // another engine, so a browser page skips the bits; Node is where they were taken.
+  if (typeof CROSSFX_TEMPLATE_SOURCE === 'undefined') return;
+  var prints = [44100, 48000, 96000, 192000].map(function (rate) {
+    return [{}, { rt60_s: 0.7, damp_hz: 7500, lp_hz: 14000 }].map(function (reverb) {
+      var r = reverbed({ audio: { sampleRate: rate }, reverb: reverb });
+      return impulsePrint(busOf(r.t).convolvers[0].node.buffer);
+    }).join(' ');
+  });
+  assert.equal(prints.join(', '), '2f86883b fc5ed520, 7a1dff8a fd649181, '
+    + '364e7e25 90953fb1, 8899b136 85aee3c1');
+});
+
+// The impulse of `reverb` at `rate`, its two channels.
+function impulseOf(rate, reverb) {
+  var buffer = busOf(reverbed({ audio: { sampleRate: rate }, reverb: reverb }).t).convolvers[0].node.buffer;
+  return [buffer.getChannelData(0), buffer.getChannelData(1)];
+}
+// The energy of data between two times, s: all of it, or what is above or below `hz` (two one-pole
+// filters).
+function energyBetween(data, rate, from, to, band, hz) {
+  var pole = band ? Math.exp(-2 * Math.PI * hz / rate) : 0;
+  var l1 = 0;
+  var l2 = 0;
+  var sum = 0;
+  var end = Math.min(data.length, Math.round(to * rate));
+  for (var i = 0; i < end; i++) {
+    var x = data[i];
+    if (band) {
+      l1 = (1 - pole) * x + pole * l1;
+      x = band === 'above' ? x - l1 : l1;
+      l2 = (1 - pole) * x + pole * l2;
+      x = band === 'above' ? x - l2 : l2;
+    }
+    if (i >= from * rate) sum += x * x;
+  }
+  return sum;
+}
+function ratioDb(a, b) {
+  return 10 * Math.log10(a / b);
+}
+var TYPE_DEFAULTS = {
+  room: { algorithm: 'room', rt60_s: 0.7, damp_hz: 7500 },
+  plate: { algorithm: 'plate', rt60_s: 1.8, damp_hz: 11500 },
+  ambient: { algorithm: 'ambient', rt60_s: 3.2, damp_hz: 6000 },
+  cathedral: { algorithm: 'cathedral', rt60_s: 4.5, damp_hz: 5200 },
+};
+
+test('reverb graph: the tail of the four types darkens, as CrossFX\'s own does', function () {
+  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+    var reverb = TYPE_DEFAULTS[alg];
+    [44100, 96000].forEach(function (rate) {
+      var data = impulseOf(rate, reverb)[0];
+      var early = 0.15 * reverb.rt60_s;
+      var late = 0.55 * reverb.rt60_s;
+      var span = 0.1 * reverb.rt60_s;
+      var fall = function (band, hz) {
+        return ratioDb(energyBetween(data, rate, late, late + span, band, hz),
+          energyBetween(data, rate, early, early + span, band, hz));
+      };
+      var middle = fall('below', 1000);
+      var top = fall('above', 7000);
+      // The middle falls by what rt60_s says (24 dB over 0.4 of it), the top by more.
+      near(middle, -24, 3, alg + ' at ' + rate + ': the middle');
+      assert(top < middle - 2, alg + ' at ' + rate + ': the top falls by ' + top + ' dB, the middle by ' + middle);
+    });
+  });
+});
+
+test('reverb graph: each type begins in its own way, the same at every rate', function () {
+  // The share of the energy in the first 50 ms: CrossFX's own plays 62, 40, 6 and 4 %.
+  var wanted = { room: 0.65, plate: 0.32, ambient: 0.06, cathedral: 0.05 };
+  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+    [44100, 48000, 192000].forEach(function (rate) {
+      var pair = impulseOf(rate, TYPE_DEFAULTS[alg]);
+      var share = (energyBetween(pair[0], rate, 0, 0.05) + energyBetween(pair[1], rate, 0, 0.05)) / 2;
+      near(share, wanted[alg], 0.05, alg + ' at ' + rate + ': the first 50 ms');
+    });
+  });
+});
+
+test('reverb graph: a type\'s impulse stays finite at the ends of every slider', function () {
+  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+    [[8000, 0.2, 1000], [44100, 0.2, 16000], [48000, 6, 1000], [48000, 6, 16000]].forEach(function (c) {
+      var pair = impulseOf(c[0], { algorithm: alg, rt60_s: c[1], damp_hz: c[2] });
+      pair.forEach(function (data) {
+        near(energyBetween(data, c[0], 0, 10), 1, 1e-3, alg + ' ' + c.join(' ') + ': unit energy');
+      });
+    });
+  });
+});
+
 test('reverb: power off with a custom type plays normally, without the in-page wet', function () {
   var t = reverbBoot({ reverb: { algorithm: 'cathedral', rt60_s: 4.5, pre_ms: 65, hp_hz: 120,
     lp_hz: 10500, damp_hz: 5200, stereo_width: 1.25 } });
