@@ -33,7 +33,7 @@ reverb at normal and faster speeds. Everything new is off by default.
 
 Shipped in CrossFX 1.3.0: CrossFX's names on VB-Audio's virtual cable (Windows), `--speed-rate`,
 `--keep-pitch` and an assistant tool for the speed modes, decorations that can move without sound,
-and clean window corners on Windows.
+clean window corners on Windows and better Room, Plate, Ambient and Cathedral reverbs.
 
 ## CrossFX 1.2.2
 

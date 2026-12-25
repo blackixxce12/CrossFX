@@ -2964,6 +2964,15 @@ allows it, and by CrossFX otherwise.
   (the shipping DLL understands it), otherwise status `speed_mode.reverb` is `unavailable` with
   reason `apo_cannot_apply_reverb` and the page's own reverb plays meanwhile. The default Hall and
   Off stay on the frozen v1.0 blob.
+- **The four types besides the Hall (1.3.0)** run `Hall::tick_voiced`: the same tank with a second,
+  slower pair of modulators on its other two all-passes (0.55 and 0.75 Hz), a tap of the diffused
+  input that starts the sound when the pre-delay ends, three or four output all-passes per side,
+  and, for Room, nine early reflections per side read from the pre-delay ring (`ROOM_REFLECTIONS`,
+  shared with the script; a test compares the two tables). Their low-pass is prewarped
+  (`wet_low_pass`), so its −3 dB point is the slider's at every rate; the Hall keeps
+  `calc_butterworth_lowpass`. `tests/hall_exact.rs` holds both Halls, the calibrated one and the one
+  with its sliders moved, to what they played before 1.3.0: bit for bit on Windows x86-64, by a
+  projection of the output elsewhere.
 - **Before a script has connected,** while `script_seen` in `browser.toml` is 0 and no script polls,
   Slowed, Speed and Slowed + Reverb are greyed in the title bar, the Lite view's menu and both
   trays. A click on one in the window or the Lite menu does not choose it: the window says at once,

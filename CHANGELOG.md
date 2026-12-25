@@ -93,7 +93,13 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
 - **Audio input calls the APO "APO",** as Audio output does.
 - **Controls that have nothing to do say why.** In APO mode **Level** is grey, **Get VB-CABLE…** is
   offered only where the output could use a cable, and grey buttons in Settings name the reason.
-- **The browser script is revision 8.** Update it in Settings > Browser to get the new options.
+- **Room, Plate, Ambient and Cathedral sound different.** They begin the moment their pre-delay
+  ends instead of 5 to 10 ms later, their tails ring and waver less, and the Room has early
+  reflections and falls away from its first moment. Their low-pass cuts where its slider says,
+  whatever the device's sample rate, and dragging their decay time no longer steps. Hall, the
+  default, is unchanged, and so are all settings. The browser script plays the same rooms.
+- **The browser script is revision 8.** Update it in Settings > Browser to get the new options and
+  the new reverbs.
 - Built with egui 0.38.1 and the newest compatible versions of the other Rust libraries.
 
 ### Fixed
