@@ -506,6 +506,39 @@ test('reverb graph: each type begins in its own way, the same at every rate', fu
   });
 });
 
+// CrossFX's own table (ROOM_REFLECTIONS of effects/hall.rs), ms: written out, so that a script that
+// loses them is found out.
+var ROOM_REFLECTIONS_MS = [
+  [3.03, 7.32, 10.57, 14.60, 17.66, 21.47, 24.52, 28.48, 34.79],
+  [2.78, 5.59, 9.61, 12.10, 16.04, 18.99, 22.37, 24.98, 35.22],
+];
+
+test('reverb graph: the Room\'s early reflections stand out of its noise, at their own times', function () {
+  [48000, 192000].forEach(function (rate) {
+    var pair = impulseOf(rate, TYPE_DEFAULTS.room);
+    pair.forEach(function (data, ch) {
+      // Against the noise around it, the energy of the first 0.1 ms from each time: a weak one can
+      // meet a sample of noise of the other sign, so all nine together.
+      var width = Math.round(rate / 10000);
+      var energyAt = function (ms) {
+        var from = Math.round(ms * rate / 1000);
+        var sum = 0;
+        for (var i = from; i < from + width; i++) sum += data[i] * data[i];
+        return sum;
+      };
+      var noise = [];
+      for (var ms = 1; ms < 40; ms += 0.1) noise.push(energyAt(ms));
+      noise.sort(function (a, b) { return a - b; });
+      var middle = noise[noise.length >> 1];
+      var times = ROOM_REFLECTIONS_MS[ch];
+      var mean = times.reduce(function (sum, ms) { return sum + energyAt(ms); }, 0) / times.length;
+      // About 6 dB with them, 0 without.
+      var above = ratioDb(mean, middle);
+      assert(above > 4, 'at ' + rate + ', side ' + ch + ': ' + above + ' dB over the noise');
+    });
+  });
+});
+
 test('reverb graph: a type\'s impulse stays finite at the ends of every slider', function () {
   ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
     [[8000, 0.2, 1000], [44100, 0.2, 16000], [48000, 6, 1000], [48000, 6, 16000]].forEach(function (c) {
