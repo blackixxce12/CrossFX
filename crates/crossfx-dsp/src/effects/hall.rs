@@ -552,10 +552,38 @@ struct AlgorithmProfile {
     decay_diffusion_2: Real,
     bandwidth_hz: f64,
     lfo_hz: f64,
-    /// `K` in `rt60 ≈ K · delay_scale / (−ln decay)`; measured on the stage's impulse response.
+    /// `K` and `loss` in `1 / rt60 ≈ −ln(decay) / (K · scale) + loss`: how fast the tank falls by
+    /// its decay, and how fast by what its damping and its interpolation take at mid frequencies
+    /// whatever the decay is, 1/s. Both measured on the stage's impulse response, at 48 kHz over
+    /// the time slider; the Hall's one figure was taken at its own time.
     rt60_k: f64,
-    /// Measured level correction of the wet path, dB, against the analytic tank gain.
-    level_trim_db: Real,
+    rt60_loss: f64,
+    level: Level,
+}
+
+/// A type's measured level: how its pink-noise power at unity output gain follows from the tank's
+/// analytic one ([`custom_tank_gain_db`]).
+#[derive(Clone, Copy, Debug)]
+enum Level {
+    /// That much more, dB.
+    Trim(Real),
+    /// `tank` of it, and `onset` of power that no decay changes: what goes around the tank
+    /// ([`Voice`]). Measured over the time slider, on 30 s of pink noise at 48 kHz, against the
+    /// Hall; the two numbers hold it within 0.15 dB.
+    Around { tank: f64, onset: f64 },
+}
+
+impl Level {
+    fn wet_path_db(self, decay: Real) -> Real {
+        let tank_db = custom_tank_gain_db(decay);
+        match self {
+            Self::Trim(db) => tank_db + db,
+            Self::Around { tank, onset } => {
+                let power = tank * 10.0_f64.powf(f64::from(tank_db) / 10.0) + onset;
+                (10.0 * power.log10()) as Real
+            }
+        }
+    }
 }
 
 const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
@@ -572,8 +600,12 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             decay_diffusion_2: 0.42,
             bandwidth_hz: 10_500.0,
             lfo_hz: VOICED_LFO_HZ,
-            rt60_k: 1.310,
-            level_trim_db: -0.45,
+            rt60_k: 1.319,
+            rt60_loss: 0.0186,
+            level: Level::Around {
+                tank: 0.558,
+                onset: 0.413,
+            },
         },
         ReverbAlgorithm::Hall => AlgorithmProfile {
             geometry: Geometry::HALL,
@@ -584,7 +616,8 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             bandwidth_hz: BANDWIDTH_HZ,
             lfo_hz: LFO_HZ,
             rt60_k: HALL_RT60_K,
-            level_trim_db: -0.08,
+            rt60_loss: 0.0,
+            level: Level::Trim(-0.08),
         },
         ReverbAlgorithm::Plate => AlgorithmProfile {
             geometry: Geometry::voiced(0.72, 0.45, 0.7, &SHORT_FRONT),
@@ -594,8 +627,12 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             decay_diffusion_2: 0.58,
             bandwidth_hz: 14_500.0,
             lfo_hz: VOICED_LFO_HZ,
-            rt60_k: 1.386,
-            level_trim_db: -0.13,
+            rt60_k: 1.366,
+            rt60_loss: 0.0133,
+            level: Level::Around {
+                tank: 1.042,
+                onset: 0.274,
+            },
         },
         ReverbAlgorithm::Ambient => AlgorithmProfile {
             geometry: Geometry::voiced(1.00, 1.00, 1.0, &LONG_FRONT),
@@ -605,8 +642,12 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             decay_diffusion_2: 0.56,
             bandwidth_hz: 6_500.0,
             lfo_hz: VOICED_LFO_HZ,
-            rt60_k: 1.344,
-            level_trim_db: -0.11,
+            rt60_k: 1.365,
+            rt60_loss: 0.0172,
+            level: Level::Around {
+                tank: 1.067,
+                onset: 0.0,
+            },
         },
         ReverbAlgorithm::Cathedral => AlgorithmProfile {
             geometry: Geometry::voiced(1.08, 1.08, 0.7, &LONG_FRONT),
@@ -616,15 +657,20 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
             decay_diffusion_2: 0.60,
             bandwidth_hz: 8_500.0,
             lfo_hz: VOICED_LFO_HZ,
-            rt60_k: 1.319,
-            level_trim_db: 0.31,
+            rt60_k: 1.466,
+            rt60_loss: 0.0296,
+            level: Level::Around {
+                tank: 1.169,
+                onset: 0.0,
+            },
         },
     }
 }
 
 fn custom_decay_for_rt60(rt60_s: f32, profile: &AlgorithmProfile) -> Real {
     let rt60 = f64::from(rt60_s).clamp(0.2, 6.0);
-    let raw = (-profile.rt60_k * profile.geometry.scale / rt60).exp();
+    let k = profile.rt60_k * profile.geometry.scale;
+    let raw = (-k / rt60 + k * profile.rt60_loss).exp();
     (raw as Real).clamp(CUSTOM_DECAY_MIN, CUSTOM_DECAY_MAX)
 }
 
@@ -681,7 +727,7 @@ fn cuts_db(params: ReverbDspParams, profile: &AlgorithmProfile) -> (Real, Real) 
 
 fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
     let (_, filter_delta) = cuts_db(params, profile);
-    let tank = custom_tank_gain_db(decay) + profile.level_trim_db + filter_delta;
+    let tank = profile.level.wet_path_db(decay) + filter_delta;
     (db_to_gain(params.wet_db - tank) * DRY_GAIN).clamp(0.0, 4.0)
 }
 
@@ -2144,8 +2190,14 @@ impl Hall {
         if self.use_custom_pre_delay {
             self.pre_delay_dirty = self.pre_delay_dirty.max(self.pre_delay_len);
         }
+        let previous = self.decay;
         self.begin_block(frames);
-        let decay = self.decay;
+        // The Hall takes a gliding decay in one step per block, the four types across the block:
+        // from their longest tail to their shortest a block's step is large enough to be heard.
+        let (mut decay, decay_step) = match self.voice {
+            Some(_) => (previous, (self.decay - previous) / frames.max(1) as Real),
+            None => (self.decay, 0.0),
+        };
         let mut wet_peak: Real = 0.0;
 
         if self.legacy {
@@ -2205,6 +2257,7 @@ impl Hall {
                     .tick_general(0, dry * self.gains.feed.value())
                     * self.makeup.advance()
                     + DENORM_BIAS;
+                decay += decay_step;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
                 } else {
@@ -2239,6 +2292,7 @@ impl Hall {
                     .tick_general(0, mono * self.gains.feed.value())
                     * self.makeup.advance()
                     + DENORM_BIAS;
+                decay += decay_step;
                 let (l, r) = if let Some(voice) = self.voice {
                     self.tick_voiced(fed, decay, voice)
                 } else {

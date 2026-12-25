@@ -1880,7 +1880,14 @@ fn dragging_each_slider_is_click_free() {
                 hall.set_mode(target.to_mode_reverb(strength));
             }
         });
-        let bound = base_bound.max(steady_bound(target, strength));
+        let mut bound = base_bound.max(steady_bound(target, strength));
+        if name == "high-pass" {
+            // The two corners turn the tone's phase more than 50° apart, so on the way the wet
+            // meets the dry, and its own tail from before, at angles neither steady sound has:
+            // the sum is up to a sixth louder for a tenth of a second, and its slope with it.
+            // That it is a swell and no step is `no_slider_of_any_type_clicks`.
+            bound *= 1.2;
+        }
         let transition = largest_step(&out[100 * 480 - 1..]);
         let at = out[100 * 480 - 1..]
             .windows(2)
@@ -2119,5 +2126,90 @@ fn custom_modes_cost_a_small_share_of_a_block() {
             "{label}: {median_ns_per_frame:.1} ns a stereo frame, {share:.3} % of a 10 ms block"
         );
         assert!(share < budget, "{label}: {share:.3} % of the block");
+    }
+}
+
+/// What of a signal that is a low tone and nothing else lies above 2 kHz: a fourth-order
+/// high-pass. A step between two samples goes through it almost whole, however small it is against
+/// the tone; the tone, and any glide of its level, stay under −75 dB.
+fn above_the_tone(signal: &[f32]) -> Vec<f32> {
+    let mut sections = [Section::new(), Section::new()];
+    for section in &mut sections {
+        section.coeffs = calc_butterworth_highpass(48_000.0, 2_000.0);
+    }
+    signal
+        .iter()
+        .map(|&x| sections.iter_mut().fold(x, |x, s| s.tick_general(0, x)))
+        .collect()
+}
+
+#[test]
+fn no_slider_of_any_type_clicks() {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    // Faded in, so that no tail of the tone's own beginning is mistaken for a click.
+    let tone: Vec<f32> = peak_tone(48_000 * 2)
+        .iter()
+        .enumerate()
+        .map(|(n, x)| {
+            x * 0.5 * (1.0 - (std::f32::consts::PI * (n as f32 / 24_000.0).min(1.0)).cos())
+        })
+        .collect();
+    let at = 48_000;
+    let heard = |out: &[f32]| peak(&above_the_tone(out)[at - 480..]);
+    // The detector hears a single step of 0.0015, −50 dB under the tone's peak, five times over
+    // the tone itself.
+    let mut stepped = tone.clone();
+    for x in &mut stepped[at..] {
+        *x += 0.0015;
+    }
+    let click = heard(&stepped);
+    assert!(click > 5.0 * heard(&tone), "{click}");
+    for algorithm in ReverbAlgorithm::ALL {
+        let base = ReverbConfig::for_algorithm(algorithm);
+        let with = |change: fn(&mut ReverbConfig, bool), high| {
+            let mut config = base;
+            change(&mut config, high);
+            config
+        };
+        let sliders: [(&str, fn(&mut ReverbConfig, bool)); 6] = [
+            ("rt60", |c, high| c.rt60_s = if high { 6.0 } else { 0.2 }),
+            ("pre-delay", |c, high| {
+                c.pre_delay_ms = if high { 200.0 } else { 0.0 }
+            }),
+            ("damping", |c, high| {
+                c.damping_hz = if high { 16_000.0 } else { 1_000.0 }
+            }),
+            ("high-pass", |c, high| {
+                c.hp_hz = if high { 1_000.0 } else { 20.0 }
+            }),
+            ("low-pass", |c, high| {
+                c.lp_hz = if high { 20_000.0 } else { 2_000.0 }
+            }),
+            ("width", |c, high| {
+                c.stereo_width = if high { 2.0 } else { 0.0 }
+            }),
+        ];
+        for high in [false, true] {
+            let changes = sliders
+                .iter()
+                .map(|&(name, change)| (name, with(change, high), 50))
+                .chain([("strength", base, if high { 100 } else { 10 })]);
+            for (name, target, strength) in changes {
+                let mut hall = engaged_params(48_000.0, base.to_mode_reverb(50));
+                let mut out = interleave(&tone, 2);
+                for (block, chunk) in out.chunks_mut(480 * 2).enumerate() {
+                    if block * 480 == at {
+                        hall.set_mode(target.to_mode_reverb(strength));
+                    }
+                    hall.process(chunk, 2);
+                }
+                let most = heard(&channel(&out, 2, 0)).max(heard(&channel(&out, 2, 1)));
+                assert!(
+                    most < click,
+                    "{algorithm:?}, {name} to its {}: {most} against a step's {click}",
+                    if high { "highest" } else { "lowest" }
+                );
+            }
+        }
     }
 }
