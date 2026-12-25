@@ -2108,9 +2108,14 @@ fn custom_modes_cost_a_small_share_of_a_block() {
     let input = interleave(&pink(48_000, 48_000.0, 0.2, 43), 2);
     let mut block = vec![0.0; 960];
     // The Room, the dearest, takes about 100 ns a frame (0.5 %) on a quiet development PC and
-    // twice that while the other tests keep both threads of every core busy.
-    let budget = if cfg!(debug_assertions) { 50.0 } else { 1.5 };
+    // twice that while the other tests keep both threads of every core busy. The Hall has none
+    // of its additions.
     for (label, mode) in modes {
+        let budget = match label.as_str() {
+            _ if cfg!(debug_assertions) => 50.0,
+            "legacy-hall" | "custom-hall" => 1.0,
+            _ => 1.5,
+        };
         let mut hall = engaged_params(48_000.0, mode);
         let mut times = Vec::new();
         for chunk in input.as_chunks::<960>().0.iter().cycle().take(250) {
@@ -2167,7 +2172,11 @@ fn no_slider_of_any_type_clicks() {
     let click = heard(&stepped);
     assert!(click > 5.0 * heard(&tone), "{click}");
     for algorithm in ReverbAlgorithm::ALL {
-        let base = ReverbConfig::for_algorithm(algorithm);
+        let mut base = ReverbConfig::for_algorithm(algorithm);
+        if algorithm == ReverbAlgorithm::Hall {
+            // Untouched, it is the calibrated Hall, and any slider then changes the type.
+            base.rt60_s = 2.5;
+        }
         let with = |change: Change, high| {
             let mut config = base;
             change(&mut config, high);
@@ -2206,8 +2215,15 @@ fn no_slider_of_any_type_clicks() {
                     hall.process(chunk, 2);
                 }
                 let most = heard(&channel(&out, 2, 0)).max(heard(&channel(&out, 2, 1)));
+                // The Hall's time slider, thrown over its whole range at once, has stepped by up to
+                // −35 dB of the tone since 1.2.0. The Hall is the reference the other types are
+                // made after and stays as it is, bit for bit: held here so that it gets no worse.
+                let allowed = match (algorithm, name) {
+                    (ReverbAlgorithm::Hall, "rt60") => 7.0 * click,
+                    _ => click,
+                };
                 assert!(
-                    most < click,
+                    most < allowed,
                     "{algorithm:?}, {name} to its {}: {most} against a step's {click}",
                     if high { "highest" } else { "lowest" }
                 );
@@ -2440,6 +2456,21 @@ fn the_four_types_are_as_loud_as_the_hall_at_every_time_and_rate() {
             assert!(
                 (level - hall).abs() <= 0.3,
                 "{algorithm:?} at {rt60_s} s: {:+.2} dB to the Hall",
+                level - hall
+            );
+        }
+    }
+    for rate in [44_100.0, 96_000.0, 192_000.0] {
+        let hall = wet_level_db(rate, 50, HallTuning::DEFAULT, 5.0);
+        for algorithm in VOICED {
+            let level = custom_wet_level_db(rate, ReverbConfig::for_algorithm(algorithm), 50, 5.0);
+            println!(
+                "{algorithm:?} at {rate} Hz: {:+.2} dB to the Hall",
+                level - hall
+            );
+            assert!(
+                (level - hall).abs() <= 0.3,
+                "{algorithm:?} at {rate} Hz: {:+.2} dB to the Hall",
                 level - hall
             );
         }
