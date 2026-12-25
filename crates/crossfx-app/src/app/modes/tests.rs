@@ -2899,6 +2899,64 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     assert_eq!(a.mic_apo_due(), Some(String::new()));
 }
 
+/// A copy no installer made shares the record with an installed CrossFX: tried out beside it, with
+/// a free cable or without one, with the microphone on or off, it leaves the installation's
+/// microphone effect alone (found live on 1.3.0's `.zip`, whose start took it off).
+#[test]
+fn a_copy_no_installer_made_never_gives_up_the_installations_microphone() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let zip = InputFacts {
+        installed: false,
+        ..base_input_facts()
+    };
+    let with_cable = InputFacts {
+        cable_installed: true,
+        cable_free: true,
+        ..zip
+    };
+    for mode in [
+        AudioInputMode::Apo,
+        AudioInputMode::Auto,
+        AudioInputMode::Cable,
+    ] {
+        for facts in [zip, with_cable] {
+            let mut a = app(Some(UpgradeNotice::Checked));
+            a.wake_capture_task = count_due_wake;
+            a.settings.audio_mode = AudioMode::Apo;
+            a.settings.audio_input_mode = mode.clone();
+            a.settings.input_enabled = true;
+            a.settings.power = true;
+            a.mode_record.update("apo", None, 1, Some(mic_guid));
+            DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+            tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+            let path = tell_input(&mut a, &mode, facts).path;
+            a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+                path.key(),
+                "not_installed",
+                None,
+            ))));
+            assert_eq!(a.mic_apo_due(), None, "{mode:?} {facts:?}");
+            a.settings.input_enabled = false;
+            assert_eq!(a.mic_apo_due(), None, "{mode:?} {facts:?}: switched off");
+            a.note_mode_record();
+            let stored = a
+                .mode_record
+                .last()
+                .map(|record| record.mic_apo_due.clone());
+            assert_eq!(stored.as_deref(), Some(mic_guid), "{mode:?} {facts:?}");
+            assert_eq!(
+                DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{mode:?} {facts:?}: nothing is removed"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto() {
     let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");

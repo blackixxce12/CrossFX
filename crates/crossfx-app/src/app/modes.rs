@@ -312,6 +312,18 @@ impl App {
     /// connected, or Windows and not the user chose it. The caller must then preserve the stored record and never clear a registration.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
+        // The registration is the installation's. A copy no installer made (the `.zip`) shares the
+        // record with an installed CrossFX and can neither use the effect nor set it up again: it
+        // says nothing, or trying it out would take the microphone's effect off that installation.
+        // Its own processing does not meet the effect: with the installed copy closed that one
+        // passes the sound on as it is.
+        if self
+            .audio_input
+            .as_ref()
+            .is_some_and(|resolution| !resolution.facts.installed)
+        {
+            return None;
+        }
         if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
             return Some(String::new());
         }

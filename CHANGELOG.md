@@ -110,7 +110,8 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
 - **The microphone keeps its effect** when it is unplugged, or when Windows switches the default
   microphone. A virtual cable is no longer taken for the microphone the effect works on, and
   `--next-input` and its shortcut skip cables. Under **Choose automatically**, an unsuitable
-  microphone no longer leaves every microphone grey.
+  microphone no longer leaves every microphone grey. Starting a copy from the `.zip` beside an
+  installed CrossFX no longer takes the effect off the installation's microphone.
 - **A fifth audio stream is processed again,** and with VoiceMeeter as the default microphone the
   effect goes to the real microphone beside it.
 - **APO mode and other programs.** Exclusive playback no longer removes the effect; sound and
