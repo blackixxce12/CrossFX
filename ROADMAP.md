@@ -210,6 +210,16 @@ wizards and changelog. Today they are all drawn inside the main window, which gr
   the second one, and [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after
   closing. Until this works, the dialogs stay inside the main window there.
 
+### Your PC's sound in the microphone without a cable (Windows)
+
+A plan, not a promise. Today **Your PC's sound along with the microphone** needs a virtual cable:
+the microphone effect (APO) has no way to receive that sound. The idea is that CrossFX goes on
+capturing it program by program, with recording programs left out, and hands it to the effect
+through shared memory, where it is added after the voice processing. To be tried first: access
+rights that keep other programs from reading the sound, no waiting on the audio thread, several
+copies of the effect at once, and the voice going on undisturbed when CrossFX closes. If that does
+not work well, the cable stays the way to do it.
+
 ### A microphone without VB-CABLE: the virtual USB microphone (Windows)
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
