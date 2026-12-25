@@ -1039,3 +1039,5 @@ countries: th
 "Windows lets only an administrator make this change." = "Windows ให้เฉพาะผู้ดูแลระบบเปลี่ยนได้"
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows รายงานว่า Voice Clarity เปิดอยู่สำหรับไมโครโฟน “%s” เสียงจึงอาจถูกทำความสะอาดสองครั้ง ให้ปิด Voice Clarity ของไมโครโฟนนี้"
 "Disabled by «%s»" = "ปิดใช้งานโดย «%s»"
+"Visualizer intensity" = "ความแรงของตัวแสดงคลื่นเสียง"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "ตัวแสดงคลื่นเสียงจะขยับตามเสียงแรงแค่ไหน ตัวเสียงเองไม่เปลี่ยนแปลง"

@@ -1040,3 +1040,5 @@ countries: tr
 "Windows did not take this change." = "Windows bu değişikliği kabul etmedi."
 "Windows lets only an administrator make this change." = "Windows bu değişikliği yalnızca yöneticinin yapmasına izin verir."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows, “%s” mikrofonunda Voice Clarity'nin açık olduğunu bildiriyor; ses iki kez temizlenebilir. Onun için Voice Clarity'yi kapatın."
+"Visualizer intensity" = "Görselleştirici yoğunluğu"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Görselleştiricinin sesle birlikte ne kadar güçlü hareket ettiği. Sesin kendisi değişmez."

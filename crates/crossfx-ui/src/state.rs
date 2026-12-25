@@ -635,6 +635,8 @@ pub struct UiState {
     pub theme_preset: ThemePreset,
     /// Selected visualizer animation style (before parity gating).
     pub visualizer_style: VisualizerStyle,
+    /// How strongly the visualizer moves, in percent of the original's (before parity gating).
+    pub visualizer_intensity: u32,
     /// Whether snowfall is chosen (before parity gating).
     pub snow_animation: bool,
     /// Whether the festive garland is chosen (before parity gating).
@@ -872,6 +874,7 @@ impl Default for UiState {
             theme: ThemeMode::Dark,
             theme_preset: ThemePreset::Default,
             visualizer_style: VisualizerStyle::Classic,
+            visualizer_intensity: crossfx_core::settings::VISUALIZER_INTENSITY,
             snow_animation: false,
             garland_animation: false,
             rainbow_wordmark: false,
@@ -966,6 +969,17 @@ impl UiState {
             self.visualizer_style
         } else {
             VisualizerStyle::Classic
+        }
+    }
+
+    /// How strongly the visualizer moves, 1.0 being the original's: as chosen, except the
+    /// original's from «Like the original FxSound LLC» = Interface on, as its style.
+    #[must_use]
+    pub fn effective_visualizer_intensity(&self) -> f32 {
+        if self.windows_parity.keeps(LaterFeature::VisualizerModes) {
+            self.visualizer_intensity as f32 / 100.0
+        } else {
+            1.0
         }
     }
 
@@ -1791,12 +1805,14 @@ mod tests {
     fn appearance_gating_respects_windows_parity() {
         let mut state = UiState {
             visualizer_style: VisualizerStyle::Aurora,
+            visualizer_intensity: 250,
             snow_animation: true,
             garland_animation: true,
             rainbow_wordmark: true,
             ..UiState::default()
         };
         assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Aurora);
+        assert_eq!(state.effective_visualizer_intensity(), 2.5);
         assert!(state.snow_active() && state.garland_active());
         assert!(state.rainbow_wordmark_active());
 
@@ -1804,6 +1820,7 @@ mod tests {
         // original's palette, classic strip and plain logo.
         state.windows_parity = WindowsParity::Interface;
         assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Classic);
+        assert_eq!(state.effective_visualizer_intensity(), 1.0);
         assert!(!state.snow_active());
         assert!(!state.garland_active());
         assert!(!state.rainbow_wordmark_active());

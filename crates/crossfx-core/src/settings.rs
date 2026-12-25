@@ -31,6 +31,12 @@ use crate::{
     DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection, NoiseSuppressionOverride,
 };
 
+/// The visualizer moving as the original's does, in percent ([`Settings::visualizer_intensity`]).
+pub const VISUALIZER_INTENSITY: u32 = 100;
+
+/// The intensities the visualizer can be set to, in percent.
+pub const VISUALIZER_INTENSITIES: std::ops::RangeInclusive<u32> = 50..=400;
+
 /// How many user presets `max_user_presets` may allow (audit report #20). The floor is the
 /// original's; the ceiling was 120 there, raised because a preset is a few hundred bytes and the
 /// limit only exists to keep the tray's submenu finite.
@@ -539,6 +545,14 @@ pub struct Settings {
     /// Visualizer animation style in the Pro view ([`crate::VisualizerStyle`]).
     #[serde(default, skip_serializing_if = "crate::VisualizerStyle::is_classic")]
     pub visualizer_style: crate::VisualizerStyle,
+    /// How strongly the visualizer moves with the sound, in percent of the original's: 50 to 400
+    /// ([`VISUALIZER_INTENSITIES`]). What is drawn, never what is heard. Written only when changed.
+    #[serde(
+        default = "original_intensity",
+        deserialize_with = "lenient_intensity",
+        skip_serializing_if = "is_original_intensity"
+    )]
+    pub visualizer_intensity: u32,
     /// Falling snow overlay (`None` follows [`crate::ThemePreset::Christmas`]).
     #[serde(
         default,
@@ -948,6 +962,7 @@ impl Default for Settings {
             theme_mode: ThemeMode::Dark,
             theme_preset: crate::ThemePreset::Default,
             visualizer_style: crate::VisualizerStyle::Classic,
+            visualizer_intensity: VISUALIZER_INTENSITY,
             snow_animation: None,
             garland_animation: None,
             rainbow_wordmark: false,
@@ -1400,6 +1415,11 @@ impl Settings {
             self.rainbow_wordmark = false;
             self.visualizer_style = crate::VisualizerStyle::Classic;
         }
+
+        self.visualizer_intensity = self.visualizer_intensity.clamp(
+            *VISUALIZER_INTENSITIES.start(),
+            *VISUALIZER_INTENSITIES.end(),
+        );
 
         // Informational, and dropped rather than clamped when corrupt: see `CalibrationRecord`.
         // A ratio is still held to being a ratio.
@@ -1943,6 +1963,7 @@ mod tests {
         for hidden in [
             "theme_preset",
             "visualizer_style",
+            "visualizer_intensity",
             "snow_animation",
             "garland_animation",
             "rainbow_wordmark",
@@ -1999,6 +2020,27 @@ mod tests {
         assert!(!malformed.rainbow_wordmark);
         assert!(!malformed.reduced_motion);
         assert!(!malformed.animate_without_sound);
+    }
+
+    #[test]
+    fn the_visualizers_intensity_is_kept_in_range_and_read_leniently() {
+        let read = |text: &str| {
+            let mut settings: Settings = toml::from_str(text).expect("parse");
+            settings.sanitise();
+            settings.visualizer_intensity
+        };
+        assert_eq!(read(""), 100);
+        assert_eq!(read("visualizer_intensity = 250\n"), 250);
+        assert_eq!(read("visualizer_intensity = 7\n"), 50);
+        assert_eq!(read("visualizer_intensity = -3\n"), 50);
+        assert_eq!(read("visualizer_intensity = 9000000000\n"), 400);
+        assert_eq!(read("visualizer_intensity = \"strong\"\n"), 100);
+        let strong = Settings {
+            visualizer_intensity: 250,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&strong).expect("serialise");
+        assert_eq!(read(&text), 250);
     }
 
     #[test]
@@ -4212,6 +4254,30 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<boo
         other => {
             log::warn!("settings.toml: expected boolean, got {other}; using false");
             false
+        }
+    })
+}
+
+/// [`Settings::visualizer_intensity`] of a file that has none: the original's.
+const fn original_intensity() -> u32 {
+    VISUALIZER_INTENSITY
+}
+
+// By reference, as serde calls it.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_original_intensity(percent: &u32) -> bool {
+    *percent == VISUALIZER_INTENSITY
+}
+
+/// Lenient decoder for [`Settings::visualizer_intensity`]: anything but a whole number warns and
+/// reads as the original's; one out of range is clamped by [`Settings::sanitise`].
+fn lenient_intensity<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(match value {
+        toml::Value::Integer(percent) => u32::try_from(percent.max(0)).unwrap_or(u32::MAX),
+        other => {
+            log::warn!("settings.toml: expected a whole number of percent, got {other}; using 100");
+            VISUALIZER_INTENSITY
         }
     })
 }

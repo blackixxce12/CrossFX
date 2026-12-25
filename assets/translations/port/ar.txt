@@ -1041,3 +1041,5 @@ countries: EG sa
 "Windows did not take this change." = "لم يقبل Windows هذا التغيير."
 "Windows lets only an administrator make this change." = "لا يسمح Windows بهذا التغيير إلا للمسؤول."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "يفيد Windows أن Voice Clarity مفعّل للميكروفون «%s»، فقد يُنقّى الصوت مرتين. أوقف Voice Clarity له."
+"Visualizer intensity" = "شدة العارض البصري"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "مدى قوة تحرك العارض البصري مع الصوت. الصوت نفسه لا يتغير."

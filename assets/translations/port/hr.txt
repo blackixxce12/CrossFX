@@ -1042,3 +1042,5 @@ countries: HR
 "Windows did not take this change." = "Windows nije prihvatio ovu promjenu."
 "Windows lets only an administrator make this change." = "Windows ovu promjenu dopušta samo administratoru."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows javlja da je Voice Clarity uključena za mikrofon „%s”, pa se glas možda čisti dvaput. Isključite Voice Clarity za njega."
+"Visualizer intensity" = "Intenzitet vizualizatora"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Koliko se snažno vizualizator pomiče uz zvuk. Sam zvuk se ne mijenja."

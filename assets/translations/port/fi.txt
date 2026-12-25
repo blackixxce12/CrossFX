@@ -1039,3 +1039,5 @@ countries: fi
 "Windows did not take this change." = "Windows ei hyväksynyt muutosta."
 "Windows lets only an administrator make this change." = "Windows sallii tämän muutoksen vain järjestelmänvalvojalle."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windowsin mukaan Voice Clarity on käytössä mikrofonille ”%s”, joten ääni saatetaan puhdistaa kahdesti. Poista Voice Clarity käytöstä siltä."
+"Visualizer intensity" = "Visualisoinnin voimakkuus"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Kuinka voimakkaasti visualisointi liikkuu äänen mukana. Itse ääni ei muutu."

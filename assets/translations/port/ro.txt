@@ -1041,3 +1041,5 @@ countries: ro
 "Windows did not take this change." = "Windows nu a acceptat această schimbare."
 "Windows lets only an administrator make this change." = "Windows permite această schimbare doar unui administrator."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows raportează că Voice Clarity e activă pentru microfonul „%s”, deci vocea poate fi curățată de două ori. Opriți Voice Clarity pentru el."
+"Visualizer intensity" = "Intensitatea vizualizatorului"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Cât de puternic se mișcă vizualizatorul odată cu sunetul. Sunetul în sine nu se schimbă."

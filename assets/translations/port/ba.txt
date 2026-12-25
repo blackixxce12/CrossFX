@@ -1039,3 +1039,5 @@ countries: ba
 "The measurement was interrupted." = "Mjerenje je prekinuto."
 "Another program's FxSound driver is present" = "Prisutan je FxSound drajver drugog programa"
 "Another program's FxSound driver is installed. CrossFX does not install its own driver beside it. Use “%s” if it works, or remove that program's driver." = "Instaliran je FxSound drajver drugog programa. CrossFX ne instalira svoj drajver uz njega. Koristite „%s“ ako radi ili uklonite drajver tog programa."
+"Visualizer intensity" = "Intenzitet vizualizatora"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Koliko se snažno vizualizator pomjera uz zvuk. Sam zvuk se ne mijenja."

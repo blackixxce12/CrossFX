@@ -1040,3 +1040,5 @@ countries: Taiwan
 "Windows did not take this change." = "Windows 未接受此變更。"
 "Windows lets only an administrator make this change." = "Windows 僅允許系統管理員進行此變更。"
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows 回報麥克風「%s」已開啟 Voice Clarity，聲音可能被處理兩次。請為它關閉 Voice Clarity。"
+"Visualizer intensity" = "視覺化強度"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "視覺化效果隨聲音變化的幅度。聲音本身不會改變。"

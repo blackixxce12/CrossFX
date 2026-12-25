@@ -1040,3 +1040,5 @@ countries: vn
 "Windows did not take this change." = "Windows không chấp nhận thay đổi này."
 "Windows lets only an administrator make this change." = "Windows chỉ cho quản trị viên thực hiện thay đổi này."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows báo Voice Clarity đang bật cho micrô “%s”, nên giọng nói có thể bị lọc hai lần. Hãy tắt Voice Clarity cho micrô đó."
+"Visualizer intensity" = "Cường độ trình hiển thị"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Trình hiển thị chuyển động mạnh đến mức nào theo âm thanh. Bản thân âm thanh không thay đổi."

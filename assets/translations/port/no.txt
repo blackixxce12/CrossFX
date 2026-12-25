@@ -1044,3 +1044,5 @@ countries: no
 "Windows did not take this change." = "Windows godtok ikke denne endringen."
 "Windows lets only an administrator make this change." = "Windows lar bare en administrator gjøre denne endringen."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows melder at Voice Clarity er på for mikrofonen «%s», så stemmen kan bli renset to ganger. Slå av Voice Clarity for den."
+"Visualizer intensity" = "Visualiseringens intensitet"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Hvor kraftig visualiseringen beveger seg med lyden. Selve lyden endres ikke."

@@ -2897,7 +2897,10 @@ LLC» = Interface and above; the stored choice stays in `settings.toml`.
 
 Six visualizer styles ship for the Pro view's spectrum strip: Classic (the original 100-bar
 mirrored ripple, default), Wave, Spectrum bars, Mirror pulse, LED matrix and Aurora, keyed
-`classic`, `wave`, `bars`, `pulse`, `dots` and `aurora`. Snowfall (`snow_animation`), the
+`classic`, `wave`, `bars`, `pulse`, `dots` and `aurora`. `visualizer_intensity` (1.3.1, 50 to 400
+percent, written only when not 100) is applied in `widgets/visualizer.rs`, `intensify`, to the band
+levels as they are drawn: a curve that lifts quiet bands and keeps full scale at full scale. The
+analysis and the sound know nothing of it, and at Interface and above it is 100. Snowfall (`snow_animation`), the
 fairy-light garland (`garland_animation`) and the rainbow wordmark (`rainbow_wordmark`) are
 independent switches; when the snow or garland switch is absent (`None`) it follows the Christmas
 theme (on there, off otherwise), while an explicit choice overrides it. The Christmas note in the

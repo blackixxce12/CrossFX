@@ -87,6 +87,7 @@ use crossfx_core::reverb::{
     DAMPING_RANGE_HZ, HIGH_PASS_RANGE_HZ, LOW_PASS_RANGE_HZ, PRE_DELAY_RANGE_MS, RT60_RANGE,
     STEREO_WIDTH_RANGE,
 };
+use crossfx_core::settings::VISUALIZER_INTENSITIES;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
     InterfaceFont, NoiseSuppressionOverride, PageAction, PageKey, ParityClass, Platform,
@@ -1926,6 +1927,8 @@ pub enum SettingsAction {
     SetThemeMode(ThemeMode),
     /// A visualizer card: the animation style of the Pro spectrum strip.
     SetVisualizerStyle(VisualizerStyle),
+    /// The slider under the visualizer cards: the intensity, in percent of the original's.
+    SetVisualizerIntensity(u32),
     /// The snowfall overlay switch.
     SetSnowAnimation(bool),
     /// The festive garland overlay switch.
@@ -8219,6 +8222,9 @@ const THEME_CARD_GAP: f32 = 8.0;
 const VIS_CARD_HEIGHT: f32 = 60.0;
 const VIS_CARD_GAP: f32 = 8.0;
 const APPEARANCE_SWITCH_GAP: f32 = 6.0;
+/// The caption of the visualizer's intensity, and the slider under it.
+const INTENSITY_CAPTION_HEIGHT: f32 = 18.0;
+const INTENSITY_SLIDER_HEIGHT: f32 = 20.0;
 
 fn measure_wrapped_height(ctx: &Context, text: &str, font: egui::FontId, width: f32) -> f32 {
     ctx.fonts_mut(|fonts| fonts.layout(text.to_owned(), font, Color32::PLACEHOLDER, width))
@@ -8249,6 +8255,14 @@ fn appearance_visualizer_name(style: VisualizerStyle) -> String {
         VisualizerStyle::Aurora => tr("Aurora"),
     }
 }
+
+/// The slider under the visualizer cards.
+const VISUALIZER_INTENSITY: &str = "Visualizer intensity";
+/// Under it.
+const VISUALIZER_INTENSITY_NOTE: &str =
+    "How strongly the visualizer moves with the sound. The sound itself does not change.";
+/// The step of the slider, in percent.
+const VISUALIZER_INTENSITY_STEP: f64 = 10.0;
 
 /// Under "Animate without sound too", while there is a decoration for it to move.
 const ANIMATE_WITHOUT_SOUND_NOTE: &str = "Snow, the garland and the rainbow wordmark then move in \
@@ -8305,6 +8319,8 @@ fn appearance_pane(
     let christmas_note =
         tr("Christmas turns snowfall and garland on automatically unless you change them.");
     let christmas_note_h = measure_wrapped_height(ui.ctx(), &christmas_note, small_font(), width);
+    let intensity_note = tr(VISUALIZER_INTENSITY_NOTE);
+    let intensity_note_h = measure_wrapped_height(ui.ctx(), &intensity_note, small_font(), width);
     // Under "Animate without sound too": what it costs, or why it is grey.
     let decorated = state.settings.snow_active()
         || state.settings.garland_active()
@@ -8326,6 +8342,8 @@ fn appearance_pane(
     total_h += 20.0 + APPEARANCE_ITEM_GAP; // "Audio visualizer" heading
     total_h +=
         vis_rows as f32 * VIS_CARD_HEIGHT + (vis_rows.saturating_sub(1)) as f32 * VIS_CARD_GAP;
+    total_h +=
+        APPEARANCE_ITEM_GAP + INTENSITY_CAPTION_HEIGHT + INTENSITY_SLIDER_HEIGHT + intensity_note_h;
     total_h += APPEARANCE_SECTION_GAP;
     total_h += 20.0 + APPEARANCE_ITEM_GAP; // "Effects & animations" heading
     total_h += switches as f32 * BROWSER_SWITCH_HEIGHT
@@ -8614,7 +8632,58 @@ fn appearance_pane(
                     }
                     y += vis_rows as f32 * VIS_CARD_HEIGHT
                         + (vis_rows.saturating_sub(1)) as f32 * VIS_CARD_GAP
-                        + APPEARANCE_SECTION_GAP;
+                        + APPEARANCE_ITEM_GAP;
+
+                    let intensity = state.settings.visualizer_intensity;
+                    let shown = format!("{intensity}%");
+                    let caption = tr(VISUALIZER_INTENSITY);
+                    let line = Rect::from_min_size(
+                        pos2(origin.x, y),
+                        vec2(width, INTENSITY_CAPTION_HEIGHT),
+                    );
+                    let value_w = 48.0;
+                    draw_fitted(
+                        ui.painter(),
+                        &caption,
+                        normal_font(),
+                        text_colour,
+                        line.with_max_x(line.right() - value_w),
+                        Align2::LEFT_CENTER,
+                    );
+                    draw_fitted(
+                        ui.painter(),
+                        &shown,
+                        normal_font(),
+                        strong,
+                        line.with_min_x(line.right() - value_w),
+                        Align2::RIGHT_CENTER,
+                    );
+                    y += INTENSITY_CAPTION_HEIGHT;
+                    let mut value = f64::from(intensity);
+                    let range = f64::from(*VISUALIZER_INTENSITIES.start())
+                        ..=f64::from(*VISUALIZER_INTENSITIES.end());
+                    let bar = egui::Slider::new(&mut value, range)
+                        .step_by(VISUALIZER_INTENSITY_STEP)
+                        .show_value(false);
+                    let at = Rect::from_min_size(
+                        pos2(origin.x, y),
+                        vec2(width, INTENSITY_SLIDER_HEIGHT),
+                    );
+                    let moved =
+                        browser_extras::slider(ui, at, bar, &caption, f64::from(intensity), &shown);
+                    let chosen = value.round() as u32;
+                    if moved && chosen != intensity {
+                        response.push(SettingsAction::SetVisualizerIntensity(chosen));
+                    }
+                    y += INTENSITY_SLIDER_HEIGHT;
+                    draw_wrapped(
+                        ui.painter(),
+                        &intensity_note,
+                        small_font(),
+                        palette.color(FxColor::HintText),
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, intensity_note_h)),
+                    );
+                    y += intensity_note_h + APPEARANCE_SECTION_GAP;
 
                     // Section 3: Effects & animations
                     draw_truncated(
@@ -12867,6 +12936,45 @@ mod tests {
             let expected = nav_button_rect(content, tab.row(Platform::LINUX, &state.settings));
             assert_eq!(expected, nav_button_rect(content, index), "{tab:?}");
         }
+    }
+
+    #[test]
+    fn the_visualizers_intensity_is_set_on_the_slider_under_its_cards() {
+        let body = browser_body_rect(shown_pane());
+        let mut state = populated();
+        state.tab = SettingsTab::Appearance;
+        state.settings.visualizer_intensity = 150;
+        let mut window = Window::new(ThemeMode::Dark);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -260.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        };
+        window.frame(&state, vec![egui::Event::PointerMoved(body.center())]);
+        window.frame(
+            &state,
+            vec![egui::Event::PointerMoved(body.center()), wheel],
+        );
+        let mut shapes = Vec::new();
+        for _ in 0..90 {
+            shapes = window.frame(&state, Vec::new()).1;
+        }
+        let texts = crate::views::testing::texts(&shapes);
+        assert!(texts.iter().any(|(text, _, _)| text == "150%"), "{texts:?}");
+        let caption = texts
+            .iter()
+            .find(|(text, _, _)| text == &tr(VISUALIZER_INTENSITY))
+            .map(|(_, rect, _)| *rect)
+            .expect("the slider's caption");
+        let row = caption.center().y + (INTENSITY_CAPTION_HEIGHT + INTENSITY_SLIDER_HEIGHT) / 2.0;
+        assert!(row + 20.0 < body.bottom(), "{row} is not in {body:?}");
+        let right = body.left() + browser_column_width(body) - 1.0;
+        // Said at the press and at the release: this window's settings stay as they were.
+        let mut asked = window.click(&state, pos2(right, row));
+        asked.dedup();
+        assert_eq!(asked, [SettingsAction::SetVisualizerIntensity(400)]);
     }
 
     #[test]

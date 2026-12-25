@@ -7,6 +7,11 @@ whose entries keep the names of their time. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Visualizer intensity (Settings > Appearance).** A slider from 50 to 400 % says how strongly the
+  visualizer moves, for the speakers and the microphone and in every style. Quiet sound gains the
+  most, and loud sound keeps its shape. What you hear does not change; 100 % is as before.
+
 ### Removed
 - **"Less motion" (Settings > Appearance).** It only held off what has switches of its own beside
   it: snow, the garland, the rainbow wordmark and the visualizer styles. Whoever had it on gets

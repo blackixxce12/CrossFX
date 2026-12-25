@@ -69,7 +69,8 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   [Assistant (MCP)](#assistant-mcp).
 - **Themes and visualizer styles.** Nine colour themes, including a festive Christmas one, six
   styles for the Pro view's spectrum strip, and optional snowfall, a fairy-light garland and a
-  rainbow wordmark, all under Settings > Appearance. See [Appearance](#appearance).
+  rainbow wordmark, all under Settings > Appearance, with a slider for how strongly the strip
+  moves. See [Appearance](#appearance).
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts

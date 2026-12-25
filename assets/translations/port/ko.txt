@@ -1039,3 +1039,5 @@ countries: kr
 "Windows did not take this change." = "Windows가 이 변경을 받아들이지 않았습니다."
 "Windows lets only an administrator make this change." = "Windows에서는 관리자만 이 변경을 할 수 있습니다."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows에 따르면 “%s” 마이크에 Voice Clarity가 켜져 있어 목소리가 두 번 처리될 수 있습니다. 이 마이크의 Voice Clarity를 끄세요."
+"Visualizer intensity" = "시각화 강도"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "시각화가 소리에 맞춰 움직이는 정도입니다. 소리 자체는 바뀌지 않습니다."

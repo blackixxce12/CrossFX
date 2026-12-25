@@ -924,6 +924,7 @@ impl App {
                 theme: settings.theme_mode,
                 theme_preset: settings.theme_preset,
                 visualizer_style: settings.visualizer_style,
+                visualizer_intensity: settings.visualizer_intensity,
                 snow_animation: settings.snow_active(),
                 garland_animation: settings.garland_active(),
                 rainbow_wordmark: settings.rainbow_wordmark,
@@ -6806,6 +6807,12 @@ impl App {
                 state.settings.visualizer_style = *style;
                 self.persist_settings();
             }
+            A::SetVisualizerIntensity(percent) => {
+                self.settings.visualizer_intensity = *percent;
+                self.state.visualizer_intensity = *percent;
+                state.settings.visualizer_intensity = *percent;
+                self.persist_settings();
+            }
             A::SetSnowAnimation(on) => {
                 self.settings.snow_animation = Some(*on);
                 self.state.snow_animation = self.settings.snow_active();
@@ -8450,6 +8457,11 @@ mod tests {
             app.state.effective_visualizer_style(),
             crossfx_core::VisualizerStyle::Aurora
         );
+
+        app.handle_settings(&SettingsAction::SetVisualizerIntensity(300), &mut pane);
+        assert_eq!(app.settings.visualizer_intensity, 300);
+        assert_eq!(pane.settings.visualizer_intensity, 300);
+        assert_eq!(app.state.effective_visualizer_intensity(), 3.0);
 
         app.handle_settings(&SettingsAction::SetRainbowWordmark(true), &mut pane);
         assert!(app.settings.rainbow_wordmark);

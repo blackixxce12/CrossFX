@@ -1039,3 +1039,5 @@ countries: cz
 "Windows did not take this change." = "Windows tuto změnu nepřijal."
 "Windows lets only an administrator make this change." = "Windows tuto změnu dovolí jen správci."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows hlásí, že pro mikrofon „%s“ je zapnutá Voice Clarity, takže hlas může být čištěn dvakrát. Vypněte pro něj Voice Clarity."
+"Visualizer intensity" = "Intenzita vizualizéru"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Jak silně se vizualizér hýbe se zvukem. Samotný zvuk se nemění."

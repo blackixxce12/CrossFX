@@ -1042,3 +1042,5 @@ countries: fr
 "Windows did not take this change." = "Windows a refusé ce changement."
 "Windows lets only an administrator make this change." = "Windows réserve cette modification à un administrateur."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows signale Voice Clarity activée pour le micro « %s » ; la voix risque donc d'être nettoyée deux fois. Désactivez Voice Clarity pour ce micro."
+"Visualizer intensity" = "Intensité du visualiseur"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "L’ampleur des mouvements du visualiseur avec le son. Le son lui-même ne change pas."

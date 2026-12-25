@@ -322,8 +322,10 @@ impl<'a> VisualizerWidget<'a> {
         let audio_active = self.state.audio_active;
         let now = ui.input(|i| i.time);
 
+        let intensity = self.state.effective_visualizer_intensity();
+        let spectrum = self.state.spectrum.map(|level| intensify(level, intensity));
         self.animation
-            .advance(&self.state.spectrum, audio_active && enabled, now);
+            .advance(&spectrum, audio_active && enabled, now);
 
         let style = self.state.effective_visualizer_style();
         paint_styled(
@@ -361,6 +363,27 @@ pub fn sanitise(value: f32) -> f32 {
         value
     } else {
         0.0
+    }
+}
+
+/// A band's level as the strip shows it at `intensity`, 1.0 being the original's.
+///
+/// Above it a quiet band rises by the whole of `intensity` and a loud one by less and less, full
+/// scale staying full scale: a plain multiplication would press every loud band flat against the
+/// top. The curve is steeper than the envelope's release nowhere, so [`hold_release`] stays the
+/// no-op on live sound it is without it. Below, every band is simply lower.
+///
+/// What is drawn only: the sound and what the analysis reports of it are as they were, and so the
+/// strip answers alike for the speakers and the microphone, in every style and every sound mode.
+#[must_use]
+pub fn intensify(level: f32, intensity: f32) -> f32 {
+    let level = sanitise(level);
+    if !intensity.is_finite() || intensity <= 0.0 {
+        level
+    } else if intensity > 1.0 {
+        intensity * level / (1.0 + (intensity - 1.0) * level)
+    } else {
+        intensity * level
     }
 }
 
@@ -1471,6 +1494,76 @@ mod tests {
         let bounds = mesh.calc_bounds();
         assert!((bounds.left() - (rect.left() + BAR_X0)).abs() < 1e-3);
         assert!((bounds.right() - (rect.left() + 931.9)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn intensity_lifts_the_quiet_and_never_flattens_the_loud() {
+        for level in [0.0, 0.01, 0.3, 0.77, 1.0] {
+            assert_eq!(intensify(level, 1.0), level, "the original's");
+        }
+        // A quiet voice moves the strip nearly as many times more as was asked for.
+        assert!(intensify(0.05, 4.0) > 0.17);
+        for intensity in [0.5, 0.9, 1.1, 2.0, 4.0] {
+            assert_eq!(intensify(0.0, intensity), 0.0, "silence stays silence");
+            let mut last = 0.0;
+            for step in 1..=100 {
+                let level = step as f32 / 100.0;
+                let shown = intensify(level, intensity);
+                assert!(
+                    shown > last,
+                    "{intensity}: {level} is not told from the one below"
+                );
+                assert!(shown <= 1.0);
+                assert_eq!(shown > level, intensity > 1.0 && step < 100, "{level}");
+                last = shown;
+                // Falling as the analysis does, the shown level never falls faster than the
+                // envelope: the envelope adds nothing of its own.
+                assert!(intensify(level * 0.9, intensity) >= shown * 0.9 - 1e-6);
+            }
+        }
+        assert_eq!(intensify(1.0, 4.0), 1.0);
+        for bad in [f32::NAN, -0.5, 1.5] {
+            assert_eq!(intensify(bad, 2.0), 0.0);
+        }
+        assert_eq!(intensify(0.4, f32::NAN), 0.4);
+    }
+
+    #[test]
+    fn the_strip_draws_the_intensity_chosen() {
+        let height = |intensity: u32, parity: crossfx_core::WindowsParity| {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(geometry::WIDTH, geometry::HEIGHT));
+            let state = UiState {
+                power: true,
+                audio_active: true,
+                spectrum: [0.1; NUM_BANDS],
+                visualizer_intensity: intensity,
+                windows_parity: parity,
+                ..UiState::default()
+            };
+            let mut animation = VisualizerAnimation::new();
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                VisualizerWidget::new(&state, &mut animation).show(
+                    ui,
+                    rect,
+                    Palette::new(ThemeMode::Dark),
+                );
+            })
+            .textures_delta
+            .clear();
+            animation.level[0]
+        };
+        use crossfx_core::WindowsParity::{Interface, Off};
+        assert!((height(100, Off) - 0.1).abs() < 1e-6);
+        assert!(height(300, Off) > 0.2);
+        assert!(
+            (height(300, Interface) - 0.1).abs() < 1e-6,
+            "the original's"
+        );
     }
 
     #[test]

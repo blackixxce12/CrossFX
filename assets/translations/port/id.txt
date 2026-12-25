@@ -1040,3 +1040,5 @@ countries: id
 "Windows did not take this change." = "Windows tidak menerima perubahan ini."
 "Windows lets only an administrator make this change." = "Windows hanya mengizinkan administrator melakukan perubahan ini."
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows melaporkan Voice Clarity aktif untuk mikrofon “%s”, jadi suara mungkin dibersihkan dua kali. Matikan Voice Clarity untuknya."
+"Visualizer intensity" = "Intensitas visualisasi"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "Seberapa kuat visualisasi bergerak mengikuti suara. Suaranya sendiri tidak berubah."

@@ -1039,3 +1039,5 @@ countries: ja
 "Windows did not take this change." = "Windows はこの変更を受け付けませんでした。"
 "Windows lets only an administrator make this change." = "Windows はこの変更を管理者にのみ許可しています。"
 "Windows reports Voice Clarity on for the microphone %s, so the voice may be cleaned twice. Switch Voice Clarity off for it." = "Windows によると、マイク「%s」で Voice Clarity がオンのため、声が二重に処理される可能性があります。このマイクの Voice Clarity をオフにしてください。"
+"Visualizer intensity" = "ビジュアライザーの強さ"
+"How strongly the visualizer moves with the sound. The sound itself does not change." = "ビジュアライザーが音に合わせて動く大きさです。音そのものは変わりません。"

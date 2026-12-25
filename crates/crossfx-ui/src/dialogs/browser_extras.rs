@@ -933,7 +933,7 @@ fn button(
 
 /// A slider over the whole of `rect`, `caption` to a screen reader with the value as `text` says
 /// it. Whether it moved.
-fn slider(
+pub(super) fn slider(
     ui: &mut Ui,
     rect: Rect,
     slider: egui::Slider<'_>,
