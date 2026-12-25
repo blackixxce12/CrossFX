@@ -24,7 +24,7 @@
 //! # The four other types
 //!
 //! Room, Plate, Ambient and Cathedral run the same tank at their own lengths and diffusion, and
-//! since 1.3.0 a frame of their own around it ([`Hall::tick_voiced`]; the Hall, calibrated or with
+//! since 1.3.0 a frame of their own around it (`Hall::tick_voiced`; the Hall, calibrated or with
 //! touched sliders, keeps the path above bit for bit, which `tests/hall_exact.rs` holds):
 //!
 //! ```text
@@ -37,8 +37,8 @@
 //! The tap from in front of the tank makes the sound begin when the pre-delay ends; the output
 //! diffusers blur Dattorro's single first arrivals and change neither spectrum nor decay; the
 //! second modulator keeps the resonances from ringing. Their low-pass cuts where its slider says
-//! at every rate ([`wet_low_pass`]), and their level follows the Hall's over the time slider
-//! ([`Level`]).
+//! at every rate (`wet_low_pass`), and their level follows the Hall's over the time slider
+//! (`Level`).
 //!
 //! # Switching
 //!
