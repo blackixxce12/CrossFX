@@ -2909,7 +2909,10 @@ under Less motion or while the window is out of sight: minimised, in the tray, b
 screen (Windows' session change, logind's `LockedHint`) or on another virtual desktop on Windows.
 Their clocks go by the time between frames, so a pointer moving over the window does not speed
 them up. On Windows CrossFX draws the window's frame and shadow itself, in place of the ones
-Windows would draw (`win/frame.rs`). At «Like the original FxSound LLC» = Interface and Interface
+Windows would draw (`win/frame.rs`): the surface is larger than the window by a transparent band
+(`widgets::window_frame::gutter`), handed to egui as `safe_area_insets` in `Shell::reserve_gutter`,
+and everything is placed from `visible_window`, never from the surface's corner. Linux has no
+band. At «Like the original FxSound LLC» = Interface and Interface
 and sound the Appearance pane is one line disabling the themes and Less motion, and it is hidden
 at Everything. None of this changes how presets sound.
 
