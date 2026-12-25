@@ -11,7 +11,7 @@
 
 use super::{
     BACK, BUILT_IN_SPEAKERS, HEARING_CHECK, HOLD_TO_COMPARE, LISTEN_HEADPHONES, LISTENING_WITH,
-    Listener, NEXT, OcAction, Page, SEPARATE_SPEAKERS, STOP, decibels, layout,
+    Listener, NEXT, OcAction, Page, SEPARATE_SPEAKERS, STOP, decibels, is_held, layout,
 };
 use crate::dialogs::{TextButton, small_font};
 use crate::theme::FxColor;
@@ -443,11 +443,7 @@ fn hold(page: &mut Page<'_, '_>, comparing: bool) {
     let rect = Rect::from_min_size(row.min, vec2(width, row.height()));
     let response = TextButton::new(&label).show(page.ui, rect, page.palette, page.id.with("hold"));
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, comparing, &label));
-    let keys = response.has_focus()
-        && page
-            .ui
-            .input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter));
-    let held = response.is_pointer_button_down_on() || keys;
+    let held = is_held(page.ui, &response);
     if held != comparing {
         page.response.push(act(HearingAction::Compare(held)));
     }
@@ -701,7 +697,14 @@ mod tests {
         page: &HearingView,
         events: Vec<Event>,
     ) -> (Vec<OcAction>, Vec<(String, Rect)>) {
-        let view = window(page.clone());
+        frame_of(ctx, &window(page.clone()), events)
+    }
+
+    fn frame_of(
+        ctx: &egui::Context,
+        view: &OutputCalibrationView,
+        events: Vec<Event>,
+    ) -> (Vec<OcAction>, Vec<(String, Rect)>) {
         let mut assets = AssetCache::new();
         let outer = Rect::from_min_size(Pos2::ZERO, view.window_size());
         let input = egui::RawInput {
@@ -711,7 +714,7 @@ mod tests {
         };
         let mut actions = Vec::new();
         let mut output = ctx.run_ui(input, |ui| {
-            actions = OutputCalibrationDialog::new(&view)
+            actions = OutputCalibrationDialog::new(view)
                 .show(
                     ui,
                     outer,
@@ -787,6 +790,49 @@ mod tests {
                 let (actions, _) = frame(&ctx, &page, vec![button(false)]);
                 assert_eq!(actions == answer(heard), answers, "{name}: {label}");
             }
+        }
+    }
+
+    /// The comparison lasts as long as the button is held, the pointer still or not: egui itself
+    /// drops the press after 0.8 s, and the sound came back under the finger (found live on 1.3.0).
+    #[test]
+    fn hold_to_compare_lasts_as_long_as_it_is_held() {
+        let profile = super::super::tests::sample(OcPage::Profile);
+        for (view, wanted) in [
+            (window(stage("result")), act(HearingAction::Compare(true))),
+            (profile, OcAction::Compare(true)),
+        ] {
+            let ctx = test_context();
+            let (_, texts) = frame_of(&ctx, &view, Vec::new());
+            let label = tr(HOLD_TO_COMPARE);
+            let at = texts
+                .iter()
+                .find(|(text, _)| *text == label)
+                .expect("the button")
+                .1
+                .center();
+            let button = |pressed, pos| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame_of(&ctx, &view, vec![Event::PointerMoved(at)]);
+            frame_of(&ctx, &view, vec![button(true, at)]);
+            // Three seconds at 60 frames a second; the hand moves a little after two.
+            for n in 0..180 {
+                let away = at + egui::vec2(9.0, 3.0);
+                let events = if n == 120 {
+                    vec![Event::PointerMoved(away)]
+                } else {
+                    Vec::new()
+                };
+                let (actions, _) = frame_of(&ctx, &view, events);
+                assert!(actions.contains(&wanted), "let go after {n} frames");
+            }
+            frame_of(&ctx, &view, vec![button(false, at)]);
+            let (actions, _) = frame_of(&ctx, &view, Vec::new());
+            assert!(!actions.contains(&wanted), "held after the release");
         }
     }
 

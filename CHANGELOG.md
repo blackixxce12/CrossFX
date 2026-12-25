@@ -114,6 +114,7 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
   `--next-input` and its shortcut skip cables. Under **Choose automatically**, an unsuitable
   microphone no longer leaves every microphone grey. Starting a copy from the `.zip` beside an
   installed CrossFX no longer takes the effect off the installation's microphone.
+- **Hold to compare lasts as long as you hold it.** It let go by itself after 0.8 seconds.
 - **A fifth audio stream is processed again,** and with VoiceMeeter as the default microphone the
   effect goes to the real microphone beside it.
 - **APO mode and other programs.** Exclusive playback no longer removes the effect; sound and

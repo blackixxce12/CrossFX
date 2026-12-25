@@ -40,8 +40,8 @@ use crate::assets::AssetCache;
 use crate::theme::{FxColor, Palette};
 use crossfx_core::i18n::{tr, tr_args};
 use egui::{
-    Align2, CornerRadius, Id, Key, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
-    pos2, vec2,
+    Align2, CornerRadius, Id, Key, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo, pos2, vec2,
 };
 
 // =============================================================================================
@@ -1531,11 +1531,7 @@ fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     let rect = Rect::from_min_size(row.min, vec2(width, row.height()));
     let response = TextButton::new(&hold).show(page.ui, rect, page.palette, page.id.with("hold"));
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, shown.comparing, &hold));
-    let keys = response.has_focus()
-        && page
-            .ui
-            .input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter));
-    let held = response.is_pointer_button_down_on() || keys;
+    let held = is_held(page.ui, &response);
     if held != shown.comparing {
         page.response.push(OcAction::Compare(held));
     }
@@ -1960,6 +1956,14 @@ fn measure(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
 }
 
 /// Two curves in one box (before: dim, after: highlighted), Hz on a logarithmic x from 20 to 300.
+/// Whether the button of `response` is held down: by the pointer, for as long as that lasts, or by
+/// Space or Enter while it has the focus. Drags are sensed as well as clicks: egui lets go of a press
+/// that can no longer become a click, after 0.8 s or a few points of movement.
+fn is_held(ui: &Ui, response: &Response) -> bool {
+    response.interact(Sense::drag()).is_pointer_button_down_on()
+        || response.has_focus() && ui.input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter))
+}
+
 fn curve_pair(
     ui: &mut Ui,
     rect: Rect,
