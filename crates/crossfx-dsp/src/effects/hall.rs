@@ -136,7 +136,8 @@ const DATTORRO_RATE: f64 = 29_761.0;
 
 /// The longest pre-delay the legacy tuning can ask for, ms: what the PRE line is sized for.
 const PRE_DELAY_MAX_MS: f64 = 30.0;
-/// Longest custom pre-delay, ms: what the separate pre-delay ring is sized for.
+/// Longest custom pre-delay, ms: what the separate pre-delay ring is sized for, with
+/// [`REFLECTIONS_MAX_MS`] on top.
 const CUSTOM_PRE_DELAY_MAX_MS: f64 = 200.0;
 /// Largest delay scale among the five types: caps every tank line in the arena.
 const TANK_SCALE_MAX: f64 = 1.08;
@@ -240,6 +241,40 @@ const RIGHT_TAPS: [(usize, f64, Real); 7] = [
     (AP8, 335.0, -1.0),
     (D4, 121.0, -1.0),
 ];
+
+/// One early reflection: when it arrives after the pre-delay, ms, and how loud it is.
+pub type Reflection = (f64, Real);
+
+/// The Room's early reflections, left and right: the nine strongest images of a source in a room of
+/// 6.1 × 4.7 × 2.7 m, as two ears 0.8 m apart get them (the image-source method, walls that
+/// return 0.86 of the pressure, no two closer than 2.4 ms). The browser script plays the same
+/// table; a test compares the two.
+pub const ROOM_REFLECTIONS: [[Reflection; 9]; 2] = [
+    [
+        (3.03, 0.370),
+        (7.32, 0.264),
+        (10.57, 0.217),
+        (14.60, 0.153),
+        (17.66, 0.116),
+        (21.47, 0.117),
+        (24.52, 0.106),
+        (28.48, 0.081),
+        (34.79, 0.080),
+    ],
+    [
+        (2.78, 0.379),
+        (5.59, 0.299),
+        (9.61, 0.229),
+        (12.10, 0.172),
+        (16.04, 0.144),
+        (18.99, 0.128),
+        (22.37, 0.113),
+        (24.98, 0.090),
+        (35.22, 0.079),
+    ],
+];
+/// The latest of them, ms, rounded up: what the pre-delay ring holds beyond the longest pre-delay.
+const REFLECTIONS_MAX_MS: f64 = 36.0;
 
 /// The wet path's gain on pink noise with unity output gain, dB, against the decay: what the wet
 /// gain is divided by so that the wet's RMS lands on the strength's level. Measured on 30 s of
@@ -366,6 +401,8 @@ struct Layout {
     ap_excursion: Real,
     left_taps: [usize; 7],
     right_taps: [usize; 7],
+    /// When each of [`ROOM_REFLECTIONS`] arrives after the pre-delay, in frames.
+    reflections: [[usize; 9]; 2],
 }
 
 impl Layout {
@@ -417,6 +454,8 @@ impl Layout {
             ap_excursion: 0.0,
             left_taps: [1; 7],
             right_taps: [1; 7],
+            reflections: ROOM_REFLECTIONS
+                .map(|side| side.map(|(ms, _)| ms_to_frames(ms, sample_rate).round() as usize)),
         }
     }
 
@@ -471,6 +510,22 @@ struct Voice {
     /// through the tank: what makes the sound begin when the pre-delay ends and not when the tank
     /// lets the first of it out.
     onset: Real,
+    /// The tank's share of the sound.
+    tank: Real,
+    /// Early reflections, straight from the pre-delay ring to the output, apart from the output
+    /// diffusers: they are to be heard one by one.
+    reflections: Option<&'static [[Reflection; 9]; 2]>,
+}
+
+impl Voice {
+    /// A type without reflections, whose tank plays in full.
+    const fn onset(onset: Real) -> Self {
+        Self {
+            onset,
+            tank: 1.0,
+            reflections: None,
+        }
+    }
 }
 
 /// Acoustic profile of one of the five types: the Dattorro tank's topology constants plus the
@@ -495,9 +550,13 @@ struct AlgorithmProfile {
 const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
     match algorithm {
         ReverbAlgorithm::Room => AlgorithmProfile {
-            geometry: Geometry::voiced(0.52, 0.52, 0.7, &SHORT_FRONT),
-            voice: Some(Voice { onset: 0.60 }),
-            input_diff: [0.55, 0.55, 0.45, 0.45],
+            geometry: Geometry::voiced(0.42, 0.42, 0.7, &SHORT_FRONT),
+            voice: Some(Voice {
+                onset: 0.60,
+                tank: 0.80,
+                reflections: Some(&ROOM_REFLECTIONS),
+            }),
+            input_diff: [0.70, 0.70, 0.60, 0.60],
             decay_diffusion_1: 0.60,
             decay_diffusion_2: 0.42,
             bandwidth_hz: 10_500.0,
@@ -518,7 +577,7 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
         },
         ReverbAlgorithm::Plate => AlgorithmProfile {
             geometry: Geometry::voiced(0.72, 0.45, 0.7, &SHORT_FRONT),
-            voice: Some(Voice { onset: 0.80 }),
+            voice: Some(Voice::onset(0.80)),
             input_diff: [0.78, 0.78, 0.66, 0.66],
             decay_diffusion_1: 0.75,
             decay_diffusion_2: 0.58,
@@ -529,7 +588,7 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
         },
         ReverbAlgorithm::Ambient => AlgorithmProfile {
             geometry: Geometry::voiced(1.00, 1.00, 1.0, &LONG_FRONT),
-            voice: Some(Voice { onset: 0.45 }),
+            voice: Some(Voice::onset(0.45)),
             input_diff: [0.78, 0.78, 0.68, 0.68],
             decay_diffusion_1: 0.74,
             decay_diffusion_2: 0.56,
@@ -540,7 +599,7 @@ const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
         },
         ReverbAlgorithm::Cathedral => AlgorithmProfile {
             geometry: Geometry::voiced(1.08, 1.08, 0.7, &LONG_FRONT),
-            voice: Some(Voice { onset: 0.45 }),
+            voice: Some(Voice::onset(0.45)),
             input_diff: [0.66, 0.66, 0.56, 0.56],
             decay_diffusion_1: 0.76,
             decay_diffusion_2: 0.60,
@@ -919,7 +978,8 @@ impl Hall {
         let arena_len = Layout::for_rate(MAX_SAMPLE_RATE).total();
         let mut arena = vec![0.0; arena_len].into_boxed_slice();
         prefault(&mut arena);
-        let pre_len = ms_to_frames(CUSTOM_PRE_DELAY_MAX_MS, MAX_SAMPLE_RATE).ceil() as usize + 2;
+        let pre_ms = CUSTOM_PRE_DELAY_MAX_MS + REFLECTIONS_MAX_MS;
+        let pre_len = ms_to_frames(pre_ms, MAX_SAMPLE_RATE).ceil() as usize + 2;
         let mut pre_delay_ring = vec![0.0; pre_len].into_boxed_slice();
         prefault(&mut pre_delay_ring);
         Self::build(sample_rate, tuning, arena, pre_delay_ring)
@@ -1920,6 +1980,22 @@ impl Hall {
         (left * OUTPUT_SCALE, right * OUTPUT_SCALE)
     }
 
+    /// The early reflections of what went into the pre-delay ring `tap` frames ago, a pair.
+    #[inline(always)]
+    fn reflections(&self, tap: usize, voice: Voice) -> (Real, Real) {
+        let Some(table) = voice.reflections else {
+            return (0.0, 0.0);
+        };
+        let side = |side: usize| -> Real {
+            table[side]
+                .iter()
+                .zip(&self.layout.reflections[side])
+                .map(|(&(_, gain), &after)| gain * self.pre_delay_at(tap + after))
+                .sum()
+        };
+        (side(0), side(1))
+    }
+
     /// One frame of a type other than the Hall: the same tank with all four of its all-passes
     /// modulated, and each side's sum of taps, single arrivals at first, blurred by the output
     /// diffusers, which the diffused input reaches at once as well.
@@ -1928,11 +2004,18 @@ impl Hall {
         let (left, right) = self.output_taps();
         let banded = self.band_limited(input);
         self.write_pre_delay(banded);
-        let mut pre = self.pre_delay_at(self.pre_delay_tap as usize);
+        let tap = self.pre_delay_tap as usize;
+        let mut pre = self.pre_delay_at(tap);
+        let mut early = self.reflections(tap, voice);
         if self.pre_delay_mix.is_gliding() {
+            // The reflections move with the pre-delay, by the same crossfade of two fixed taps.
             let t = self.pre_delay_mix.advance();
-            let previous = self.pre_delay_at(self.pre_delay_previous as usize);
+            let tap = self.pre_delay_previous as usize;
+            let previous = self.pre_delay_at(tap);
             pre = previous + (pre - previous) * t;
+            let previous = self.reflections(tap, voice);
+            early.0 = previous.0 + (early.0 - previous.0) * t;
+            early.1 = previous.1 + (early.1 - previous.1) * t;
         }
         let diffused = self.diffused(pre);
 
@@ -1967,13 +2050,14 @@ impl Hall {
         self.right_out = self.delay(D4, b);
 
         let onset = diffused * voice.onset;
-        let mut left = left * OUTPUT_SCALE + onset;
-        let mut right = right * OUTPUT_SCALE + onset;
+        let tank = OUTPUT_SCALE * voice.tank;
+        let mut left = left * tank + onset;
+        let mut right = right * tank + onset;
         for (stage, &(_, _, g)) in self.geometry.front.iter().enumerate() {
             left = self.allpass(FRONT + 2 * stage, left, g);
             right = self.allpass(FRONT + 2 * stage + 1, right, g);
         }
-        (left, right)
+        (left + early.0, right + early.1)
     }
 
     /// The once-a-block work: the decay's step, and keeping the phasor on the unit circle.
