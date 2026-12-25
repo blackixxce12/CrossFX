@@ -2955,6 +2955,37 @@ fn a_copy_no_installer_made_never_gives_up_the_installations_microphone() {
             );
         }
     }
+    // Started with the microphone saved as off, it hears of the output before it knows that no
+    // installer made it.
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.wake_capture_task = count_due_wake;
+    a.settings.audio_mode = AudioMode::Apo;
+    a.settings.audio_input_mode = AudioInputMode::Apo;
+    a.settings.input_enabled = false;
+    a.mode_record.update("apo", None, 1, Some(mic_guid));
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+    tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+    let stored = |a: &App| {
+        a.mode_record
+            .last()
+            .map(|record| record.mic_apo_due.clone())
+    };
+    assert_eq!(stored(&a).as_deref(), Some(mic_guid));
+    let off = InputFacts {
+        input_enabled: false,
+        ..zip
+    };
+    tell_input(&mut a, &AudioInputMode::Apo, off);
+    assert_eq!(stored(&a).as_deref(), Some(mic_guid));
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // The installation itself, its microphone switched off, gives the effect up as before.
+    let installed = InputFacts {
+        installed: true,
+        ..off
+    };
+    tell_input(&mut a, &AudioInputMode::Apo, installed);
+    assert_eq!(stored(&a).as_deref(), Some(""));
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]

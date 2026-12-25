@@ -316,11 +316,12 @@ impl App {
         // record with an installed CrossFX and can neither use the effect nor set it up again: it
         // says nothing, or trying it out would take the microphone's effect off that installation.
         // Its own processing does not meet the effect: with the installed copy closed that one
-        // passes the sound on as it is.
+        // passes the sound on as it is. Until the engine has said which copy this is, nothing is
+        // known either: a start hears of the output first.
         if self
             .audio_input
             .as_ref()
-            .is_some_and(|resolution| !resolution.facts.installed)
+            .is_none_or(|resolution| !resolution.facts.installed)
         {
             return None;
         }

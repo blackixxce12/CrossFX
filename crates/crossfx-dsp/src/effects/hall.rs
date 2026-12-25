@@ -1366,7 +1366,7 @@ impl Hall {
             // Below the slider's figure, and at each rate elsewhere: what a Hall with this slider
             // touched has sounded like since it could be. Its settings keep their colour, but for
             // the top they lost up to 1.2 to a pre-delay between two samples (25 ms at 44.1 kHz:
-            // 1.4 dB at 8 kHz, 5 dB at 15), which is a whole number of them now.
+            // 1.5 dB at 8 kHz, 6 dB at 15), which is a whole number of them now.
             calc_butterworth_lowpass(fs, params.lp_hz)
         } else {
             wet_low_pass(fs, params.lp_hz)
