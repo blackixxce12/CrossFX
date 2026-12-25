@@ -1120,6 +1120,48 @@ fn no_port_translation_has_question_marks_where_other_characters_were_lost() {
     );
 }
 
+/// Whether `letter` belongs to the writing of the language `code`, besides the Latin letters that
+/// names (CrossFX, Windows, APO) keep in every language.
+fn is_of_the_languages_writing(code: &str, letter: char) -> bool {
+    let latin =
+        matches!(letter, 'A'..='Z' | 'a'..='z' | '\u{aa}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}');
+    let han = matches!(letter, '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{9fff}');
+    latin
+        || match code {
+            "bg" | "ru" | "ua" => matches!(letter, '\u{400}'..='\u{45f}' | '\u{490}' | '\u{491}'),
+            "ar" | "fa" => matches!(letter, '\u{600}'..='\u{6ff}'),
+            "th" => matches!(letter, '\u{e00}'..='\u{e7f}'),
+            "ja" => han || matches!(letter, '\u{3040}'..='\u{30ff}'),
+            "ko" => matches!(letter, '\u{ac00}'..='\u{d7a3}'),
+            "zh-CN" | "zh-TW" => han,
+            _ => false,
+        }
+}
+
+#[test]
+fn every_port_table_is_written_in_its_own_languages_letters() {
+    // Thirty-nine strings of the Bosnian table (`ba`) were Bashkir, in Cyrillic, up to 1.2.2, and
+    // one of the Thai table held an Arabic word. Nothing noticed: they were there and not empty.
+    let mut foreign = Vec::new();
+    for language in &LANGUAGES[1..] {
+        let port = language.port_catalogue();
+        for key in port.keys() {
+            let value = port.get(key).unwrap_or_default();
+            if let Some(letter) = value.chars().find(|&letter| {
+                letter.is_alphabetic() && !is_of_the_languages_writing(language.code, letter)
+            }) {
+                foreign.push(format!("{}: {letter:?} in {value:?}", language.code));
+            }
+        }
+    }
+    assert!(
+        foreign.is_empty(),
+        "{} strings in other letters:\n  {}",
+        foreign.len(),
+        foreign.join("\n  ")
+    );
+}
+
 #[test]
 fn a_string_that_ends_in_a_space_keeps_the_space_in_every_language() {
     // `"Output: "` and `"Preset: "` are followed by a name — in the tray tooltip and in the
@@ -1207,6 +1249,11 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     // uses for the speaker, and "Centre" is spelled so in French.
     "Subwoofer",
     "Centre",
+    // The subwoofer alignment's button and the browser badge's words (1.3.0): "Sites" is the
+    // French, Dutch and Portuguese word too, and "Options" the French one.
+    "Subwoofer…",
+    "Sites",
+    "Options…",
 ];
 
 #[test]
