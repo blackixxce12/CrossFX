@@ -1311,12 +1311,35 @@ impl Settings {
         };
         let mut merged: Self = toml::from_str(&merged)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        merged.settle_less_motion(&checked);
         merged.sanitise();
         let text = toml::to_string_pretty(&merged)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         crate::atomic::write(path, text.as_bytes())?;
         crate::held::merged(path, &ours);
         Ok(())
+    }
+
+    /// "Less motion", the switch 1.3.1 took away ([`Settings::reduced_motion`]): what it held off
+    /// is switched off itself, once, but for what `session` has changed from the defaults — the
+    /// user's choice of today, merged into a file that was held when this session started.
+    fn settle_less_motion(&mut self, session: &Self) {
+        if !std::mem::take(&mut self.reduced_motion) {
+            return;
+        }
+        let default = Self::default();
+        if session.snow_animation == default.snow_animation {
+            self.snow_animation = Some(false);
+        }
+        if session.garland_animation == default.garland_animation {
+            self.garland_animation = Some(false);
+        }
+        if session.rainbow_wordmark == default.rainbow_wordmark {
+            self.rainbow_wordmark = false;
+        }
+        if session.visualizer_style == default.visualizer_style {
+            self.visualizer_style = crate::VisualizerStyle::Classic;
+        }
     }
 
     /// Make a change that is CrossFX's own and not the user's: the devices it learns, the volume a
@@ -1408,13 +1431,7 @@ impl Settings {
             code.clone_into(&mut self.language);
         }
 
-        // The switch 1.3.1 took away: what it held off is switched off itself, once.
-        if std::mem::take(&mut self.reduced_motion) {
-            self.snow_animation = Some(false);
-            self.garland_animation = Some(false);
-            self.rainbow_wordmark = false;
-            self.visualizer_style = crate::VisualizerStyle::Classic;
-        }
+        self.settle_less_motion(&default);
 
         self.visualizer_intensity = self.visualizer_intensity.clamp(
             *VISUALIZER_INTENSITIES.start(),
@@ -4108,6 +4125,24 @@ mode = \"speed\"
                 ("youtube.com", "speed")
             ]
         );
+    }
+
+    #[test]
+    fn a_held_session_keeps_its_own_choice_over_less_motion_of_the_file() {
+        let theirs = "snow_animation = true\nrainbow_wordmark = true\nreduced_motion = true\n";
+        let aurora = |settings: &mut Settings| {
+            settings.visualizer_style = crate::VisualizerStyle::Aurora;
+        };
+        let gain = |settings: &mut Settings| settings.master_gain = 2.0;
+        let after = after_a_held_session(theirs, &[&aurora, &gain]);
+        assert_eq!(after.visualizer_style, crate::VisualizerStyle::Aurora);
+        assert_eq!(
+            after.snow_animation,
+            Some(false),
+            "less motion's, untouched"
+        );
+        assert!(!after.rainbow_wordmark && !after.reduced_motion);
+        assert_eq!(after.master_gain, 2.0);
     }
 
     #[test]

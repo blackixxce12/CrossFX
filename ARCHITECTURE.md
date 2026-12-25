@@ -2933,7 +2933,8 @@ small script CrossFX gives the browser. The reverb is added in the tab itself wh
 allows it, and by CrossFX otherwise.
 
 - **Choosing a mode:** the four buttons in the Pro window's title bar (a second click or a right
-  click on a mode opens its speeds), *Speed mode* in the Lite view's menu, and the tray menu on both
+  click on a mode opens its speeds and, where it has the reverb, the reverb's strength and type;
+  Normal's opens only while the reverb is added to it), *Speed mode* in the Lite view's menu, and the tray menu on both
   systems, each with the mode's quick values. **Settings > Browser** sets each mode's speed (Slowed
   0.50×–0.95×, Speed 1.05×–1.50×), the reverb type and its seven controls (below),
   and *Remember the speed mode after a restart*, off by default; while it is on, the tray

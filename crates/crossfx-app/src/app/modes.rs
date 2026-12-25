@@ -352,8 +352,10 @@ impl App {
         // The cable was chosen, but there is none that could take the microphone: nothing stands in
         // the effect's place, and a look at the other entry is no reason to take it off, since only
         // another set-up would put it back. It goes once a cable does carry the microphone; until
-        // then it is not engaged and passes the voice on as it is.
+        // then it is not engaged and passes the voice on as it is. Not once the user has removed
+        // it: the record would have the next set-up of the output put it back unasked.
         if resolution.chosen.chosen() == AudioInputMode::Cable
+            && resolution.capture_registered()
             && matches!(
                 resolution.path,
                 InputPath::None(

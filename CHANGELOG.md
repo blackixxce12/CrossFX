@@ -26,7 +26,8 @@ whose entries keep the names of their time. The format follows
   stayed unprocessed until it was chosen again.
 - **Choosing a virtual cable that is not there no longer takes the microphone's effect off (APO
   mode).** It used to go at once, and choosing APO again did not bring it back without another
-  set-up. It now goes only when a cable does carry the microphone.
+  set-up. It now stays until a cable does carry the microphone, the microphone's processing is
+  switched off, or you remove it.
 
 ## [1.3.0] - 2026-12-25
 

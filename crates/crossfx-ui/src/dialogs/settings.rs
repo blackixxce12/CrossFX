@@ -8659,9 +8659,13 @@ fn appearance_pane(
                         Align2::RIGHT_CENTER,
                     );
                     y += INTENSITY_CAPTION_HEIGHT;
-                    let mut value = f64::from(intensity);
-                    let range = f64::from(*VISUALIZER_INTENSITIES.start())
-                        ..=f64::from(*VISUALIZER_INTENSITIES.end());
+                    // On the slider's own step grid, so that a percent written by hand is not
+                    // rounded by the first frame and saved as though the user had moved it.
+                    let least = f64::from(*VISUALIZER_INTENSITIES.start());
+                    let steps = (f64::from(intensity) - least) / VISUALIZER_INTENSITY_STEP;
+                    let before = least + steps.round() * VISUALIZER_INTENSITY_STEP;
+                    let mut value = before;
+                    let range = least..=f64::from(*VISUALIZER_INTENSITIES.end());
                     let bar = egui::Slider::new(&mut value, range)
                         .step_by(VISUALIZER_INTENSITY_STEP)
                         .show_value(false);
@@ -8672,7 +8676,7 @@ fn appearance_pane(
                     let moved =
                         browser_extras::slider(ui, at, bar, &caption, f64::from(intensity), &shown);
                     let chosen = value.round() as u32;
-                    if moved && chosen != intensity {
+                    if moved && chosen != before.round() as u32 {
                         response.push(SettingsAction::SetVisualizerIntensity(chosen));
                     }
                     y += INTENSITY_SLIDER_HEIGHT;
@@ -12975,6 +12979,12 @@ mod tests {
         let mut asked = window.click(&state, pos2(right, row));
         asked.dedup();
         assert_eq!(asked, [SettingsAction::SetVisualizerIntensity(400)]);
+
+        // A percent between the steps, written by hand, is shown and left as it is.
+        state.settings.visualizer_intensity = 255;
+        for _ in 0..3 {
+            assert!(window.frame(&state, Vec::new()).0.is_empty());
+        }
     }
 
     #[test]

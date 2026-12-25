@@ -79,7 +79,8 @@ garland and a rainbow wordmark). Christmas turns snowfall and garland on automat
 change them; snow and garland animate only while sound is active or fading out and ask for no
 redraws in silence, unless "Animate without sound too" (off by default) is on, which keeps them
 moving in silence and with the power off, but not while the window is minimised, in the tray or
-behind the lock screen. CrossFX draws the window's frame and shadow itself; a click on the shadow
+behind the lock screen. "Visualizer intensity" there, from 50 to 400 %, says how strongly the
+visualizer moves with the sound; the sound itself does not change. CrossFX draws the window's frame and shadow itself; a click on the shadow
 goes to CrossFX and does nothing.
 The seven community colour schemes keep their names and are adapted from Nord
 by Sven Greb (MIT), Gruvbox by Pavel Pertsev (MIT), Dracula by Zeno Rocha and the Dracula Theme
@@ -846,8 +847,8 @@ Everforest и «Рождество»), шесть стилей визуализ�
 активен или затихает, и в тишине не запрашивают перерисовку окна, пока не включён переключатель
 «Анимация и без звука» (Animate without sound too, по умолчанию выключен): тогда они двигаются и в
 тишине, и при выключенном питании, но не тогда, когда окно свёрнуто, в трее или за экраном
-блокировки. «Меньше движения» отключает
-снег, гирлянду и радужный логотип и включает классический визуализатор. Рамку и тень окна рисует
+блокировки. Ползунок «Интенсивность визуализатора» там же, от 50 до 400 %, задаёт, насколько
+сильно визуализатор двигается под звук; сам звук не меняется. Рамку и тень окна рисует
 сам CrossFX; щелчок по тени достаётся CrossFX и ничего не делает. Семь тем по чужим схемам
 сохраняют свои названия и сделаны по палитрам Nord (Sven Greb, MIT), Gruvbox (Pavel Pertsev, MIT),
 Dracula (Zeno Rocha и участники Dracula Theme, MIT), Tokyo Night (Folke Lemaitre, Apache-2.0),

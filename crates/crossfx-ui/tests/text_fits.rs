@@ -806,7 +806,7 @@ fn every_language_fits_the_browser_additions_all_the_way_down() {
 }
 
 /// Settings ▸ Appearance over each thing it can show: the full pane with the default theme and
-/// its Dark/Light pills, a custom theme, Christmas with reduced motion, and the one-line parity
+/// its Dark/Light pills, a custom theme, Christmas moving without sound, and the one-line parity
 /// pane at Interface and Interface and sound.
 fn appearance_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
     let base = || settings_state(platform, SettingsTab::Appearance, WindowsParity::Off);

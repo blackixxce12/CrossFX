@@ -642,8 +642,8 @@ pub struct App {
     /// — `--preset` at a cold start among them — stays. `None` only for a lane with no saved
     /// device that has not attached yet.
     preset_device: [Option<String>; 2],
-    /// When the per-device volumes the engine reported last are due to be written to the settings
-    /// file (see [`VOLUME_SAVE_DELAY`]).
+    /// When the per-device volumes the engine reported last, or the visualizer's intensity being
+    /// dragged, are due to be written to the settings file (see [`VOLUME_SAVE_DELAY`]).
     volume_save_due: Option<Instant>,
     /// When the unsaved edits are next due to be stashed in their autosaves ([`AUTOSAVE_INTERVAL`]
     /// after the first edit since the last time), or `None` while nothing has been edited since.
@@ -1994,6 +1994,7 @@ impl App {
                     &self.settings,
                     &self.state.devices,
                     direction,
+                    self.attached[lane_index(direction)].is_some(),
                     &mut self.announced_device[lane_index(direction)],
                 )
             })
@@ -6204,12 +6205,14 @@ fn lane_selection(
 /// announcement is what switches it on. So a saved microphone that is not there yet keeps its
 /// announcement until it is, ranking or not — a USB microphone Windows brings up two seconds after
 /// it has started CrossFX used to stay unprocessed until it was picked by hand. It takes the lane
-/// from nothing. Meanwhile the lane stays off, another microphone there or not: which one CrossFX
+/// from nothing: a lane that is `attached` to any device, or has been sent its own, is on, and is the
+/// list's. Meanwhile the lane stays off, another microphone there or not: which one CrossFX
 /// listens to is the user's choice, and this one is still it.
 fn saved_device_to_announce(
     settings: &Settings,
     devices: &[AudioDevice],
     direction: DeviceDirection,
+    attached: bool,
     announced: &mut Option<String>,
 ) -> Option<UiToAudio> {
     let wanted = settings.device_name(direction);
@@ -6227,7 +6230,7 @@ fn saved_device_to_announce(
     }
     if !listed {
         let ranked = !priority::ranking(settings, direction).is_empty();
-        let lane_is_on = direction == DeviceDirection::Output || announced.is_some();
+        let lane_is_on = direction == DeviceDirection::Output || attached || announced.is_some();
         *announced = (ranked && lane_is_on && !wanted.is_empty()).then(|| wanted.to_owned());
         return None;
     }
@@ -6814,7 +6817,9 @@ impl App {
                 self.settings.visualizer_intensity = *percent;
                 self.state.visualizer_intensity = *percent;
                 state.settings.visualizer_intensity = *percent;
-                self.persist_settings();
+                // A drag reports every step: one write once it has gone on for a while.
+                self.volume_save_due
+                    .get_or_insert_with(|| Instant::now() + VOLUME_SAVE_DELAY);
             }
             A::SetSnowAnimation(on) => {
                 self.settings.snow_animation = Some(*on);
@@ -8465,6 +8470,7 @@ mod tests {
         assert_eq!(app.settings.visualizer_intensity, 300);
         assert_eq!(pane.settings.visualizer_intensity, 300);
         assert_eq!(app.state.effective_visualizer_intensity(), 3.0);
+        assert!(app.volume_save_due.is_some(), "written in a while");
 
         app.handle_settings(&SettingsAction::SetRainbowWordmark(true), &mut pane);
         assert!(app.settings.rainbow_wordmark);
@@ -9953,27 +9959,27 @@ mod tests {
 
         // Not listed yet: nothing to say.
         assert_eq!(
-            saved_device_to_announce(&settings, &without, input, &mut announced),
+            saved_device_to_announce(&settings, &without, input, false, &mut announced),
             None
         );
         // Listed: announced exactly once…
         assert_eq!(
-            saved_device_to_announce(&settings, &with, input, &mut announced),
+            saved_device_to_announce(&settings, &with, input, false, &mut announced),
             Some(UiToAudio::SelectDevice {
                 node_name: "alsa_input.usb-fifine".to_owned(),
                 direction: DeviceDirection::Input,
             })
         );
         assert_eq!(
-            saved_device_to_announce(&settings, &with, input, &mut announced),
+            saved_device_to_announce(&settings, &with, input, false, &mut announced),
             None
         );
         // …and once more after it was unplugged and came back.
         assert_eq!(
-            saved_device_to_announce(&settings, &without, input, &mut announced),
+            saved_device_to_announce(&settings, &without, input, false, &mut announced),
             None
         );
-        assert!(saved_device_to_announce(&settings, &with, input, &mut announced).is_some());
+        assert!(saved_device_to_announce(&settings, &with, input, false, &mut announced).is_some());
     }
 
     #[test]
@@ -9984,7 +9990,13 @@ mod tests {
         let devices = vec![device("fifine", DeviceDirection::Output, true)];
         let mut announced = None;
         assert_eq!(
-            saved_device_to_announce(&settings, &devices, DeviceDirection::Input, &mut announced),
+            saved_device_to_announce(
+                &settings,
+                &devices,
+                DeviceDirection::Input,
+                false,
+                &mut announced
+            ),
             None
         );
         assert!(announced.is_none());
@@ -9997,7 +10009,7 @@ mod tests {
         for direction in DeviceDirection::ALL {
             let mut announced = None;
             assert_eq!(
-                saved_device_to_announce(&settings, &devices, direction, &mut announced),
+                saved_device_to_announce(&settings, &devices, direction, false, &mut announced),
                 None
             );
         }
@@ -10029,6 +10041,7 @@ mod tests {
                     &settings,
                     &devices,
                     direction,
+                    false,
                     &mut announced[lane_index(direction)],
                 )
             })
@@ -10060,7 +10073,13 @@ mod tests {
         )];
         let mut announced = None;
         assert_eq!(
-            saved_device_to_announce(&settings, &devices, DeviceDirection::Input, &mut announced),
+            saved_device_to_announce(
+                &settings,
+                &devices,
+                DeviceDirection::Input,
+                false,
+                &mut announced
+            ),
             None,
             "a detached lane stays detached across a restart"
         );
@@ -10326,7 +10345,7 @@ mod tests {
         settings.set_lane_enabled(IN, false);
         let mut announced = Some("alsa_input.usb-fifine".to_owned());
         assert_eq!(
-            saved_device_to_announce(&settings, &both_devices(), IN, &mut announced),
+            saved_device_to_announce(&settings, &both_devices(), IN, false, &mut announced),
             None
         );
         assert_eq!(announced, None);
@@ -13141,6 +13160,26 @@ mod tests {
         engine.feed(AudioToUi::Devices(late));
         app.poll_audio();
         assert_eq!(select_devices(&engine.take_sent()), [&select(MIC, IN)]);
+    }
+
+    #[test]
+    fn a_running_microphone_lane_is_not_taken_by_the_saved_microphone_coming_back() {
+        // The saved microphone goes while the system decides, which forgets its announcement, and
+        // the user turns to their own list with the lane on another microphone.
+        let mut settings = with_ranked_microphones(&["alsa_input.other", MIC]);
+        settings.follow_system_default = false;
+        let other = vec![device("alsa_input.other", IN, true)];
+        let mut announced = None;
+        assert_eq!(
+            saved_device_to_announce(&settings, &other, IN, true, &mut announced),
+            None
+        );
+        let both = [other, vec![device(MIC, IN, false)]].concat();
+        assert_eq!(
+            saved_device_to_announce(&settings, &both, IN, true, &mut announced),
+            None,
+            "the lane is on: the list decides"
+        );
     }
 
     #[test]

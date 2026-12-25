@@ -275,7 +275,8 @@ sound the Appearance choices are disabled and the original's palette returns.
   Dark menu and tray items are hidden while one is active. `--status` reports the theme drawn and
   the preset (`theme`, `theme_preset`).
 - **Audio visualizer.** Six styles for the Pro view's spectrum strip: Classic, Wave, Spectrum bars,
-  Mirror pulse, LED matrix and Aurora.
+  Mirror pulse, LED matrix and Aurora. **Visualizer intensity**, from 50 to 400 %, says how strongly
+  it moves; the sound does not change.
 - **Festive effects and motion.** Snowfall, a fairy-light garland and a rainbow wordmark can be
   switched on or off. Christmas turns snowfall and garland on by default until you change them.
   They move while sound is active or fading out and ask for no redraws in silence. **Animate

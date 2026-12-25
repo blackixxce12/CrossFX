@@ -2917,6 +2917,7 @@ fn choosing_a_cable_that_is_not_there_leaves_the_microphones_effect_set_up() {
     let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
     let working = InputFacts {
         output_apo: true,
+        capture_registered: true,
         ..base_input_facts()
     };
     let shown = |a: &mut App, path: &InputPath| {
@@ -2962,6 +2963,22 @@ fn choosing_a_cable_that_is_not_there_leaves_the_microphones_effect_set_up() {
         shown(&mut a, &path);
         assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{reason:?}");
     }
+    // Removed by the user's own word with the cable chosen: nothing is due any more.
+    a.settings.audio_input_mode = AudioInputMode::Cable;
+    let removed = InputFacts {
+        capture_registered: false,
+        selected: SelectedMicrophone::Eligible { registered: false },
+        ..working
+    };
+    let path = tell_input(&mut a, &AudioInputMode::Cable, removed).path;
+    shown(&mut a, &path);
+    assert_eq!(stored(&a), "");
+    // Set up again, and due again.
+    a.settings.audio_input_mode = AudioInputMode::Apo;
+    let path = tell_input(&mut a, &AudioInputMode::Apo, working).path;
+    shown(&mut a, &path);
+    assert_eq!(stored(&a), mic_guid);
+    DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
     // A cable that does carry the microphone takes the effect's place, as before.
     a.settings.audio_input_mode = AudioInputMode::Cable;
     let free = InputFacts {
@@ -3610,7 +3627,10 @@ fn the_capture_due_is_unknown_for_a_chosen_cable_that_is_not_there_and_empty_wit
     a.settings.power = true;
     let mut snap = capture_snapshot("none", "not_set_up", None);
     snap.endpoint = Some("{0.0.1.00000000}.{11111111-1111-4111-8111-111111111111}".to_owned());
-    let no_cable = base_input_facts();
+    let no_cable = InputFacts {
+        capture_registered: true,
+        ..base_input_facts()
+    };
     tell_input(&mut a, &AudioInputMode::Cable, no_cable);
     a.receive(AudioToUi::ApoMicrophone(Some(snap.clone())));
     assert_eq!(a.mic_apo_due(), None, "explicit cable without a cable");
