@@ -36,6 +36,9 @@ struct Pc {
     /// The run is killed before the write of this number, counted from 0.
     killed_at: Option<usize>,
     writes: usize,
+    /// The run is killed once this many more changes, of the journal or of a name, have been made:
+    /// also between a name and the journal, where `killed_at` never does.
+    left: Option<usize>,
 }
 
 impl Pc {
@@ -64,6 +67,25 @@ impl Pc {
         self.disk.clone().unwrap_or_default()
     }
 
+    /// Whether the run still lives to make one more change.
+    fn lives(&mut self) -> bool {
+        match &mut self.left {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
+
+    /// A run that is killed after `changes` changes.
+    fn run_cut(&mut self, lanes: &Lanes, wish: Wish, changes: usize) {
+        self.left = Some(changes);
+        self.run(lanes, wish);
+        self.left = None;
+    }
+
     fn run(&mut self, lanes: &Lanes, wish: Wish) -> Outcome {
         let mut journal = self.journal();
         let steps = plan(&journal, &Journal::default(), &self.sides, lanes, wish);
@@ -76,7 +98,7 @@ impl Machine for Pc {
         if self.no_disk {
             return Err("the disk is full".into());
         }
-        if self.killed_at.is_some_and(|at| self.writes > at) {
+        if self.killed_at.is_some_and(|at| self.writes > at) || !self.lives() {
             return Ok(());
         }
         self.log.push("keep".into());
@@ -109,6 +131,9 @@ impl Machine for Pc {
         }
         if let Some(refusal) = self.refuse.get(&(id.to_owned(), what == What::Name)) {
             return Err(refusal.clone());
+        }
+        if !self.lives() {
+            return Ok(());
         }
         self.log.push(format!("write {value}"));
         if self.deaf {
@@ -416,6 +441,55 @@ fn a_run_killed_at_any_write_is_finished_or_undone_by_the_next() {
     }
 }
 
+/// A name that went back and a journal that was not written any more: nobody but CrossFX touched
+/// the device, so it is named again once a lane is back (VI-1).
+#[test]
+fn a_return_cut_off_anywhere_is_not_taken_for_the_user_s_hand() {
+    let both = lanes(Some(WIDE), Some(OUT));
+    for own in ["CABLE In 16ch", "Mine"] {
+        for wish in [NAMES, BARE] {
+            for cut in 0..16 {
+                let mut pc = pc();
+                pc.side(WIDE).name = own.into();
+                let before = pc.all();
+                pc.run(&both, wish);
+                let named = pc.all();
+                pc.run_cut(&Lanes::UNUSED, wish, cut);
+                pc.run(&both, wish);
+                assert_eq!(pc.all(), named, "{own}, cut after {cut}");
+                assert!(pc.journal().entries.iter().all(|e| e.done && !e.users));
+                pc.run(&both, OFF);
+                assert_eq!(pc.all(), before, "{own}, cut after {cut}");
+            }
+        }
+    }
+    // Likewise what a refusal of the second name takes back of the first.
+    for cut in 0..8 {
+        let mut pc = pc();
+        pc.refuse.insert((OUT.into(), true), Refusal::AccessDenied);
+        pc.run_cut(&both, NAMES, cut);
+        pc.refuse.clear();
+        pc.run(&both, NAMES);
+        assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT], "{cut}");
+    }
+}
+
+/// Windows refuses the engine the way back, and the elevated helper does it in its place.
+#[test]
+fn a_name_the_helper_put_back_is_not_taken_for_the_user_s_hand() {
+    let mut pc = pc();
+    let speakers = lanes(Some(WIDE), None);
+    pc.run(&speakers, NAMES);
+    pc.refuse.insert((WIDE.into(), true), Refusal::AccessDenied);
+    let refused = pc.run(&Lanes::UNUSED, NAMES).refused;
+    assert_eq!(refused, Some(Refusal::AccessDenied));
+    assert_eq!(pc.name(WIDE), OUTPUT);
+    pc.refuse.clear();
+    pc.side(WIDE).name = "CABLE In 16ch".into();
+    pc.run(&speakers, NAMES);
+    assert_eq!(pc.name(WIDE), OUTPUT);
+}
+
 #[test]
 fn a_refusal_changes_nothing_and_is_told() {
     let both = lanes(Some(WIDE), Some(OUT));
@@ -547,8 +621,12 @@ fn the_helper_puts_back_what_is_not_told_and_leaves_what_is() {
     let told = CableNames::of(&pc.journal(), &pc.sides, &now).lanes;
     assert_eq!(told.input, Stand::On(mic.clone()));
     assert_eq!(told.output, Stand::Unused);
-    let mut helpers = Journal::default();
-    let steps = plan_thorough(&helpers, &Journal::default(), &pc.sides, &told, NAMES);
+    // Without a record of its own it leaves the name, which only the engine's journal knows.
+    let nobody = Journal::default();
+    assert_eq!(plan_thorough(&nobody, &nobody, &pc.sides, &told, NAMES), []);
+    // The helper gave the names, and the engine's journal has them from it.
+    let mut helpers = pc.journal();
+    let steps = plan_thorough(&helpers, &nobody, &pc.sides, &told, NAMES);
     let mut journal = pc.disk.take();
     carry_out(&mut helpers, steps, &mut pc);
     std::mem::swap(&mut journal, &mut pc.disk);
@@ -585,6 +663,120 @@ fn the_helpers_journal_says_what_a_name_was() {
     carry_out(&mut journal, steps, &mut pc);
     pc.run(&both, OFF);
     assert_eq!(pc.name(WIDE), "Games");
+}
+
+/// Another account of this PC meets the names with no record of what they were: it does not make
+/// one up when its lane leaves the cable, and the first account's names come back whole (VI-2).
+#[test]
+fn a_name_only_guessed_is_not_put_back_by_a_change_of_mode() {
+    let both = lanes(Some(WIDE), Some(OUT));
+    let mut pc = pc();
+    pc.side(WIDE).name = "Mine".into();
+    let before = pc.all();
+    pc.run(&both, BARE);
+    let first = pc.disk.take();
+    pc.run(&both, BARE);
+    let guessed = |pc: &Pc| -> Vec<(What, bool)> {
+        let entries = pc.journal().entries;
+        entries.iter().map(|e| (e.what, e.guessed)).collect()
+    };
+    let (name, adapter) = ((What::Name, true), (What::Adapter, false));
+    assert_eq!(guessed(&pc), [name, name, adapter, adapter]);
+    pc.run(&Lanes::UNUSED, BARE);
+    assert_eq!(names_of(&pc), ["CABLE Input", OUTPUT, INPUT]);
+    assert_eq!(guessed(&pc), [name, name], "still there for the switch");
+    // Back on the cable: nothing to do, and nothing taken for the user's.
+    pc.run(&both, NAMES);
+    assert!(pc.journal().entries.iter().all(|e| e.guessed && !e.users));
+    pc.disk = first;
+    pc.run(&both, BARE);
+    pc.run(&Lanes::UNUSED, BARE);
+    assert_eq!(pc.all(), before);
+
+    // What the helper's journal says is no guess, unless it was one there.
+    for guess in [false, true] {
+        let mut pc = Pc {
+            sides: cable(),
+            ..Pc::default()
+        };
+        pc.run(&both, NAMES);
+        let mut helpers = pc.disk.take().expect("a journal");
+        for entry in &mut helpers.entries {
+            entry.guessed = guess;
+        }
+        let mut journal = Journal::default();
+        let steps = plan(&journal, &helpers, &pc.sides, &both, NAMES);
+        carry_out(&mut journal, steps, &mut pc);
+        assert!(journal.entries.iter().all(|entry| entry.guessed == guess));
+    }
+}
+
+/// Every state two accounts can bring the cable to, each run of either cut off anywhere or not:
+/// a name of the user's is on its device or in a journal that will put it back, and is on the
+/// device again once neither account has a use for the cable. And one account alone never takes
+/// what it did itself for the user's hand (VI-1, VI-2).
+#[test]
+fn two_accounts_cut_off_anywhere_lose_no_name() {
+    const OWN: [(&str, &str); 2] = [(WIDE, "Mine"), (OUT, "Voice")];
+    type State = (Vec<Side>, [Option<Journal>; 2]);
+    let step = |(sides, disks): &State, who: usize, lanes: &Lanes, cut: Option<usize>| -> State {
+        let mut pc = Pc {
+            sides: sides.clone(),
+            disk: disks[who].clone(),
+            left: cut,
+            ..Pc::default()
+        };
+        pc.run(lanes, NAMES);
+        let mut disks = disks.clone();
+        disks[who] = pc.disk;
+        (pc.sides, disks)
+    };
+    let own = |sides: &[Side]| -> bool {
+        OWN.iter()
+            .all(|(id, name)| sides.iter().any(|s| s.id == *id && s.name == *name))
+    };
+    // For two accounts one lane is enough: the sides do not meet, and both make 1600 states.
+    let speakers = lanes(Some(WIDE), None);
+    let both = lanes(Some(WIDE), Some(OUT));
+    for (accounts, named) in [(1, &both), (2, &speakers)] {
+        let mut sides = cable();
+        for side in &mut sides {
+            if let Some((_, name)) = OWN.iter().find(|(id, _)| *id == side.id) {
+                side.name = (*name).into();
+            }
+        }
+        let mut states: Vec<State> = vec![(sides, [None, None])];
+        let mut at = 0;
+        while at < states.len() {
+            let state = states[at].clone();
+            at += 1;
+            let entries = || state.1.iter().flatten().flat_map(|j| &j.entries);
+            for (id, name) in OWN {
+                let kept = state.0.iter().any(|s| s.id == id && s.name == name)
+                    || entries().any(|e| e.id == id && e.before == name && !e.users && !e.guessed);
+                assert!(kept, "{name} is lost: {state:?}");
+            }
+            if accounts == 1 {
+                assert!(entries().all(|e| !e.users && !e.guessed), "{state:?}");
+            }
+            let mut done = state.clone();
+            for who in 0..accounts {
+                done = step(&done, who, &Lanes::UNUSED, None);
+            }
+            assert!(own(&done.0), "{state:?} ends as {done:?}");
+            for who in 0..accounts {
+                for lanes in [named, &Lanes::UNUSED] {
+                    for cut in (0..6).map(Some).chain([None]) {
+                        let next = step(&state, who, lanes, cut);
+                        if !states.contains(&next) {
+                            states.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(at > 5 * accounts, "{at} states");
+    }
 }
 
 #[test]
@@ -699,6 +891,12 @@ fn a_journal_of_a_later_version_or_none_reads() {
     assert_eq!(Journal::parse(text).map(|j| j.entries.len()), Ok(1));
     assert_eq!(Journal::parse(""), Ok(Journal::default()));
     assert!(Journal::parse("entries = 3").is_err());
+    // A guess is said only where there is one.
+    let mut journal = Journal::parse(text).expect("a journal");
+    assert!(!journal.render().expect("text").contains("guessed"));
+    journal.entries[0].guessed = true;
+    let text = journal.render().expect("text");
+    assert_eq!(Journal::parse(&text), Ok(journal));
     assert_eq!(Journal::default().render(), None);
 }
 

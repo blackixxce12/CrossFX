@@ -17,14 +17,20 @@
 //!
 //! - what a property held is in the journal, on the disk, **before** it is written ([`carry_out`]);
 //!   a run that ends in between leaves an entry that is not `done`, and the next goes on from it;
+//!   an entry is likewise no longer `done` before its name goes back, so that a run cut off there
+//!   is not taken for the user's own hand;
 //! - a name that is neither what CrossFX wrote nor what it found is the user's: it is left, and
 //!   left for good until the switch is turned on anew;
+//! - a name that was CrossFX's already when this account came to it, with no record of what it had
+//!   been, may be another account's doing, whose journal cannot be read and may hold a name of the
+//!   user's. The driver's own name is then only a guess ([`Entry::guessed`]), and is written when
+//!   the switch is turned off or CrossFX is removed, not when a lane leaves the cable;
 //! - a name that is refused undoes the ones given before it, so a cable never keeps half its names;
 //! - only a side a lane of CrossFX uses is named ([`Lanes`]): the way in the speakers' lane listens
 //!   on, and the way out of the microphone's cable. "CrossFX Input" on the speakers' cable would be
 //!   a microphone that gives the PC's sound to a call, and "CrossFX Output" on the microphone's an
 //!   output that plays into the voice. The cable's other endpoints keep VB-Audio's names;
-//! - the name goes back once a lane has no use for the cable ([`Stand::Unused`]: the APO mode,
+//! - a recorded name goes back once a lane has no use for the cable ([`Stand::Unused`]: the APO mode,
 //!   FxSound's driver), and not before that is known ([`Stand::Unknown`]): names that went and came
 //!   with every start would lose the programs that remember a device by its name.
 //!
@@ -305,12 +311,17 @@ pub struct Entry {
     pub before: String,
     /// What CrossFX wrote.
     pub after: String,
-    /// The write was read back. An entry without it was cut off, or refused.
+    /// The write was read back. An entry without it was cut off, or refused, or its name is on its
+    /// way back.
     #[serde(default)]
     pub done: bool,
     /// The user has changed it since: theirs.
     #[serde(default)]
     pub users: bool,
+    /// `before` is what VB-CABLE's driver calls the endpoint, for want of any record: another
+    /// account's journal may know better. Never of the adapter's name, which nobody can choose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
     /// [`Side::installed`] when it was written.
     #[serde(default)]
     pub installed: u64,
@@ -348,6 +359,12 @@ impl Journal {
     fn entry(&self, id: &str, what: What) -> Option<&Entry> {
         self.entries
             .iter()
+            .find(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))
+    }
+
+    fn entry_mut(&mut self, id: &str, what: What) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
             .find(|entry| entry.what == what && entry.id.eq_ignore_ascii_case(id))
     }
 
@@ -427,22 +444,23 @@ fn factory_adapter(side: &Side, sides: &[Side]) -> String {
 }
 
 /// What `what` of `side`, which carries CrossFX's, was: by `elsewhere`, or for VB-CABLE, whose
-/// names are known, its driver's. `None` where nobody can say.
+/// names are known, its driver's; and whether that is a guess ([`Entry::guessed`]). `None` where
+/// nobody can say.
 fn unrecorded(
     side: &Side,
     sides: &[Side],
     what: What,
     journal: &Journal,
     elsewhere: &Journal,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let recorded = elsewhere
         .entry(&side.id, what)
         .filter(|entry| entry.after == side.now(what));
     if let Some(entry) = recorded {
-        return Some(entry.before.clone());
+        return Some((entry.before.clone(), entry.guessed));
     }
     side.standard.then(|| match what {
-        What::Adapter => factory_adapter(side, sides),
+        What::Adapter => (factory_adapter(side, sides), false),
         What::Name => {
             let others = sides.iter().filter(|other| {
                 other.id != side.id
@@ -457,7 +475,8 @@ fn unrecorded(
                     .to_owned()
             };
             let others: Vec<String> = others.map(had).collect();
-            factory_name(side.direction, others.iter().map(String::as_str)).to_owned()
+            let name = factory_name(side.direction, others.iter().map(String::as_str));
+            (name.to_owned(), true)
         }
     })
 }
@@ -498,6 +517,10 @@ pub fn plan(
         };
         let now = side.now(entry.what);
         if now == entry.after {
+            if wished && entry.guessed {
+                // Another account's, for all that is known here, and what it was is in its journal.
+                continue;
+            }
             back.push(Step::PutBack {
                 id: entry.id.clone(),
                 what: entry.what,
@@ -576,7 +599,7 @@ fn step(
         }
         // CrossFX's already, and this user's journal does not say since when: the elevated helper's
         // work, another account's, or a journal that was lost.
-        let before = unrecorded(side, sides, what, journal, elsewhere)?;
+        let (before, guessed) = unrecorded(side, sides, what, journal, elsewhere)?;
         return Some(Step::Note(Entry {
             id: side.id.clone(),
             what,
@@ -584,6 +607,7 @@ fn step(
             after: now.to_owned(),
             done: true,
             users: false,
+            guessed,
             installed: side.installed,
         }));
     };
@@ -616,9 +640,9 @@ fn step(
 }
 
 /// [`plan`], and every name of CrossFX's that `wish` and `lanes` do not ask for put back though the
-/// journal does not have it — VB-CABLE's own names where neither journal says what it was. For the
-/// uninstall, after which nobody would put them back, and for the helper, which the user has
-/// started for just that.
+/// journal does not have it. For the uninstall, after which nobody would put them back, and for the
+/// helper, which the user has started for just that. Where neither journal says what a name was it
+/// is VB-CABLE's own, but only once `wish` asks for no names ([`Entry::guessed`]).
 #[must_use]
 pub fn plan_thorough(
     journal: &Journal,
@@ -639,7 +663,8 @@ pub fn plan_thorough(
             if !ours || stays || journal.entry(&side.id, what).is_some() {
                 continue;
             }
-            if let Some(before) = unrecorded(side, sides, what, journal, elsewhere) {
+            let had = unrecorded(side, sides, what, journal, elsewhere);
+            if let Some((before, _)) = had.filter(|(_, guessed)| !(*guessed && wish.wants(what))) {
                 steps.push(Step::PutBack {
                     id: side.id.clone(),
                     what,
@@ -738,15 +763,19 @@ pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Mach
                 what,
                 after,
                 before,
-            } => match put_back(&id, what, &after, &before, machine) {
-                Ok(changed) => {
-                    journal.remove(&id, what);
-                    let _ = machine.keep(journal);
-                    outcome.changes.extend(changed);
+            } => {
+                unsettle(journal, [(id.as_str(), what)], machine);
+                match put_back(&id, what, &after, &before, machine) {
+                    Ok(changed) => {
+                        journal.remove(&id, what);
+                        let _ = machine.keep(journal);
+                        outcome.changes.extend(changed);
+                    }
+                    // The entry stays, for another try — or for the helper's, whose work is then
+                    // not the user's hand either.
+                    Err(refusal) => outcome.refused = outcome.refused.or(Some(refusal)),
                 }
-                // The entry stays, for another try.
-                Err(refusal) => outcome.refused = outcome.refused.or(Some(refusal)),
-            },
+            }
             Step::Set {
                 id,
                 what,
@@ -763,6 +792,10 @@ pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Mach
                     after: value,
                     done: false,
                     users: false,
+                    // One name of CrossFX's for another tells nothing new of what it was.
+                    guessed: earlier
+                        .as_ref()
+                        .is_some_and(|earlier| earlier.guessed && earlier.after == now),
                     installed,
                 };
                 match set(journal, entry, &now, machine) {
@@ -783,6 +816,26 @@ pub fn carry_out(journal: &mut Journal, steps: Vec<Step>, machine: &mut dyn Mach
     }
     prune(journal);
     outcome
+}
+
+/// Have the journal say that these names are going back, before they do: a run cut off between the
+/// name and the journal would else leave what looks like the user's own change back, and CrossFX
+/// would never name that device again. A journal that cannot be written keeps no name from going
+/// back: what it was matters more than what CrossFX calls it.
+fn unsettle<'a>(
+    journal: &mut Journal,
+    going: impl IntoIterator<Item = (&'a str, What)>,
+    machine: &mut dyn Machine,
+) {
+    let mut changed = false;
+    for (id, what) in going {
+        if let Some(entry) = journal.entry_mut(id, what) {
+            changed |= std::mem::replace(&mut entry.done, false);
+        }
+    }
+    if changed {
+        let _ = machine.keep(journal);
+    }
 }
 
 /// Write `before` where `after` stands. Nothing to change where it no longer does.
@@ -894,6 +947,10 @@ fn undo(
     given: Vec<(Change, Option<Entry>)>,
     machine: &mut dyn Machine,
 ) {
+    let going = given
+        .iter()
+        .map(|(change, _)| (change.id.as_str(), change.what));
+    unsettle(journal, going, machine);
     for (change, earlier) in given.into_iter().rev() {
         if put_back(&change.id, change.what, &change.to, &change.from, machine).is_ok() {
             restore_entry(journal, &change.id, change.what, earlier);
