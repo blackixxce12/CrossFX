@@ -2950,29 +2950,32 @@ allows it, and by CrossFX otherwise.
   1–16 kHz, `hp_hz` 20–1000 Hz, `lp_hz` 2–20 kHz (bypassed at or above 19.5 kHz) and
   `stereo_width` 0–2 (0 mono, 1 natural, 2 wide); the seventh slider is the existing strength
   (`speed_reverb_strength`, 10–100 %). **Reset reverb defaults** puts the type's defaults back.
-  The default Hall resolves through the calibrated legacy mapping and is bit-for-bit the 1.1 Hall
-  (`ModeReverb::Hall`); any other choice is a resolved `ModeReverb::Custom` snapshot. Switching
+  The default Hall resolves through the calibrated mapping of 1.1, whose strength also moves the
+  tail's length (`ModeReverb::Hall`); any other choice is a resolved `ModeReverb::Custom` snapshot.
+  At 50 % the two are the same sound (`tests/hall.rs`). Switching
   type and slider changes glide without a click (`hall.rs`), and every type, including the former
   Hall, has its tail gone within 0.4 s when the mode or reverb is turned off (0.3 s fade plus the
   ramp, `STOPPED_SECONDS`; before 1.2 the calibrated Hall rang for about 4 s). Presets and their
   sound are unchanged. The local server's `/v1/state` reverb object carries the resolved type and
   all seven values (`algorithm`, `strength`, `pre_ms`, `hp_hz`, `lp_hz`, `damp_hz`, `rt60_s`,
-  `wet_db`, `stereo_width`) and browser script revision 7 follows them in the tab, with
+  `wet_db`, `stereo_width`) and browser script revision 8 follows them in the tab, with
   cost-based impulse rebuild throttling and the 0.4 s tail. The APO blob's v1.1 extension carries
   the same resolved payload for a Custom type while keeping v1.0 readers and minimal minor encoding
   compatible; a custom type is applied only with a fresh Processing heartbeat and applied minor 1
   (the shipping DLL understands it), otherwise status `speed_mode.reverb` is `unavailable` with
   reason `apo_cannot_apply_reverb` and the page's own reverb plays meanwhile. The default Hall and
   Off stay on the frozen v1.0 blob.
-- **The four types besides the Hall (1.3.0)** run `Hall::tick_voiced`: the same tank with a second,
-  slower pair of modulators on its other two all-passes (0.55 and 0.75 Hz), a tap of the diffused
-  input that starts the sound when the pre-delay ends, three or four output all-passes per side,
-  and, for Room, nine early reflections per side read from the pre-delay ring (`ROOM_REFLECTIONS`,
-  shared with the script; a test compares the two tables). Their low-pass is prewarped
-  (`wet_low_pass`), so its −3 dB point is the slider's at every rate; the Hall keeps
-  `calc_butterworth_lowpass`. `tests/hall_exact.rs` holds both Halls, the calibrated one and the one
-  with its sliders moved, to what they played before 1.3.0: bit for bit on Windows x86-64, by a
-  projection of the output elsewhere.
+- **All five types (1.3.0)** run `Hall::tick`: the tank with a second pair of modulators on its
+  other two all-passes (0.55 and 0.75 Hz), a tap of the diffused input that starts the sound when
+  the pre-delay ends, three or four output all-passes per side, and, for Room, nine early
+  reflections per side read from the pre-delay ring (`ROOM_REFLECTIONS`, shared with the script; a
+  test compares the two tables). The Hall reads its modulated second all-passes through four points
+  instead of two, which costs its highs nothing (`Geometry::ap_cubic`). The low-pass of the four
+  others is prewarped (`wet_low_pass`), so its −3 dB point is the slider's at every rate; the Hall
+  keeps `calc_butterworth_lowpass`, since a saved setting would sound brighter otherwise.
+  `tests/hall_exact.rs` holds both Halls, the calibrated one and the one with its sliders moved, to
+  what 1.3.0 was made to play: bit for bit on Windows x86-64, by a projection of the output
+  elsewhere.
 - **Before a script has connected,** while `script_seen` in `browser.toml` is 0 and no script polls,
   Slowed, Speed and Slowed + Reverb are greyed in the title bar, the Lite view's menu and both
   trays. A click on one in the window or the Lite menu does not choose it: the window says at once,

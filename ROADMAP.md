@@ -27,7 +27,8 @@ rooms only; reports from real speakers, subwoofers and measurement microphones a
 
 Shipped in CrossFX 1.3.0: keep the original pitch, speeds of 0.25–4×, rules for sites set only in
 CrossFX, keys on the page with speed-up while held, an A–B repeat, a CFX badge with a panel, and
-reverb at normal and faster speeds. Everything new is off by default.
+reverb at normal and faster speeds. Everything new is off by default. All five reverbs begin sooner
+and ring less, and Hall, the default, keeps its length, loudness and tone.
 
 ### Smaller things
 
