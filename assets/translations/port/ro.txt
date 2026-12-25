@@ -758,7 +758,7 @@ countries: ro
 "Likely off while set up" = "Probabil oprită în timpul configurării"
 "Not available; needs a cable" = "Indisponibil; este nevoie de un cablu"
 "PC sound" = "Sunet PC"
-"Process the microphone through a virtual cable (VB-CABLE). Choose in Settings > Experimental > Audio input." = "Procesează microfonul prin cablu virtual (VB-CABLE). Alege în Setări > Experimental > Intrarea audio."
+"Process the microphone through a virtual cable (VB-CABLE). Choose in Settings > Experimental > Audio input." = "Procesează microfonul prin cablu virtual (VB-CABLE). Alege în Setări > Experimental > Intrare audio."
 "Remove CrossFX's microphone effect now? Windows asks for administrator permission; recording stops briefly." = "Elimini efectul de microfon CrossFX acum? Windows cere permisiuni de administrator; înregistrarea se oprește scurt."
 "Restore CrossFX's microphone effect now? Windows asks for administrator permission; recording may stop briefly." = "Restaurezi efectul de microfon CrossFX acum? Windows cere permisiuni de administrator; înregistrarea se poate opri scurt."
 "Set up CrossFX's microphone effect now? Windows asks for administrator permission; recording may stop briefly." = "Configurezi efectul de microfon CrossFX acum? Windows cere permisiuni de administrator; înregistrarea se poate opri scurt."

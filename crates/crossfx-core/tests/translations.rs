@@ -1162,6 +1162,81 @@ fn every_port_table_is_written_in_its_own_languages_letters() {
     );
 }
 
+/// The labels an English sentence sends the reader to: every step of each `Settings > …` that is
+/// CrossFX's own (not Windows') and a string of the interface, and a button named in quotes.
+fn labels_named_in<'a>(key: &'a str, labels: &BTreeSet<&'a str>) -> Vec<&'a str> {
+    let mut named = Vec::new();
+    for (at, _) in key.match_indices("Settings > ") {
+        if key[..at].ends_with("Windows ") {
+            continue;
+        }
+        for step in key[at..].split(" > ") {
+            // The last step runs on into the sentence: the longest label it begins with.
+            let label = labels
+                .iter()
+                .filter(|label| {
+                    step.strip_prefix(**label).is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_none_or(|next| !next.is_alphanumeric())
+                    })
+                })
+                .max_by_key(|label| label.len());
+            match label {
+                Some(label) => named.push(*label),
+                None => break,
+            }
+            if label.is_none_or(|label| label.len() < step.len()) {
+                break;
+            }
+        }
+    }
+    if key.contains("“Install driver”") {
+        named.push("Install driver");
+    }
+    named
+}
+
+#[test]
+fn a_sentence_names_the_settings_and_buttons_as_they_are_labelled_in_every_language() {
+    // Up to 1.2.2 the hints of nine languages sent the reader to a "Settings" or a page the menu
+    // calls something else, and those of six to a button "Install driver" under another name.
+    // `{-}` is where a label may be broken.
+    let plain = |text: &str| text.replace("{-}", "").to_lowercase();
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    for table in &tables() {
+        let labels: BTreeSet<&str> = table
+            .entries
+            .keys()
+            .map(String::as_str)
+            .filter(|key| key.len() > 2 && !key.ends_with(':'))
+            .collect();
+        for (key, value) in &table.entries {
+            for label in labels_named_in(key, &labels) {
+                checked += 1;
+                let own = table.get(label).unwrap_or_default();
+                if !plain(value).contains(&plain(own.trim_end_matches('…'))) {
+                    problems.push(format!(
+                        "{}: {label:?} is {own:?}, not so in {value:?}",
+                        table.code()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 29 * 20,
+        "only {checked} labels found in the sentences"
+    );
+    assert!(
+        problems.is_empty(),
+        "{} sentences name a label otherwise:\n  {}",
+        problems.len(),
+        problems.join("\n  ")
+    );
+}
+
 #[test]
 fn a_string_that_ends_in_a_space_keeps_the_space_in_every_language() {
     // `"Output: "` and `"Preset: "` are followed by a name — in the tray tooltip and in the
