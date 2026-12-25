@@ -63,6 +63,8 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
   the playback device it takes the computer's sound from is called **CrossFX Output** and the
   microphone it feeds **CrossFX Input**. Settings > Audio > **Cable names…** puts the old names
   back; so do leaving the cable for another mode and uninstalling. A name you gave yourself stays.
+  The names change on every move between the cable and APO or the driver: choose the device again
+  in programs that remember it by its name.
 - **An APO item in the installers.** Setup.exe and the `.msi` let you choose whether to install the
   output effect, grey with the reason where it cannot run. Silent installs: `/MERGETASKS="apo"` or
   `"!apo"`, and `APOCHOICE=on` or `off`. The microphone effect is still set up in Settings.
@@ -81,7 +83,8 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
   set a speed again.
 - **Animate without sound too** (Settings > Appearance), off by default: snow, the garland and the
   rainbow wordmark move in silence and with the power off, but not while the window is minimised,
-  hidden or behind the lock screen. **Less motion** still turns them off.
+  hidden or behind the lock screen (on Linux, a locker that does not tell logind, such as i3lock,
+  is not noticed). **Less motion** still turns them off.
 
 ### Changed
 - **The microphone effect takes 1–8 channels at 8–384 kHz** (1.2 took 1–2 channels at
@@ -137,6 +140,10 @@ mode itself; [ROADMAP.md](ROADMAP.md) has the rest.
   the log or diagnostics; `--status`, `--watch` and the tray show the microphone as processing
   while the effect works; `--self-test` reports a broken output effect beside a sound microphone
   one; and the assistant's changes are checked against the equalizer you hear.
+- **Settings are no longer lost over one damaged calibration key.** Setting that part anew wrote
+  the key twice, and the next start began with the defaults. The new value now takes its place.
+- **Translations.** Thirty-nine strings of the Bosnian translation, most of them about
+  calibration, were in another language, and the Croatian “Audio” was in Hungarian.
 
 ## [1.2.2] - 2026-12-22
 

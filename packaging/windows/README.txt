@@ -65,7 +65,9 @@ microphone's lane uses is called "CrossFX Input"; its other devices keep VB-Audi
 CrossFX says so once, with the old name. Settings > Audio > Cable names... switches this off; a
 second switch there, off and not recommended, also hides "(VB-Audio Virtual Cable)". A name you
 gave a device yourself is left alone, and an old name comes back when its lane no longer needs
-the cable and when CrossFX is uninstalled.
+the cable and when CrossFX is uninstalled. The names change on every move between the cable
+and the APO or the FxSound driver: choose the device again in programs that remember it by
+its name.
 
 APPEARANCE
 
@@ -78,7 +80,8 @@ change them; snow and garland animate only while sound is active or fading out a
 redraws in silence, unless "Animate without sound too" (off by default) is on, which keeps them
 moving in silence and with the power off, but not while the window is minimised, in the tray or
 behind the lock screen. "Less motion" turns snow, garland and the rainbow wordmark off and uses the
-Classic visualizer. CrossFX draws the window's frame and shadow itself.
+Classic visualizer. CrossFX draws the window's frame and shadow itself; a click on the shadow
+goes to CrossFX and does nothing.
 The seven community colour schemes keep their names and are adapted from Nord
 by Sven Greb (MIT), Gruvbox by Pavel Pertsev (MIT), Dracula by Zeno Rocha and the Dracula Theme
 contributors (MIT), Tokyo Night by Folke Lemaitre (Apache-2.0), Rosé Pine by Rosé Pine (MIT),
@@ -485,9 +488,10 @@ Normal or Speed; "Sites", up to 64 sites with a speed mode of their own, whateve
 in (a rule covers the site's subdomains and its players embedded in other pages; none applies with
 the power off); and, on pages with a player, keys for slower, faster, normal speed, holding a
 speed and repeating a part from A to B (one key, alone or with Shift; none is set until you set
-it) and a CFX badge. While there is a rule, the script sends CrossFX, on this computer only, a
-keyed fingerprint of the site's name, from which CrossFX can tell only whether that site has a
-rule. From a command line, --speed-rate sets a mode's speed and --keep-pitch=on keeps the pitch.
+it) and a CFX badge (not shown over a single video that is itself in full screen). While there
+is a rule, the script sends CrossFX, on this computer only, a keyed fingerprint of the site's
+name, from which CrossFX can tell only whether that site has a rule. From a command line,
+--speed-rate sets a mode's speed and --keep-pitch=on keeps the pitch.
 
 Slowed + Reverb offers five reverb types in Settings > Browser: Room, Hall (default), Plate,
 Ambient and Cathedral, each with its own defaults, and seven controls: strength (10-100 %),
@@ -828,7 +832,8 @@ CrossFX; пока играет что-то ещё, сменить шаблон �
 Аудио > Имена кабеля…» (Cable names…) это выключает; второй переключатель там, по умолчанию
 выключенный и не рекомендуемый, убирает и «(VB-Audio Virtual Cable)». Имя, которое вы дали
 устройству сами, не меняется, а прежнее имя возвращается, когда его тракту кабель больше не
-нужен, и при удалении CrossFX.
+нужен, и при удалении CrossFX. Имена меняются при каждом переходе между кабелем и APO или
+драйвером FxSound: в программах, которые запоминают устройство по имени, выберите его заново.
 
 ОФОРМЛЕНИЕ
 
@@ -843,7 +848,7 @@ Everforest и «Рождество»), шесть стилей визуализ�
 тишине, и при выключенном питании, но не тогда, когда окно свёрнуто, в трее или за экраном
 блокировки. «Меньше движения» отключает
 снег, гирлянду и радужный логотип и включает классический визуализатор. Рамку и тень окна рисует
-сам CrossFX. Семь тем по чужим схемам
+сам CrossFX; щелчок по тени достаётся CrossFX и ничего не делает. Семь тем по чужим схемам
 сохраняют свои названия и сделаны по палитрам Nord (Sven Greb, MIT), Gruvbox (Pavel Pertsev, MIT),
 Dracula (Zeno Rocha и участники Dracula Theme, MIT), Tokyo Night (Folke Lemaitre, Apache-2.0),
 Rosé Pine (Rosé Pine, MIT), Kanagawa (Tommaso Laurenzi, MIT) и Everforest (sainnhe, MIT); их
@@ -1273,7 +1278,8 @@ ScriptCat пользовательские скрипты: about:addons > Script
 режиме ни был CrossFX (правило действует и на поддомены и на плееры сайта, встроенные в другие
 страницы; при выключенном питании правил нет); а на страницах с плеером — клавиши «медленнее»,
 «быстрее», «обычная скорость», «удерживать скорость» и повтор отрезка от A до B (одна клавиша, сама
-или с Shift; пока вы их не задали, их нет) и значок CFX. Пока есть хотя бы одно правило, скрипт
+или с Shift; пока вы их не задали, их нет) и значок CFX (над одиночным видео, развёрнутым на весь
+экран само, его нет). Пока есть хотя бы одно правило, скрипт
 передаёт CrossFX, только внутри этого компьютера, отпечаток имени сайта с ключом, по которому
 CrossFX может узнать лишь, есть ли для сайта правило. Из командной строки скорость режима задаёт
 --speed-rate, а --keep-pitch=on сохраняет высоту звука.

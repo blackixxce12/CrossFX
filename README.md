@@ -281,8 +281,11 @@ sound the Appearance choices are disabled and the original's palette returns.
   They move while sound is active or fading out and ask for no redraws in silence. **Animate
   without sound too**, off by default, keeps them moving in silence and with the power off, at
   about thirty frames a second, and at none while the window is minimised, hidden to the tray or
-  behind the lock screen. **Less motion** turns snow, the garland and the rainbow wordmark off,
-  whatever that switch says, and keeps the Classic visualizer.
+  behind the lock screen (on Linux, a locker that does not tell logind, such as i3lock, is not
+  noticed). **Less motion** turns snow, the garland and the rainbow wordmark off, whatever that
+  switch says, and keeps the Classic visualizer.
+- **The window's edge on Windows.** CrossFX draws the window's thin edge and narrow shadow
+  itself. A click on the shadow, five points round the window, goes to CrossFX and does nothing.
 
 ## Sound modes on Windows
 
@@ -340,6 +343,8 @@ entry does.
   Audio > **Cable names…** puts the old names back (or hides "(VB-Audio Virtual Cable)" too, which
   is off and not recommended). CrossFX puts them back itself when it no longer needs the cable
   (APO or driver mode) and when it is uninstalled, and leaves a name you gave yourself alone.
+  The names change on every move between the cable and APO or the driver, also when CrossFX falls
+  back to the cable by itself: choose the device again in programs that remember it by its name.
   Where Windows lets only an administrator rename a device, the window asks for that.
 - **Spatial sound goes on one device.** Settings > Audio > Device effects… says where to switch
   Windows Sonic, Dolby Atmos or another spatial sound on: at the speakers you hear, and off at the
@@ -733,7 +738,9 @@ of the script, which Settings > Browser offers as an update.
   page where a player is, for that tab only. No key is set until you set one (**Use suggested
   keys** offers Shift+Z, X, C, V, B).
 - **CFX badge:** a small button on pages with a player that shows the current speed and opens the
-  speed and repeat controls for that tab. Pages can see it, and so tell that CrossFX is installed.
+  speed and repeat controls for that tab. In full screen it stays over a site's player or a whole
+  page, but it is not shown over a single video that is itself in full screen. Pages can see it,
+  and so tell that CrossFX is installed.
 
 **Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey** in
 the title bar, the Lite view's menu and the tray. A click on one does not choose it: CrossFX says
