@@ -21,6 +21,25 @@
 //! setting and the browser script use too; the pre-delay, the high-pass and the damping come from
 //! the [`HallTuning`] the stage is built with (`CROSSFX_HALL_TUNE`, read once per process).
 //!
+//! # The four other types
+//!
+//! Room, Plate, Ambient and Cathedral run the same tank at their own lengths and diffusion, and
+//! since 1.3.0 a frame of their own around it (`Hall::tick_voiced`; the Hall, calibrated or with
+//! touched sliders, keeps the path above bit for bit, which `tests/hall_exact.rs` holds):
+//!
+//! ```text
+//! … → pre-delay ─┬→ 4 input diffusers ─┬→ tank, all 4 of its all-passes modulated ─→ 7 taps ─┐
+//!                │                     └→ × onset ───────────────────────────────────────────┴→ +
+//!                │                         + → 3 or 4 output diffusers per side ─→ + → low-pass → wet
+//!                └→ the Room's 9 early reflections per side ──────────────────────┘
+//! ```
+//!
+//! The tap from in front of the tank makes the sound begin when the pre-delay ends; the output
+//! diffusers blur Dattorro's single first arrivals and change neither spectrum nor decay; the
+//! second modulator keeps the resonances from ringing. Their low-pass cuts where its slider says
+//! at every rate (`wet_low_pass`), and their level follows the Hall's over the time slider
+//! (`Level`).
+//!
 //! # Switching
 //!
 //! - **Engage** ([`Hall::set_mode`] with [`ModeReverb::Hall`]): the tank is emptied before it next
@@ -80,7 +99,8 @@
 //! touched in an audio callback. A rate change re-slices it. Clearing it is deferred to the next
 //! block the stage runs, and covers only as much of it as has been written since it was last
 //! clear: a reset of a stage that never engaged writes nothing. Nothing per sample allocates, locks, divides or calls
-//! a transcendental function: the two LFOs are one rotating phasor, renormalised once a block;
+//! a transcendental function (but for the width matrix's norm, a root, while that slider moves):
+//! each pair of LFOs is one rotating phasor, renormalised once a block;
 //! the decay's glide and the gate's bookkeeping run once a block. The crate forbids `unsafe`, so
 //! there is no flush-to-zero: [`DENORM_BIAS`] on the tank's input keeps every recursion above the
 //! subnormal range, as [`super::Ambience`] does, and the high-pass carries the biquad's own bias.
@@ -131,17 +151,23 @@ pub const SWITCH_FADE_SECONDS: Real = 0.050;
 /// `DSP_DENORM_BIAS`, the value [`super::Ambience`] adds to its tank's input for the same reason.
 pub const DENORM_BIAS: Real = 1.0e-36;
 
+/// The four types' own bias, −480 dBFS. A short tail falls all the way to the bias, and there two
+/// neighbours in a line differ by a last bit or by nothing: of 1e-30 a last bit is 1e-37, and the
+/// interpolation's fraction of it is subnormal. Of this one it is far from that.
+const VOICED_BIAS: Real = 1.0e-24;
+
 /// The rate Dattorro gives his sample counts at.
 const DATTORRO_RATE: f64 = 29_761.0;
 
 /// The longest pre-delay the legacy tuning can ask for, ms: what the PRE line is sized for.
 const PRE_DELAY_MAX_MS: f64 = 30.0;
-/// Longest custom pre-delay, ms: what the separate pre-delay ring is sized for.
+/// Longest custom pre-delay, ms: what the separate pre-delay ring is sized for, with
+/// [`REFLECTIONS_MAX_MS`] on top.
 const CUSTOM_PRE_DELAY_MAX_MS: f64 = 200.0;
 /// Largest delay scale among the five types: caps every tank line in the arena.
 const TANK_SCALE_MAX: f64 = 1.08;
-/// Largest modulation-depth factor among the five types.
-const MOD_SCALE_MAX: f64 = 1.60;
+/// Largest modulation-depth factor among the five types, of either pair of all-passes.
+const MOD_SCALE_MAX: f64 = 1.00;
 /// Calibrated relation between the Hall's decay coefficient and RT60: `rt60 ≈ K / -ln(decay)`
 /// (at decay 0.60, K = 0.5108 × 2.64 ≈ 1.3486). Each profile carries its own calibrated K.
 const HALL_RT60_K: f64 = 1.348_6;
@@ -161,6 +187,13 @@ const DECAY_DIFFUSION_1: Real = 0.70;
 const EXCURSION_MS: f64 = 0.54;
 /// The modulation's rate, Hz; the two all-passes run in quadrature.
 const LFO_HZ: f64 = 0.8;
+/// The four types' own modulation, Hz: slow and shallow, on all four of the tank's all-passes, so
+/// that no resonance stands still long enough to ring and none swings far enough to be heard as a
+/// wobble. The second pair turns at another rate, so the two never fall into step.
+const VOICED_LFO_HZ: f64 = 0.55;
+const VOICED_LFO_2_HZ: f64 = VOICED_LFO_HZ * 1.37;
+/// Their depth on decay diffusion 1, as a share of [`EXCURSION_MS`].
+const VOICED_MOD_SCALE: f64 = 0.5;
 /// The tank's first delays, ms (Dattorro's 4453 / 4217).
 const TANK_DELAY_1_MS: [f64; 2] = [149.627, 141.697];
 /// The tank's second all-passes, ms (Dattorro's 1800 / 2656).
@@ -195,7 +228,23 @@ const DD2: usize = 9;
 const D3: usize = 10;
 const AP8: usize = 11;
 const D4: usize = 12;
-const NUM_LINES: usize = 13;
+/// The four types' output diffusers, left and right by turns; the Hall leaves them empty.
+const FRONT: usize = 13;
+const FRONT_STAGES: usize = 4;
+const NUM_LINES: usize = FRONT + 2 * FRONT_STAGES;
+
+/// One output diffuser: its length on the left and on the right, ms, and its coefficient.
+type FrontStage = (f64, f64, Real);
+
+/// The output diffusers of the types whose sound starts at once.
+const SHORT_FRONT: [FrontStage; 3] = [(1.31, 1.73, 0.6), (3.37, 2.83, 0.6), (6.11, 7.27, 0.6)];
+/// Of the two that open slowly.
+const LONG_FRONT: [FrontStage; FRONT_STAGES] = [
+    (1.31, 1.73, 0.6),
+    (3.37, 2.83, 0.6),
+    (8.11, 9.27, 0.6),
+    (17.9, 19.7, 0.5),
+];
 
 /// Dattorro's output taps at 29 761 Hz, `(line, samples, sign)`: seven per side, each side read
 /// mostly from the other half of the tank, which is what decorrelates the two.
@@ -217,6 +266,40 @@ const RIGHT_TAPS: [(usize, f64, Real); 7] = [
     (AP8, 335.0, -1.0),
     (D4, 121.0, -1.0),
 ];
+
+/// One early reflection: when it arrives after the pre-delay, ms, and how loud it is.
+pub type Reflection = (f64, Real);
+
+/// The Room's early reflections, left and right: the nine strongest images of a source in a room of
+/// 6.1 × 4.7 × 2.7 m, as two ears 0.8 m apart get them (the image-source method, walls that
+/// return 0.86 of the pressure, no two closer than 2.4 ms). The browser script plays the same
+/// table; a test compares the two.
+pub const ROOM_REFLECTIONS: [[Reflection; 9]; 2] = [
+    [
+        (3.03, 0.370),
+        (7.32, 0.264),
+        (10.57, 0.217),
+        (14.60, 0.153),
+        (17.66, 0.116),
+        (21.47, 0.117),
+        (24.52, 0.106),
+        (28.48, 0.081),
+        (34.79, 0.080),
+    ],
+    [
+        (2.78, 0.379),
+        (5.59, 0.299),
+        (9.61, 0.229),
+        (12.10, 0.172),
+        (16.04, 0.144),
+        (18.99, 0.128),
+        (22.37, 0.113),
+        (24.98, 0.090),
+        (35.22, 0.079),
+    ],
+];
+/// The latest of them, ms, rounded up: what the pre-delay ring holds beyond the longest pre-delay.
+const REFLECTIONS_MAX_MS: f64 = 36.0;
 
 /// The wet path's gain on pink noise with unity output gain, dB, against the decay: what the wet
 /// gain is divided by so that the wet's RMS lands on the strength's level. Measured on 30 s of
@@ -240,6 +323,12 @@ fn ms_to_frames(ms: f64, sample_rate: Real) -> f64 {
     ms * 0.001 * f64::from(sample_rate)
 }
 
+/// The custom pre-delay ring's length at a rate: the longest pre-delay, the reflections after it,
+/// and a frame to interpolate with.
+fn pre_delay_ring_len(sample_rate: Real) -> usize {
+    ms_to_frames(CUSTOM_PRE_DELAY_MAX_MS + REFLECTIONS_MAX_MS, sample_rate).ceil() as usize + 2
+}
+
 fn dattorro_to_frames(samples: f64, sample_rate: Real) -> f64 {
     samples * f64::from(sample_rate) / DATTORRO_RATE
 }
@@ -248,6 +337,24 @@ fn dattorro_to_frames(samples: f64, sample_rate: Real) -> f64 {
 /// mapping, so the time constant is the same at every rate.
 fn one_pole(hz: f64, sample_rate: Real) -> Real {
     (-std::f64::consts::TAU * hz / f64::from(sample_rate)).exp() as Real
+}
+
+/// The turn a phasor makes in one frame to go round `hz` times a second.
+fn rotation_for(hz: f64, sample_rate: Real) -> (Real, Real) {
+    let step = std::f64::consts::TAU * hz / f64::from(sample_rate);
+    (step.cos() as Real, step.sin() as Real)
+}
+
+/// A phasor one frame on.
+#[inline(always)]
+fn turned((c, s): (Real, Real), (rc, rs): (Real, Real)) -> (Real, Real) {
+    (c * rc - s * rs, s * rc + c * rs)
+}
+
+/// A phasor back on the unit circle, by one step of Newton's method: no root, no division.
+fn renormalised((c, s): (Real, Real)) -> (Real, Real) {
+    let k = 1.5 - 0.5 * (c * c + s * s);
+    (c * k, s * k)
 }
 
 fn clamp_rate(sample_rate: Real) -> Real {
@@ -293,22 +400,27 @@ struct Line {
 }
 
 impl Line {
-    /// The sample written `delay` frames ago, `1..=len`, read before this frame's write.
+    /// Where in the arena the sample written `delay` frames ago sits, `1..=len`, before this
+    /// frame's write: every delay is clamped to its line when it is worked out, never here.
     #[inline(always)]
-    fn read(&self, arena: &[Real], mut delay: usize) -> Real {
-        let len = self.len.max(1);
-        if delay == 0 {
-            delay = 1;
-        }
-        if delay > len {
-            delay = len;
-        }
+    fn at(&self, delay: usize) -> usize {
+        debug_assert!((1..=self.len).contains(&delay) && self.write < self.len);
         let offset = if delay <= self.write {
             self.write - delay
         } else {
-            self.write + len - delay
+            (self.write + self.len).saturating_sub(delay)
         };
-        arena.get(self.start + offset).copied().unwrap_or(0.0)
+        self.start + offset
+    }
+
+    /// The slot this frame writes, which until then holds the line's oldest sample, `len` frames
+    /// old; the line moves on to the next.
+    #[inline(always)]
+    fn turn(&mut self) -> usize {
+        let slot = self.start + self.write;
+        let next = self.write + 1;
+        self.write = if next >= self.len { 0 } else { next };
+        slot
     }
 }
 
@@ -320,8 +432,13 @@ struct Layout {
     /// The two modulated all-passes' centre delays and their excursion, in frames.
     dd_centre: [Real; 2],
     excursion: Real,
+    /// The same of decay diffusion 2 (AP6 and AP8), for a type that modulates it.
+    ap_centre: [Real; 2],
+    ap_excursion: Real,
     left_taps: [usize; 7],
     right_taps: [usize; 7],
+    /// When each of [`ROOM_REFLECTIONS`] arrives after the pre-delay, in frames.
+    reflections: [[usize; 9]; 2],
 }
 
 impl Layout {
@@ -334,7 +451,10 @@ impl Layout {
         for (line, ms) in [AP1, AP2, AP3, AP4].into_iter().zip(INPUT_DIFFUSER_MS) {
             lengths[line] = cap_frames(ms);
         }
-        for (line, ms) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS) {
+        let modulated = [DD1, DD2, AP6, AP8]
+            .into_iter()
+            .zip(DECAY_DIFFUSER_1_MS.into_iter().chain(DECAY_DIFFUSER_2_MS));
+        for (line, ms) in modulated {
             lengths[line] = (ms_to_frames(ms * TANK_SCALE_MAX, sample_rate) + max_excursion).ceil()
                 as usize
                 + 2;
@@ -342,18 +462,36 @@ impl Layout {
         for (line, ms) in [D1, D3].into_iter().zip(TANK_DELAY_1_MS) {
             lengths[line] = cap_frames(ms);
         }
-        for (line, ms) in [AP6, AP8].into_iter().zip(DECAY_DIFFUSER_2_MS) {
-            lengths[line] = cap_frames(ms);
-        }
         for (line, ms) in [D2, D4].into_iter().zip(TANK_DELAY_2_MS) {
             lengths[line] = cap_frames(ms);
+        }
+        for (stage, lines) in lengths[FRONT..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let longest = |side: fn(&FrontStage) -> f64| {
+                [SHORT_FRONT.get(stage), LONG_FRONT.get(stage)]
+                    .into_iter()
+                    .flatten()
+                    .map(side)
+                    .fold(0.0, f64::max)
+            };
+            for (cap, ms) in lines.iter_mut().zip([longest(|s| s.0), longest(|s| s.1)]) {
+                *cap = (ms_to_frames(ms, sample_rate).ceil() as usize).max(2);
+            }
         }
         Self {
             lengths,
             dd_centre: [0.0; 2],
             excursion: 0.0,
+            ap_centre: [0.0; 2],
+            ap_excursion: 0.0,
             left_taps: [1; 7],
             right_taps: [1; 7],
+            reflections: ROOM_REFLECTIONS
+                .map(|side| side.map(|(ms, _)| ms_to_frames(ms, sample_rate).round() as usize)),
         }
     }
 
@@ -362,86 +500,202 @@ impl Layout {
     }
 }
 
+/// What the lengths and the modulation depths of the tank's lines follow from: one per type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Geometry {
+    /// Every tank line's length against Dattorro's.
+    scale: f64,
+    /// The same of the four input diffusers.
+    input_scale: f64,
+    /// The modulation's depth on decay diffusion 1 and on decay diffusion 2, as shares of
+    /// [`EXCURSION_MS`]. The Hall's second pair stands still.
+    mod_scale: f64,
+    ap_mod_scale: f64,
+    front: &'static [FrontStage],
+}
+
+impl Geometry {
+    const HALL: Self = Self {
+        scale: 1.0,
+        input_scale: 1.0,
+        mod_scale: 1.0,
+        ap_mod_scale: 0.0,
+        front: &[],
+    };
+
+    const fn voiced(
+        scale: f64,
+        input_scale: f64,
+        ap_mod_scale: f64,
+        front: &'static [FrontStage],
+    ) -> Self {
+        Self {
+            scale,
+            input_scale,
+            mod_scale: VOICED_MOD_SCALE,
+            ap_mod_scale,
+            front,
+        }
+    }
+}
+
+/// What one of the four types that are not the Hall puts around the tank ([`Hall::tick_voiced`]).
+#[derive(Clone, Copy, Debug)]
+struct Voice {
+    /// How much of the diffused input goes to the output diffusers at once, before it has been
+    /// through the tank: what makes the sound begin when the pre-delay ends and not when the tank
+    /// lets the first of it out.
+    onset: Real,
+    /// The tank's share of the sound.
+    tank: Real,
+    /// Early reflections, straight from the pre-delay ring to the output, apart from the output
+    /// diffusers: they are to be heard one by one.
+    reflections: Option<&'static [[Reflection; 9]; 2]>,
+}
+
+impl Voice {
+    /// A type without reflections, whose tank plays in full.
+    const fn onset(onset: Real) -> Self {
+        Self {
+            onset,
+            tank: 1.0,
+            reflections: None,
+        }
+    }
+}
+
 /// Acoustic profile of one of the five types: the Dattorro tank's topology constants plus the
 /// calibrated RT60 relation and level trim of that type.
 #[derive(Clone, Copy, Debug)]
 struct AlgorithmProfile {
-    delay_scale: f64,
+    geometry: Geometry,
+    /// `None` for the Hall, which runs [`Hall::tick`] and whose sound is held bit for bit; the
+    /// other four run [`Hall::tick_voiced`].
+    voice: Option<Voice>,
     input_diff: [Real; 4],
     decay_diffusion_1: Real,
     decay_diffusion_2: Real,
     bandwidth_hz: f64,
     lfo_hz: f64,
-    mod_scale: f64,
-    /// `K` in `rt60 ≈ K · delay_scale / (−ln decay)`; measured on the stage's impulse response.
+    /// `K` and `loss` in `1 / rt60 ≈ −ln(decay) / (K · scale) + loss`: how fast the tank falls by
+    /// its decay, and how fast by what its damping and its interpolation take at mid frequencies
+    /// whatever the decay is, 1/s. Both measured on the stage's impulse response, at 48 kHz over
+    /// the time slider; the Hall's one figure was taken at its own time.
     rt60_k: f64,
-    /// Measured level correction of the wet path, dB, against the analytic tank gain.
-    level_trim_db: Real,
+    rt60_loss: f64,
+    level: Level,
+}
+
+/// A type's measured level: how its pink-noise power at unity output gain follows from the tank's
+/// analytic one ([`custom_tank_gain_db`]).
+#[derive(Clone, Copy, Debug)]
+enum Level {
+    /// That much more, dB.
+    Trim(Real),
+    /// `tank` of it, and `onset` of power that no decay changes: what goes around the tank
+    /// ([`Voice`]). Measured over the time slider, on 30 s of pink noise at 48 kHz, against the
+    /// Hall; the two numbers hold it within 0.15 dB.
+    Around { tank: f64, onset: f64 },
+}
+
+impl Level {
+    fn wet_path_db(self, decay: Real) -> Real {
+        let tank_db = custom_tank_gain_db(decay);
+        match self {
+            Self::Trim(db) => tank_db + db,
+            Self::Around { tank, onset } => {
+                let power = tank * 10.0_f64.powf(f64::from(tank_db) / 10.0) + onset;
+                (10.0 * power.log10()) as Real
+            }
+        }
+    }
 }
 
 const fn algorithm_profile(algorithm: ReverbAlgorithm) -> AlgorithmProfile {
     match algorithm {
         ReverbAlgorithm::Room => AlgorithmProfile {
-            delay_scale: 0.52,
-            input_diff: [0.55, 0.55, 0.45, 0.45],
+            geometry: Geometry::voiced(0.42, 0.42, 0.7, &SHORT_FRONT),
+            voice: Some(Voice {
+                onset: 0.60,
+                tank: 0.80,
+                reflections: Some(&ROOM_REFLECTIONS),
+            }),
+            input_diff: [0.70, 0.70, 0.60, 0.60],
             decay_diffusion_1: 0.60,
             decay_diffusion_2: 0.42,
             bandwidth_hz: 10_500.0,
-            lfo_hz: 0.55,
-            mod_scale: 0.40,
-            rt60_k: 1.310,
-            level_trim_db: -0.45,
+            lfo_hz: VOICED_LFO_HZ,
+            rt60_k: 1.319,
+            rt60_loss: 0.0186,
+            level: Level::Around {
+                tank: 0.558,
+                onset: 0.413,
+            },
         },
         ReverbAlgorithm::Hall => AlgorithmProfile {
-            delay_scale: 1.00,
+            geometry: Geometry::HALL,
+            voice: None,
             input_diff: INPUT_DIFFUSER_G,
             decay_diffusion_1: DECAY_DIFFUSION_1,
             decay_diffusion_2: DECAY_DIFFUSION_2,
             bandwidth_hz: BANDWIDTH_HZ,
             lfo_hz: LFO_HZ,
-            mod_scale: 1.00,
             rt60_k: HALL_RT60_K,
-            level_trim_db: -0.08,
+            rt60_loss: 0.0,
+            level: Level::Trim(-0.08),
         },
         ReverbAlgorithm::Plate => AlgorithmProfile {
-            delay_scale: 0.72,
+            geometry: Geometry::voiced(0.72, 0.45, 0.7, &SHORT_FRONT),
+            voice: Some(Voice::onset(0.80)),
             input_diff: [0.78, 0.78, 0.66, 0.66],
             decay_diffusion_1: 0.75,
             decay_diffusion_2: 0.58,
             bandwidth_hz: 14_500.0,
-            lfo_hz: 1.15,
-            mod_scale: 1.35,
-            rt60_k: 1.386,
-            level_trim_db: -0.13,
+            lfo_hz: VOICED_LFO_HZ,
+            rt60_k: 1.366,
+            rt60_loss: 0.0133,
+            level: Level::Around {
+                tank: 1.042,
+                onset: 0.274,
+            },
         },
         ReverbAlgorithm::Ambient => AlgorithmProfile {
-            delay_scale: 1.00,
+            geometry: Geometry::voiced(1.00, 1.00, 1.0, &LONG_FRONT),
+            voice: Some(Voice::onset(0.45)),
             input_diff: [0.78, 0.78, 0.68, 0.68],
             decay_diffusion_1: 0.74,
             decay_diffusion_2: 0.56,
             bandwidth_hz: 6_500.0,
-            lfo_hz: 0.45,
-            mod_scale: 1.55,
-            rt60_k: 1.344,
-            level_trim_db: -0.11,
+            lfo_hz: VOICED_LFO_HZ,
+            rt60_k: 1.365,
+            rt60_loss: 0.0172,
+            level: Level::Around {
+                tank: 1.067,
+                onset: 0.0,
+            },
         },
         ReverbAlgorithm::Cathedral => AlgorithmProfile {
-            delay_scale: 1.08,
+            geometry: Geometry::voiced(1.08, 1.08, 0.7, &LONG_FRONT),
+            voice: Some(Voice::onset(0.45)),
             input_diff: [0.66, 0.66, 0.56, 0.56],
             decay_diffusion_1: 0.76,
             decay_diffusion_2: 0.60,
             bandwidth_hz: 8_500.0,
-            lfo_hz: 0.65,
-            mod_scale: 1.25,
-            rt60_k: 1.319,
-            level_trim_db: 0.31,
+            lfo_hz: VOICED_LFO_HZ,
+            rt60_k: 1.466,
+            rt60_loss: 0.0296,
+            level: Level::Around {
+                tank: 1.169,
+                onset: 0.0,
+            },
         },
     }
 }
 
 fn custom_decay_for_rt60(rt60_s: f32, profile: &AlgorithmProfile) -> Real {
     let rt60 = f64::from(rt60_s).clamp(0.2, 6.0);
-    let raw = (-profile.rt60_k * profile.delay_scale / rt60).exp();
+    let k = profile.rt60_k * profile.geometry.scale;
+    let raw = (-k / rt60 + k * profile.rt60_loss).exp();
     (raw as Real).clamp(CUSTOM_DECAY_MIN, CUSTOM_DECAY_MAX)
 }
 
@@ -479,12 +733,55 @@ fn pink_filter_db(hp_hz: f32, lp_hz: f32) -> Real {
     (10.0 * (sum / BANDS as f64).log10()) as Real
 }
 
-fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
+/// What the cut sliders take from the wet's level against the type's own cuts, dB: the part that
+/// is made good in front of the tank, and the part that is behind it.
+///
+/// The high-pass stands in front. For the four types so does its share: made good behind, a corner
+/// moved up would raise what the tank still holds of the sound before it, a swell as long as the
+/// tail. The Hall has all of it behind, as it always had.
+fn cuts_db(params: ReverbDspParams, profile: &AlgorithmProfile) -> (Real, Real) {
     let defaults = crossfx_core::ReverbConfig::for_algorithm(params.algorithm);
-    let filter_delta =
-        pink_filter_db(params.hp_hz, params.lp_hz) - pink_filter_db(defaults.hp_hz, defaults.lp_hz);
-    let tank = custom_tank_gain_db(decay) + profile.level_trim_db + filter_delta;
+    let own = pink_filter_db(defaults.hp_hz, defaults.lp_hz);
+    let both = pink_filter_db(params.hp_hz, params.lp_hz) - own;
+    if profile.voice.is_none() {
+        return (0.0, both);
+    }
+    let front = pink_filter_db(params.hp_hz, defaults.lp_hz) - own;
+    (front, both - front)
+}
+
+fn custom_wet_gain(params: ReverbDspParams, decay: Real, profile: &AlgorithmProfile) -> Real {
+    let (_, filter_delta) = cuts_db(params, profile);
+    let tank = profile.level.wet_path_db(decay) + filter_delta;
     (db_to_gain(params.wet_db - tank) * DRY_GAIN).clamp(0.0, 4.0)
+}
+
+/// The highest corner of [`wet_low_pass`], as a share of the rate: beyond it there is next to
+/// nothing left to cut, and the poles close in on the unit circle.
+const LOW_PASS_MAX_SHARE: f64 = 0.47;
+
+/// The low-pass of the four types' wet: a second-order Butterworth whose −3 dB point is the corner
+/// the slider names, at every rate. [`calc_butterworth_lowpass`] transforms without prewarping,
+/// which is the original's and stays so for everything that is built on it, the Hall included, but
+/// it puts "14 kHz" at 11.3 kHz on a 48 kHz device and somewhere else on every other one. A corner
+/// at the end of the band is a bypass.
+fn wet_low_pass(sample_rate: Real, hz: Real) -> BiquadCoeffs {
+    let share = f64::from(hz) / f64::from(sample_rate);
+    if !(share > 0.0 && share < LOW_PASS_MAX_SHARE) {
+        return BiquadCoeffs::UNITY;
+    }
+    let w = (std::f64::consts::PI * share).tan();
+    let w2 = w * w;
+    let a0 = 1.0 + std::f64::consts::SQRT_2 * w + w2;
+    let gain = (w2 / a0) as Real;
+    BiquadCoeffs {
+        b0: gain,
+        b1: 2.0 * gain,
+        b2: gain,
+        a1: (2.0 * (w2 - 1.0) / a0) as Real,
+        a2: ((1.0 - std::f64::consts::SQRT_2 * w + w2) / a0) as Real,
+        on: true,
+    }
 }
 
 fn coefficients_finite(coeffs: &BiquadCoeffs) -> bool {
@@ -671,12 +968,16 @@ impl Gains {
 /// The legacy default Hall keeps its calibrated path; the other four types and any custom Hall
 /// use the same tank with a per-type profile and the custom parameter controls.
 pub struct Hall {
-    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~600 kB plus the custom pre-delay ring. Empty
+    /// Every line, sized for [`MAX_SAMPLE_RATE`]: ~685 kB plus the custom pre-delay ring. Empty
     /// for a stage built without one ([`Hall::absent`]), which never engages.
     arena: Box<[Real]>,
     pre_delay_ring: Box<[Real]>,
+    /// How much of the ring this rate runs round in.
+    pre_delay_len: usize,
     pre_delay_write: usize,
-    pre_delay_dirty: bool,
+    /// How much of the ring, from its start, may hold anything but zeros, as `dirty_len` says of
+    /// the arena.
+    pre_delay_dirty: usize,
     lines: [Line; NUM_LINES],
     layout: Layout,
 
@@ -693,9 +994,12 @@ pub struct Hall {
     input_diff: [Real; 4],
     decay_diffusion_1: Real,
     decay_diffusion_2: Real,
-    lfo_hz: f64,
     custom_damping: Ramp,
     stereo_width: Ramp,
+    /// What makes the high-pass's loss good in front of the tank ([`cuts_db`]); 1 for the Hall.
+    makeup: Ramp,
+    /// The constant-power norm of the width matrix, and the width it was worked out for.
+    width_norm: (Real, Real),
     /// Custom pre-delay taps (frames): the active target, the tap it was moving from while the
     /// crossfade runs, the 0→1 crossfade itself, and the next target asked for mid-fade. Moving a
     /// single read pointer would sweep the delay at several samples per frame and chirp; reading
@@ -704,8 +1008,9 @@ pub struct Hall {
     pre_delay_previous: Real,
     pre_delay_mix: Ramp,
     pre_delay_pending: Option<Real>,
-    active_scale: f64,
-    active_mod_scale: f64,
+    geometry: Geometry,
+    /// The configured type's voice; `None` for either Hall.
+    voice: Option<Voice>,
     use_custom_pre_delay: bool,
 
     bandwidth_z: Real,
@@ -716,6 +1021,9 @@ pub struct Hall {
     /// The LFO: a unit phasor, `(cos, sin)`, turned by `rotation` every frame.
     lfo: (Real, Real),
     rotation: (Real, Real),
+    /// The four types' second one, for decay diffusion 2.
+    lfo_2: (Real, Real),
+    rotation_2: (Real, Real),
 
     /// The decay the tank runs on, gliding to `decay_target` in one step per block.
     decay: Real,
@@ -775,8 +1083,8 @@ impl Hall {
         let arena_len = Layout::for_rate(MAX_SAMPLE_RATE).total();
         let mut arena = vec![0.0; arena_len].into_boxed_slice();
         prefault(&mut arena);
-        let pre_len = ms_to_frames(CUSTOM_PRE_DELAY_MAX_MS, MAX_SAMPLE_RATE).ceil() as usize + 2;
-        let mut pre_delay_ring = vec![0.0; pre_len].into_boxed_slice();
+        let ring_len = pre_delay_ring_len(MAX_SAMPLE_RATE);
+        let mut pre_delay_ring = vec![0.0; ring_len].into_boxed_slice();
         prefault(&mut pre_delay_ring);
         Self::build(sample_rate, tuning, arena, pre_delay_ring)
     }
@@ -804,7 +1112,8 @@ impl Hall {
             arena,
             pre_delay_ring,
             pre_delay_write: 0,
-            pre_delay_dirty: false,
+            pre_delay_len: 0,
+            pre_delay_dirty: 0,
             lines: [Line::default(); NUM_LINES],
             layout: Layout::for_rate(sample_rate),
             tuning,
@@ -820,15 +1129,16 @@ impl Hall {
             input_diff: INPUT_DIFFUSER_G,
             decay_diffusion_1: DECAY_DIFFUSION_1,
             decay_diffusion_2: DECAY_DIFFUSION_2,
-            lfo_hz: LFO_HZ,
             custom_damping: Ramp::new(0.0),
             stereo_width: Ramp::new(1.0),
+            makeup: Ramp::new(1.0),
+            width_norm: (1.0, 1.0),
             pre_delay_tap: 0.0,
             pre_delay_previous: 0.0,
             pre_delay_mix: Ramp::new(1.0),
             pre_delay_pending: None,
-            active_scale: 1.0,
-            active_mod_scale: 1.0,
+            geometry: Geometry::HALL,
+            voice: None,
             use_custom_pre_delay: false,
             bandwidth_z: 0.0,
             damp1_z: 0.0,
@@ -836,6 +1146,8 @@ impl Hall {
             right_out: 0.0,
             lfo: (1.0, 0.0),
             rotation: (1.0, 0.0),
+            lfo_2: (1.0, 0.0),
+            rotation_2: (1.0, 0.0),
             decay: tuning.decay(reverb::STRENGTH_DEFAULT),
             decay_target: tuning.decay(reverb::STRENGTH_DEFAULT),
             decay_frames_left: 0,
@@ -947,7 +1259,7 @@ impl Hall {
             && let Some(params) = self.custom_params
         {
             let profile = algorithm_profile(params.algorithm);
-            self.apply_geometry(profile.delay_scale, profile.mod_scale);
+            self.apply_geometry(profile.geometry);
             self.apply_profile_and_filters(params, true);
             self.decay_target = custom_decay_for_rt60(params.rt60_s, &profile);
             self.wet_target = custom_wet_gain(params, self.decay_target, &profile);
@@ -980,16 +1292,16 @@ impl Hall {
         self.input_diff = INPUT_DIFFUSER_G;
         self.decay_diffusion_1 = DECAY_DIFFUSION_1;
         self.decay_diffusion_2 = DECAY_DIFFUSION_2;
-        self.lfo_hz = LFO_HZ;
         self.stereo_width = Ramp::new(1.0);
         self.use_custom_pre_delay = false;
-        let step = std::f64::consts::TAU * LFO_HZ / f64::from(fs);
-        self.rotation = (step.cos() as Real, step.sin() as Real);
+        self.rotation = rotation_for(LFO_HZ, fs);
 
         if !self.has_arena() {
             return;
         }
         self.layout = Layout::for_rate(fs);
+        self.pre_delay_len = pre_delay_ring_len(fs).min(self.pre_delay_ring.len());
+        self.pre_delay_write = 0;
         debug_assert!(self.layout.total() <= self.arena.len());
         let mut start = 0;
         for (line, cap) in self.lines.iter_mut().zip(self.layout.lengths) {
@@ -1001,26 +1313,36 @@ impl Hall {
             };
             start += cap;
         }
-        self.active_scale = 1.0;
-        self.active_mod_scale = 1.0;
-        self.apply_geometry(1.0, 1.0);
+        self.voice = None;
+        self.apply_geometry(Geometry::HALL);
         let pre = ms_to_frames(f64::from(self.tuning.pre_ms), fs).round() as usize;
         self.pre_delay = pre.clamp(1, self.lines[PRE].len);
     }
 
-    /// Set the active length of every line from the type's delay scale and modulation depth,
-    /// within the pre-allocated capacities; returns whether the geometry changed.
-    fn apply_geometry(&mut self, scale: f64, mod_scale: f64) -> bool {
+    /// Set the active length of every line from the type's geometry, within the pre-allocated
+    /// capacities.
+    fn apply_geometry(&mut self, geometry: Geometry) {
         let fs = self.sample_rate;
+        let scale = geometry.scale;
         let frames = |ms: f64| (ms_to_frames(ms * scale, fs).round() as usize).max(1);
-        let excursion = ms_to_frames(EXCURSION_MS * mod_scale, fs);
-        let changed = (self.active_scale - scale).abs() > 1e-9
-            || (self.active_mod_scale - mod_scale).abs() > 1e-9;
-        self.active_scale = scale;
-        self.active_mod_scale = mod_scale;
+        let excursion = ms_to_frames(EXCURSION_MS * geometry.mod_scale, fs);
+        let ap_excursion = ms_to_frames(EXCURSION_MS * geometry.ap_mod_scale, fs);
+        let changed = self.geometry != geometry;
+        self.geometry = geometry;
         self.lines[PRE].len = self.lines[PRE].cap.max(1);
         for (line, ms) in [AP1, AP2, AP3, AP4].into_iter().zip(INPUT_DIFFUSER_MS) {
-            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+            let len = (ms_to_frames(ms * geometry.input_scale, fs).round() as usize).max(1);
+            self.lines[line].len = len.clamp(1, self.lines[line].cap);
+        }
+        for (pair, &(left, right, _)) in self.lines[FRONT..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(geometry.front)
+        {
+            for (line, ms) in pair.iter_mut().zip([left, right]) {
+                line.len = (ms_to_frames(ms, fs).round() as usize).clamp(1, line.cap);
+            }
         }
         for (half, (line, ms)) in [DD1, DD2].into_iter().zip(DECAY_DIFFUSER_1_MS).enumerate() {
             let centre = ms_to_frames(ms * scale, fs);
@@ -1031,13 +1353,21 @@ impl Hall {
         for (line, ms) in [D1, D3].into_iter().zip(TANK_DELAY_1_MS) {
             self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
         }
-        for (line, ms) in [AP6, AP8].into_iter().zip(DECAY_DIFFUSER_2_MS) {
-            self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
+        for (half, (line, ms)) in [AP6, AP8].into_iter().zip(DECAY_DIFFUSER_2_MS).enumerate() {
+            let centre = ms_to_frames(ms * scale, fs);
+            self.layout.ap_centre[half] = centre as Real;
+            let len = if geometry.ap_mod_scale > 0.0 {
+                (centre + ap_excursion).ceil() as usize + 2
+            } else {
+                frames(ms)
+            };
+            self.lines[line].len = len.clamp(1, self.lines[line].cap);
         }
         for (line, ms) in [D2, D4].into_iter().zip(TANK_DELAY_2_MS) {
             self.lines[line].len = frames(ms).clamp(1, self.lines[line].cap);
         }
         self.layout.excursion = excursion as Real;
+        self.layout.ap_excursion = ap_excursion as Real;
         for (slot, &(line, samples, _)) in self.layout.left_taps.iter_mut().zip(&LEFT_TAPS) {
             *slot = (dattorro_to_frames(samples * scale, fs).round() as usize)
                 .clamp(1, self.lines[line].len.max(1));
@@ -1052,7 +1382,6 @@ impl Hall {
             }
             self.clear_pending = true;
         }
-        changed
     }
 
     /// Restore the legacy calibrated Hall constants and geometry (tuning's pre-delay, high-pass and
@@ -1060,7 +1389,8 @@ impl Hall {
     fn apply_legacy_preset(&mut self) {
         let fs = self.sample_rate;
         self.use_custom_pre_delay = false;
-        self.apply_geometry(1.0, 1.0);
+        self.voice = None;
+        self.apply_geometry(Geometry::HALL);
         self.high_pass.coeffs = calc_butterworth_highpass(fs, self.tuning.hp_hz);
         self.bandwidth = one_pole(BANDWIDTH_HZ, fs);
         self.one_minus_bandwidth = 1.0 - self.bandwidth;
@@ -1070,9 +1400,7 @@ impl Hall {
         self.input_diff = INPUT_DIFFUSER_G;
         self.decay_diffusion_1 = DECAY_DIFFUSION_1;
         self.decay_diffusion_2 = DECAY_DIFFUSION_2;
-        self.lfo_hz = LFO_HZ;
-        let step = std::f64::consts::TAU * LFO_HZ / f64::from(fs);
-        self.rotation = (step.cos() as Real, step.sin() as Real);
+        self.rotation = rotation_for(LFO_HZ, fs);
         let pre = ms_to_frames(f64::from(self.tuning.pre_ms), fs).round() as usize;
         self.pre_delay = pre.clamp(1, self.lines[PRE].len);
         self.stereo_width = Ramp::new(1.0);
@@ -1086,24 +1414,34 @@ impl Hall {
     fn apply_profile_and_filters(&mut self, params: ReverbDspParams, immediate: bool) {
         let fs = self.sample_rate;
         let profile = algorithm_profile(params.algorithm);
+        self.voice = profile.voice;
         self.bandwidth = one_pole(profile.bandwidth_hz, fs);
         self.one_minus_bandwidth = 1.0 - self.bandwidth;
         self.input_diff = profile.input_diff;
         self.decay_diffusion_1 = profile.decay_diffusion_1;
         self.decay_diffusion_2 = profile.decay_diffusion_2;
-        self.lfo_hz = profile.lfo_hz;
-        let step = std::f64::consts::TAU * profile.lfo_hz / f64::from(fs);
-        self.rotation = (step.cos() as Real, step.sin() as Real);
+        self.rotation = rotation_for(profile.lfo_hz, fs);
+        self.rotation_2 = rotation_for(VOICED_LFO_2_HZ, fs);
         let hp = calc_butterworth_highpass(fs, params.hp_hz);
         let lp = if params.lp_hz >= reverb::LOW_PASS_OFF_HZ {
             BiquadCoeffs::UNITY
-        } else {
+        } else if params.algorithm == ReverbAlgorithm::Hall {
             calc_butterworth_lowpass(fs, params.lp_hz)
+        } else {
+            wet_low_pass(fs, params.lp_hz)
         };
         let damp_pole = one_pole(f64::from(params.damping_hz), fs);
-        let cap = self.pre_delay_ring.len().max(2);
-        let pre_frames =
+        let makeup = db_to_gain(-cuts_db(params, &profile).0);
+        let cap = self.pre_delay_len.max(2);
+        let mut pre_frames =
             ms_to_frames(f64::from(params.pre_delay_ms), fs).clamp(0.0, (cap - 2) as f64) as Real;
+        if profile.voice.is_some() {
+            // A whole number of frames: the interpolation of a fractional one is a low-pass, up to
+            // 3 dB at 16 kHz where the rate does not divide the slider's milliseconds (44.1 kHz).
+            // A slider's move is a crossfade of two taps, so nothing needs the fraction. The
+            // Hall keeps it.
+            pre_frames = pre_frames.round();
+        }
         if immediate {
             self.hp_smooth.set_immediate(hp);
             self.low_pass.set_immediate(lp);
@@ -1112,6 +1450,7 @@ impl Hall {
             self.one_minus_damping = 1.0 - damp_pole;
             self.settle_pre_delay(pre_frames);
             self.stereo_width = Ramp::new(params.stereo_width);
+            self.makeup = Ramp::new(makeup);
         } else {
             self.hp_smooth.set_design(hp, self.param_glide_frames);
             self.low_pass.set_design(lp, self.param_glide_frames);
@@ -1120,6 +1459,7 @@ impl Hall {
             self.set_pre_delay_target(pre_frames);
             self.stereo_width
                 .glide_to(params.stereo_width, self.param_glide_frames);
+            self.makeup.glide_to(makeup, self.param_glide_frames);
         }
         self.use_custom_pre_delay = true;
     }
@@ -1156,11 +1496,25 @@ impl Hall {
         }
     }
 
+    /// What went into the custom pre-delay ring `back` frames before the newest, `back` under its
+    /// length.
+    #[inline(always)]
+    fn pre_delay_at(&self, back: usize) -> Real {
+        // The newest sits just behind the write index.
+        let back = back + 1;
+        let index = if back <= self.pre_delay_write {
+            self.pre_delay_write - back
+        } else {
+            (self.pre_delay_write + self.pre_delay_len).saturating_sub(back)
+        };
+        self.pre_delay_ring.get(index).copied().unwrap_or(0.0)
+    }
+
     /// Read the custom pre-delay ring at a fractional delay in frames (`0` is the sample written
     /// this frame; the call runs just after that write and the write index has advanced past it).
     #[inline(always)]
     fn read_pre_delay(&self, delay: Real) -> Real {
-        let cap = self.pre_delay_ring.len();
+        let cap = self.pre_delay_len;
         let delay = if delay.is_finite() {
             delay.clamp(0.0, (cap.saturating_sub(2)) as Real)
         } else {
@@ -1168,14 +1522,8 @@ impl Hall {
         };
         let whole = delay as usize;
         let fraction = delay - whole as Real;
-        let latest = (self.pre_delay_write + cap - 1) % cap;
-        let read_back = |back: usize| -> Real {
-            let back = back % cap;
-            let index = (latest + cap - back) % cap;
-            self.pre_delay_ring.get(index).copied().unwrap_or(0.0)
-        };
-        let a = read_back(whole);
-        let b = read_back(whole + 1);
+        let a = self.pre_delay_at(whole);
+        let b = self.pre_delay_at(whole + 1);
         a + (b - a) * fraction
     }
 
@@ -1297,7 +1645,7 @@ impl Hall {
         self.custom_params = Some(params);
         self.strength = Some(params.strength);
         self.parked = false;
-        self.apply_geometry(profile.delay_scale, profile.mod_scale);
+        self.apply_geometry(profile.geometry);
         self.apply_profile_and_filters(params, true);
         let decay = custom_decay_for_rt60(params.rt60_s, &profile);
         self.decay_target = decay;
@@ -1415,6 +1763,7 @@ impl Hall {
         self.settle_pre_delay(self.pre_delay_tap);
         self.custom_damping.settle();
         self.stereo_width.settle();
+        self.makeup.settle();
         self.hp_smooth.settle();
         self.low_pass.settle();
         self.gains.wet = Ramp::new(0.0);
@@ -1499,6 +1848,7 @@ impl Hall {
         self.settle_pre_delay(pending);
         self.custom_damping.settle();
         self.stereo_width.settle();
+        self.makeup.settle();
         self.hp_smooth.settle();
         self.low_pass.settle();
     }
@@ -1533,6 +1883,7 @@ impl Hall {
         self.damp2_z = 0.0;
         self.right_out = 0.0;
         self.lfo = (1.0, 0.0);
+        self.lfo_2 = (1.0, 0.0);
         self.parked = false;
         self.quiet_frames = 0;
     }
@@ -1544,10 +1895,11 @@ impl Hall {
         if let Some(tank) = self.arena.get_mut(..dirty) {
             tank.fill(0.0);
         }
-        if self.pre_delay_dirty {
-            self.pre_delay_ring.fill(0.0);
-            self.pre_delay_dirty = false;
+        let dirty = self.pre_delay_dirty.min(self.pre_delay_ring.len());
+        if let Some(ring) = self.pre_delay_ring.get_mut(..dirty) {
+            ring.fill(0.0);
         }
+        self.pre_delay_dirty = 0;
         self.dirty_len = 0;
         self.clear_state();
         self.clear_pending = false;
@@ -1573,43 +1925,39 @@ impl Hall {
 
     #[inline(always)]
     fn read(&self, line: usize, delay: usize) -> Real {
-        self.lines[line].read(&self.arena, delay)
+        let slot = self.lines[line].at(delay);
+        self.arena.get(slot).copied().unwrap_or(0.0)
     }
 
-    #[inline(always)]
-    fn read_oldest(&self, line: usize) -> Real {
-        self.read(line, self.lines[line].len)
-    }
-
-    /// The line's content `delay` frames ago, `delay` fractional, by linear interpolation.
+    /// The line's content `delay` frames ago, `delay` fractional and at least one, by linear
+    /// interpolation.
     #[inline(always)]
     fn read_fractional(&self, line: usize, delay: Real) -> Real {
         let whole = delay as usize;
         let fraction = delay - whole as Real;
-        let a = self.read(line, whole.max(1));
+        let a = self.read(line, whole);
         let b = self.read(line, whole + 1);
         a + (b - a) * fraction
     }
 
     #[inline(always)]
     fn write(&mut self, line: usize, value: Real) {
-        let Line {
-            start, len, write, ..
-        } = self.lines[line];
-        let len = len.max(1);
-        if let Some(slot) = self.arena.get_mut(start + write) {
+        let slot = self.lines[line].turn();
+        if let Some(slot) = self.arena.get_mut(slot) {
             *slot = value;
         }
-        let next = write + 1;
-        self.lines[line].write = if next >= len { 0 } else { next };
     }
 
-    /// `y = d + g·(x − g·d)`, the input diffusers' and decay diffusion 2's lattice.
+    /// `y = d + g·(x − g·d)`, the input and output diffusers' and decay diffusion 2's lattice.
     #[inline(always)]
     fn allpass(&mut self, line: usize, x: Real, g: Real) -> Real {
-        let delayed = self.read_oldest(line);
+        let slot = self.lines[line].turn();
+        let Some(slot) = self.arena.get_mut(slot) else {
+            return x;
+        };
+        let delayed = *slot;
         let fed = x - g * delayed;
-        self.write(line, fed);
+        *slot = fed;
         delayed + g * fed
     }
 
@@ -1623,19 +1971,29 @@ impl Hall {
         delayed - g * fed
     }
 
+    /// Decay diffusion 2 of the four types: [`Hall::allpass`] read at a modulated delay.
+    #[inline(always)]
+    fn modulated_allpass_2(&mut self, line: usize, x: Real, delay: Real) -> Real {
+        let delayed = self.read_fractional(line, delay);
+        let g = self.decay_diffusion_2;
+        let fed = x - g * delayed;
+        self.write(line, fed);
+        delayed + g * fed
+    }
+
     /// A plain delay: what went in `len` frames ago.
     #[inline(always)]
     fn delay(&mut self, line: usize, x: Real) -> Real {
-        let out = self.read_oldest(line);
-        self.write(line, x);
-        out
+        let slot = self.lines[line].turn();
+        let Some(slot) = self.arena.get_mut(slot) else {
+            return x;
+        };
+        std::mem::replace(slot, x)
     }
 
-    /// One frame of the tank for a mono input already high-passed and biased; returns the wet pair
-    /// at unity gain.
-    #[inline]
-    fn tick(&mut self, input: Real, decay: Real) -> (Real, Real) {
-        // The output taps, read before this frame writes anything.
+    /// The sum of Dattorro's output taps for either side, read before the frame writes anything.
+    #[inline(always)]
+    fn output_taps(&self) -> (Real, Real) {
         let mut left = 0.0;
         for (&(line, _, sign), &delay) in LEFT_TAPS.iter().zip(&self.layout.left_taps) {
             left += sign * self.read(line, delay);
@@ -1644,33 +2002,57 @@ impl Hall {
         for (&(line, _, sign), &delay) in RIGHT_TAPS.iter().zip(&self.layout.right_taps) {
             right += sign * self.read(line, delay);
         }
+        (left, right)
+    }
 
+    /// The input's one-pole band limit.
+    #[inline(always)]
+    fn band_limited(&mut self, input: Real) -> Real {
         let banded = input * self.one_minus_bandwidth + self.bandwidth * self.bandwidth_z;
         self.bandwidth_z = banded;
+        banded
+    }
+
+    /// Put a frame into the custom pre-delay ring, once a crossfade that waited has begun.
+    #[inline(always)]
+    fn write_pre_delay(&mut self, banded: Real) {
+        if !self.pre_delay_mix.is_gliding()
+            && let Some(tap) = self.pre_delay_pending.take()
+        {
+            self.begin_pre_delay_crossfade(tap);
+        }
+        let write = self.pre_delay_write;
+        if let Some(slot) = self.pre_delay_ring.get_mut(write) {
+            *slot = banded;
+        }
+        let next = write + 1;
+        self.pre_delay_write = if next >= self.pre_delay_len { 0 } else { next };
+    }
+
+    /// The four input diffusers.
+    #[inline(always)]
+    fn diffused(&mut self, x: Real) -> Real {
+        let mut x = self.allpass(AP1, x, self.input_diff[0]);
+        x = self.allpass(AP2, x, self.input_diff[1]);
+        x = self.allpass(AP3, x, self.input_diff[2]);
+        self.allpass(AP4, x, self.input_diff[3])
+    }
+
+    /// One frame of the Hall's tank for a mono input already high-passed and biased; returns the
+    /// wet pair at unity gain. The four other types run [`Hall::tick_voiced`].
+    #[inline]
+    fn tick(&mut self, input: Real, decay: Real) -> (Real, Real) {
+        let (left, right) = self.output_taps();
+        let banded = self.band_limited(input);
         let pre = if self.use_custom_pre_delay {
-            let cap = self.pre_delay_ring.len();
-            if cap < 2 {
-                banded
+            self.write_pre_delay(banded);
+            let current = self.read_pre_delay(self.pre_delay_tap);
+            if self.pre_delay_mix.is_gliding() {
+                let t = self.pre_delay_mix.advance();
+                let previous = self.read_pre_delay(self.pre_delay_previous);
+                previous + (current - previous) * t
             } else {
-                if !self.pre_delay_mix.is_gliding()
-                    && let Some(tap) = self.pre_delay_pending.take()
-                {
-                    self.begin_pre_delay_crossfade(tap);
-                }
-                let write = self.pre_delay_write.min(cap - 1);
-                if let Some(slot) = self.pre_delay_ring.get_mut(write) {
-                    *slot = banded;
-                }
-                self.pre_delay_write = if write + 1 >= cap { 0 } else { write + 1 };
-                self.pre_delay_dirty = true;
-                let current = self.read_pre_delay(self.pre_delay_tap);
-                if self.pre_delay_mix.is_gliding() {
-                    let t = self.pre_delay_mix.advance();
-                    let previous = self.read_pre_delay(self.pre_delay_previous);
-                    previous + (current - previous) * t
-                } else {
-                    current
-                }
+                current
             }
         } else {
             let out = self.read(PRE, self.pre_delay);
@@ -1678,15 +2060,11 @@ impl Hall {
             out
         };
 
-        let mut x = self.allpass(AP1, pre, self.input_diff[0]);
-        x = self.allpass(AP2, x, self.input_diff[1]);
-        x = self.allpass(AP3, x, self.input_diff[2]);
-        let diffused = self.allpass(AP4, x, self.input_diff[3]);
+        let diffused = self.diffused(pre);
 
         // The LFO, one turn of the phasor: sine for the left half, cosine for the right.
         let (c, s) = self.lfo;
-        let (rc, rs) = self.rotation;
-        self.lfo = (c * rc - s * rs, s * rc + c * rs);
+        self.lfo = turned(self.lfo, self.rotation);
         let excursion = self.layout.excursion;
 
         // Left half, fed by the right half's last output.
@@ -1710,6 +2088,86 @@ impl Hall {
         (left * OUTPUT_SCALE, right * OUTPUT_SCALE)
     }
 
+    /// The early reflections of what went into the pre-delay ring `tap` frames ago, a pair.
+    #[inline(always)]
+    fn reflections(&self, tap: usize, voice: Voice) -> (Real, Real) {
+        let Some(table) = voice.reflections else {
+            return (0.0, 0.0);
+        };
+        let [left_gains, right_gains] = table;
+        let [left_after, right_after] = &self.layout.reflections;
+        let (mut left, mut right) = (0.0, 0.0);
+        for n in 0..left_gains.len() {
+            left += left_gains[n].1 * self.pre_delay_at(tap + left_after[n]);
+            right += right_gains[n].1 * self.pre_delay_at(tap + right_after[n]);
+        }
+        (left, right)
+    }
+
+    /// One frame of a type other than the Hall: the same tank with all four of its all-passes
+    /// modulated, and each side's sum of taps, single arrivals at first, blurred by the output
+    /// diffusers, which the diffused input reaches at once as well.
+    #[inline]
+    fn tick_voiced(&mut self, input: Real, decay: Real, voice: Voice) -> (Real, Real) {
+        let (left, right) = self.output_taps();
+        let banded = self.band_limited(input);
+        self.write_pre_delay(banded);
+        let tap = self.pre_delay_tap as usize;
+        let mut pre = self.pre_delay_at(tap);
+        let mut early = self.reflections(tap, voice);
+        if self.pre_delay_mix.is_gliding() {
+            // The reflections move with the pre-delay, by the same crossfade of two fixed taps.
+            let t = self.pre_delay_mix.advance();
+            let tap = self.pre_delay_previous as usize;
+            let previous = self.pre_delay_at(tap);
+            pre = previous + (pre - previous) * t;
+            let previous = self.reflections(tap, voice);
+            early.0 = previous.0 + (early.0 - previous.0) * t;
+            early.1 = previous.1 + (early.1 - previous.1) * t;
+        }
+        let diffused = self.diffused(pre);
+
+        let (c, s) = self.lfo;
+        self.lfo = turned(self.lfo, self.rotation);
+        let (c2, s2) = self.lfo_2;
+        self.lfo_2 = turned(self.lfo_2, self.rotation_2);
+        let Layout {
+            dd_centre,
+            excursion,
+            ap_centre,
+            ap_excursion,
+            ..
+        } = self.layout;
+
+        // Left half, fed by the right half's last output.
+        let mut a = diffused + decay * self.right_out;
+        a = self.modulated_allpass(DD1, a, dd_centre[0] + excursion * s);
+        a = self.delay(D1, a);
+        a = a * self.one_minus_damping + self.damping * self.damp1_z;
+        self.damp1_z = a;
+        a = self.modulated_allpass_2(AP6, a * decay, ap_centre[0] + ap_excursion * s2);
+        let left_out = self.delay(D2, a);
+
+        // Right half, fed by the left half's.
+        let mut b = diffused + decay * left_out;
+        b = self.modulated_allpass(DD2, b, dd_centre[1] + excursion * c);
+        b = self.delay(D3, b);
+        b = b * self.one_minus_damping + self.damping * self.damp2_z;
+        self.damp2_z = b;
+        b = self.modulated_allpass_2(AP8, b * decay, ap_centre[1] + ap_excursion * c2);
+        self.right_out = self.delay(D4, b);
+
+        let onset = diffused * voice.onset;
+        let tank = OUTPUT_SCALE * voice.tank;
+        let mut left = left * tank + onset;
+        let mut right = right * tank + onset;
+        for (stage, &(_, _, g)) in self.geometry.front.iter().enumerate() {
+            left = self.allpass(FRONT + 2 * stage, left, g);
+            right = self.allpass(FRONT + 2 * stage + 1, right, g);
+        }
+        (left + early.0, right + early.1)
+    }
+
     /// The once-a-block work: the decay's step, and keeping the phasor on the unit circle.
     fn begin_block(&mut self, frames: usize) {
         if self.decay_frames_left > 0 {
@@ -1723,9 +2181,8 @@ impl Hall {
                 self.decay_frames_left -= frames;
             }
         }
-        let (c, s) = self.lfo;
-        let k = 1.5 - 0.5 * (c * c + s * s);
-        self.lfo = (c * k, s * k);
+        self.lfo = renormalised(self.lfo);
+        self.lfo_2 = renormalised(self.lfo_2);
     }
 
     /// Interleaved, in place. Runs only while [`Hall::is_active`]; the chain checks.
@@ -1755,8 +2212,20 @@ impl Hall {
         }
         // What this block's ticks are about to write.
         self.dirty_len = self.dirty_len.max(self.layout.total());
+        if self.use_custom_pre_delay {
+            self.pre_delay_dirty = self.pre_delay_dirty.max(self.pre_delay_len);
+        }
+        let previous = self.decay;
         self.begin_block(frames);
-        let decay = self.decay;
+        // The Hall takes a gliding decay in one step per block, the four types across the block:
+        // from their longest tail to their shortest a block's step is large enough to be heard.
+        let (mut decay, decay_step, bias) = match self.voice {
+            Some(_) => {
+                let step = (self.decay - previous) / frames.max(1) as Real;
+                (previous, step, VOICED_BIAS)
+            }
+            None => (self.decay, 0.0, DENORM_BIAS),
+        };
         let mut wet_peak: Real = 0.0;
 
         if self.legacy {
@@ -1814,8 +2283,14 @@ impl Hall {
                 let fed = self
                     .hp_smooth
                     .tick_general(0, dry * self.gains.feed.value())
-                    + DENORM_BIAS;
-                let (l, r) = self.tick(fed, decay);
+                    * self.makeup.advance()
+                    + bias;
+                decay += decay_step;
+                let (l, r) = if let Some(voice) = self.voice {
+                    self.tick_voiced(fed, decay, voice)
+                } else {
+                    self.tick(fed, decay)
+                };
                 let wl = self.low_pass.tick_general(0, l);
                 let wr = self.low_pass.tick_general(1, r);
                 // Mono folds both decorrelated wet sides; applying the stereo-width matrix
@@ -1843,15 +2318,25 @@ impl Hall {
                 let fed = self
                     .hp_smooth
                     .tick_general(0, mono * self.gains.feed.value())
-                    + DENORM_BIAS;
-                let (l, r) = self.tick(fed, decay);
+                    * self.makeup.advance()
+                    + bias;
+                decay += decay_step;
+                let (l, r) = if let Some(voice) = self.voice {
+                    self.tick_voiced(fed, decay, voice)
+                } else {
+                    self.tick(fed, decay)
+                };
                 let wl = self.low_pass.tick_general(0, l);
                 let wr = self.low_pass.tick_general(1, r);
                 let w = self.stereo_width.value();
                 let (wl, wr) = if (w - 1.0).abs() < 1.0e-5 {
                     (wl, wr)
                 } else {
-                    let norm = (0.5 * (1.0 + w * w)).sqrt().recip();
+                    if self.width_norm.0 != w {
+                        // Only while the slider moves.
+                        self.width_norm = (w, (0.5 * (1.0 + w * w)).sqrt().recip());
+                    }
+                    let norm = self.width_norm.1;
                     let mid = (wl + wr) * 0.5;
                     let side = (wl - wr) * 0.5 * w;
                     ((mid + side) * norm, (mid - side) * norm)
@@ -2093,6 +2578,39 @@ mod tests {
         hall.set_mode(ModeReverb::Off);
         hall.drop_tail();
         assert!(!hall.is_engaged());
+    }
+
+    /// `|H|` of a section at `hz`, dB.
+    fn response_db(c: &BiquadCoeffs, sample_rate: Real, hz: Real) -> f64 {
+        let w = std::f64::consts::TAU * f64::from(hz) / f64::from(sample_rate);
+        let power = |k0: Real, k1: Real, k2: Real| {
+            let (k0, k1, k2) = (f64::from(k0), f64::from(k1), f64::from(k2));
+            let re = k0 + k1 * w.cos() + k2 * (2.0 * w).cos();
+            let im = k1 * w.sin() + k2 * (2.0 * w).sin();
+            re * re + im * im
+        };
+        10.0 * (power(c.b0, c.b1, c.b2) / power(1.0, c.a1, c.a2)).log10()
+    }
+
+    #[test]
+    fn the_wets_low_pass_cuts_where_the_slider_says_at_every_rate() {
+        for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for hz in [2_000.0, 5_200.0, 10_500.0, 14_000.0, 16_000.0, 19_499.0] {
+                let design = wet_low_pass(rate, hz);
+                assert!(design.on);
+                let at_corner = response_db(&design, rate, hz);
+                assert!(
+                    (at_corner + 3.01).abs() < 0.02,
+                    "{hz} Hz at {rate}: {at_corner:.2} dB"
+                );
+                assert!(response_db(&design, rate, 100.0).abs() < 0.01);
+            }
+        }
+        // A corner a low rate cannot hold, and values no slider has.
+        assert!(!wet_low_pass(16_000.0, 8_000.0).on);
+        assert!(!wet_low_pass(16_000.0, 14_000.0).on);
+        assert!(!wet_low_pass(48_000.0, Real::NAN).on);
+        assert!(!wet_low_pass(48_000.0, 0.0).on);
     }
 
     #[test]

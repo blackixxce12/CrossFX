@@ -1172,6 +1172,15 @@ fn the_hall_allocates_nothing_from_engaging_to_ringing_out() {
     assert_eq!(n, 0, "the Hall allocated {n} times on the audio path");
 }
 
+/// The Hall and every other type, at full strength.
+#[cfg(target_arch = "x86_64")]
+fn full_strength_reverbs() -> Vec<ModeReverb> {
+    crossfx_core::ReverbAlgorithm::ALL
+        .into_iter()
+        .map(|algorithm| crossfx_core::ReverbConfig::for_algorithm(algorithm).to_mode_reverb(100))
+        .collect()
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_halls_tail_does_no_subnormal_arithmetic_as_it_dies_away_in_silence() {
@@ -1182,9 +1191,12 @@ fn the_halls_tail_does_no_subnormal_arithmetic_as_it_dies_away_in_silence() {
     // equalizer, whose bias residue is what silence is there.
     use crossfx_dsp::effects::Hall;
     let music = stereo_fixture(96_000);
-    for disengage in [false, true] {
+    for (mode, disengage) in full_strength_reverbs()
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
         let mut hall = Hall::new(FS);
-        hall.set_mode(ModeReverb::Hall { strength: 100 });
+        hall.set_mode(mode);
         hall.settle();
         let mut block = vec![0.0_f32; 960];
         for chunk in music.as_chunks::<960>().0 {
@@ -1203,7 +1215,7 @@ fn the_halls_tail_does_no_subnormal_arithmetic_as_it_dies_away_in_silence() {
         });
         assert!(
             !slow,
-            "the Hall did subnormal arithmetic on its tail (disengaged: {disengage})"
+            "{mode:?} did subnormal arithmetic on its tail (disengaged: {disengage})"
         );
         if disengage {
             assert!(!hall.is_active(), "the tail stopped");
@@ -1235,45 +1247,47 @@ fn the_halls_tank_does_no_subnormal_arithmetic_while_only_the_subwoofer_plays() 
     const CHANNELS: usize = 6;
     const FC: usize = 2;
     const LFE: usize = 3;
-    let mut hall = Hall::new(FS);
-    hall.set_front_pair(Some((0, 1)));
-    hall.set_centre_channel(Some(FC));
-    hall.set_mode(ModeReverb::Hall { strength: 100 });
-    hall.settle();
-    // Two seconds of music on the fronts and the centre.
-    let music = stereo_fixture(96_000);
-    let mut block = vec![0.0_f32; 480 * CHANNELS];
-    for chunk in music.as_chunks::<960>().0 {
-        for (frame, pair) in block
-            .as_chunks_mut::<CHANNELS>()
-            .0
-            .iter_mut()
-            .zip(chunk.as_chunks::<2>().0)
-        {
-            *frame = [pair[0], pair[1], pair[0], 0.0, 0.0, 0.0];
-        }
-        hall.process(&mut block, CHANNELS);
-    }
-    // Then 15 s of a 50 Hz tone on the subwoofer alone.
-    let mut n = 0_usize;
-    let slow = subnormal_arithmetic_in(|| {
-        for _ in 0..1_500 {
-            for frame in block.as_chunks_mut::<CHANNELS>().0 {
-                *frame = [0.0; CHANNELS];
-                frame[LFE] = 0.5 * (std::f32::consts::TAU * 50.0 * n as f32 / FS).sin();
-                n += 1;
+    for mode in full_strength_reverbs() {
+        let mut hall = Hall::new(FS);
+        hall.set_front_pair(Some((0, 1)));
+        hall.set_centre_channel(Some(FC));
+        hall.set_mode(mode);
+        hall.settle();
+        // Two seconds of music on the fronts and the centre.
+        let music = stereo_fixture(96_000);
+        let mut block = vec![0.0_f32; 480 * CHANNELS];
+        for chunk in music.as_chunks::<960>().0 {
+            for (frame, pair) in block
+                .as_chunks_mut::<CHANNELS>()
+                .0
+                .iter_mut()
+                .zip(chunk.as_chunks::<2>().0)
+            {
+                *frame = [pair[0], pair[1], pair[0], 0.0, 0.0, 0.0];
             }
             hall.process(&mut block, CHANNELS);
-            std::hint::black_box(&block);
         }
-    });
-    assert!(
-        !slow,
-        "the Hall's tank did subnormal arithmetic behind a silent front pair"
-    );
-    assert!(hall.is_engaged(), "still engaged");
-    assert!(
-        !hall.is_parked(),
-        "the gate must not park a stage whose input plays"
-    );
+        // Then 15 s of a 50 Hz tone on the subwoofer alone.
+        let mut n = 0_usize;
+        let slow = subnormal_arithmetic_in(|| {
+            for _ in 0..1_500 {
+                for frame in block.as_chunks_mut::<CHANNELS>().0 {
+                    *frame = [0.0; CHANNELS];
+                    frame[LFE] = 0.5 * (std::f32::consts::TAU * 50.0 * n as f32 / FS).sin();
+                    n += 1;
+                }
+                hall.process(&mut block, CHANNELS);
+                std::hint::black_box(&block);
+            }
+        });
+        assert!(
+            !slow,
+            "{mode:?} did subnormal arithmetic behind a silent front pair"
+        );
+        assert!(hall.is_engaged(), "still engaged");
+        assert!(
+            !hall.is_parked(),
+            "the gate must not park a stage whose input plays"
+        );
+    }
 }

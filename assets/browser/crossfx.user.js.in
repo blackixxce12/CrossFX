@@ -392,6 +392,25 @@ function createCrossfx(env) {
   // Seeds of the impulse's two noise channels: fixed, so a rebuilt impulse crossfades with one
   // made of the same noise, and a calibration render is repeatable.
   const IMPULSE_SEEDS = ObjectFreeze([0x2545f491, 0x6b8b4567]);
+  // The four types' impulses beside the Hall's, after CrossFX's own reverb. `loop`: how much
+  // decay its tank takes a second, against which its damping counts, s; `hz`: the band limit in
+  // front; `rise` and `from`: the beginning, a straight line up from `from` to 1 in `rise` ms.
+  const VOICES = ObjectFreeze({
+    room: ObjectFreeze({ loop: 0.546, hz: 10500, rise: 8, from: 0.3 }),
+    plate: ObjectFreeze({ loop: 0.959, hz: 14500, rise: 12, from: 0.6 }),
+    ambient: ObjectFreeze({ loop: 1.294, hz: 6500, rise: 70, from: 0.1 }),
+    cathedral: ObjectFreeze({ loop: 1.374, hz: 8500, rise: 65, from: 0.06 }),
+  });
+  // The Room's early reflections, [ms after the pre-delay, gain], left and right: CrossFX's own
+  // table (ROOM_REFLECTIONS of effects/hall.rs; a test compares the two), and their level against
+  // the noise at 48 kHz.
+  const ROOM_REFLECTIONS = ObjectFreeze([
+    ObjectFreeze([[3.03, 0.370], [7.32, 0.264], [10.57, 0.217], [14.60, 0.153], [17.66, 0.116],
+      [21.47, 0.117], [24.52, 0.106], [28.48, 0.081], [34.79, 0.080]]),
+    ObjectFreeze([[2.78, 0.379], [5.59, 0.299], [9.61, 0.229], [12.10, 0.172], [16.04, 0.144],
+      [18.99, 0.128], [22.37, 0.113], [24.98, 0.090], [35.22, 0.079]]),
+  ]);
+  const REFLECTIONS_LEVEL = 8;
 
   // ------------------------------------------------------------------------ small validators
   // Character loops rather than regular expressions: RegExp.prototype.test looks `exec` up on
@@ -2595,8 +2614,7 @@ function createCrossfx(env) {
   // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
   // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long. With it,
   // its own pink-weighted band power (impulseBands), from which c is computed. `hall` keeps the
-  // exact 1.1 loop, bit for bit; the other four types shape their attack and early density a
-  // little so the browser's convolution has a distinct character matching the native profile.
+  // exact 1.1 loop, bit for bit. The other four types follow CrossFX's own (voicedChannel).
   function makeImpulse(ctx, rate, rt60, damp, algorithm) {
     const alg = normaliseAlgorithm(algorithm);
     const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
@@ -2626,35 +2644,72 @@ function createCrossfx(env) {
         channels[ch] = data;
       }
     } else {
-      const bloom = alg === 'ambient' ? MathRound(0.060 * rate)
-        : (alg === 'cathedral' ? MathRound(0.025 * rate) : 0);
-      const early = MathRound((alg === 'room' ? 0.020 : 0.045) * rate);
       for (let ch = 0; ch < 2; ch++) {
-        const data = buffer.getChannelData(ch);
-        let x = IMPULSE_SEEDS[ch] | 0;
-        let y = 0;
-        let envelope = 1;
-        let energy = 0;
-        for (let n = 0; n < data.length; n++) {
-          x ^= x << 13;
-          x ^= x >>> 17;
-          x ^= x << 5;
-          let noise = (x >>> 0) / 2147483648 - 1;
-          if (alg === 'room' && n < early && (n % 29 === ch * 7)) noise *= 1.5;
-          else if (alg === 'plate' && n < early) noise *= 1.2;
-          else if (alg === 'cathedral' && n < early && (n % 53 === ch * 13)) noise *= 1.35;
-          const attack = bloom > 0 && n < bloom ? n / bloom : 1;
-          y = (1 - pole) * noise * envelope * attack + pole * y;
-          envelope *= step;
-          data[n] = y;
-          energy += y * y;
-        }
-        const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
-        for (let n = 0; n < data.length; n++) data[n] *= scale;
-        channels[ch] = data;
+        channels[ch] = buffer.getChannelData(ch);
+        voicedChannel(channels[ch], ch, rate, rt60, damp, alg);
       }
     }
     return { buffer: buffer, pole: pole, alg: alg, bands: impulseBands(channels[0], channels[1], rate) };
+  }
+  // One channel of Room, Plate, Ambient or Cathedral. In a tank the damping takes its share of the
+  // top on every round, so the top dies away sooner and the tail darkens; one envelope over all of
+  // the noise cannot do that. The noise is split at 3.6 and 8.5 kHz and each band falls by its
+  // own time, 1 / T(f) = 1 / rt60 + ln(1 + (f / damp)^2) / (4 loop), which is the tank's.
+  function voicedChannel(data, ch, rate, rt60, damp, alg) {
+    const voice = VOICES[alg];
+    const perSample = -LN_1000 / rate;
+    const stepAt = function (hz) {
+      const ratio = hz / damp;
+      return MathExp(perSample * (1 / rt60 + MathLog(1 + ratio * ratio) / (4 * voice.loop)));
+    };
+    const lowStep = MathExp(perSample / rt60);
+    const midStep = stepAt(4500);
+    const highStep = stepAt(9500);
+    const p1 = MathExp(-2 * MathPI * 3600 / rate);
+    const p2 = MathExp(-2 * MathPI * 8500 / rate);
+    const limit = MathExp(-2 * MathPI * voice.hz / rate);
+    const rise = voice.rise * rate / 1000;
+    if (alg === 'room') {
+      // One sample against noise, whose energy grows with the rate.
+      const level = REFLECTIONS_LEVEL * MathSqrt(rate / 48000);
+      const table = ROOM_REFLECTIONS[ch];
+      for (let i = 0; i < table.length; i++) {
+        const at = MathRound(table[i][0] * rate / 1000);
+        if (at < data.length) data[at] += table[i][1] * level;
+      }
+    }
+    let x = IMPULSE_SEEDS[ch] | 0;
+    let a1 = 0;                          // three poles at 3.6 kHz: the low band
+    let a2 = 0;
+    let low = 0;
+    let b1 = 0;                          // two at 8.5 kHz: the low and the middle one
+    let under = 0;
+    let lowGain = 1;
+    let midGain = 1;
+    let highGain = 1;
+    let y = 0;
+    let energy = 0;
+    for (let n = 0; n < data.length; n++) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      const noise = (x >>> 0) / 2147483648 - 1;
+      a1 = (1 - p1) * noise + p1 * a1;
+      a2 = (1 - p1) * a1 + p1 * a2;
+      low = (1 - p1) * a2 + p1 * low;
+      b1 = (1 - p2) * noise + p2 * b1;
+      under = (1 - p2) * b1 + p2 * under;
+      const tail = low * lowGain + (under - low) * midGain + (noise - under) * highGain;
+      const attack = n < rise ? voice.from + (1 - voice.from) * n / rise : 1;
+      y = (1 - limit) * (tail * attack + data[n]) + limit * y;
+      lowGain *= lowStep;
+      midGain *= midStep;
+      highGain *= highStep;
+      data[n] = y;
+      energy += y * y;
+    }
+    const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
+    for (let n = 0; n < data.length; n++) data[n] *= scale;
   }
   // The twiddle factors of a transform of length n (a power of two, 4 or more): cos and sin of
   // 2 pi k / n for k under n / 2. Only the first eighth comes from Math.cos and Math.sin, the rest

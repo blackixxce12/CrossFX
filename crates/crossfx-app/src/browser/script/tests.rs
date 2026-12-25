@@ -89,6 +89,26 @@ fn the_template_is_pinned_to_its_revision() {
 }
 
 #[test]
+fn the_rooms_reflections_are_the_same_in_the_page_and_in_crossfx() {
+    // The page's Room and CrossFX's own are one room: the same arrivals, the same gains.
+    let start = TEMPLATE
+        .find("const ROOM_REFLECTIONS = ObjectFreeze([")
+        .expect("the script's table");
+    let table = &TEMPLATE[start..];
+    let table = &table[..table.find("]);").expect("the table's end")];
+    let numbers: Vec<f64> = table
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let own: Vec<f64> = crossfx_dsp::effects::hall::ROOM_REFLECTIONS
+        .iter()
+        .flatten()
+        .flat_map(|&(ms, gain)| [ms, (f64::from(gain) * 1_000.0).round() / 1_000.0])
+        .collect();
+    assert_eq!(numbers, own);
+}
+
+#[test]
 fn every_placeholder_is_filled() {
     let script = filled();
     for placeholder in [
