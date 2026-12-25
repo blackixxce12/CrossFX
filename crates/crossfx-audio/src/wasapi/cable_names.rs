@@ -286,6 +286,7 @@ mod tests {
             after: after.to_owned(),
             done: true,
             users: false,
+            guessed: false,
             installed: 0,
         };
         let mut entries = vec![entry(What::Name, &endpoint.description, after)];
