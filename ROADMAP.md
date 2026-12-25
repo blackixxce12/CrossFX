@@ -221,6 +221,18 @@ rights that keep other programs from reading the sound, no waiting on the audio 
 copies of the effect at once, and the voice going on undisturbed when CrossFX closes. If that does
 not work well, the cable stays the way to do it.
 
+### Echo that sometimes stays in the microphone
+
+Probably a real defect, and one that may be fixed in a later version; this is not a promise. On one
+Windows 11 PC, in APO mode, with loud music from the speakers beside the microphone, the recording
+kept the music in 9 of 103 trials. It is not new: 1.2.2 did it as often as 1.3.0. In 8 of the 9 the
+echo had been removed at first and came back with the first drum beats after a pause. The likely
+cause is that the echo canceller loses the echo at such a sudden start and learns it anew. The
+separate clocks of the speakers and a USB microphone, and the distortion of loud speakers, may add
+to it. The first step is to record such a case and play it through the canceller again and again,
+until a change can be judged without harming the voice. With headphones there is next to no echo to
+remove.
+
 ### A microphone without VB-CABLE: the virtual USB microphone (Windows)
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
