@@ -1030,7 +1030,6 @@ countries: ba
 "The computer's own microphone cannot be used to measure its built-in speakers." = "Vlastiti mikrofon računara ne može se koristiti za mjerenje ugrađenih zvučnika."
 "The microphone does not provide RAW capture without sound processing." = "Mikrofon ne nudi RAW snimanje bez obrade zvuka."
 "Sound processing is active on this device. Switch it off for the measurement." = "Na ovom uređaju aktivna je obrada zvuka. Isključite je za mjerenje."
-"Calibration and measurement are unavailable in the APO sound mode." = "Kalibracija i mjerenje nisu dostupni u zvučnom režimu APO."
 "The output is not playing through CrossFX on this device now." = "Izlaz sada ne reprodukuje zvuk kroz CrossFX na ovom uređaju."
 "The recording is too noisy. Move closer or press Louder." = "Snimak je previše bučan. Približite se ili pritisnite Glasnije."
 "The recording was too loud and clipped. Turn the microphone down." = "Snimak je bio preglasan i odsječen. Utišajte mikrofon."
