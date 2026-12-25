@@ -3092,7 +3092,14 @@ impl Shell<'_> {
         } else {
             self.surface_size(native_ppp)
         };
-        let zoom = fit_zoom(surface_px, fitted, native_ppp, self.compositor_sized);
+        // A window with a band is never scaled on its way to a size of its own: egui makes up the
+        // surface of a pass whose zoom has just changed from the last pass's `content_rect`, which
+        // has lost the band already, so each new zoom would ask for the next, for dozens of frames.
+        let zoom = if self.own_frame && !self.compositor_sized {
+            1.0
+        } else {
+            fit_zoom(surface_px, fitted, native_ppp, self.compositor_sized)
+        };
         if (zoom - ctx.zoom_factor()).abs() > ZOOM_TOLERANCE {
             // Applies at the start of the next pass; ask for it now rather than at the tick.
             ctx.set_zoom_factor(zoom);
@@ -7154,6 +7161,56 @@ mod own_frame_tests {
         }
         assert!(!shell.compositor_sized && shell.scratch.framed);
         assert!((ctx.zoom_factor() - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_window_made_smaller_is_drawn_at_its_own_scale_and_place_in_every_frame() {
+        // On one context, as the window has it: the zoom of one frame is what the next starts from.
+        for scale in SCALES {
+            for (view, open) in [
+                (ViewMode::Pro, Open::Nothing),
+                (ViewMode::Lite, Open::Settings),
+            ] {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut rt = calibration_tests::runtime(dir.path(), false);
+                let ctx = context();
+                let (mut shell, output) = settled(&mut rt, &ctx, (view, open), true, scale);
+                output.drop_without_applying_deltas();
+                let mut pixels = asked(&shell, scale);
+                shell.settings = None;
+                shell.rt.app.state.view = ViewMode::Lite;
+                for n in 0..8 {
+                    if n == 5 {
+                        settle(&mut shell);
+                    }
+                    frame(&mut shell, &ctx, pixels, scale, Vec::new())
+                        .drop_without_applying_deltas();
+                    // The size asked for in the first frame is the surface of the second.
+                    pixels = asked(&shell, scale);
+                    let what = format!("{view:?}, {open:?}, {scale}, frame {n}");
+                    assert_eq!(ctx.zoom_factor(), 1.0, "{what}");
+                    let at = Vec2::splat(shell.gutter(scale));
+                    let off = shell.content_origin.to_vec2() - at;
+                    assert!(off.length() < 1e-3, "{what}: {off:?}");
+                }
+                assert!(!shell.compositor_sized);
+            }
+        }
+    }
+
+    #[test]
+    fn a_surface_too_small_for_the_window_still_shrinks_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let ctx = context();
+        let (mut shell, output) = settled(&mut rt, &ctx, (ViewMode::Pro, Open::Nothing), true, 1.0);
+        output.drop_without_applying_deltas();
+        for _ in 0..4 {
+            frame(&mut shell, &ctx, vec2(936.0, 1048.0), 1.0, Vec::new())
+                .drop_without_applying_deltas();
+        }
+        assert!(shell.compositor_sized && !shell.scratch.framed);
+        assert!((ctx.zoom_factor() - 0.9).abs() < 1e-3);
     }
 
     #[test]
