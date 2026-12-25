@@ -8,6 +8,9 @@ whose entries keep the names of their time. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **A microphone that comes up after CrossFX is processed.** A USB microphone that Windows or Linux
+  brought up a moment after CrossFX had started, as can happen after a restart of the computer,
+  stayed unprocessed until it was chosen again.
 - **Choosing a virtual cable that is not there no longer takes the microphone's effect off (APO
   mode).** It used to go at once, and choosing APO again did not bring it back without another
   set-up. It now goes only when a cable does carry the microphone.

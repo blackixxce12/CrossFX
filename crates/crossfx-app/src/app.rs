@@ -5791,7 +5791,8 @@ fn unvoiced_input_params() -> InputDspParams {
 ///   said, or the speakers would be processed after every restart while the combo said `Off`. It is
 ///   said first with the engine ([`engine_start_options`]), before the device rules can attach the
 ///   lane; the message repeats it and changes nothing. The input lane starts detached and needs no
-///   word: an enabled one is attached by its saved device the first time the list names it
+///   word: an enabled one is attached by its saved device the first time the list names it,
+///   however late that is
 ///   ([`saved_device_to_announce`]).
 /// - The per-device volumes of CrossFX's own nodes (U10), so the first pair the engine builds
 ///   for a device starts at the level the user left it at rather than at whatever WirePlumber
@@ -6195,6 +6196,13 @@ fn lane_selection(
 /// went. So
 /// with a ranking the saved device is announced at start-up and when the lane is switched back
 /// on, and otherwise only by the user's own picks.
+///
+/// All of that needs a lane that is on, and the engine starts the microphone's off: the first
+/// announcement is what switches it on. So a saved microphone that is not there yet keeps its
+/// announcement until it is, ranking or not — a USB microphone Windows brings up two seconds after
+/// it has started CrossFX used to stay unprocessed until it was picked by hand. It takes the lane
+/// from nothing. Meanwhile the lane stays off, another microphone there or not: which one CrossFX
+/// listens to is the user's choice, and this one is still it.
 fn saved_device_to_announce(
     settings: &Settings,
     devices: &[AudioDevice],
@@ -6216,7 +6224,8 @@ fn saved_device_to_announce(
     }
     if !listed {
         let ranked = !priority::ranking(settings, direction).is_empty();
-        *announced = (ranked && !wanted.is_empty()).then(|| wanted.to_owned());
+        let lane_is_on = direction == DeviceDirection::Output || announced.is_some();
+        *announced = (ranked && lane_is_on && !wanted.is_empty()).then(|| wanted.to_owned());
         return None;
     }
     if announced.as_deref() == Some(wanted) {
@@ -13059,6 +13068,91 @@ mod tests {
         engine.feed(AudioToUi::Devices(two_lane_devices()));
         app.poll_audio();
         assert_eq!(select_devices(&engine.take_sent()), [] as [&UiToAudio; 0]);
+    }
+
+    /// The saved run of [`saved_settings`] whose list of microphones is in force, as after any run
+    /// that saw them ([`crate::priority::learn`]).
+    fn with_ranked_microphones(names: &[&str]) -> Settings {
+        let mut settings = saved_settings(IN);
+        settings.device_configs = names
+            .iter()
+            .map(|name| crossfx_core::settings::DeviceConfig {
+                device_id: (*name).to_owned(),
+                direction: IN,
+                ..Default::default()
+            })
+            .collect();
+        settings
+    }
+
+    /// The device list of [`two_lane_devices`] before the USB microphone came up.
+    fn without_the_microphone() -> Vec<AudioDevice> {
+        two_lane_devices()
+            .into_iter()
+            .filter(|d| d.name != MIC)
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_microphone_that_comes_up_after_crossfx_has_its_lane_switched_on() {
+        // The owner's PC, 2026-12-26: CrossFX started with Windows at 02:42:31 and the USB
+        // microphone was there at 02:42:33. The engine starts the microphone's lane off, and only
+        // this message switches it on: the priority list cannot choose for a lane that is off.
+        let (mut app, engine, _dir) = started_with(with_ranked_microphones(&[MIC]));
+        engine.feed(AudioToUi::Devices(without_the_microphone()));
+        app.poll_audio();
+        assert!(!asks_for_the_microphone(&engine.take_sent()));
+
+        engine.feed(AudioToUi::Devices(two_lane_devices()));
+        app.poll_audio();
+        let sent = engine.take_sent();
+        assert!(
+            select_devices(&sent).contains(&&select(MIC, IN)),
+            "{sent:?}"
+        );
+
+        // Once: from now on the lane is on, and the list chooses, as it does for the speakers.
+        engine.feed(attached(IN, Some(MIC)));
+        for devices in [
+            two_lane_devices(),
+            without_the_microphone(),
+            two_lane_devices(),
+        ] {
+            engine.feed(AudioToUi::Devices(devices));
+            app.poll_audio();
+        }
+        assert!(!asks_for_the_microphone(&engine.take_sent()));
+    }
+
+    #[test]
+    fn a_saved_microphone_that_comes_up_late_is_asked_for_beside_another() {
+        // A laptop's own microphone is there from the start and ranks above the user's: the user's
+        // is still the one their lane was on, as it would be had it been there in time.
+        const BUILT_IN: &str = "alsa_input.pci-0000_00_1f.3.analog-stereo";
+        let (mut app, engine, _dir) = started_with(with_ranked_microphones(&[BUILT_IN, MIC]));
+        let mut early = without_the_microphone();
+        early.push(device(BUILT_IN, IN, true));
+        let mut late = early.clone();
+        late.push(device(MIC, IN, false));
+
+        engine.feed(AudioToUi::Devices(early.clone()));
+        engine.feed(AudioToUi::Devices(early));
+        app.poll_audio();
+        assert!(!asks_for_the_microphone(&engine.take_sent()));
+        engine.feed(AudioToUi::Devices(late));
+        app.poll_audio();
+        assert_eq!(select_devices(&engine.take_sent()), [&select(MIC, IN)]);
+    }
+
+    #[test]
+    fn a_microphone_switched_off_meanwhile_is_not_asked_for_when_it_comes_up() {
+        let (mut app, engine, _dir) = started_with(with_ranked_microphones(&[MIC]));
+        engine.feed(AudioToUi::Devices(without_the_microphone()));
+        app.poll_audio();
+        app.handle(&[UiAction::DetachInput]);
+        engine.feed(AudioToUi::Devices(two_lane_devices()));
+        app.poll_audio();
+        assert!(!asks_for_the_microphone(&engine.take_sent()));
     }
 
     #[test]
