@@ -774,8 +774,7 @@ A mode chosen with `--speed-mode` or remembered from the last run is shown as ch
   adds it to everything it plays, for as long as such a slowed track is heard. It ends with the
   sound that fed it: a pause, the end of a track, a mute, turning the reverb off or leaving the
   mode fades it away within 0.4 s for every reverb type, and it does not ring on under what plays
-  next. The presets (and their sound) are unchanged by these settings; the default Hall with
-  nothing changed is bit-for-bit the 1.1 Hall.
+  next. The presets (and their sound) are unchanged by these settings.
 - **Reverb types and controls.** Settings > Browser offers five reverb types: **Room**, **Hall**
   (default), **Plate**, **Ambient** and **Cathedral**, each with its own sensible defaults, and
   seven controls: strength (10–100 %), decay / RT60 (0.2–6.0 s), pre-delay (0–200 ms), damping

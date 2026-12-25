@@ -301,8 +301,8 @@ fn the_tuning_moves_the_centre_and_the_strength_moves_around_it() {
 
 #[test]
 fn the_wet_starts_after_the_pre_delay_and_the_dry_is_never_delayed() {
-    // The first wet sample: the pre-delay, then the shortest way through the tank to an output
-    // tap (about 9 ms). The pre-delay alone moves it.
+    // The first wet sample comes when the pre-delay ends, from in front of the tank; the shortest
+    // way through it to an output tap takes 9 ms more.
     let first = |pre_ms: f32| {
         let tuning = HallTuning {
             pre_ms,
@@ -316,7 +316,7 @@ fn the_wet_starts_after_the_pre_delay_and_the_dry_is_never_delayed() {
     };
     let (at_20, at_25, at_30) = (first(20.0), first(25.0), first(30.0));
     assert!(
-        (960..960 + 480).contains(&at_20),
+        (960..960 + 5).contains(&at_20),
         "first wet sample at {at_20}"
     );
     assert_eq!(at_25, at_20 + 240);
@@ -396,7 +396,11 @@ fn disengaging_lets_the_tail_ring_out_without_a_click_and_stops_after_it() {
             hall.set_mode(ModeReverb::Off);
         }
     });
-    let bound = step_bound(&out[48_000..48_000 * 3]);
+    // The dry is back at 0 dB after 20 ms, the wet gone only after 300: in between, the sum may be
+    // louder than the engaged sound by what the dry gained. That neither steps is
+    // `no_slider_of_any_type_clicks`.
+    let dry_back = largest_step(&peak_tone(480)) * (1.0 - DRY_GAIN);
+    let bound = step_bound(&out[48_000..48_000 * 3]) + dry_back;
     let transition = largest_step(&out[48_000 * 3 - 1..48_000 * 4]);
     assert!(
         transition <= bound,
@@ -483,15 +487,12 @@ fn a_new_strength_glides_the_wet_and_the_decay_without_a_click() {
             transition <= bound,
             "{from} -> {to} %: {transition} against {bound}"
         );
-        // The decay: `decays[n]` is what block n - 1 ran on. 200 ms in one step per block,
+        // The decay: `decays[n]` is what block n - 1 ran on. 200 ms, a straight line,
         // monotonic, inside the stable range, landed.
-        let target = reverb::decay(to);
+        let target = engaged(48_000.0, to, HallTuning::DEFAULT).decay();
         let glide = &decays[300..=322];
-        assert!(
-            glide
-                .iter()
-                .all(|d| (reverb::DECAY_MIN..=reverb::DECAY_MAX).contains(d))
-        );
+        let (least, most) = (decays[0].min(target), decays[0].max(target));
+        assert!(most < 0.72 && glide.iter().all(|d| (least..=most).contains(d)));
         assert!(glide.windows(2).all(|pair| if to > from {
             pair[1] >= pair[0]
         } else {
@@ -959,8 +960,7 @@ fn full_feed_for_ten_seconds_at_full_strength_does_not_run_away() {
 fn the_arena_is_sized_for_the_highest_rate_and_never_grows() {
     let mut hall = Hall::new(16_000.0);
     let floats = hall.arena_len();
-    // About 685 kB of floats: the design's 600 kB, the four types' output diffusers and the room
-    // their second modulation takes.
+    // About 660 KiB of floats: the tank, the output diffusers and the room the modulation takes.
     assert!((160_000..180_000).contains(&floats), "{floats}");
     for rate in [192_000.0, 44_100.0, 96_000.0, 8_000.0, 500_000.0, f32::NAN] {
         hall.set_sample_rate(rate);
@@ -1507,7 +1507,8 @@ fn the_chain_clears_its_filter_history_without_the_hall_and_resets_it_with() {
         mode_reverb: ModeReverb::Hall { strength: 10 },
         ..DspParams::default()
     });
-    assert_ne!(chain.hall().decay(), reverb::decay(10), "landed at once");
+    let landed = engaged(48_000.0, 10, HallTuning::DEFAULT).decay();
+    assert_ne!(chain.hall().decay(), landed, "landed at once");
     let mut silence = vec![0.0; 2 * 4_800];
     chain.process(&mut silence, 2);
     assert!(peak(&silence) > 1e-3, "the tail was cut");
@@ -2108,8 +2109,8 @@ fn custom_modes_cost_a_small_share_of_a_block() {
     let input = interleave(&pink(48_000, 48_000.0, 0.2, 43), 2);
     let mut block = vec![0.0; 960];
     // The Room, the dearest, takes about 100 ns a frame (0.5 %) on a quiet development PC and
-    // twice that while the other tests keep both threads of every core busy. The Hall has none
-    // of its additions.
+    // twice that while the other tests keep both threads of every core busy. The Hall, without
+    // reflections, takes about 60.
     for (label, mode) in modes {
         let budget = match label.as_str() {
             _ if cfg!(debug_assertions) => 50.0,
@@ -2171,6 +2172,37 @@ fn no_slider_of_any_type_clicks() {
     }
     let click = heard(&stepped);
     assert!(click > 5.0 * heard(&tone), "{click}");
+    let switched = |from: ModeReverb, to: ModeReverb| {
+        let mut hall = engaged_params(48_000.0, from);
+        let mut out = interleave(&tone, 2);
+        for (block, chunk) in out.chunks_mut(480 * 2).enumerate() {
+            if block * 480 == at {
+                hall.set_mode(to);
+            }
+            hall.process(chunk, 2);
+        }
+        heard(&channel(&out, 2, 0)).max(heard(&channel(&out, 2, 1)))
+    };
+    // The Hall as it comes has a loop of its own in `process`, and no slider but the strength.
+    let default = ReverbConfig::for_algorithm(ReverbAlgorithm::Hall);
+    assert!(matches!(
+        default.to_mode_reverb(50),
+        ModeReverb::Hall { .. }
+    ));
+    for (from, to) in [
+        (10, Some(100)),
+        (100, Some(10)),
+        (10, None),
+        (50, None),
+        (100, None),
+    ] {
+        let target = to.map_or(ModeReverb::Off, |strength| default.to_mode_reverb(strength));
+        let most = switched(default.to_mode_reverb(from), target);
+        assert!(
+            most < click,
+            "the Hall from {from} % to {to:?}: {most} against {click}"
+        );
+    }
     for algorithm in ReverbAlgorithm::ALL {
         let mut base = ReverbConfig::for_algorithm(algorithm);
         if algorithm == ReverbAlgorithm::Hall {
@@ -2203,27 +2235,15 @@ fn no_slider_of_any_type_clicks() {
         for high in [false, true] {
             let changes = sliders
                 .iter()
-                .map(|&(name, change)| (name, with(change, high), 50))
-                .chain([("strength", base, if high { 100 } else { 10 })]);
-            for (name, target, strength) in changes {
-                let mut hall = engaged_params(48_000.0, base.to_mode_reverb(50));
-                let mut out = interleave(&tone, 2);
-                for (block, chunk) in out.chunks_mut(480 * 2).enumerate() {
-                    if block * 480 == at {
-                        hall.set_mode(target.to_mode_reverb(strength));
-                    }
-                    hall.process(chunk, 2);
-                }
-                let most = heard(&channel(&out, 2, 0)).max(heard(&channel(&out, 2, 1)));
-                // The Hall's time slider, thrown over its whole range at once, has stepped by up to
-                // −35 dB of the tone since 1.2.0. The Hall is the reference the other types are
-                // made after and stays as it is, bit for bit: held here so that it gets no worse.
-                let allowed = match (algorithm, name) {
-                    (ReverbAlgorithm::Hall, "rt60") => 7.0 * click,
-                    _ => click,
-                };
+                .map(|&(name, change)| (name, with(change, high).to_mode_reverb(50)))
+                .chain([
+                    ("strength", base.to_mode_reverb(if high { 100 } else { 10 })),
+                    ("switch", ModeReverb::Off),
+                ]);
+            for (name, target) in changes {
+                let most = switched(base.to_mode_reverb(50), target);
                 assert!(
-                    most < allowed,
+                    most < click,
                     "{algorithm:?}, {name} to its {}: {most} against a step's {click}",
                     if high { "highest" } else { "lowest" }
                 );
@@ -2232,15 +2252,29 @@ fn no_slider_of_any_type_clicks() {
     }
 }
 
-// ---- the voices of Room, Plate, Ambient and Cathedral ----------------------------------------
+// ---- the voices of the five types --------------------------------------------------------------
 
-/// The four types with a voice of their own.
-const VOICED: [crossfx_core::ReverbAlgorithm; 4] = [
-    crossfx_core::ReverbAlgorithm::Room,
-    crossfx_core::ReverbAlgorithm::Plate,
-    crossfx_core::ReverbAlgorithm::Ambient,
-    crossfx_core::ReverbAlgorithm::Cathedral,
-];
+/// The five types as they come, the Hall being the calibrated one, and the Hall with a slider
+/// touched by a hair, which goes another way through the stage.
+fn every_voice() -> Vec<crossfx_core::ReverbConfig> {
+    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
+    let mut voices: Vec<_> = ReverbAlgorithm::ALL
+        .into_iter()
+        .map(ReverbConfig::for_algorithm)
+        .collect();
+    voices.push(touched_by_a_hair());
+    voices
+}
+
+fn touched_by_a_hair() -> crossfx_core::ReverbConfig {
+    let hall = crossfx_core::ReverbConfig::for_algorithm(crossfx_core::ReverbAlgorithm::Hall);
+    let touched = crossfx_core::ReverbConfig {
+        stereo_width: 1.001,
+        ..hall
+    };
+    assert!(matches!(touched.to_mode_reverb(50), ModeReverb::Custom(_)));
+    touched
+}
 
 /// Where a response begins: its first frame within 30 dB of its peak.
 fn beginning(response: &[f32]) -> usize {
@@ -2318,12 +2352,12 @@ fn ringing(side: &[f32], sample_rate: f32, rt60: f64) -> f64 {
 }
 
 #[test]
-fn the_four_types_begin_when_their_pre_delay_ends() {
+fn every_type_begins_when_its_pre_delay_ends() {
     use crossfx_core::ReverbConfig;
-    for algorithm in VOICED {
+    for own in every_voice() {
+        let algorithm = own.algorithm;
         for rate in RATES {
             for pre_delay_ms in [None, Some(0.0), Some(120.0)] {
-                let own = ReverbConfig::for_algorithm(algorithm);
                 let config = ReverbConfig {
                     pre_delay_ms: pre_delay_ms.unwrap_or(own.pre_delay_ms),
                     ..own
@@ -2341,18 +2375,18 @@ fn the_four_types_begin_when_their_pre_delay_ends() {
 }
 
 #[test]
-fn the_four_types_are_dense_from_their_beginning_and_do_not_ring() {
-    use crossfx_core::{ReverbAlgorithm, ReverbConfig};
-    for algorithm in VOICED {
-        let config = ReverbConfig::for_algorithm(algorithm);
+fn every_type_is_dense_from_its_beginning_and_does_not_ring() {
+    use crossfx_core::ReverbAlgorithm;
+    for config in every_voice() {
+        let algorithm = config.algorithm;
         let response = custom_impulse_response(48_000.0, config, 50, 7.0);
         let left = channel(&response[beginning(&response) * 2..], 2, 0);
         let density = echo_density(&left, 48_000.0, 200);
         let dense = density.iter().position(|d| *d >= 0.9).unwrap_or(usize::MAX);
         let rings = ringing(&left, 48_000.0, f64::from(config.rt60_s));
         println!("{algorithm:?}: dense after {dense} ms, rings {rings:.2}");
-        // Before 1.3.0: 100, 98, 114 and 150 ms. The Room's reflections are to be heard one by
-        // one, so it is the last.
+        // Before 1.3.0: 100, 171 (the Hall), 98, 114 and 150 ms. The Room's reflections are to be
+        // heard one by one, so it is the last.
         let by = match algorithm {
             ReverbAlgorithm::Room => 40,
             ReverbAlgorithm::Plate => 20,
@@ -2408,7 +2442,7 @@ fn the_room_falls_from_its_first_moment_and_its_reflections_come_when_the_table_
 }
 
 #[test]
-fn the_four_types_keep_their_time_over_the_slider_and_at_every_rate() {
+fn every_type_keeps_its_time_over_the_slider_and_at_every_rate() {
     use crossfx_core::{ReverbAlgorithm, ReverbConfig};
     let measured = |rate: f32, config: ReverbConfig| {
         let seconds = (config.rt60_s * 1.5).max(1.5);
@@ -2424,8 +2458,8 @@ fn the_four_types_keep_their_time_over_the_slider_and_at_every_rate() {
             config.algorithm
         );
     };
-    for algorithm in VOICED {
-        let own = ReverbConfig::for_algorithm(algorithm);
+    for own in every_voice() {
+        let algorithm = own.algorithm;
         for rate in [44_100.0, 48_000.0, 192_000.0] {
             check(rate, own);
         }
@@ -2442,11 +2476,11 @@ fn the_four_types_keep_their_time_over_the_slider_and_at_every_rate() {
 }
 
 #[test]
-fn the_four_types_are_as_loud_as_the_hall_at_every_time_and_rate() {
+fn every_type_is_as_loud_as_the_calibrated_hall_at_every_time_and_rate() {
     use crossfx_core::ReverbConfig;
     let hall = wet_level_db(48_000.0, 50, HallTuning::DEFAULT, 10.0);
-    for algorithm in VOICED {
-        let own = ReverbConfig::for_algorithm(algorithm);
+    for own in every_voice() {
+        let algorithm = own.algorithm;
         for rt60_s in [0.2, 0.7, 1.5, 3.0, 6.0] {
             let level = custom_wet_level_db(48_000.0, ReverbConfig { rt60_s, ..own }, 50, 10.0);
             println!(
@@ -2462,8 +2496,9 @@ fn the_four_types_are_as_loud_as_the_hall_at_every_time_and_rate() {
     }
     for rate in [44_100.0, 96_000.0, 192_000.0] {
         let hall = wet_level_db(rate, 50, HallTuning::DEFAULT, 5.0);
-        for algorithm in VOICED {
-            let level = custom_wet_level_db(rate, ReverbConfig::for_algorithm(algorithm), 50, 5.0);
+        for own in every_voice() {
+            let algorithm = own.algorithm;
+            let level = custom_wet_level_db(rate, own, 50, 5.0);
             println!(
                 "{algorithm:?} at {rate} Hz: {:+.2} dB to the Hall",
                 level - hall
@@ -2478,7 +2513,7 @@ fn the_four_types_are_as_loud_as_the_hall_at_every_time_and_rate() {
 }
 
 #[test]
-fn the_four_types_top_end_is_the_same_at_every_rate() {
+fn every_types_top_end_is_the_same_at_every_rate() {
     use crossfx_core::ReverbConfig;
     // The energy of the octave around 10 kHz against that around 1 kHz.
     let top = |rate: f32, config: ReverbConfig| {
@@ -2504,13 +2539,44 @@ fn the_four_types_top_end_is_the_same_at_every_rate() {
         }
         10.0 * (power[1] / power[0]).log10()
     };
-    for algorithm in VOICED {
-        let config = ReverbConfig::for_algorithm(algorithm);
+    for config in every_voice() {
+        let algorithm = config.algorithm;
         let tops = RATES.map(|rate| top(rate, config));
         println!("{algorithm:?}: {tops:.2?}");
         let spread = tops.iter().fold(f64::MIN, |a, b| a.max(*b))
             - tops.iter().fold(f64::MAX, |a, b| a.min(*b));
         assert!(spread < 1.0, "{algorithm:?}: {tops:.2?}");
+    }
+}
+
+#[test]
+fn a_slider_touched_by_a_hair_leaves_the_halls_sound_as_it_was() {
+    // The calibrated Hall and the one with touched sliders go two ways through the stage: they
+    // must not be two sounds.
+    for rate in RATES {
+        for strength in [10, 50, 100] {
+            // The strength moves the calibrated Hall's time, a touched one has its slider's.
+            let rt60_s = reverb::rt60_from_decay(f64::from(reverb::decay(strength))) as f32;
+            let touched = crossfx_core::ReverbConfig {
+                rt60_s,
+                ..touched_by_a_hair()
+            };
+            let input = interleave(&pink(rate as usize, rate, 0.2, 5), 2);
+            let (mut a, mut b) = (input.clone(), input.clone());
+            let mut calibrated = engaged(rate, strength, HallTuning::DEFAULT);
+            run(&mut calibrated, &mut a, 2, 480);
+            let mut custom = engaged_params(rate, touched.to_mode_reverb(strength));
+            run(&mut custom, &mut b, 2, 480);
+            let wet: Vec<f32> = a
+                .iter()
+                .zip(&input)
+                .map(|(y, x)| y - x * DRY_GAIN)
+                .collect();
+            let apart: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+            let db = 20.0 * (rms(&apart) / rms(&wet)).log10();
+            println!("{rate} Hz, {strength} %: {db:.1} dB apart");
+            assert!(db < -45.0, "{rate} Hz, {strength} %: {db:.1} dB apart");
+        }
     }
 }
 

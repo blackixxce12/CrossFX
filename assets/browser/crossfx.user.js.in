@@ -392,11 +392,12 @@ function createCrossfx(env) {
   // Seeds of the impulse's two noise channels: fixed, so a rebuilt impulse crossfades with one
   // made of the same noise, and a calibration render is repeatable.
   const IMPULSE_SEEDS = ObjectFreeze([0x2545f491, 0x6b8b4567]);
-  // The four types' impulses beside the Hall's, after CrossFX's own reverb. `loop`: how much
+  // The five types' impulses, after CrossFX's own reverb. `loop`: how much
   // decay its tank takes a second, against which its damping counts, s; `hz`: the band limit in
   // front; `rise` and `from`: the beginning, a straight line up from `from` to 1 in `rise` ms.
   const VOICES = ObjectFreeze({
     room: ObjectFreeze({ loop: 0.546, hz: 10500, rise: 8, from: 0.3 }),
+    hall: ObjectFreeze({ loop: 1.345, hz: 9000, rise: 55, from: 0.15 }),
     plate: ObjectFreeze({ loop: 0.959, hz: 14500, rise: 12, from: 0.6 }),
     ambient: ObjectFreeze({ loop: 1.294, hz: 6500, rise: 70, from: 0.1 }),
     cathedral: ObjectFreeze({ loop: 1.374, hz: 8500, rise: 65, from: 0.06 }),
@@ -2611,47 +2612,22 @@ function createCrossfx(env) {
     if (value === 'room' || value === 'plate' || value === 'ambient' || value === 'cathedral') return value;
     return 'hall';
   }
-  // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
-  // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long. With it,
-  // its own pink-weighted band power (impulseBands), from which c is computed. `hall` keeps the
-  // exact 1.1 loop, bit for bit. The other four types follow CrossFX's own (voicedChannel).
+  // The impulse (§4.6): two channels of decorrelated noise that fall, darken and begin as the type
+  // does in CrossFX itself (voicedChannel), each scaled to unit energy, 1.2 x rt60 long. With it,
+  // its own pink-weighted band power (impulseBands), from which c is computed.
   function makeImpulse(ctx, rate, rt60, damp, algorithm) {
     const alg = normaliseAlgorithm(algorithm);
     const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
     const buffer = ctx.createBuffer(2, length > 0 ? length : 1, rate);
     const pole = MathExp(-2 * MathPI * damp / rate);
-    const step = MathExp(-LN_1000 / (rt60 * rate));
     const channels = [];
-    if (alg === 'hall') {
-      for (let ch = 0; ch < 2; ch++) {
-        const data = buffer.getChannelData(ch);
-        let x = IMPULSE_SEEDS[ch] | 0;
-        let y = 0;
-        let envelope = 1;
-        let energy = 0;
-        for (let n = 0; n < data.length; n++) {
-          x ^= x << 13;
-          x ^= x >>> 17;
-          x ^= x << 5;
-          const noise = (x >>> 0) / 2147483648 - 1;
-          y = (1 - pole) * noise * envelope + pole * y;
-          envelope *= step;
-          data[n] = y;
-          energy += y * y;
-        }
-        const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
-        for (let n = 0; n < data.length; n++) data[n] *= scale;
-        channels[ch] = data;
-      }
-    } else {
-      for (let ch = 0; ch < 2; ch++) {
-        channels[ch] = buffer.getChannelData(ch);
-        voicedChannel(channels[ch], ch, rate, rt60, damp, alg);
-      }
+    for (let ch = 0; ch < 2; ch++) {
+      channels[ch] = buffer.getChannelData(ch);
+      voicedChannel(channels[ch], ch, rate, rt60, damp, alg);
     }
     return { buffer: buffer, pole: pole, alg: alg, bands: impulseBands(channels[0], channels[1], rate) };
   }
-  // One channel of Room, Plate, Ambient or Cathedral. In a tank the damping takes its share of the
+  // One channel of an impulse. In a tank the damping takes its share of the
   // top on every round, so the top dies away sooner and the tail darkens; one envelope over all of
   // the noise cannot do that. The noise is split at 3.6 and 8.5 kHz and each band falls by its
   // own time, 1 / T(f) = 1 / rt60 + ln(1 + (f / damp)^2) / (4 loop), which is the tank's.
@@ -2861,8 +2837,8 @@ function createCrossfx(env) {
   // Nyquist count; the band of each is looked up from a table, filled once in order, not found by
   // a logarithm per bin. The numbers are those of the straightforward transform to 1e-14, and
   // the whole of a build, the impulse's noise and these sums, which runs on the page's main
-  // thread, took 13 ms at 48 kHz and 28 ms at 96 kHz for rt60 3.46 s, 67 ms at 96 kHz and
-  // 160 ms at 192 kHz for 5 s (Node on a development PC); with the straightforward transform
+  // thread, took 13 ms at 48 kHz and 34 ms at 96 kHz for rt60 3.46 s, 69 ms at 96 kHz and
+  // 155 ms at 192 kHz for 5 s (Node on a development PC); with the straightforward transform
   // 62, 146, 364 and 993 ms.
   function impulseBands(left, right, rate) {
     let n = 4;
@@ -2959,7 +2935,7 @@ function createCrossfx(env) {
 
   // The throttle between impulse builds follows the build's cost: the impulse is
   // 1.2 x rt60_s x rate samples and its band-power FFT is the next power of two, so a rebuild
-  // takes ~13 ms at 48 kHz / 3.46 s but over 160 ms at 192 kHz / 5-6 s (measured in Node on a
+  // takes ~13 ms at 48 kHz / 3.46 s but over 150 ms at 192 kHz / 5-6 s (measured in Node on a
   // development PC; the page's main thread). At high rates and long tails a drag therefore waits
   // longer between builds instead of running a long task four times a second; the final value
   // still builds once the drag settles, and the rate itself is never lowered.

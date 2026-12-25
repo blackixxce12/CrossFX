@@ -497,8 +497,9 @@ Slowed + Reverb offers five reverb types in Settings > Browser: Room, Hall (defa
 Ambient and Cathedral, each with its own defaults, and seven controls: strength (10-100 %),
 decay / RT60 (0.2-6.0 s), pre-delay (0-200 ms), damping (1-16 kHz), low cut / high-pass (20-1000
 Hz), high cut / low-pass (2-20 kHz, off at 19.5 kHz and above) and stereo width (0-2), plus
-"Reset reverb defaults". The default Hall with nothing changed is bit-for-bit the 1.1 Hall, and
-presets and their sound are unchanged; switching type or moving a slider glides without a click.
+"Reset reverb defaults". With the default Hall and nothing changed, the strength also
+sets how long the tail is. Presets and their sound are unchanged; switching type or moving a
+slider glides without a click.
 In APO mode the default Hall uses the effect's v1.0 reverb payload and a custom type needs the
 v1.1 payload with a fresh processing heartbeat; otherwise the status reports unavailable with
 reason apo_cannot_apply_reverb and the tab's own reverb plays meanwhile.

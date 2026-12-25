@@ -34,6 +34,10 @@
 //! 0.52 rings for 2.1 s, not 2.7. The slope is the design's; the centre, the clamps and the tuning
 //! range are moved up by 0.08, so the strength gives the RT60s the design asks for.
 //!
+//! Since 1.3.0 the decay is a name for a length: the stage takes the RT60 that
+//! [`rt60_from_decay`] gives it and sets its tank for that, as it does for every reverb type, so
+//! the lengths above stay what they are however the tank is built.
+//!
 //! Pre-delay, high-pass and damping do not depend on the strength.
 //!
 //! # Tuning without a rebuild
@@ -59,13 +63,13 @@ pub const STRENGTH_DEFAULT: u8 = 50;
 pub const CENTRE_WET_DB: f32 = -4.0;
 /// How far one per cent of strength moves the wet level, dB.
 pub const WET_DB_PER_PERCENT: f32 = 0.075;
-/// The tank's decay coefficient at the default strength, before any tuning: RT60 ≈ 2.65 s.
+/// The decay at the default strength, before any tuning: the name of an RT60 of about 2.65 s
+/// ([`rt60_from_decay`]), not a coefficient of the tank since 1.3.0.
 pub const CENTRE_DECAY: f32 = 0.60;
-/// How far one per cent of strength moves the decay coefficient.
+/// How far one per cent of strength moves the decay.
 pub const DECAY_PER_PERCENT: f32 = 0.0016;
 
-/// The lowest decay the strength and the tuning can reach together. With [`DECAY_MAX`] it keeps
-/// the tank's loop gain far below one, so the tank is stable however the decay glides.
+/// The lowest decay the strength and the tuning can reach together (RT60 ≈ 2.15 s).
 pub const DECAY_MIN: f32 = 0.53;
 /// The highest decay the strength and the tuning can reach together (RT60 ≈ 3.7 s).
 pub const DECAY_MAX: f32 = 0.70;
@@ -117,25 +121,26 @@ pub fn wet_db(strength: u8) -> f32 {
     HallTuning::DEFAULT.wet_db(strength)
 }
 
-/// The tank's decay for `strength`, without tuning: 0.536 at 10 %, 0.60 at 50 %, 0.68 at 100 %.
+/// The decay for `strength`, without tuning: 0.536 at 10 %, 0.60 at 50 %, 0.68 at 100 %.
 #[must_use]
 pub fn decay(strength: u8) -> f32 {
     HallTuning::DEFAULT.decay(strength)
 }
 
-/// The RT60 a Hall decay gives, seconds: linear between the stage's own measurements 0.53 → 2.15 s,
+/// The RT60 a Hall decay stands for, seconds: linear between the measured points 0.53 → 2.15 s,
 /// 0.57 → 2.41 s, 0.60 → 2.64 s, 0.65 → 3.09 s and 0.70 → 3.70 s, so 0.536 → 2.19 s and
 /// 0.68 → 3.46 s. Outside 0.53–0.70 the end segments carry on; every decay the Hall can play lies
 /// inside.
 ///
 /// Each point is the mean of the T30 RT60s of the 500 Hz and 1 kHz octaves (the usual "RT60, mid")
-/// of the stage's impulse response at 48 kHz with the default tuning; 192 kHz agrees to 0.01 s.
+/// of the 1.1 stage's impulse response at 48 kHz with the default tuning. Since 1.3.0 the stage
+/// sets its tank for the RT60 this gives, and its tests hold what it plays to the same points.
 /// The broadband figure is about 10 % shorter, since the damping shortens the highs. The design's
 /// points (0.40 → 1.8 s up to 0.70 → 5.4 s) came from a bench that heard only a few hertz of the
 /// impulse, and are not what the stage plays (see the module documentation).
 ///
-/// The Hall uses it for how long a tail may ring after the reverb is disengaged, and the server
-/// for the `rt60_s` it hands the in-page reverb, so that both reverbs ring for as long.
+/// The Hall sets its tank for it, and the server hands it to the in-page reverb as `rt60_s`, so
+/// that both ring for as long.
 #[must_use]
 pub fn rt60_from_decay(decay: f64) -> f64 {
     const POINTS: [(f64, f64); 5] = [
@@ -163,7 +168,7 @@ pub struct HallSettings {
     pub hp_hz: f32,
     /// In-tank damping corner, Hz.
     pub damp_hz: f32,
-    /// The tank's decay coefficient.
+    /// The decay: the name of the RT60 below.
     pub decay: f32,
     /// The wet level, dB relative to the dry.
     pub wet_db: f32,
@@ -297,7 +302,7 @@ impl HallTuning {
 pub enum ReverbAlgorithm {
     /// A small, tight room: short tail, early reflections.
     Room,
-    /// The calibrated Hall of 1.1: the default, unchanged in sound.
+    /// The default: a hall with the lengths and levels of 1.1's.
     #[default]
     Hall,
     /// A bright, dense studio plate.
@@ -401,7 +406,7 @@ pub const STEREO_WIDTH_RANGE: RangeInclusive<f32> = 0.0..=2.0;
 
 /// What the user chose for the reverb type and its acoustic sliders (`settings.toml`
 /// `speed_reverb_config`). Default is Hall with the calibrated 1.1 values, so an old file and a
-/// default Hall both take the bit-exact legacy path.
+/// default Hall both play [`crate::messages::ModeReverb::Hall`].
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct ReverbConfig {
     /// The acoustic type.
@@ -650,8 +655,8 @@ impl ReverbDspParams {
 
 impl ReverbConfig {
     /// Resolve the effective DSP parameters for `strength` (10–100, clamped). The default Hall
-    /// takes its values from the calibrated [`HallTuning::current`] mapping so 1.1 files sound
-    /// bit-for-bit as before; every other choice uses its own sliders and the same wet-level
+    /// takes its values from the calibrated [`HallTuning::current`] mapping, so old files keep
+    /// their lengths and levels; every other choice uses its own sliders and the same wet-level
     /// strength curve centered at −4 dB.
     #[must_use]
     pub fn resolve(&self, strength: u8) -> ReverbDspParams {
@@ -684,9 +689,9 @@ impl ReverbConfig {
         }
     }
 
-    /// Convert to [`crate::messages::ModeReverb`]. The default Hall stays the legacy
-    /// [`crate::messages::ModeReverb::Hall`] variant, so 1.1 playback is unchanged; anything
-    /// else is a `Custom` resolved snapshot.
+    /// Convert to [`crate::messages::ModeReverb`]. The default Hall stays the
+    /// [`crate::messages::ModeReverb::Hall`] variant, whose strength also moves the tail's
+    /// length; anything else is a `Custom` resolved snapshot.
     #[must_use]
     pub fn to_mode_reverb(&self, strength: u8) -> crate::messages::ModeReverb {
         let clean = self.sanitised();

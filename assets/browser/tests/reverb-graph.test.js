@@ -128,13 +128,11 @@ test('reverb graph: the convolver has normalize = false and each impulse channel
   near(ea, 1, 1e-4, 'left energy');
   near(eb, 1, 1e-4, 'right energy');
   assert(Math.abs(ab) < 0.05, 'decorrelated channels: ' + ab);
-  // The envelope: energy in the first and the last 0.1 x rt60 follow exp(-6.908 t / rt60).
-  var span = Math.floor(0.27 * 48000);
-  var head = 0;
-  var tail = 0;
-  for (var j = 0; j < span; j++) head += a[j] * a[j];
-  for (var k = Math.floor(2.43 * 48000); k < Math.floor(2.43 * 48000) + span; k++) tail += a[k] * a[k];
-  near(10 * Math.log10(head / tail), 54, 3, 'about 54 dB of decay over 0.9 x rt60');
+  // The envelope, once the beginning is over: under 1 kHz, where the damping takes next to nothing,
+  // the energy of 0.1 x rt60 falls by exp(-6.908 t / rt60).
+  var fall = ratioDb(energyBetween(a, 48000, 0.27, 0.54, 'below', 1000),
+    energyBetween(a, 48000, 2.43, 2.7, 'below', 1000));
+  near(fall, 48, 3, 'about 48 dB of decay over 0.8 x rt60');
 });
 
 test('reverb graph: the limiter as designed; makeupGain 0 where the engine has it, else the trim (sc7)', function () {
@@ -424,8 +422,9 @@ function impulsePrint(buffer) {
   return (hash >>> 0).toString(16);
 }
 
-test('reverb graph: the Hall\'s impulse is bit for bit what it was before the other types changed', function () {
-  // Math.exp may round its last bit another way in
+test('reverb graph: the default Hall\'s impulse is held bit for bit', function () {
+  // Taken when 1.3.0 gave it the darkening tail and the beginning of CrossFX's own Hall; a change
+  // that is meant takes new ones. Math.exp may round its last bit another way in
   // another engine, so a browser page skips the bits; Node is where they were taken.
   if (typeof CROSSFX_TEMPLATE_SOURCE === 'undefined') return;
   var prints = [44100, 48000, 96000, 192000].map(function (rate) {
@@ -434,8 +433,8 @@ test('reverb graph: the Hall\'s impulse is bit for bit what it was before the ot
       return impulsePrint(busOf(r.t).convolvers[0].node.buffer);
     }).join(' ');
   });
-  assert.equal(prints.join(', '), '2f86883b fc5ed520, 7a1dff8a fd649181, '
-    + '364e7e25 90953fb1, 8899b136 85aee3c1');
+  assert.equal(prints.join(', '), 'c5c81b6b ff51670e, e022e75 59540441, '
+    + '4d2dd3b f5c8b445, 51b8c575 b46beebe');
 });
 
 // The impulse of `reverb` at `rate`, its two channels.
@@ -468,13 +467,14 @@ function ratioDb(a, b) {
 }
 var TYPE_DEFAULTS = {
   room: { algorithm: 'room', rt60_s: 0.7, damp_hz: 7500 },
+  hall: { algorithm: 'hall', rt60_s: 2.64, damp_hz: 9197.6 },
   plate: { algorithm: 'plate', rt60_s: 1.8, damp_hz: 11500 },
   ambient: { algorithm: 'ambient', rt60_s: 3.2, damp_hz: 6000 },
   cathedral: { algorithm: 'cathedral', rt60_s: 4.5, damp_hz: 5200 },
 };
 
-test('reverb graph: the tail of the four types darkens, as CrossFX\'s own does', function () {
-  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+test('reverb graph: the tail of every type darkens, as CrossFX\'s own does', function () {
+  Object.keys(TYPE_DEFAULTS).forEach(function (alg) {
     var reverb = TYPE_DEFAULTS[alg];
     [44100, 96000].forEach(function (rate) {
       var data = impulseOf(rate, reverb)[0];
@@ -495,9 +495,9 @@ test('reverb graph: the tail of the four types darkens, as CrossFX\'s own does',
 });
 
 test('reverb graph: each type begins in its own way, the same at every rate', function () {
-  // The share of the energy in the first 50 ms: CrossFX's own plays 62, 40, 6 and 4 %.
-  var wanted = { room: 0.65, plate: 0.32, ambient: 0.06, cathedral: 0.05 };
-  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+  // The share of the energy in the first 50 ms: CrossFX's own plays 62, 13, 40, 6 and 4 %.
+  var wanted = { room: 0.65, hall: 0.10, plate: 0.32, ambient: 0.06, cathedral: 0.05 };
+  Object.keys(TYPE_DEFAULTS).forEach(function (alg) {
     [44100, 48000, 192000].forEach(function (rate) {
       var pair = impulseOf(rate, TYPE_DEFAULTS[alg]);
       var share = (energyBetween(pair[0], rate, 0, 0.05) + energyBetween(pair[1], rate, 0, 0.05)) / 2;
@@ -540,7 +540,7 @@ test('reverb graph: the Room\'s early reflections stand out of its noise, at the
 });
 
 test('reverb graph: a type\'s impulse stays finite at the ends of every slider', function () {
-  ['room', 'plate', 'ambient', 'cathedral'].forEach(function (alg) {
+  Object.keys(TYPE_DEFAULTS).forEach(function (alg) {
     [[8000, 0.2, 1000], [44100, 0.2, 16000], [48000, 6, 1000], [48000, 6, 16000]].forEach(function (c) {
       var pair = impulseOf(c[0], { algorithm: alg, rt60_s: c[1], damp_hz: c[2] });
       pair.forEach(function (data) {
