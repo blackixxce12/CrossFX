@@ -927,7 +927,6 @@ impl App {
                 snow_animation: settings.snow_active(),
                 garland_animation: settings.garland_active(),
                 rainbow_wordmark: settings.rainbow_wordmark,
-                reduced_motion: settings.reduced_motion,
                 animate_without_sound: settings.animate_without_sound,
                 view: settings.view,
                 filter_q: settings.filter_q,
@@ -6825,12 +6824,6 @@ impl App {
                 state.settings.rainbow_wordmark = *on;
                 self.persist_settings();
             }
-            A::SetReducedMotion(on) => {
-                self.settings.reduced_motion = *on;
-                self.state.reduced_motion = *on;
-                state.settings.reduced_motion = *on;
-                self.persist_settings();
-            }
             A::SetAnimateWithoutSound(on) => {
                 self.settings.animate_without_sound = *on;
                 self.state.animate_without_sound = *on;
@@ -8458,23 +8451,14 @@ mod tests {
             crossfx_core::VisualizerStyle::Aurora
         );
 
-        app.handle_settings(&SettingsAction::SetReducedMotion(true), &mut pane);
-        assert!(app.state.reduced_motion && app.settings.reduced_motion);
-        assert_eq!(
-            app.state.effective_visualizer_style(),
-            crossfx_core::VisualizerStyle::Classic
-        );
-        assert!(!app.state.ambient_effects_wanted());
-
         app.handle_settings(&SettingsAction::SetRainbowWordmark(true), &mut pane);
         assert!(app.settings.rainbow_wordmark);
         assert!(pane.settings.rainbow_wordmark);
 
-        // Less motion, on since above, is stronger; without it the decorations move in silence.
+        // The decorations then move in silence.
+        assert!(!app.state.ambient_motion_active(false));
         app.handle_settings(&SettingsAction::SetAnimateWithoutSound(true), &mut pane);
         assert!(app.settings.animate_without_sound && pane.settings.animate_without_sound);
-        assert!(!app.state.ambient_motion_active(false));
-        app.handle_settings(&SettingsAction::SetReducedMotion(false), &mut pane);
         assert!(app.state.ambient_motion_active(false));
 
         app.handle_settings(&SettingsAction::SetThemeMode(ThemeMode::Light), &mut pane);

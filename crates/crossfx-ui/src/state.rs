@@ -633,16 +633,14 @@ pub struct UiState {
     pub theme: ThemeMode,
     /// Selected global theme preset; `Default` follows [`UiState::theme`].
     pub theme_preset: ThemePreset,
-    /// Selected visualizer animation style (before parity and less-motion gating).
+    /// Selected visualizer animation style (before parity gating).
     pub visualizer_style: VisualizerStyle,
-    /// Whether snowfall is chosen (before parity and less-motion gating).
+    /// Whether snowfall is chosen (before parity gating).
     pub snow_animation: bool,
-    /// Whether the festive garland is chosen (before parity and less-motion gating).
+    /// Whether the festive garland is chosen (before parity gating).
     pub garland_animation: bool,
-    /// Whether the rainbow wordmark is chosen (before parity and less-motion gating).
+    /// Whether the rainbow wordmark is chosen (before parity gating).
     pub rainbow_wordmark: bool,
-    /// Less motion: suppresses ambient decoration motion and uses the classic visualizer.
-    pub reduced_motion: bool,
     /// The ambient decorations move without sound and with the power off too.
     pub animate_without_sound: bool,
     /// Nobody can see the window although it is neither hidden nor minimised: the screen is
@@ -877,7 +875,6 @@ impl Default for UiState {
             snow_animation: false,
             garland_animation: false,
             rainbow_wordmark: false,
-            reduced_motion: false,
             animate_without_sound: false,
             out_of_sight: false,
             view: ViewMode::Pro,
@@ -962,40 +959,34 @@ impl UiState {
     }
 
     /// The visualizer animation style in effect: the chosen one, except the classic style
-    /// under less motion or from «Like the original FxSound LLC» = Interface on.
+    /// from «Like the original FxSound LLC» = Interface on.
     #[must_use]
     pub const fn effective_visualizer_style(&self) -> VisualizerStyle {
-        if self.windows_parity.keeps(LaterFeature::VisualizerModes) && !self.reduced_motion {
+        if self.windows_parity.keeps(LaterFeature::VisualizerModes) {
             self.visualizer_style
         } else {
             VisualizerStyle::Classic
         }
     }
 
-    /// Whether snowfall is painted: chosen, not suppressed by less motion, and not given way
-    /// to the original's look at this Windows-parity level.
+    /// Whether snowfall is painted: chosen, and not given way to the original's look at
+    /// this Windows-parity level.
     #[must_use]
     pub const fn snow_active(&self) -> bool {
-        self.snow_animation
-            && !self.reduced_motion
-            && self.windows_parity.keeps(LaterFeature::Themes)
+        self.snow_animation && self.windows_parity.keeps(LaterFeature::Themes)
     }
 
     /// Whether the festive garland is painted.
     #[must_use]
     pub const fn garland_active(&self) -> bool {
-        self.garland_animation
-            && !self.reduced_motion
-            && self.windows_parity.keeps(LaterFeature::Themes)
+        self.garland_animation && self.windows_parity.keeps(LaterFeature::Themes)
     }
 
-    /// Whether the rainbow wordmark is available: chosen, not suppressed by less motion, and
-    /// not given way to the original's look at this Windows-parity level.
+    /// Whether the rainbow wordmark is available: chosen, and not given way to the original's
+    /// look at this Windows-parity level.
     #[must_use]
     pub const fn rainbow_wordmark_active(&self) -> bool {
-        self.rainbow_wordmark
-            && !self.reduced_motion
-            && self.windows_parity.keeps(LaterFeature::RainbowWordmark)
+        self.rainbow_wordmark && self.windows_parity.keeps(LaterFeature::RainbowWordmark)
     }
 
     /// Whether any ambient decoration (snow, garland or the rainbow wordmark) is enabled.
@@ -1797,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_gating_respects_less_motion_and_windows_parity() {
+    fn appearance_gating_respects_windows_parity() {
         let mut state = UiState {
             visualizer_style: VisualizerStyle::Aurora,
             snow_animation: true,
@@ -1809,23 +1800,15 @@ mod tests {
         assert!(state.snow_active() && state.garland_active());
         assert!(state.rainbow_wordmark_active());
 
-        // Less motion: no ambient decoration, classic visualizer.
-        state.reduced_motion = true;
+        // «Like the original FxSound LLC» = Interface gives the new appearance features way to the
+        // original's palette, classic strip and plain logo.
+        state.windows_parity = WindowsParity::Interface;
         assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Classic);
         assert!(!state.snow_active());
         assert!(!state.garland_active());
         assert!(!state.rainbow_wordmark_active());
         assert!(!state.ambient_effects_wanted());
         assert!(!state.ambient_motion_active(true));
-
-        // Without less motion, «Like the original FxSound LLC» = Interface gives the new
-        // appearance features way to the original's palette, classic strip and plain logo.
-        state.reduced_motion = false;
-        state.windows_parity = WindowsParity::Interface;
-        assert_eq!(state.effective_visualizer_style(), VisualizerStyle::Classic);
-        assert!(!state.snow_active());
-        assert!(!state.garland_active());
-        assert!(!state.rainbow_wordmark_active());
     }
 
     #[test]
@@ -1899,10 +1882,7 @@ mod tests {
                 assert!(!state.ambient_motion_active(true));
                 state.out_of_sight = false;
 
-                // Less motion and the original's look are stronger.
-                state.reduced_motion = true;
-                assert!(!state.ambient_motion_active(true));
-                state.reduced_motion = false;
+                // The original's look is stronger.
                 state.windows_parity = WindowsParity::Interface;
                 assert!(!state.ambient_motion_active(true));
             }

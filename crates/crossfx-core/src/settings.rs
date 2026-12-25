@@ -560,13 +560,11 @@ pub struct Settings {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub rainbow_wordmark: bool,
-    /// Less motion: turns off snow, garland and the rainbow wordmark, and uses the classic
-    /// visualizer instead of the fancier styles. Written only when on.
-    #[serde(
-        default,
-        deserialize_with = "lenient_bool",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    /// "Less motion" of 1.2 and 1.3.0, which held snow, the garland, the rainbow wordmark and the
+    /// visualizer styles off over their own switches. Gone since 1.3.1, having nothing of its own:
+    /// read from a file that still has it, moved into those switches by [`Settings::sanitise`], so
+    /// that nothing starts moving for whoever had it on, and never written.
+    #[serde(default, deserialize_with = "lenient_bool", skip_serializing)]
     pub reduced_motion: bool,
     /// Snow, garland and the rainbow wordmark move in silence and with the power off too, not
     /// only while sound plays. Off by default, since a window that moves costs the processor and
@@ -1395,6 +1393,14 @@ impl Settings {
             code.clone_into(&mut self.language);
         }
 
+        // The switch 1.3.1 took away: what it held off is switched off itself, once.
+        if std::mem::take(&mut self.reduced_motion) {
+            self.snow_animation = Some(false);
+            self.garland_animation = Some(false);
+            self.rainbow_wordmark = false;
+            self.visualizer_style = crate::VisualizerStyle::Classic;
+        }
+
         // Informational, and dropped rather than clamped when corrupt: see `CalibrationRecord`.
         // A ratio is still held to being a ratio.
         if let Some(record) = &mut self.calibration {
@@ -1592,7 +1598,7 @@ impl Settings {
     /// Whether falling snow is chosen: an explicit override, or the Christmas theme's default.
     ///
     /// This is the preference the Appearance pane edits; whether it is actually painted also
-    /// asks about [`Settings::reduced_motion`] and the Windows-parity level (`UiState`).
+    /// asks about the Windows-parity level (`UiState`).
     #[must_use]
     pub fn snow_active(&self) -> bool {
         self.snow_animation
@@ -1600,8 +1606,8 @@ impl Settings {
     }
 
     /// Whether the festive garland is chosen: an explicit override, or the Christmas theme's
-    /// default. Like [`Settings::snow_active`], the effective value is gated by less motion and
-    /// Windows parity in the interface state.
+    /// default. Like [`Settings::snow_active`], the effective value is gated by Windows parity in
+    /// the interface state.
     #[must_use]
     pub fn garland_active(&self) -> bool {
         self.garland_animation
@@ -1956,7 +1962,6 @@ mod tests {
             theme_preset: crate::ThemePreset::Christmas,
             visualizer_style: crate::VisualizerStyle::Aurora,
             rainbow_wordmark: true,
-            reduced_motion: true,
             animate_without_sound: true,
             ..Settings::default()
         };
@@ -1994,6 +1999,39 @@ mod tests {
         assert!(!malformed.rainbow_wordmark);
         assert!(!malformed.reduced_motion);
         assert!(!malformed.animate_without_sound);
+    }
+
+    #[test]
+    fn less_motion_of_an_older_file_becomes_the_switches_it_held_off_once() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "theme_preset = \"christmas\"\nvisualizer_style = \"aurora\"\n\
+             snow_animation = true\nrainbow_wordmark = true\nreduced_motion = true\n\
+             animate_without_sound = true\n",
+        )
+        .expect("write");
+        let mut moved = Settings::load_from(&path);
+        assert!(!moved.reduced_motion);
+        assert!(!moved.snow_active() && !moved.garland_active() && !moved.rainbow_wordmark);
+        assert_eq!(moved.visualizer_style, crate::VisualizerStyle::Classic);
+        assert_eq!(moved.theme_preset, crate::ThemePreset::Christmas);
+        assert!(moved.animate_without_sound, "no motion of its own");
+
+        // Switched on again since, they stay on: the old key is gone from the file.
+        moved.snow_animation = Some(true);
+        moved.visualizer_style = crate::VisualizerStyle::Wave;
+        moved.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("reduced_motion"), "{text}");
+        assert_eq!(Settings::load_from(&path), moved);
+
+        // A file with it off, or without it, keeps every choice.
+        std::fs::write(&path, "rainbow_wordmark = true\nreduced_motion = false\n").expect("write");
+        let kept = Settings::load_from(&path);
+        assert!(kept.rainbow_wordmark);
+        assert_eq!(kept.snow_animation, None);
     }
 
     #[test]

@@ -69,8 +69,7 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   [Assistant (MCP)](#assistant-mcp).
 - **Themes and visualizer styles.** Nine colour themes, including a festive Christmas one, six
   styles for the Pro view's spectrum strip, and optional snowfall, a fairy-light garland and a
-  rainbow wordmark, all under Settings > Appearance. **Less motion** in the same pane turns the
-  decorations off and keeps the classic visualizer. See [Appearance](#appearance).
+  rainbow wordmark, all under Settings > Appearance. See [Appearance](#appearance).
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
@@ -282,8 +281,7 @@ sound the Appearance choices are disabled and the original's palette returns.
   without sound too**, off by default, keeps them moving in silence and with the power off, at
   about thirty frames a second, and at none while the window is minimised, hidden to the tray or
   behind the lock screen (on Linux, a locker that does not tell logind, such as i3lock, is not
-  noticed). **Less motion** turns snow, the garland and the rainbow wordmark off, whatever that
-  switch says, and keeps the Classic visualizer.
+  noticed).
 - **The window's edge on Windows.** CrossFX draws the window's thin edge and narrow shadow
   itself. A click on the shadow, five points round the window, goes to CrossFX and does nothing.
 

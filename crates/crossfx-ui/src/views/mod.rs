@@ -911,7 +911,7 @@ mod tests {
                         ..state.clone()
                     },
                     UiState {
-                        reduced_motion: true,
+                        windows_parity: crossfx_core::WindowsParity::Interface,
                         ..state.clone()
                     },
                     UiState {

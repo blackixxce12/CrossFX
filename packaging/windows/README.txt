@@ -79,8 +79,7 @@ garland and a rainbow wordmark). Christmas turns snowfall and garland on automat
 change them; snow and garland animate only while sound is active or fading out and ask for no
 redraws in silence, unless "Animate without sound too" (off by default) is on, which keeps them
 moving in silence and with the power off, but not while the window is minimised, in the tray or
-behind the lock screen. "Less motion" turns snow, garland and the rainbow wordmark off and uses the
-Classic visualizer. CrossFX draws the window's frame and shadow itself; a click on the shadow
+behind the lock screen. CrossFX draws the window's frame and shadow itself; a click on the shadow
 goes to CrossFX and does nothing.
 The seven community colour schemes keep their names and are adapted from Nord
 by Sven Greb (MIT), Gruvbox by Pavel Pertsev (MIT), Dracula by Zeno Rocha and the Dracula Theme

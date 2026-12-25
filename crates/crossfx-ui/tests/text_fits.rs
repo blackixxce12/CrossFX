@@ -824,19 +824,10 @@ fn appearance_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
             state.settings.animate_without_sound = true;
             state
         }),
-        ("christmas-less-motion", {
-            let mut state = base();
-            state.settings.theme_preset = crossfx_core::ThemePreset::Christmas;
-            state.settings.rainbow_wordmark = true;
-            state.settings.reduced_motion = true;
-            state
-        }),
-        ("interface", {
-            let mut state =
-                settings_state(platform, SettingsTab::Appearance, WindowsParity::Interface);
-            state.settings.reduced_motion = true;
-            state
-        }),
+        (
+            "interface",
+            settings_state(platform, SettingsTab::Appearance, WindowsParity::Interface),
+        ),
         (
             "sound",
             settings_state(platform, SettingsTab::Appearance, WindowsParity::Sound),

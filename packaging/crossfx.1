@@ -162,8 +162,7 @@ the Pro view's strip (Classic, Wave, Spectrum bars, Mirror pulse, LED matrix and
 festive snowfall, fairy-light garland and rainbow wordmark, which animate only while sound is
 active or fading out and ask for no redraws in silence, unless
 .I Animate without sound too
-(1.3.0, off by default) is on. Less motion turns the decorations off and
-keeps the Classic visualizer. On Windows CrossFX draws the window's frame and
+(1.3.0, off by default) is on. On Windows CrossFX draws the window's frame and
 shadow itself; a click on the shadow goes to CrossFX and does nothing. Presets and their sound are unchanged; under
 \(lqLike the original FxSound LLC\(rq = Interface and Interface and sound the Appearance choices
 are disabled and the original palette returns. On Windows, Settings \(-> Microphone also has
@@ -2571,15 +2570,17 @@ once the desktop's portal has set the shortcuts up.
 (1.1.2) lists, as endpoint IDs and at most 64, the real output devices whose low
 volume the user kept with \(lqLeave it\(rq; it is written only when it is not empty,
 and a device leaves it when its volume is 50 % or more.
-.BR theme_preset ", " visualizer_style ", " snow_animation ", " garland_animation ,
-.B rainbow_wordmark
+.BR theme_preset ", " visualizer_style ", " snow_animation ", " garland_animation
 and
-.B reduced_motion
+.B rainbow_wordmark
 (1.2) are Settings \(-> Appearance: the theme key (default, nord, gruvbox,
 dracula, tokyo-night, rose-pine, kanagawa, everforest or christmas), the
 visualizer key (classic, wave, bars, pulse, dots or aurora), the snow and
-garland overrides (absent follows the Christmas theme), the rainbow wordmark and
-Less motion; each is read leniently on its own, and the defaults are omitted.
+garland overrides (absent follows the Christmas theme) and the rainbow wordmark;
+each is read leniently on its own, and the defaults are omitted.
+.B reduced_motion
+of 1.2 and 1.3.0 is gone since 1.3.1: a file that has it on gets snow, the garland
+and the rainbow wordmark switched off once, and the classic visualizer.
 .B animate_without_sound
 (1.3.0, Settings \(-> Appearance) keeps snow, the garland and the rainbow
 wordmark moving without sound too; off by default and written only when on.

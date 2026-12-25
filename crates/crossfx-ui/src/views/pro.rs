@@ -2283,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    fn less_motion_keeps_the_festive_overlays_still_with_sound_playing() {
+    fn the_originals_look_keeps_the_festive_overlays_still_with_sound_playing() {
         let ctx = test_context();
         let mut scratch = ViewScratch::new();
         let mut assets = AssetCache::new();
@@ -2292,7 +2292,7 @@ mod tests {
         state.garland_animation = true;
         state.rainbow_wordmark = true;
         state.visualizer_style = crossfx_core::VisualizerStyle::Aurora;
-        state.reduced_motion = true;
+        state.windows_parity = crossfx_core::WindowsParity::Interface;
         state.audio_active = true;
         state.spectrum = [0.7; crossfx_core::NUM_SPECTRUM_BARS];
         scratch.festive.advance(0.25, false);
@@ -2302,7 +2302,7 @@ mod tests {
         assert_eq!(
             scratch.festive.elapsed(),
             0.25,
-            "less motion freezes overlays"
+            "the original's look has none"
         );
         assert_eq!(
             state.effective_visualizer_style(),

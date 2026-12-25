@@ -1932,8 +1932,6 @@ pub enum SettingsAction {
     SetGarlandAnimation(bool),
     /// The rainbow wordmark switch.
     SetRainbowWordmark(bool),
-    /// «Меньше движения» / "Less motion".
-    SetReducedMotion(bool),
     /// "Animate without sound too".
     SetAnimateWithoutSound(bool),
 
@@ -8281,9 +8279,8 @@ fn appearance_pane(
     let accent = palette.color(FxColor::ImageButton);
 
     // «Like the original FxSound LLC» = Interface and above: the themes, visualizers and
-    // festive effects give way to the original's look, and the tab is one line saying so plus
-    // the less-motion switch, as the parity contract has it (not the whole pane with inert
-    // cards, and never moving the nav buttons).
+    // festive effects give way to the original's look, and the tab is one line saying so (not the
+    // whole pane with inert cards, and never moving the nav buttons).
     if state.settings.windows_parity.offered_or_below().interface() {
         let note = appearance_disabled_line();
         let note_h = measure_wrapped_height(ui.ctx(), &note, small_font(), width);
@@ -8295,28 +8292,9 @@ fn appearance_pane(
             palette.color(FxColor::HintText),
             Rect::from_min_size(origin, vec2(width, note_h)),
         );
-        let y = origin.y + note_h + APPEARANCE_ITEM_GAP;
-        let less_on = state.settings.reduced_motion;
-        let less_label = tr("Less motion");
-        let switch_h = measure_wrapped_height(ui.ctx(), &less_label, normal_font(), width - 28.0);
-        if toggle(
-            ui,
-            Rect::from_min_size(
-                pos2(origin.x, y),
-                vec2(width, switch_h.max(BROWSER_SWITCH_HEIGHT)),
-            ),
-            &less_label,
-            less_on,
-            true,
-            palette,
-            id.with("appearance-less-motion"),
-        ) {
-            response.push(SettingsAction::SetReducedMotion(!less_on));
-        }
         return;
     }
 
-    let reduced = state.settings.reduced_motion;
     let theme_cols = 2usize;
     let theme_rows = ThemePreset::ALL.len().div_ceil(theme_cols);
     let vis_cols = 2usize;
@@ -8326,28 +8304,18 @@ fn appearance_pane(
 
     let christmas_note =
         tr("Christmas turns snowfall and garland on automatically unless you change them.");
-    let less_note = tr(
-        "Less motion turns off snow, garland and the rainbow wordmark, and uses the classic \
-         visualizer.",
-    );
     let christmas_note_h = measure_wrapped_height(ui.ctx(), &christmas_note, small_font(), width);
-    let less_note_h = measure_wrapped_height(ui.ctx(), &less_note, small_font(), width);
-    // Under "Animate without sound too": what it costs, or why it is grey. Less motion says why
-    // itself, in its own line.
+    // Under "Animate without sound too": what it costs, or why it is grey.
     let decorated = state.settings.snow_active()
         || state.settings.garland_active()
         || state.settings.rainbow_wordmark;
-    let silent_note = (!reduced).then(|| {
-        if decorated {
-            tr(ANIMATE_WITHOUT_SOUND_NOTE)
-        } else {
-            tr(ANIMATE_WITHOUT_SOUND_NOTHING)
-        }
-    });
-    let silent_note_h = silent_note
-        .as_ref()
-        .map(|note| measure_wrapped_height(ui.ctx(), note, small_font(), width));
-    let switches = 5usize;
+    let silent_note = if decorated {
+        tr(ANIMATE_WITHOUT_SOUND_NOTE)
+    } else {
+        tr(ANIMATE_WITHOUT_SOUND_NOTHING)
+    };
+    let silent_note_h = measure_wrapped_height(ui.ctx(), &silent_note, small_font(), width);
+    let switches = 4usize;
     let mut total_h = 20.0 + APPEARANCE_ITEM_GAP; // "Theme" heading
     total_h += theme_rows as f32 * THEME_CARD_HEIGHT
         + (theme_rows.saturating_sub(1)) as f32 * THEME_CARD_GAP;
@@ -8363,12 +8331,7 @@ fn appearance_pane(
     total_h += switches as f32 * BROWSER_SWITCH_HEIGHT
         + (switches.saturating_sub(1)) as f32 * APPEARANCE_SWITCH_GAP;
     total_h += APPEARANCE_ITEM_GAP + christmas_note_h;
-    if reduced {
-        total_h += APPEARANCE_ITEM_GAP + less_note_h;
-    }
-    if let Some(note_h) = silent_note_h {
-        total_h += APPEARANCE_ITEM_GAP + note_h;
-    }
+    total_h += APPEARANCE_ITEM_GAP + silent_note_h;
     total_h += APPEARANCE_ITEM_GAP;
 
     ui.scope_builder(
@@ -8575,12 +8538,6 @@ fn appearance_pane(
                     );
                     y += 20.0 + APPEARANCE_ITEM_GAP;
 
-                    let shown_style = if reduced {
-                        VisualizerStyle::Classic
-                    } else {
-                        state.settings.visualizer_style
-                    };
-                    let cards_enabled = !reduced;
                     for (idx, style) in VisualizerStyle::ALL.into_iter().enumerate() {
                         let col = idx % vis_cols;
                         let row = idx / vis_cols;
@@ -8591,26 +8548,19 @@ fn appearance_pane(
                             ),
                             vec2(vis_w, VIS_CARD_HEIGHT),
                         );
-                        let selected = shown_style == style;
+                        let selected = state.settings.visualizer_style == style;
                         let label = appearance_visualizer_name(style);
-                        let hit = ui.interact(
-                            card,
-                            id.with(("vis-style", style.key())),
-                            if cards_enabled {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
+                        let hit =
+                            ui.interact(card, id.with(("vis-style", style.key())), Sense::click());
                         hit.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::Role::RadioButton,
-                                cards_enabled,
+                                true,
                                 selected,
                                 &label,
                             )
                         });
-                        let fill = if hit.hovered() && !selected && cards_enabled {
+                        let fill = if hit.hovered() && !selected {
                             palette.color(FxColor::MenuHighlightBackground)
                         } else {
                             palette.color(FxColor::ControlBackground)
@@ -8640,12 +8590,7 @@ fn appearance_pane(
                             pos2(card.left() + 10.0, card.top() + 7.0),
                             pos2(card.right() - 10.0, card.top() + 33.0),
                         );
-                        let preview_accent = if cards_enabled {
-                            accent
-                        } else {
-                            palette.color(FxColor::HintText)
-                        };
-                        paint_visualizer_mini_preview(ui.painter(), preview, style, preview_accent);
+                        paint_visualizer_mini_preview(ui.painter(), preview, style, accent);
 
                         let label_rect = Rect::from_min_max(
                             pos2(card.left() + 5.0, card.top() + 36.0),
@@ -8655,21 +8600,15 @@ fn appearance_pane(
                             ui.painter(),
                             &label,
                             crate::theme::semibold(12.0),
-                            if selected {
-                                strong
-                            } else if cards_enabled {
-                                text_colour
-                            } else {
-                                palette.color(FxColor::HintText)
-                            },
+                            if selected { strong } else { text_colour },
                             label_rect,
                             Align2::CENTER_CENTER,
                         );
 
-                        if cards_enabled && hit.hovered() {
+                        if hit.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                        if cards_enabled && hit.clicked() && !selected {
+                        if hit.clicked() && !selected {
                             response.push(SettingsAction::SetVisualizerStyle(style));
                         }
                     }
@@ -8688,27 +8627,13 @@ fn appearance_pane(
                     );
                     y += 20.0 + APPEARANCE_ITEM_GAP;
 
-                    let less_on = state.settings.reduced_motion;
-                    if toggle(
-                        ui,
-                        Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
-                        &tr("Less motion"),
-                        less_on,
-                        true,
-                        palette,
-                        id.with("appearance-less-motion"),
-                    ) {
-                        response.push(SettingsAction::SetReducedMotion(!less_on));
-                    }
-                    y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
-
-                    let snow_on = state.settings.snow_active() && !reduced;
+                    let snow_on = state.settings.snow_active();
                     if toggle(
                         ui,
                         Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
                         &tr("Snowfall animation"),
                         snow_on,
-                        !reduced,
+                        true,
                         palette,
                         id.with("appearance-snow"),
                     ) {
@@ -8716,13 +8641,13 @@ fn appearance_pane(
                     }
                     y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
 
-                    let garland_on = state.settings.garland_active() && !reduced;
+                    let garland_on = state.settings.garland_active();
                     if toggle(
                         ui,
                         Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
                         &tr("Festive garland"),
                         garland_on,
-                        !reduced,
+                        true,
                         palette,
                         id.with("appearance-garland"),
                     ) {
@@ -8730,13 +8655,13 @@ fn appearance_pane(
                     }
                     y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
 
-                    let rainbow_on = state.settings.rainbow_wordmark && !reduced;
+                    let rainbow_on = state.settings.rainbow_wordmark;
                     if toggle(
                         ui,
                         Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
                         &tr("Rainbow wordmark"),
                         rainbow_on,
-                        !reduced,
+                        true,
                         palette,
                         id.with("appearance-rainbow"),
                     ) {
@@ -8744,30 +8669,27 @@ fn appearance_pane(
                     }
                     y += BROWSER_SWITCH_HEIGHT + APPEARANCE_SWITCH_GAP;
 
-                    let silent_offered = decorated && !reduced;
-                    let silent_on = state.settings.animate_without_sound && silent_offered;
+                    let silent_on = state.settings.animate_without_sound && decorated;
                     if toggle(
                         ui,
                         Rect::from_min_size(pos2(origin.x, y), vec2(width, BROWSER_SWITCH_HEIGHT)),
                         &tr("Animate without sound too"),
                         silent_on,
-                        silent_offered,
+                        decorated,
                         palette,
                         id.with("appearance-without-sound"),
                     ) {
                         response.push(SettingsAction::SetAnimateWithoutSound(!silent_on));
                     }
                     y += BROWSER_SWITCH_HEIGHT + APPEARANCE_ITEM_GAP;
-                    if let (Some(note), Some(note_h)) = (&silent_note, silent_note_h) {
-                        draw_wrapped(
-                            ui.painter(),
-                            note,
-                            small_font(),
-                            palette.color(FxColor::HintText),
-                            Rect::from_min_size(pos2(origin.x, y), vec2(width, note_h)),
-                        );
-                        y += note_h + APPEARANCE_ITEM_GAP;
-                    }
+                    draw_wrapped(
+                        ui.painter(),
+                        &silent_note,
+                        small_font(),
+                        palette.color(FxColor::HintText),
+                        Rect::from_min_size(pos2(origin.x, y), vec2(width, silent_note_h)),
+                    );
+                    y += silent_note_h + APPEARANCE_ITEM_GAP;
 
                     draw_wrapped(
                         ui.painter(),
@@ -8776,17 +8698,6 @@ fn appearance_pane(
                         palette.color(FxColor::HintText),
                         Rect::from_min_size(pos2(origin.x, y), vec2(width, christmas_note_h)),
                     );
-                    y += christmas_note_h;
-                    if reduced {
-                        y += APPEARANCE_ITEM_GAP;
-                        draw_wrapped(
-                            ui.painter(),
-                            &less_note,
-                            small_font(),
-                            palette.color(FxColor::HintText),
-                            Rect::from_min_size(pos2(origin.x, y), vec2(width, less_note_h)),
-                        );
-                    }
                 });
         },
     );
@@ -12690,7 +12601,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_pane_offers_the_theme_cards_visualizer_cards_and_less_motion() {
+    fn appearance_pane_offers_the_theme_and_visualizer_cards() {
         let content = content();
         let pane = pane_rect(content);
         let body = browser_body_rect(pane);
@@ -12715,10 +12626,6 @@ mod tests {
             let name = appearance_visualizer_name(style);
             assert!(texts.iter().any(|text| text == &name), "{name}: {texts:?}");
         }
-        assert!(
-            texts.iter().any(|text| text == &tr("Less motion")),
-            "{texts:?}"
-        );
 
         // A theme card click emits the preset; the second card in the top row is Nord.
         let nord = pos2(
@@ -12924,11 +12831,8 @@ mod tests {
     }
 
     #[test]
-    fn appearance_pane_at_interface_is_one_line_and_less_motion_and_never_moves_the_nav() {
+    fn appearance_pane_at_interface_is_one_line_and_never_moves_the_nav() {
         let content = content();
-        let pane = pane_rect(content);
-        let body = browser_body_rect(pane);
-        let width = browser_column_width(body);
         let mut state = populated();
         state.tab = SettingsTab::Appearance;
         state.settings.windows_parity = WindowsParity::Interface;
@@ -12943,10 +12847,6 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text == &tr("Less motion")),
-            "{texts:?}"
-        );
-        assert!(
             !texts
                 .iter()
                 .any(|text| text == &appearance_theme_name(ThemePreset::Nord)),
@@ -12955,20 +12855,6 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == &tr("Audio visualizer")),
             "{texts:?}"
-        );
-        // The Less motion switch still works at Interface; it does not depend on the themes.
-        let note = appearance_disabled_line();
-        let note_h = measure_wrapped_height(&window.ctx, &note, small_font(), width);
-        let switch_h =
-            measure_wrapped_height(&window.ctx, &tr("Less motion"), normal_font(), width - 28.0)
-                .max(BROWSER_SWITCH_HEIGHT);
-        let less = pos2(
-            body.left() + width / 2.0,
-            body.top() + APPEARANCE_ITEM_GAP + note_h + APPEARANCE_ITEM_GAP + switch_h / 2.0,
-        );
-        assert_eq!(
-            window.click(&state, less),
-            [SettingsAction::SetReducedMotion(true)]
         );
         // The nav buttons stay where the original puts them at every parity level.
         for (tab, index) in [
@@ -12981,31 +12867,10 @@ mod tests {
             let expected = nav_button_rect(content, tab.row(Platform::LINUX, &state.settings));
             assert_eq!(expected, nav_button_rect(content, index), "{tab:?}");
         }
-
-        // At Off, with less motion on, the snow, garland and rainbow switches are disabled and
-        // the visualizer cards are greyed; clicking them asks for nothing.
-        state.settings.windows_parity = WindowsParity::Off;
-        state.settings.reduced_motion = true;
-        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
-        let texts: Vec<String> = crate::views::testing::texts(&shapes)
-            .into_iter()
-            .map(|(text, _, _)| text)
-            .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == &appearance_visualizer_name(VisualizerStyle::Classic)),
-            "{texts:?}"
-        );
-        let actions = Window::new(ThemeMode::Dark).click(
-            &state,
-            pos2(body.left() + 10.0, body.top() + body.height() - 10.0),
-        );
-        assert!(actions.is_empty(), "{actions:?}");
     }
 
     #[test]
-    fn animating_without_sound_is_offered_with_a_decoration_and_without_less_motion() {
+    fn animating_without_sound_is_offered_with_a_decoration() {
         let body = browser_body_rect(shown_pane());
         // The switch and its line are at the bottom of the pane: scrolled to, and clicked there.
         let click = |state: &SettingsState| {
@@ -13055,9 +12920,6 @@ mod tests {
             click(&state).0,
             [SettingsAction::SetAnimateWithoutSound(false)]
         );
-        // Less motion is stronger, and its own line says why the switch is grey.
-        state.settings.reduced_motion = true;
-        assert_eq!(click(&state), (Vec::new(), [false, false]));
     }
 
     #[test]

@@ -7,6 +7,11 @@ whose entries keep the names of their time. The format follows
 
 ## [Unreleased]
 
+### Removed
+- **"Less motion" (Settings > Appearance).** It only held off what has switches of its own beside
+  it: snow, the garland, the rainbow wordmark and the visualizer styles. Whoever had it on gets
+  those switched off, and the Classic visualizer, once; nothing starts moving by itself.
+
 ### Fixed
 - **A microphone that comes up after CrossFX is processed.** A USB microphone that Windows or Linux
   brought up a moment after CrossFX had started, as can happen after a restart of the computer,

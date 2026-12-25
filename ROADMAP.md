@@ -156,8 +156,7 @@ Night, Rosé Pine, Kanagawa, Everforest and CrossFX's own Christmas), with the c
 authors and licences in README and `THIRD-PARTY-NOTICES.txt`; six visualizer styles (Classic,
 Wave, Spectrum bars, Mirror pulse, LED matrix, Aurora); snowfall, a fairy-light garland and a
 rainbow wordmark that animate only while sound is active or fading out and request no redraws in
-silence; and Less motion, which disables the decorations and keeps Classic. Presets and their
-sound are unchanged.
+silence. Presets and their sound are unchanged.
 
 ### Five reverbs and seven sliders
 

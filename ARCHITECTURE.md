@@ -2877,8 +2877,7 @@ listening for clicks) have not been run on a real PC yet.
 
 `crates/crossfx-core/src/customization.rs` holds the global theme presets (`ThemePreset`) and
 visualizer styles (`VisualizerStyle`); the settings fields are `theme_preset`,
-`visualizer_style`, `snow_animation`, `garland_animation`, `rainbow_wordmark` and
-`reduced_motion`. They deserialize leniently per key: an unknown or mistyped value resets only that
+`visualizer_style`, `snow_animation`, `garland_animation` and `rainbow_wordmark`. They deserialize leniently per key: an unknown or mistyped value resets only that
 key to its default, never the settings file, and default values are omitted when the file is
 written. The theme cards are in Settings > Appearance (`crates/crossfx-ui/src/dialogs/settings.rs`,
 `appearance_pane`), and the palette is built by `crossfx-ui/src/theme.rs`. Nine themes ship:
@@ -2902,14 +2901,14 @@ mirrored ripple, default), Wave, Spectrum bars, Mirror pulse, LED matrix and Aur
 fairy-light garland (`garland_animation`) and the rainbow wordmark (`rainbow_wordmark`) are
 independent switches; when the snow or garland switch is absent (`None`) it follows the Christmas
 theme (on there, off otherwise), while an explicit choice overrides it. The Christmas note in the
-pane says so. **Less motion** (`reduced_motion`, written only when on) turns snow, garland and the
-rainbow wordmark off and uses the Classic visualizer. Snow and garland animate only while sound is
+pane says so. `reduced_motion` ("Less motion" of 1.2 and 1.3.0) held all of these off over their
+own switches; since 1.3.1 it is only read, and `Settings::sanitise` moves it into them once. Snow and garland animate only while sound is
 active or in its fade tail and request no frames in silence; their phases stay continuous across
 audio changes and the hour boundary.
 **Animate without sound too** (`animate_without_sound`, 1.3.0, written only when on) lifts that
 rule: the decorations then move in silence and with the power off, lit as with sound. Both views
 ask for their frames in one place (`widgets::festive::request_frame`), 33 ms apart, and for none
-under Less motion or while the window is out of sight: minimised, in the tray, behind the lock
+while the window is out of sight: minimised, in the tray, behind the lock
 screen (Windows' session change, logind's `LockedHint`) or on another virtual desktop on Windows.
 Their clocks go by the time between frames, so a pointer moving over the window does not speed
 them up. On Windows CrossFX draws the window's frame and shadow itself, in place of the ones
@@ -2917,7 +2916,7 @@ Windows would draw (`win/frame.rs`): the surface is larger than the window by a 
 (`widgets::window_frame::gutter`), handed to egui as `safe_area_insets` in `Shell::reserve_gutter`,
 and everything is placed from `visible_window`, never from the surface's corner. Linux has no
 band. At «Like the original FxSound LLC» = Interface and Interface
-and sound the Appearance pane is one line disabling the themes and Less motion, and it is hidden
+and sound the Appearance pane is one line saying so, and it is hidden
 at Everything. None of this changes how presets sound.
 
 ## Speed modes in the browser
