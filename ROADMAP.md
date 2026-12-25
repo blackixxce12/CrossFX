@@ -282,3 +282,29 @@ there already, and a virtual microphone could be next.
   remains is putting the words of a line in order, which does not need a newer version of the
   toolkit CrossFX is drawn with.
 - Signed installers, so that Windows does not warn about them.
+
+### A convolver: your own impulse response over the whole sound
+
+Not planned for any version; it may appear one day, or not. A convolver plays the sound through a
+recorded *impulse response*: a room, a plate, a pair of headphones or speakers. The design is ready
+and its core has been tried in a prototype; nothing of it is in CrossFX yet. What it would be:
+
+- **One stage for everything.** The same convolver in CrossFX's own sound processing on Windows and
+  Linux, the APO mode included, rather than PipeWire's, which is only on Linux and stands outside
+  CrossFX's order of effects and its limiter. It would sit after the reverb and before Dynamic
+  Boost, whose limiter stays last.
+- **Off by default, with one slider.** You would choose a WAV or `.irs` file of one, two or four
+  channels and up to 6 seconds (3 at 192 kHz), and set **Mix**. The level would be matched by
+  loudness, so switching it on does not make the music louder.
+- **No added delay.** The impulse is split into short and long parts, and the work on the long ones
+  is spread evenly. In the prototype a 6-second stereo impulse at 48 kHz took about 0.5 % of the
+  time of a 10 ms block on average and 2 % at its worst thousandth.
+- **The open question is the APO mode.** Its effect runs inside Windows' audio engine and would have
+  to read the prepared impulse from a file there. Whether that works on real PCs has not been
+  tried; if it does not, the convolver would be greyed in that mode, with the reason.
+
+Further off still, and only if the convolver itself comes:
+
+- an impulse of your own as the reverb of the speed modes in the browser script;
+- an impulse saved inside a preset;
+- impulse files in FLAC.
