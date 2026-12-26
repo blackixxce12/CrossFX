@@ -934,11 +934,15 @@ impl Runtime {
                     .options_mut(|options| options.zoom_with_keyboard = false);
                 // From here on a producer's wake-up is a frame of this window.
                 runtime.waker.attach(&cc.egui_ctx);
+                #[cfg(windows)]
+                crossfx_app::win::drag::window(Some(&cc.egui_ctx));
                 Ok(Box::new(Shell::new(runtime, palette)))
             }),
         );
         // Whatever arrives now is the headless pump's to wait for.
         self.waker.detach();
+        #[cfg(windows)]
+        crossfx_app::win::drag::window(None);
         // The meters went with the window, and let go of the microphone they held.
         self.app.set_window_shown(false);
         run?;
@@ -1301,12 +1305,14 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
         },
         // Read once, for the one event loop every window runs on: while a row of Settings ▸
         // General records a shortcut, the keys of the window's messages are the row's. A press
-        // that egui would not hear of gets its place first.
+        // that egui would not hear of gets its place first, and a window Windows holds by its title
+        // bar is drawn on.
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows as _;
             builder.with_msg_hook(|msg| {
                 crossfx_app::win::pointer::message(msg);
+                crossfx_app::win::drag::message(msg);
                 crossfx_app::win::hotkeys::message(msg)
             });
         })),

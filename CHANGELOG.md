@@ -28,6 +28,8 @@ whose entries keep the names of their time. The format follows
   mode).** It used to go at once, and choosing APO again did not bring it back without another
   set-up. It now stays until a cable does carry the microphone, the microphone's processing is
   switched off, or you remove it.
+- **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
+  or its title bar is held (Windows).** They were drawn only a few times a second for as long.
 
 ## [1.3.0] - 2026-12-25
 
