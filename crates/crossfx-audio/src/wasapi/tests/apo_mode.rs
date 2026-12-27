@@ -3209,8 +3209,10 @@ fn sound_that_goes_past_a_broken_effect_leaves_the_mode_at_once() {
         mode_and_reason(&h),
         (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
     );
-    readings(&mut h, 8, false);
-    assert_eq!(mode_and_reason(&h).0, Some(Entry::Cable), "it stays there");
+    for _ in 0..8 {
+        readings(&mut h, 1, false);
+        assert_eq!(mode_and_reason(&h).0, Some(Entry::Cable), "it stays there");
+    }
     assert_eq!(removed(&mut h), Vec::<String>::new());
     dll_gone(&mut h, false);
     readings(&mut h, 3, true);
@@ -3235,17 +3237,41 @@ fn broken_readings_hours_apart_are_not_in_a_row() {
 /// on through it.
 #[test]
 fn another_outputs_fault_leaves_the_one_in_use() {
-    let mut h = two_outputs();
-    h.start();
-    readings(&mut h, 3, true);
-    h.forget();
-    context_gone(&mut h, &headphones().id);
-    readings(&mut h, 60, true);
-    assert_eq!(removed(&mut h), [headphones().id]);
-    assert_eq!(noticed(&h), Vec::<String>::new());
-    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
-    assert!(h.engine.apo_session.engaged);
-    assert!(!h.engine.apo_status_snapshot().load_failed);
+    for removable in [true, false] {
+        let mut h = two_outputs();
+        h.fake().apo_remove_succeeds = removable;
+        h.start();
+        readings(&mut h, 3, true);
+        h.forget();
+        context_gone(&mut h, &headphones().id);
+        readings(&mut h, 60, true);
+        assert_eq!(removed(&mut h), [headphones().id]);
+        assert_eq!(noticed(&h), Vec::<String>::new());
+        assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+        assert!(h.engine.apo_session.engaged);
+        assert!(!h.engine.apo_status_snapshot().load_failed);
+    }
+}
+
+/// The only output the effect was set up on fails while Windows' default is another: the window
+/// says that Windows did not load it, not that it is still to be set up.
+#[test]
+fn a_verdict_on_the_only_output_set_up_is_said_wherever_the_sound_goes() {
+    for removable in [true, false] {
+        let mut h = apo_harness(
+            vec![speakers(), headphones(), microphone()],
+            all_roles(&headphones().id),
+            all_roles(&microphone().id),
+            AudioMode::Apo,
+            &[speakers().id.as_str()],
+        );
+        h.fake().apo_remove_succeeds = removable;
+        h.fake().playing.insert(speakers().id, vec![42]);
+        h.start();
+        readings(&mut h, 20, false);
+        assert_eq!(mode_and_reason(&h), (None, Some(Reason::ApoNotLoaded)));
+        assert_eq!(removed(&mut h), [speakers().id]);
+    }
 }
 
 /// A long fault of one output's keys does not lend its time to a moment without the DLL, nor its

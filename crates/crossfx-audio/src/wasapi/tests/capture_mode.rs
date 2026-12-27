@@ -732,6 +732,7 @@ fn each_fault_of_the_registration_has_its_own_time() {
     probe.missing_context = vec![mic2().id];
     let endpoints = vec![speakers(), microphone(), mic2()];
     let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
+    h.fake().capture_remove_succeeds = false;
     start_capture(&mut h);
     for _ in 0..apo::BROKEN_CONFIRM.as_secs() - 2 {
         h.tick(apo::APO_PROBE_PERIOD);
