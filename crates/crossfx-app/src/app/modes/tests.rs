@@ -3052,8 +3052,8 @@ fn the_pcs_sound_without_a_cable_leaves_the_microphones_effect_set_up() {
             (InputPath::Apo, mic_guid.to_owned())
         );
         assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
-        // A cable that does carry both takes the effect's place, unless the APO is the choice: it
-        // would be gone with the PC's sound switched off again.
+        // Nor does a cable that carries both: nobody chose it, and it would be gone with the PC's
+        // sound switched off again.
         let cable = InputFacts {
             cable_installed: true,
             cable_free: true,
@@ -3061,12 +3061,8 @@ fn the_pcs_sound_without_a_cable_leaves_the_microphones_effect_set_up() {
         };
         assert_eq!(shown(&mut a, cable).0, InputPath::Cable);
         tell_microphone_lane(&mut a, true);
-        let due = if mode == AudioInputMode::Apo {
-            mic_guid
-        } else {
-            MIC_ON_CABLE
-        };
-        assert_eq!(a.mode_record.mic_apo_due(), due, "{mode:?}");
+        assert_eq!(a.mode_record.mic_apo_due(), mic_guid, "{mode:?}");
+        assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 
@@ -3252,8 +3248,8 @@ fn nothing_but_a_cable_that_carries_the_microphone_takes_its_effect_off() {
             }
         }
     }
-    // A cable: once it carries the microphone, not when it is chosen, and not where it only stands
-    // in for the APO the user chose.
+    // A cable: once it carries the microphone, not when it is chosen, and not one that `auto` found
+    // or that stands in for the APO the user chose.
     let free = InputFacts {
         cable_free: true,
         ..taken
@@ -3264,7 +3260,8 @@ fn nothing_but_a_cable_that_carries_the_microphone_takes_its_effect_off() {
     };
     for (mode, facts, takes) in [
         (AudioInputMode::Cable, free, true),
-        (AudioInputMode::Auto, free, true),
+        (AudioInputMode::Auto, free, false),
+        (AudioInputMode::Auto, stands_in, false),
         (AudioInputMode::Cable, stands_in, true),
         (AudioInputMode::Apo, stands_in, false),
     ] {
@@ -3285,6 +3282,26 @@ fn nothing_but_a_cable_that_carries_the_microphone_takes_its_effect_off() {
             (due, woken),
             "{mode:?}"
         );
+        // The removal may not have come about, or may have failed: with the cable gone again it is
+        // not to come later.
+        let gone = InputFacts {
+            cable_in_use: true,
+            ..taken
+        };
+        for facts in [
+            gone,
+            InputFacts {
+                input_enabled: false,
+                ..gone
+            },
+        ] {
+            tell_microphone_lane(&mut a, true);
+            let path = tell_input(&mut a, &mode, facts).path;
+            assert_ne!(path, InputPath::Cable);
+            a.note_mode_record();
+            let left = if takes { "" } else { MIC };
+            assert_eq!(a.mode_record.mic_apo_due(), left, "{mode:?} {path:?}");
+        }
     }
 }
 

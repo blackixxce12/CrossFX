@@ -602,7 +602,7 @@ countries: EG sa
 "Rainbow wordmark" = "شعار قوس قزح"
 "Disabled by «%s»" = "معطّل بواسطة «%s»"
 "Christmas turns snowfall and garland on automatically unless you change them." = "تُفعِّل سمة عيد الميلاد تساقط الثلوج وزينة الأعياد تلقائيًا ما لم تغيّرها."
-"Reverb type" = "نوع الارتداد"
+"Reverb type" = "نوع الصدى"
 "Room" = "غرفة"
 "Hall" = "قاعة"
 "Plate" = "لوحي"

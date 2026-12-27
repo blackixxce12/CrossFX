@@ -1,7 +1,7 @@
 //! What the elevated helper and the app both have to decide the same way about a microphone (or
 //! an output) that already carries somebody else's settings: the maker's own audio effects, the
-//! Windows switches CrossFX may change on the user's word, a microphone that was plugged into
-//! another port and one that is only unplugged for a moment. Pure functions, no Windows types.
+//! Windows switches CrossFX may change on the user's word, and a microphone that was plugged into
+//! another port. Pure functions, no Windows types.
 //!
 //! # «Beside» and «instead»
 //! A capture endpoint names the audio effects of its maker in lists of class ids under

@@ -15,13 +15,15 @@ struct Leveler {
 }
 
 impl Leveler {
-    /// Take in the setting `name`, when it is one of the two.
-    fn set(&mut self, name: &str, value: &str) {
-        match name {
-            "volume-leveler-enable" => self.enabled = value.trim().parse().ok(),
-            "volume-leveler-amount" => self.amount = value.trim().parse().ok(),
-            _ => {}
-        }
+    /// Take in the setting `name`, when it is one of the two. `None` for one with no number.
+    fn set(&mut self, name: &str, value: Option<&str>) -> Option<()> {
+        let setting = match name {
+            "volume-leveler-enable" => &mut self.enabled,
+            "volume-leveler-amount" => &mut self.amount,
+            _ => return Some(()),
+        };
+        *setting = Some(value?.trim().parse().ok()?);
+        Some(())
     }
 
     /// Whether it changes the sound.
@@ -53,19 +55,24 @@ pub fn levels_volume(runtime: &str, tunings: &[String]) -> Option<bool> {
     let mut changed = Leveler::default();
     let mut own = None;
     for (tag, text) in elements(runtime)
-        .skip_while(|(tag, _)| name(tag) != "ProfileItem" || attribute(tag, "Name") != Some(main))
+        .skip_while(|(tag, _)| {
+            name(tag) != "ProfileItem" || attribute(tag, "Name") != Some(main) || is_empty(tag)
+        })
         .take_while(|(tag, _)| name(tag) != "/ProfileItem")
     {
         match name(tag) {
             "SelectedSubProfile" => own = Some(text.trim()),
             "Setting" => {
-                if let (Some(name), Some(value)) = (attribute(tag, "Name"), attribute(tag, "Value"))
-                {
-                    changed.set(name, value);
+                if let Some(name) = attribute(tag, "Name") {
+                    changed.set(name, attribute(tag, "Value"))?;
                 }
             }
             _ => {}
         }
+    }
+    // Which of the user's own profiles a change belongs to is not known.
+    if own.is_some() && (changed.enabled.is_some() || changed.amount.is_some()) {
+        return None;
     }
     let profile = own.map_or_else(|| main.to_owned(), |own| format!("{main}_{own}"));
 
@@ -74,7 +81,10 @@ pub fn levels_volume(runtime: &str, tunings: &[String]) -> Option<bool> {
         let mut found = false;
         let mut elements = elements(tuning);
         while let Some((tag, _)) = elements.next() {
-            if name(tag) != "profile" || attribute(tag, "type") != Some(profile.as_str()) {
+            if name(tag) != "profile"
+                || attribute(tag, "type") != Some(profile.as_str())
+                || is_empty(tag)
+            {
                 continue;
             }
             found = true;
@@ -83,8 +93,8 @@ pub fn levels_volume(runtime: &str, tunings: &[String]) -> Option<bool> {
                 .by_ref()
                 .take_while(|(tag, _)| name(tag) != "/profile")
             {
-                if let Some(value) = attribute(tag, "value") {
-                    leveler.set(name(tag), value);
+                if !tag.starts_with('/') {
+                    leveler.set(name(tag), attribute(tag, "value"))?;
                 }
             }
             leveler.enabled = changed.enabled.or(leveler.enabled);
@@ -139,6 +149,11 @@ fn name(tag: &str) -> &str {
         .find(|(at, c)| c.is_whitespace() || (*c == '/' && *at > 0))
         .map_or(tag.len(), |(at, _)| at);
     &tag[..end]
+}
+
+/// Whether the tag closes itself, with nothing in it.
+fn is_empty(tag: &str) -> bool {
+    tag.ends_with('/')
 }
 
 /// The value of a tag's attribute `key`.
@@ -245,6 +260,33 @@ mod tests {
         assert_eq!(levels_volume(&game, &two), None);
         let two = [laptop(), vec![tuning(&[("music", 1, 5)])]].concat();
         assert_eq!(levels_volume(&game, &two), None);
+    }
+
+    #[test]
+    fn a_profile_answers_for_itself_alone() {
+        let item = |text: &str| levels_volume(&runtime("true", "game", text), &laptop());
+        // Settings that are no numbers.
+        for value in [r#" Value="true""#, r#" Value="""#, ""] {
+            let setting = format!(r#"<Setting Name="volume-leveler-amount"{value}/>"#);
+            let text = format!(r#"<ProfileItem Name="game">{setting}</ProfileItem>"#);
+            assert_eq!(item(&text), None, "{value}");
+        }
+        // An item with nothing in it, and the next one's changes.
+        let next = r#"<Setting Name="volume-leveler-amount" Value="5"/>"#;
+        let text =
+            format!(r#"<ProfileItem Name="game"/><ProfileItem Name="music">{next}</ProfileItem>"#);
+        assert_eq!(item(&text), Some(false));
+        let empty = [format!(
+            "<profile type=\"game\"/>{}",
+            tuning(&[("music", 0, 0)])
+        )];
+        assert_eq!(levels_volume(&runtime("true", "game", ""), &empty), None);
+        // A change in one of the user's own profiles, and which one is not known.
+        let own = runtime("true", "personalize", "").replace(
+            "<SelectedSubProfile>",
+            r#"<Setting Name="volume-leveler-enable" Value="0"/><SelectedSubProfile>"#,
+        );
+        assert_eq!(levels_volume(&own, &laptop()), None);
     }
 
     #[test]

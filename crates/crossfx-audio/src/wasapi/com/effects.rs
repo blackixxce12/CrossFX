@@ -41,10 +41,8 @@ const DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 
 /// The switches of loudness equalization among an endpoint's effect properties: Realtek's, and the
 /// one of Windows' own effect.
-const LOUDNESS_SWITCHES: [&str; 2] = [
-    "{e0a941a0-88a2-4df5-8d6b-dd20bb06e8fb},4",
-    "{fc52a749-4be9-4510-896e-966ba6525980},3",
-];
+const REALTEK_LOUDNESS: &str = "{e0a941a0-88a2-4df5-8d6b-dd20bb06e8fb},4";
+const WINDOWS_LOUDNESS: &str = "{fc52a749-4be9-4510-896e-966ba6525980},3";
 
 /// `PKEY_AudioEndpoint_FormFactor`, and its `Speakers`.
 const FORM_FACTOR: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0";
@@ -121,9 +119,13 @@ impl EffectsSource for WindowsEffects {
     }
 
     fn levels_volume(&self, id: &str, product: &str) -> Option<bool> {
+        // Windows' own effect is no product, so it is asked about along with every one.
+        if loudness_switch(id, &[WINDOWS_LOUDNESS]) == Some(true) {
+            return Some(true);
+        }
         match product {
             "Dolby" => dolby_levels_volume(id),
-            "Realtek" => realtek_levels_volume(id),
+            "Realtek" => loudness_switch(id, &[REALTEK_LOUDNESS, WINDOWS_LOUDNESS]),
             _ => None,
         }
     }
@@ -220,9 +222,9 @@ fn settings_text(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Whether Realtek's loudness equalization is on at the output `id`: known only where its driver
-/// keeps the switch, and off only where no place an effect's settings may be in has it on.
-fn realtek_levels_volume(id: &str) -> Option<bool> {
+/// Whether loudness equalization is on at the output `id` by its `switches`: known only where a
+/// driver keeps one, and off only where no place an effect's settings may be in has it on.
+fn loudness_switch(id: &str, switches: &[&str]) -> Option<bool> {
     let fx = fx_properties(id)?;
     let mut places = vec![fx.clone()];
     for context in subkeys(&fx) {
@@ -232,7 +234,7 @@ fn realtek_levels_volume(id: &str) -> Option<bool> {
     }
     let mut known = None;
     for place in &places {
-        for name in LOUDNESS_SWITCHES {
+        for name in switches {
             let Some((kind, bytes)) = raw(place, name) else {
                 continue;
             };

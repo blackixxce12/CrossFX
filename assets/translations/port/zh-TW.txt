@@ -601,7 +601,7 @@ countries: Taiwan
 "Rainbow wordmark" = "彩虹標誌"
 "Disabled by «%s»" = "已由「%s」停用"
 "Christmas turns snowfall and garland on automatically unless you change them." = "除非您手動變更，否則聖誕主題會自動開啟飄雪和燈串。"
-"Reverb type" = "殘響類型"
+"Reverb type" = "混響類型"
 "Room" = "房間"
 "Hall" = "大廳"
 "Plate" = "板式"

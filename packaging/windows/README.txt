@@ -164,20 +164,19 @@ its microphone effect ("APO" under Audio input) on one selected eligible hardwar
   is in sight and nobody records, CrossFX keeps the microphone open for them, without reading or
   storing the sound, and Windows shows its microphone icon. The capture effect is registered only by
   set-up/restore or the Audio input tab's Set up... on the selected due microphone, never by an
-  installer and never in the background, and a hidden SYSTEM task "CrossFX Engine Repair" removes
-  it within about a minute once the microphone is no longer due (another microphone selected, the
-  input set to Virtual cable with a free cable, microphone processing off, or the APO input no
-  longer chosen), restoring Voice Clarity; Remove APO... in Audio input, Restore and uninstalling
-  CrossFX remove it too. A registration waiting for the audio service restart is marked pending
+  installer and never in the background, and it stays there while it is not in use, passing the
+  voice through unchanged. Remove APO... in Audio input and uninstalling CrossFX remove it,
+  restoring Voice Clarity; so does the hidden SYSTEM task "CrossFX Engine Repair" once Virtual cable is chosen and the cable carries
+  the microphone, and CrossFX itself when Windows
+  cannot load it. A registration waiting for the audio service restart is marked pending
   restart_pending with Start now.../Restore and is never removed as broken. The calibration wizard
   in this path uses a temporary capture-only stream: RAW where supported, otherwise the effect is
-  disengaged and a new unprocessed lock is awaited up to two seconds, with "Another program is
-  using the microphone..." or "CrossFX could not confirm that the microphone's sound is
-  unprocessed..." on failure; the effect comes back once when measuring ends or fails. Where the
-  effect also processes RAW streams, CrossFX switches it off on that microphone while the
-  microphone calibration or the output calibration's microphone measurement runs. The
-  capture release-gate rows M1, M4, M7, M8 and M9 passed the product live check on the owner's PC
-  on 2026-12-21.
+  disengaged and a new unprocessed lock is awaited up to two seconds, with "Another program is using
+  the microphone..." or "CrossFX could not confirm that the microphone's sound is unprocessed..." on
+  failure; the effect comes back once when measuring ends or fails. Where the effect also processes
+  RAW streams, CrossFX switches it off on that microphone while the microphone calibration or the
+  output calibration's microphone measurement runs. The capture release-gate rows M1, M4, M7, M8 and
+  M9 passed the product live check on the owner's PC on 2026-12-21.
 
   Since 1.3. The effect also plays the output calibration and its test sounds, softens sound that
   is cut off in mid-wave, and application presets work with it. The "Level" button is grey in this
@@ -407,11 +406,11 @@ the live meter moves while the microphone is recorded or its page is in sight; a
 microphone in RAW mode (browsers) get it unprocessed where supported, unless the effect was set
 up to process RAW streams too, exclusive-mode streams bypass the effect, and a wrong reference
 format reports reference_format and runs the voice chain without echo cancellation. The capture
-effect is removed within about a minute by the hidden task "CrossFX Engine Repair" when the
-microphone is no longer due, restoring Voice Clarity; Remove APO..., Restore and uninstalling
-CrossFX remove it too, and a registration waiting for the audio service restart is pending with
-Start now.../Restore. Its release-gate rows M1, M4, M7, M8 and M9 passed the product live check
-on the owner's PC on 2026-12-21.
+effect stays set up while it is not in use; the hidden task "CrossFX Engine Repair" removes it,
+restoring Voice Clarity, only once Virtual cable is chosen and the cable carries
+the microphone. Remove APO... and uninstalling CrossFX remove it too, and a registration waiting for the
+audio service restart is pending with Start now.../Restore. Its release-gate rows M1, M4, M7, M8 and
+M9 passed the product live check on the owner's PC on 2026-12-21.
 
 Settings > Microphone says "The microphone's signal has changed: calibrate again" in place of the
 numbers of the last calibration when the microphone is captured otherwise than it was then (RAW
@@ -937,20 +936,19 @@ APO (Audio Processing Object) — собственный эффект CrossFX, �
   RAW получают обработанный звук там, где Windows запускает для них эффект, а на время калибровки
   микрофона и измерения колонок микрофоном CrossFX выключает эффект на этом микрофоне.
   Микрофонный эффект регистрируется только при настройке/восстановлении
-  на одном выбранном нужном микрофоне, никогда установщиком и никогда фоновой задачей, а скрытая
-  системная задача «CrossFX Engine Repair» удаляет его примерно за минуту, когда микрофон больше не
-  нужен (выбран другой микрофон, на «Аудиовходе» выбран «Виртуальный кабель» со свободным кабелем,
-  обработка микрофона выключена или микрофонный APO больше не выбран), возвращая Voice Clarity;
-  «Удалить APO…» на вкладке «Аудиовход», «Восстановить» и удаление CrossFX тоже его убирают.
-  Регистрация, ждущая перезапуска звуковой службы, помечается restart_pending с кнопками «Запустить
-  сейчас…»/«Восстановить» и не удаляется как сломанная; общий шаг регистрации принимает одно
-  решение о перезапуске звуковой службы для вывода и микрофона. Мастер калибровки в этом пути
-  записывает через временный поток только для измерения: RAW там, где поддерживается; иначе эффект
-  отключается и до двух секунд ждётся новая блокировка без обработки (при неудаче — «Микрофон
-  использует другая программа…» или «CrossFX не смог убедиться, что звук микрофона не
-  обрабатывается…»), и эффект возвращается один раз после конца измерения или ошибки. Строки
-  выпускного гейта M1, M4, M7, M8 и M9 для микрофонного эффекта прошли живую проверку продукта
-  на компьютере владельца 21.12.2026.
+  на одном выбранном нужном микрофоне, никогда установщиком и никогда фоновой задачей, и остаётся на
+  нём, пока не используется, пропуская голос без изменений. Его убирают, возвращая Voice Clarity,
+  «Удалить APO…» на вкладке «Аудиовход» и удаление CrossFX, а также скрытая системная задача
+  «CrossFX Engine Repair», когда на «Аудиовходе» выбран «Виртуальный кабель» и микрофон идёт
+  через него, и сам CrossFX, если Windows не может загрузить эффект. Регистрация, ждущая
+  перезапуска звуковой службы, помечается restart_pending с кнопками «Запустить
+  сейчас…»/«Восстановить» и не удаляется как сломанная; общий шаг регистрации принимает одно решение
+  о перезапуске звуковой службы для вывода и микрофона. Мастер калибровки в этом пути записывает
+  через временный поток только для измерения: RAW там, где поддерживается; иначе эффект отключается
+  и до двух секунд ждётся новая блокировка без обработки (при неудаче — «Микрофон использует другая
+  программа…» или «CrossFX не смог убедиться, что звук микрофона не обрабатывается…»), и эффект
+  возвращается один раз после конца измерения или ошибки. Строки выпускного гейта M1, M4, M7, M8 и
+  M9 для микрофонного эффекта прошли живую проверку продукта на компьютере владельца 21.12.2026.
 
   С версии 1.3. Эффект также играет калибровку вывода и её проверочные звуки, смягчает звук,
   оборванный на середине волны, и с ним работают шаблоны по приложению. Кнопка «Выровнять» в этом
@@ -1194,11 +1192,12 @@ FxSound нет стороны записи, поэтому обычному ми
 его страница; программы, открывающие микрофон в RAW (браузеры), получают его без обработки там, где
 RAW поддерживается, если эффект не настроен обрабатывать и RAW; монопольный режим обходит
 эффект, а при неверном формате источника в ответе будет reference_format, и цепочка работает без
-эхоподавления. Скрытая задача «CrossFX Engine Repair» убирает эффект примерно за минуту, когда
-микрофон больше не нужен, возвращая Voice Clarity; «Удалить APO…», «Восстановить» и удаление
-CrossFX тоже его убирают, а регистрация, ждущая перезапуска звуковой службы, показывается ожидающей
-с кнопками «Запустить сейчас…»/«Восстановить». Строки выпускного гейта M1, M4, M7, M8 и M9 для
-микрофонного эффекта прошли живую проверку продукта на компьютере владельца 21.12.2026.
+эхоподавления. Эффект остаётся настроенным, пока не используется; скрытая задача «CrossFX Engine
+Repair» убирает его, возвращая Voice Clarity, только когда на «Аудиовходе» выбран «Виртуальный кабель» и микрофон идёт
+через него. «Удалить APO…» и удаление CrossFX тоже его убирают, а регистрация,
+ждущая перезапуска звуковой службы, показывается ожидающей с кнопками «Запустить
+сейчас…»/«Восстановить». Строки выпускного гейта M1, M4, M7, M8 и M9 для микрофонного эффекта прошли
+живую проверку продукта на компьютере владельца 21.12.2026.
 
 Если микрофон захватывается не так, как при калибровке (сейчас RAW, а тогда звук обрабатывал
 Windows, как в калибровке 1.0), или его уровень в Windows с тех пор изменился больше чем на 3 дБ,

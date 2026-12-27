@@ -144,7 +144,7 @@ struct Asked {
 struct Ran {
     asked: Asked,
     /// It ended with a failure. Whatever the plan shows then is not called done: the microphone
-    /// that was due before is due again, and the removal task may take back what was set up.
+    /// that was due before is due again.
     failed: bool,
 }
 
@@ -652,7 +652,10 @@ impl App {
         let run = MicrophoneRun {
             endpoint: endpoint.clone(),
             guid,
-            due_before: self.mode_record.mic_apo_due().to_owned(),
+            due_before: Some(self.mode_record.mic_apo_due())
+                .filter(|due| *due != crossfx_core::apo::MIC_ON_CABLE)
+                .unwrap_or_default()
+                .to_owned(),
             users_before: self.users_microphone.replace(endpoint),
         };
         self.microphone_run = Some(run);

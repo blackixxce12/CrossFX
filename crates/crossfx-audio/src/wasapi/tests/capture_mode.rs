@@ -555,7 +555,7 @@ fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
                 .insert(microphone().id.clone(), fresh);
         }
         assert!(h.fake().capture_removed_clsid.is_empty());
-        assert!(!h.engine.capture_load_failed);
+        assert!(!h.engine.capture_load_failed());
         let snapshot = h.engine.capture_status_snapshot();
         assert_eq!(snapshot.state, code);
         assert!(snapshot.fresh);
@@ -585,7 +585,7 @@ fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid
     fresh_graph_without_heartbeat(&mut h);
     assert!(h.fake().capture_removed_clsid.is_empty());
     assert_eq!(h.fake().capture_shared_probes_asked, 1);
-    assert!(!h.engine.capture_load_failed);
+    assert!(!h.engine.capture_load_failed());
     // The second fresh shared graph reaches the negative verdict and path U.
     fresh_graph_without_heartbeat(&mut h);
     assert_eq!(
@@ -593,7 +593,7 @@ fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid
         vec![microphone().id.clone()]
     );
     assert_eq!(h.fake().capture_shared_probes_asked, 2);
-    assert!(h.engine.capture_load_failed);
+    assert!(h.engine.capture_load_failed());
     let snapshot = h.engine.capture_status_snapshot();
     assert_eq!(snapshot.path, "none");
     assert_eq!(snapshot.state, "not_loaded");
@@ -618,7 +618,7 @@ fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid
     fresh_graph_without_heartbeat(&mut h);
     fresh_graph_without_heartbeat(&mut h);
     assert!(h.fake().capture_removed_clsid.is_empty());
-    assert!(!h.engine.capture_load_failed);
+    assert!(!h.engine.capture_load_failed());
     assert!(h.engine.capture_session.engaged);
     assert_eq!(h.fake().capture_shared_probes_asked, 0);
 }
@@ -652,12 +652,112 @@ fn a_registration_broken_for_a_moment_leaves_every_microphone_set_up() {
         h.tick(apo::APO_PROBE_PERIOD);
     }
     assert!(h.fake().capture_removed_clsid.is_empty());
-    assert!(!h.engine.capture_load_failed);
+    assert!(!h.engine.capture_load_failed());
     assert_eq!(h.engine.capture_status_snapshot().path, "apo");
     // The effect failing on one microphone says nothing about the other one's.
     fresh_graph_without_heartbeat(&mut h);
     fresh_graph_without_heartbeat(&mut h);
     assert_eq!(h.fake().capture_removed_clsid, [microphone().id]);
+}
+
+/// Two microphones set up, `selected` of them in use.
+fn two_microphones(selected: &str) -> capture_apo::CaptureProbe {
+    let mut probe = mic_probe(selected);
+    probe.listed = vec![microphone().id, mic2().id];
+    probe.registered.clone_from(&probe.listed);
+    probe
+}
+
+fn select(h: &mut Harness, id: &str) {
+    h.send(UiToAudio::SelectDevice {
+        node_name: id.to_owned(),
+        direction: IN,
+    });
+}
+
+/// Another microphone's keys are damaged: it alone loses the effect, and the one in use works on.
+#[test]
+fn another_microphones_missing_context_key_leaves_the_one_in_use() {
+    let mut probe = two_microphones(&microphone().id);
+    probe.registered.pop();
+    probe.missing_context = vec![mic2().id];
+    let endpoints = vec![speakers(), microphone(), mic2()];
+    let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
+    h.fake().capture_remove_succeeds = true;
+    start_capture(&mut h);
+    outlast_the_confirmation(&mut h);
+    assert_eq!(h.fake().capture_removed_clsid, [mic2().id]);
+    assert!(h.engine.capture_session.engaged);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "apo");
+    assert!(!snapshot.load_failed);
+}
+
+/// The verdict on one microphone does not keep the next one, set up as well, from being used.
+#[test]
+fn a_verdict_on_one_microphone_is_not_the_next_ones() {
+    let endpoints = vec![speakers(), microphone(), mic2()];
+    let probe = two_microphones(&microphone().id);
+    let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
+    h.fake().capture_remove_succeeds = true;
+    start_capture(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    assert_eq!(h.fake().capture_removed_clsid, [microphone().id]);
+
+    h.fake().capture_probe = mic_probe(&mic2().id);
+    select(&mut h, &mic2().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    assert!(h.engine.capture_session.engaged);
+
+    // And it is remembered for the first.
+    let mut back = mic_probe(&mic2().id);
+    back.selected_id = Some(microphone().id);
+    back.selected = Some(SelectedMicrophone::Eligible { registered: false });
+    h.fake().capture_probe = back;
+    select(&mut h, &microphone().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(h.engine.capture_status_snapshot().state, "not_loaded");
+    assert_eq!(h.fake().capture_removed_clsid.len(), 1);
+}
+
+#[test]
+fn broken_readings_hours_apart_are_not_in_a_row() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    h.fake().capture_probe.com_ok = false;
+    h.tick(apo::APO_PROBE_PERIOD);
+    h.tick(Duration::from_secs(3 * 3600));
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    outlast_the_confirmation(&mut h);
+    assert_eq!(h.fake().capture_removed_clsid, [microphone().id]);
+}
+
+/// A microphone set up beside one that is being recorded waits for the restart of Windows' audio
+/// service: the effect at work on the other one does not say that it is over.
+#[test]
+fn another_microphones_heartbeat_does_not_end_a_pending_restart() {
+    let mut probe = two_microphones(&mic2().id);
+    probe.restart_pending = true;
+    let endpoints = vec![speakers(), microphone(), mic2()];
+    let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
+    let beat = |h: &mut Harness, id: String| {
+        let written = h.fake().filetime;
+        let hb = heartbeat(ApoAckState::Processing, 1, 1, written);
+        h.fake().capture_heartbeats.insert(id, hb);
+    };
+    beat(&mut h, microphone().id);
+    start_capture(&mut h);
+    select(&mut h, &mic2().id);
+    beat(&mut h, microphone().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    let state = h.engine.capture_status_snapshot().state;
+    assert_eq!(state, "restart_pending");
+    assert!(!h.engine.capture_session.engaged);
+    beat(&mut h, mic2().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
 }
 
 #[test]
@@ -672,7 +772,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
         h.fake().capture_removed_clsid,
         vec![microphone().id.clone()]
     );
-    assert!(h.engine.capture_load_failed);
+    assert!(h.engine.capture_load_failed());
     let snapshot = h.engine.capture_status_snapshot();
     assert_eq!(snapshot.state, "not_loaded");
     assert!(snapshot.load_failed);
@@ -702,7 +802,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
         vec![microphone().id.clone()],
         "missing context key is removed by path U"
     );
-    assert!(h.engine.capture_load_failed);
+    assert!(h.engine.capture_load_failed());
     // The fake removal updates listed/registered/missing_context; deliver a healthy probe and
     // let the periodic probe reset the attempt flag.
     h.fake().capture_probe = mic_probe(&microphone().id);
@@ -713,7 +813,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
     h.fake().capture_probe.registered.clear();
     h.fake().capture_probe.missing_context = vec![microphone().id.clone()];
     h.fake().capture_probe.selected = Some(SelectedMicrophone::Eligible { registered: false });
-    h.engine.capture_load_failed = false;
+    h.engine.capture_load_failed.clear();
     outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake()
@@ -1182,7 +1282,7 @@ fn capture_exclusive_or_preengaged_streams_never_trigger_the_load_watchdog() {
         fresh_graph_without_heartbeat(&mut h);
         assert!(h.fake().capture_removed_clsid.is_empty(), "{shared:?}");
         assert_eq!(h.fake().capture_shared_probes_asked, 2, "{shared:?}");
-        assert!(!h.engine.capture_load_failed, "{shared:?}");
+        assert!(!h.engine.capture_load_failed(), "{shared:?}");
     }
 
     // A fresh pass-through heartbeat before any graph is load evidence: no negative verdict
@@ -1199,7 +1299,7 @@ fn capture_exclusive_or_preengaged_streams_never_trigger_the_load_watchdog() {
     fresh_graph_without_heartbeat(&mut h);
     fresh_graph_without_heartbeat(&mut h);
     assert!(h.fake().capture_removed_clsid.is_empty());
-    assert!(!h.engine.capture_load_failed);
+    assert!(!h.engine.capture_load_failed());
 }
 
 #[test]
@@ -1432,7 +1532,7 @@ fn capture_console_loss_disengages_and_sac_still_runs_broken_path_u() {
         vec![microphone().id.clone()],
         "SAC does not disable the broken-registration path U"
     );
-    assert!(h.engine.capture_load_failed);
+    assert!(h.engine.capture_load_failed());
     let snapshot = h.engine.capture_status_snapshot();
     assert_eq!(snapshot.path, "none");
     assert_eq!(snapshot.state, "smart_app_control");

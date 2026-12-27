@@ -247,6 +247,35 @@ const RAW: Request = Request {
     ..PLAIN
 };
 
+/// A run that could not do what was asked on a microphone set up before, and then cannot install
+/// the removal task either, takes nothing from it.
+#[test]
+fn a_task_failure_takes_nothing_from_a_microphone_the_run_left_as_it_was() {
+    type Case = (fn(&mut FakeOs), Request);
+    let cases: [Case; 2] = [
+        (|os| os.settings_record_unreadable = true, PLAIN),
+        (
+            |os| {
+                os.capture_endpoints[0].effect_pack_active = crate::os::FxValue::Present(true);
+                os.capture_endpoints[0].effect_pack_name =
+                    crate::os::FxValue::Present("Vendor".into());
+            },
+            RAW,
+        ),
+    ];
+    for (in_the_way, request) in cases {
+        let mut os = realtek();
+        run(&mut os, BESIDE);
+        in_the_way(&mut os);
+        os.fail_install_repair_task = true;
+        let (held, com) = (values(&mut os), os.capture_com.clone());
+        assert_eq!(run(&mut os, request).exit, Exit::Failed);
+        assert!(capture_endpoint_listed(&os.capture_endpoints[0]));
+        assert_eq!(values(&mut os), held);
+        assert_eq!(os.capture_com, com);
+    }
+}
+
 type Scenario = (&'static str, fn() -> FakeOs, &'static [Request]);
 
 /// A system and the runs made on it one after the other.

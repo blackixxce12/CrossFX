@@ -3063,11 +3063,12 @@ lock (held while engaged, 0 when disengaged). Its live meters and spectrum
 (1.3.0) move while some program records from the microphone; while its page is
 in sight and nobody records, CrossFX keeps the microphone open for them, without
 reading or storing the sound, and Windows shows its microphone icon. The capture effect is registered only by set-up/restore on the selected
-due microphone (never by an installer and never by a background task), and a
-hidden SYSTEM task \(\lqCrossFX Engine Repair\(rq removes it within about a minute
-when the microphone is no longer due (another microphone selected, a cable
-installed, microphone processing off, leaving APO mode), restoring Voice
-Clarity; Remove APO..., Restore and uninstalling CrossFX remove it as well. A
+due microphone (never by an installer and never by a background task), and it
+stays there while it is not in use, passing the voice through unchanged. Remove
+APO... and uninstalling CrossFX remove it, restoring Voice Clarity; so does the
+hidden SYSTEM task \(\lqCrossFX Engine Repair\(rq once Virtual cable is
+chosen and the cable carries the microphone, and CrossFX itself when Windows
+cannot load it. A
 capture registration waiting for the audio service restart is marked pending
 .B restart_pending
 with Start now.../Restore and is never removed as broken; path E makes one

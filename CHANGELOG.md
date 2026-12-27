@@ -29,8 +29,8 @@ whose entries keep the names of their time. The format follows
   cable that is missing or busy, the computer's sound with the microphone without a cable, and a
   mode that cannot run for now each took it off, and only another set-up with an administrator
   prompt brought it back. It now stays and passes the voice through unchanged while it is not in
-  use. It goes when you click **Remove APO…**, uninstall CrossFX, use a cable that does carry the
-  microphone, or when Windows cannot load it.
+  use. It goes when you click **Remove APO…**, uninstall CrossFX, choose **Virtual cable** and the
+  cable does carry the microphone, or when Windows cannot load it.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**

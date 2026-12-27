@@ -601,7 +601,7 @@ countries: tr
 "Rainbow wordmark" = "Gökkuşağı logosu"
 "Disabled by «%s»" = "«%s» nedeniyle devre dışı"
 "Christmas turns snowfall and garland on automatically unless you change them." = "Noel teması, değiştirmediğiniz sürece kar yağışı ve süs ışıklarını otomatik açar."
-"Reverb type" = "Yankı türü"
+"Reverb type" = "Reverb türü"
 "Room" = "Oda"
 "Hall" = "Salon"
 "Plate" = "Plaka"

@@ -749,8 +749,10 @@ remains and preserve the capture side and its journal. The app derives `mic_apo_
 administrator prompt, and one that is not in use passes the voice on as it is, so the rule is
 narrow (since 1.3.1):
 - `cable`, the one word that removes: the input's path is the cable, its lane has been heard
-  processing on that path, and neither the saved nor the running choice is `apo` (a cable that only
-  stands in for a chosen APO does not count).
+  processing on that path, and the saved and the running choice are both `cable` (one that `auto`
+  found, or that stands in for a chosen APO, does not count: it can be gone in a moment). Once this
+  is no longer so, a stored `cable` becomes `""`: a removal that has not come about does not come
+  later.
 - a GUID: the selected eligible microphone when the input runs in the capture APO (`path = apo`), is
   the APO set-up target (`not_set_up`, `restart_pending`, `not_loaded` with explicit `apo`, or
   `auto` with an APO output) or an input set-up is in progress. It says where the next set-up
@@ -804,7 +806,7 @@ Some(false)`), a fresh graph observed inactive→active, no fresh heartbeat of a
 (any fresh heartbeat — pass-through/disengaged/terminal — proves load), the shared-mode
 Initialize-only probe confirms `Shared` (exclusive `AUDCLNT_E_DEVICE_IN_USE` or unavailable never
 counts), two such negative transitions under one registration; it removes only the capture CLSID,
-sets the negative load verdict (`not_loaded`), re-probes and disengages; the attempt flag resets on
+sets the negative load verdict (`not_loaded`) of those microphones, re-probes and disengages; the attempt flag resets on
 a healthy probe or `RefreshApo`. No context-key removal marker is written (documented decision, same
 as render: task C never re-adds, path E is explicit and U's removal is the durable state). The
 calibration wizard in the capture path asks for its temporary capture-only measurement stream with
@@ -1060,7 +1062,7 @@ and the Windows capture thread in `wasapi/pc_sound.rs`; the microphone stream ca
   (additive under schema 1), the text status has a `pc_sound_in_mic:` line while on or blocked,
   and `--watch` emits a `pc_sound_in_mic` event when its state changes. In the capture APO path
   there is no output mix point: the capture path resolves to `none` with reason `pc_sound_in_mic`
-  and the due record clears; the cable/lane path carries the mixing. Whether Windows ducks the
+  while a registration stays; the cable/lane path carries the mixing. Whether Windows ducks the
   voice sent to VB-CABLE during a call is a separate live check that needs VB-CABLE installed.
 
 **Microphone calibration in the capture APO path.** The ordinary calibration wizard (room, normal
@@ -1821,7 +1823,7 @@ finding needs known facts on both sides. `AudioEffectsManager` repeats what each
 itself, and Dolby's declares its volume leveler even at a strength of 0, so a declared loudness
 equalizer is checked against the settings of Dolby (`Runtime.xml` and the device's tuning file,
 `enhancers/dolby.rs`) and Realtek, and dropped only when every product on the device is known to
-level nothing.
+level nothing and the switch of Windows' own effect is not on.
 
 `enhancers::findings` is a pure function of the facts and of what CrossFX itself does (the power,
 the noise reduction): `SpatialTwice` (spatial sound at both devices of the output lane) and

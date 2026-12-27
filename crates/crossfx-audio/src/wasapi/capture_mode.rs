@@ -139,7 +139,11 @@ impl<S: System> Engine<S> {
         let selected_id = self.capture_selected_microphone_id();
         let old_selected = self.capture_probe.selected_id.clone();
         let mut fresh = self.read_capture_probe(selected_id.as_deref());
-        if old_selected != fresh.selected_id {
+        let set_up = |probe: &capture_apo::CaptureProbe| {
+            let selected = probe.selected_id.as_ref();
+            selected.is_some_and(|id| probe.listed.contains(id) || probe.registered.contains(id))
+        };
+        if old_selected != fresh.selected_id || set_up(&self.capture_probe) != set_up(&fresh) {
             self.capture_restart_verified = false;
         }
         if !fresh.restart_pending {
@@ -148,19 +152,20 @@ impl<S: System> Engine<S> {
             // A positive heartbeat (fresh, in the build's processing mode) proves the listed
             // effect is already loaded: a pending add ended by pickup/restart without the helper
             // state being rewritten yet. Any fresh heartbeat counts as load evidence.
+            // Several microphones may be set up, and one whose effect runs says nothing of the one
+            // in use that was set up after it.
             let now_ft = self.system.now_filetime();
-            let id = fresh
-                .selected_id
-                .clone()
-                .into_iter()
-                .chain(fresh.registered.iter().cloned())
-                .chain(fresh.listed.iter().cloned())
-                .find(|id| {
-                    self.system
-                        .read_capture_heartbeats(id)
-                        .fresh(now_ft)
-                        .any(|hb| capture_apo::heartbeat_mode_matches(&hb, MIC_APO))
-                });
+            let asked: Vec<_> = if set_up(&fresh) {
+                fresh.selected_id.iter().collect()
+            } else {
+                fresh.registered.iter().chain(&fresh.listed).collect()
+            };
+            let id = asked.into_iter().find(|id| {
+                self.system
+                    .read_capture_heartbeats(id)
+                    .fresh(now_ft)
+                    .any(|hb| capture_apo::heartbeat_mode_matches(&hb, MIC_APO))
+            });
             if id.is_some() {
                 self.capture_restart_verified = true;
                 fresh.restart_pending = false;
@@ -190,24 +195,37 @@ impl<S: System> Engine<S> {
             && (probe.smart_app_control || !probe.com_ok || !probe.missing_context.is_empty())
             && !probe.restart_pending;
         let mut changed = probe != old || selected_changed;
-        let confirmed = broken
-            && now.saturating_duration_since(*self.capture_broken_since.get_or_insert(now))
-                >= capture_apo::CAPTURE_BROKEN_CONFIRM;
-        if !broken {
-            self.capture_broken_since = None;
-        }
+        // In a row: a reading before the computer slept and one after it are two moments.
+        let since = broken.then(|| match self.capture_broken {
+            Some((since, last))
+                if now.saturating_duration_since(last) <= capture_apo::CAPTURE_BROKEN_GAP =>
+            {
+                since
+            }
+            _ => now,
+        });
+        self.capture_broken = since.map(|since| (since, now));
+        let confirmed = since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= capture_apo::CAPTURE_BROKEN_CONFIRM
+        });
         if confirmed && !self.capture_broken_removal_attempted && self.console {
             self.capture_broken_removal_attempted = true;
-            self.capture_load_failed = true;
-            let mut ids = if !probe.com_ok || probe.smart_app_control {
+            // What is wrong with one microphone's own keys is not the others' fault.
+            let everywhere = !probe.com_ok || probe.smart_app_control;
+            let mut ids = if everywhere {
                 probe.listed.clone()
             } else {
                 probe.missing_context.clone()
             };
-            if let Some(active) = self.capture_session.active_endpoint.clone()
+            if everywhere
+                && let Some(active) = self.capture_session.active_endpoint.clone()
                 && !ids.iter().any(|id| id == &active)
             {
                 ids.push(active);
+            }
+            self.capture_load_failed.extend(ids.iter().cloned());
+            if everywhere {
+                self.capture_load_failed.extend(probe.selected_id.clone());
             }
             log::warn!(
                 "capture APO path U: the registration probe shows a broken capture registration: \
@@ -224,10 +242,16 @@ impl<S: System> Engine<S> {
             self.capture_broken_removal_attempted = false;
         }
         // PC-sound-in-mic policy: with the setting on, the capture APO path becomes `none` with
-        // reason `pc_sound_in_mic`, status marks the mix unavailable, and `mic_apo_due` clears
-        // (not due on the capture APO); the cable/lane path carries the mixing.
+        // reason `pc_sound_in_mic`, and status marks the mix unavailable; the cable/lane path
+        // carries the mixing.
         self.resolve_capture_path(now);
         changed
+    }
+
+    /// Whether Windows did not load the effect on the selected microphone.
+    pub(crate) fn capture_load_failed(&self) -> bool {
+        let selected = self.capture_probe.selected_id.as_ref();
+        selected.is_some_and(|id| self.capture_load_failed.contains(id))
     }
 
     fn run_capture_path_u(&mut self, ids: &[String], why: &str) -> bool {
@@ -297,7 +321,7 @@ impl<S: System> Engine<S> {
                 .unwrap_or(SelectedMicrophone::None),
             pc_sound_in_mic: self.pc_sound_in_mic,
             restart_pending: self.capture_probe.restart_pending,
-            load_failed: self.capture_load_failed,
+            load_failed: self.capture_load_failed(),
             capture_registered: self.capture_probe.com_ok
                 || !self.capture_probe.listed.is_empty()
                 || !self.capture_probe.registered.is_empty()
@@ -850,7 +874,7 @@ impl<S: System> Engine<S> {
     /// again and resolve the path.
     pub(crate) fn refresh_capture_apo(&mut self, now: Instant) {
         self.capture_suspended = false;
-        self.capture_load_failed = false;
+        self.capture_load_failed.clear();
         self.capture_broken_removal_attempted = false;
         self.capture_load_evidence = false;
         self.capture_restart_verified = false;
@@ -1000,8 +1024,7 @@ impl<S: System> Engine<S> {
                 self.reprobe_capture_facts(now);
             }
         }
-        if self.capture_hb_view.processing && self.capture_load_failed {
-            self.capture_load_failed = false;
+        if self.capture_hb_view.processing && self.capture_load_failed.remove(target) {
             self.capture_broken_removal_attempted = false;
             self.reprobe_capture_facts(now);
         }
@@ -1082,7 +1105,7 @@ impl<S: System> Engine<S> {
     /// states (`unsupported_format`, `out_of_memory`, `reference_format`) prove the effect loaded
     /// and are not negative evidence.
     fn tend_capture_watchdog(&mut self, target: &str, now: Instant) {
-        if self.capture_load_failed
+        if self.capture_load_failed()
             || self.capture_hold.is_some()
             || !self.console
             || self.capture_probe.smart_app_control
@@ -1121,7 +1144,7 @@ impl<S: System> Engine<S> {
              {CAPTURE_LOAD_TIMEOUT:?}: marking the capture APO not loaded and removing \
              {CLSID_CAPTURE_APO} from it (path U)"
         );
-        self.capture_load_failed = true;
+        self.capture_load_failed.insert(target.to_owned());
         self.capture_broken_removal_attempted = true;
         // The other microphones' effects have not failed.
         self.run_capture_path_u(
@@ -1315,7 +1338,7 @@ impl<S: System> Engine<S> {
             self.capture_session.engaged,
             self.capture_last_heartbeat.as_ref(),
             self.capture_hb_view,
-            self.capture_load_failed,
+            self.capture_load_failed(),
             reference_name.as_deref(),
             MIC_APO,
         );

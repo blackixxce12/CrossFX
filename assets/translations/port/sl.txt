@@ -602,7 +602,7 @@ countries: sl
 "Rainbow wordmark" = "Mavrični logotip"
 "Disabled by «%s»" = "Onemogočeno zaradi „%s“"
 "Christmas turns snowfall and garland on automatically unless you change them." = "Božič samodejno vklopi sneženje in girlando, razen če ju spremenite."
-"Reverb type" = "Vrsta odzvena"
+"Reverb type" = "Vrsta odmeva"
 "Room" = "Soba"
 "Hall" = "Dvorana"
 "Plate" = "Plošča"

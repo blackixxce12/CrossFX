@@ -284,7 +284,7 @@ pub fn engine_repair_task_xml(exe: &str, console_sid: &str) -> Result<String, Os
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>CrossFX</Author>
-    <Description>Removes CrossFX microphone effect registrations that are no longer due.</Description>
+    <Description>Removes the CrossFX microphone effect once a virtual cable chosen in CrossFX carries the microphone.</Description>
   </RegistrationInfo>
   <Triggers>
     <TimeTrigger>
@@ -1045,12 +1045,13 @@ pub fn path_e<O: Os>(
             match os.read_capture_endpoint(due_guid) {
                 // keep block structure below
                 Ok(Some(ep)) => {
+                    was_listed = capture_endpoint_listed(&ep);
                     match judge_due(os, &ep, host, mic_apo, request, journal.as_ref()) {
                         Err(error) => {
                             // What was changed on this microphone, or what is there, is unknown:
                             // nothing of it is touched.
                             failed = true;
-                            if capture_endpoint_listed(&ep) {
+                            if was_listed {
                                 registered_guid = Some(due_guid.to_owned());
                             }
                             out.lines.push(format!(
@@ -1059,7 +1060,7 @@ pub fn path_e<O: Os>(
                         }
                         Ok((CaptureVerdict::Ineligible { reason }, _)) if !request.is_empty() => {
                             failed = true;
-                            if capture_endpoint_listed(&ep) {
+                            if was_listed {
                                 registered_guid = Some(due_guid.to_owned());
                             }
                             out.lines.push(format!(
@@ -1070,11 +1071,10 @@ pub fn path_e<O: Os>(
                             // Unplugged, or with something in its way for now: this run was not
                             // asked about that (a repair of the output comes here too), and taking
                             // its set-up away would cost the user every choice agreed to for it.
-                            let what = if !capture_endpoint_listed(&ep) {
+                            let what = if !was_listed {
                                 "skipped"
                             } else {
                                 registered_guid = Some(due_guid.to_owned());
-                                was_listed = true;
                                 if ep.present {
                                     "cannot be set up again as it is; it stays as it was"
                                 } else {
@@ -1086,7 +1086,6 @@ pub fn path_e<O: Os>(
                             ));
                         }
                         Ok((CaptureVerdict::Eligible(plan), chosen)) => {
-                            was_listed = capture_endpoint_listed(&ep);
                             let existing = journal
                                 .as_ref()
                                 .and_then(|j| capture_entry(j, due_guid))

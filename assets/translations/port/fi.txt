@@ -600,7 +600,7 @@ countries: fi
 "Rainbow wordmark" = "Sateenkaari-logo"
 "Disabled by «%s»" = "Pois käytöstä tilassa ”%s”"
 "Christmas turns snowfall and garland on automatically unless you change them." = "Joulu ottaa lumisateen ja köynnöksen käyttöön automaattisesti, ellet muuta niitä."
-"Reverb type" = "Jälkikaiun tyyppi"
+"Reverb type" = "Kaiunnan tyyppi"
 "Room" = "Huone"
 "Hall" = "Sali"
 "Plate" = "Levy"

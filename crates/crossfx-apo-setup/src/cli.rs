@@ -116,8 +116,8 @@ pub enum Command {
     Finalize,
     /// Hidden SYSTEM task verb (`CrossFX Engine Repair`, design rev 4 §6.4 / W12): takes no
     /// arguments and is never advertised in the usage text. Reads the console user's
-    /// `mic_apo_due` once and removes capture APO registrations that are no longer due (at most
-    /// one registered); never adds, never restarts audio, never touches foreign values.
+    /// `mic_apo_due` once and removes the capture APO registrations when it says that a cable
+    /// carries the microphone; never adds, never restarts audio, never touches foreign values.
     TaskC,
 }
 

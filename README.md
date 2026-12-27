@@ -420,19 +420,19 @@ computer is restarted, and CrossFX says so where that matters.
   (`reference_format`), not the voice chain. The effect takes its latency per lock (held while
   engaged, 0 when disengaged). `auto` takes a free virtual cable first and the capture APO only
   with an APO output and no free cable, while explicit **Virtual cable** never falls back to the
-  APO. Once the microphone is no longer due (another microphone chosen by you, the input set to
-  Virtual cable with a free cable, microphone processing off, or the APO input no longer chosen),
-  the hidden Windows task "CrossFX Engine Repair" removes the capture registration within about a
-  minute and Voice Clarity returns; an unplugged microphone keeps it. **Remove APO…** in Audio
-  input and uninstalling CrossFX remove it as well. For the calibration wizard in this path CrossFX
-  opens a temporary capture-only measurement stream (RAW where supported; otherwise it disengages
-  the effect and waits for Windows to confirm the unprocessed microphone before measuring), and
-  re-engages the effect once when measuring ends or fails. The capture effect is unsigned and, like
-  the render effect, unavailable on Windows 10, on ARM64, in the portable `.zip` and under Smart
-  App Control. Its path is reported in `--status --json` under `audio_input` and `apo.microphone`,
-  and `--watch` emits `audio_input` and `apo` changes; `--self-test` checks `audio_input` too. The
-  product live checks of 1.2.0 (M1, M4, M7, M8, M9) passed on 2026-12-21; the record is in
-  `packaging/windows/apo/release-gate.toml`.
+  APO. The effect stays set up while it is not in use (another microphone chosen, microphone
+  processing off, no free cable, an unplugged microphone) and passes the voice through unchanged. It
+  goes, and Voice Clarity returns, with **Remove APO…** in Audio input, by uninstalling CrossFX,
+  once **Virtual cable** is chosen there and the cable carries the microphone (the hidden Windows
+  task "CrossFX Engine Repair" removes it then), or when Windows cannot load it. For the calibration
+  wizard in this path CrossFX opens a temporary capture-only measurement stream (RAW where
+  supported; otherwise it disengages the effect and waits for Windows to confirm the unprocessed
+  microphone before measuring), and re-engages the effect once when measuring ends or fails. The
+  capture effect is unsigned and, like the render effect, unavailable on Windows 10, on ARM64, in
+  the portable `.zip` and under Smart App Control. Its path is reported in `--status --json` under
+  `audio_input` and `apo.microphone`, and `--watch` emits `audio_input` and `apo` changes;
+  `--self-test` checks `audio_input` too. The product live checks of 1.2.0 (M1, M4, M7, M8, M9)
+  passed on 2026-12-21; the record is in `packaging/windows/apo/release-gate.toml`.
 - **Calibration and application presets** work in APO mode as they do in the other modes; "Like the
   original FxSound LLC" with sound switches the calibration off there too.
 - **What it does not do.** Applications that take a device in exclusive mode, calls on devices with

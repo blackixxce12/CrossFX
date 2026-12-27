@@ -625,8 +625,8 @@ impl App {
         self.note_apo();
         if !completing {
             // Every failed/cancelled/disconnected run recomputes the paper record now: a stale
-            // due written before the UAC prompt must not leave the capture-removal task armed for
-            // a microphone that was never registered. A successful register/repair keeps it
+            // due written before the UAC prompt must not have the next repair register a
+            // microphone whose set-up did not come about. A successful register/repair keeps it
             // until `adopt_audio_mode` or the new capture snapshot resolves the new state.
             self.note_mode_record();
         }

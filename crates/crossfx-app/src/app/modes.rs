@@ -314,9 +314,9 @@ impl App {
     /// or the effect is set up and out of use.
     ///
     /// Only another administrator prompt brings a registration back, and one that is not in use
-    /// passes the voice on as it is. So nothing but a cable that does carry the microphone in its
-    /// place takes it off here, by a choice that is not the APO: neither the processing switched
-    /// off, nor an entry that cannot run, nor another microphone. The user's own "Remove APO…" and
+    /// passes the voice on as it is. So nothing but a cable that the user chose and that does carry
+    /// the microphone takes it off here: neither the processing switched off, nor an entry that
+    /// cannot run, nor another microphone. The user's own "Remove APO…" and
     /// the uninstaller do not go through the record.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
@@ -332,14 +332,15 @@ impl App {
             .then(|| MIC_ON_CABLE.to_owned())
     }
 
-    /// Whether the microphone's sound runs through a virtual cable now, chosen or found by `auto`.
-    /// A cable that only stands in for the APO the user chose does not take its place.
+    /// Whether the microphone's sound runs through a virtual cable now, and the user chose it to. A
+    /// cable that `auto` found, or that stands in for a chosen APO, can be gone in a moment, and
+    /// then the effect is needed again.
     fn cable_took_the_microphone(&self) -> bool {
         self.microphone_on_cable
-            && self.settings.audio_input_mode.chosen() != AudioInputMode::Apo
+            && self.settings.audio_input_mode.chosen() == AudioInputMode::Cable
             && self.audio_input.as_ref().is_some_and(|resolution| {
                 resolution.path == InputPath::Cable
-                    && resolution.chosen.chosen() != AudioInputMode::Apo
+                    && resolution.chosen.chosen() == AudioInputMode::Cable
             })
     }
 
@@ -404,7 +405,7 @@ impl App {
         // The selected microphone is not connected right now (a USB microphone unplugged, or not
         // there yet at a start) and nothing else rules the capture APO out. That is not a
         // decision against it: its registration stays in the registry with the device's key, and
-        // waking task C here would remove what only another administrator prompt can put back.
+        // the next repair is still to find it.
         // An `apo` choice keeps it even while a free cable stands in; `auto` only where it would
         // use the APO once the devices are back.
         let either_cable = self.settings.audio_input_mode.chosen() == AudioInputMode::Cable
@@ -707,7 +708,15 @@ impl App {
             return;
         }
         let mode = self.settings.audio_mode.key().to_owned();
-        let due = self.mic_apo_due();
+        let due = self.mic_apo_due().or_else(|| {
+            // The word stands only while it is true: a removal that has not come about by the time
+            // the cable is gone is not to come later.
+            let known = self.audio_input.as_ref();
+            (self.mode_record.mic_apo_due() == MIC_ON_CABLE
+                && known.is_some_and(|input| input.facts.installed)
+                && !self.cable_took_the_microphone())
+            .then(String::new)
+        });
         let changed = if let Some(resolution) = &self.audio_mode {
             self.mode_record.update(
                 &mode,

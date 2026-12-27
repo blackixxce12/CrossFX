@@ -2053,8 +2053,8 @@ fn capture_only_path_e<O: Os>(
     report
 }
 
-/// Hidden SYSTEM verb `task-c`: capture registrations no longer due are removed by CAS; reads the
-/// console user's `mic_apo_due` once; never adds, never restarts audio.
+/// Hidden SYSTEM verb `task-c`: capture registrations are removed by CAS once a cable carries the
+/// microphone; reads the console user's `mic_apo_due` once; never adds, never restarts audio.
 #[must_use]
 pub fn task_c<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
     if let Err(report) = begin_mutation(os, deadline) {

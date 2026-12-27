@@ -600,7 +600,7 @@ countries: kr
 "Rainbow wordmark" = "무지개 워드마크"
 "Disabled by «%s»" = "“%s” 때문에 사용 안 함"
 "Christmas turns snowfall and garland on automatically unless you change them." = "크리스마스 테마는 사용자가 변경하지 않는 한 눈 내림과 가랜드를 자동으로 켭니다."
-"Reverb type" = "잔향 유형"
+"Reverb type" = "리버브 유형"
 "Room" = "룸"
 "Hall" = "홀"
 "Plate" = "플레이트"

@@ -599,7 +599,7 @@ countries: th
 "Festive garland" = "พวงมาลัยเทศกาล"
 "Rainbow wordmark" = "โลโก้สีรุ้ง"
 "Christmas turns snowfall and garland on automatically unless you change them." = "ธีมคริสต์มาสจะเปิดหิมะตกและพวงมาลัยโดยอัตโนมัติ เว้นแต่คุณจะเปลี่ยนเอง"
-"Reverb type" = "ประเภทเสียงก้อง"
+"Reverb type" = "ประเภทรีเวิร์บ"
 "Room" = "ห้อง"
 "Hall" = "ห้องโถง"
 "Plate" = "เพลต"

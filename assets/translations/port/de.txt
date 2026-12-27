@@ -602,7 +602,7 @@ countries: de at ch
 "Rainbow wordmark" = "Regenbogen-Schriftzug"
 "Disabled by «%s»" = "Deaktiviert durch „%s“"
 "Christmas turns snowfall and garland on automatically unless you change them." = "„Weihnachten“ aktiviert Schneefall und Lichterkette automatisch, sofern Sie sie nicht ändern."
-"Reverb type" = "Reverb-Typ"
+"Reverb type" = "Hall-Art"
 "Room" = "Raum"
 "Hall" = "Saal"
 "Plate" = "Platte"

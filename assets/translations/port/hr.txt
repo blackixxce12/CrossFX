@@ -603,7 +603,7 @@ countries: HR
 "Rainbow wordmark" = "Natpis u duginim bojama"
 "Disabled by «%s»" = "Onemogućeno u načinu „%s”"
 "Christmas turns snowfall and garland on automatically unless you change them." = "Božić automatski uključuje snijeg i girlandu ako ih ne promijenite."
-"Reverb type" = "Vrsta odjeka"
+"Reverb type" = "Vrsta reverba"
 "Room" = "Soba"
 "Hall" = "Dvorana"
 "Plate" = "Ploča"

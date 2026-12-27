@@ -159,7 +159,7 @@ pub struct FakeOs {
     pub capture_context_dacls: BTreeMap<String, String>,
     /// The current capture COM/AudioEngine state.
     pub capture_com: ComState,
-    /// The active console user's `mic_apo_due` (`Some("")` = no longer due, `None` = absent).
+    /// The active console user's `mic_apo_due` (`"cable"` removes, a GUID and `""` do not, `None` = absent).
     pub mic_apo_due: Option<String>,
     /// The `CrossFX Engine Repair` task is present.
     pub engine_repair_task_present: bool,
