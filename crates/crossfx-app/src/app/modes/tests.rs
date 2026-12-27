@@ -2992,6 +2992,69 @@ fn choosing_a_cable_that_is_not_there_leaves_the_microphones_effect_set_up() {
     assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
 }
 
+/// "Computer's sound with the microphone" needs a cable: switched on and off again without one, it
+/// took the effect off the microphone of the owner, and only another set-up brought it back.
+#[test]
+fn the_pcs_sound_without_a_cable_leaves_the_microphones_effect_set_up() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let mic_guid = "{11111111-1111-4111-8111-111111111111}";
+    let working = InputFacts {
+        output_apo: true,
+        capture_registered: true,
+        ..base_input_facts()
+    };
+    for mode in [AudioInputMode::Apo, AudioInputMode::Auto] {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.wake_capture_task = count_due_wake;
+        a.settings.audio_mode = AudioMode::Apo;
+        a.settings.audio_input_mode = mode.clone();
+        a.settings.input_enabled = true;
+        a.settings.power = true;
+        tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+        let shown = |a: &mut App, facts: InputFacts| {
+            let path = tell_input(a, &mode, facts).path;
+            let state = path.reason().map_or("engaged", InputReason::code);
+            a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+                path.key(),
+                state,
+                None,
+            ))));
+            let due = a
+                .mode_record
+                .last()
+                .map(|record| record.mic_apo_due.clone());
+            (path, due.unwrap_or_default())
+        };
+        assert_eq!(
+            shown(&mut a, working),
+            (InputPath::Apo, mic_guid.to_owned())
+        );
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let on = InputFacts {
+            pc_sound_in_mic: true,
+            ..working
+        };
+        let (path, due) = shown(&mut a, on);
+        assert!(matches!(path, InputPath::None(_)), "{path:?}");
+        assert_eq!(due, mic_guid, "{mode:?} {path:?}");
+        assert_eq!(
+            shown(&mut a, working),
+            (InputPath::Apo, mic_guid.to_owned())
+        );
+        assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // A cable that does carry both takes the effect's place.
+        let cable = InputFacts {
+            cable_installed: true,
+            cable_free: true,
+            ..on
+        };
+        assert_eq!(shown(&mut a, cable), (InputPath::Cable, String::new()));
+    }
+}
+
 /// A copy no installer made shares the record with an installed CrossFX: tried out beside it, with
 /// a free cable or without one, with the microphone on or off, it leaves the installation's
 /// microphone effect alone (found live on 1.3.0's `.zip`, whose start took it off).

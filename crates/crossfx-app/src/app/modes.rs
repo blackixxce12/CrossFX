@@ -349,17 +349,21 @@ impl App {
         {
             return None;
         }
-        // The cable was chosen, but there is none that could take the microphone: nothing stands in
+        // The cable was chosen, or the PC's sound along with the microphone, which only a cable can
+        // carry, but there is none that could take the microphone: nothing stands in
         // the effect's place, and a look at the other entry is no reason to take it off, since only
         // another set-up would put it back. It goes once a cable does carry the microphone; until
         // then it is not engaged and passes the voice on as it is. Not once the user has removed
         // it: the record would have the next set-up of the output put it back unasked.
-        if resolution.chosen.chosen() == AudioInputMode::Cable
+        if (resolution.chosen.chosen() == AudioInputMode::Cable || resolution.facts.pc_sound_in_mic)
             && resolution.capture_registered()
             && matches!(
                 resolution.path,
                 InputPath::None(
-                    InputReason::NoCable | InputReason::NeedsSecondCable | InputReason::CableInUse
+                    InputReason::NoCable
+                        | InputReason::NeedsSecondCable
+                        | InputReason::CableInUse
+                        | InputReason::PcSoundInMic
                 )
             )
         {
