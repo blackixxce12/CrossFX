@@ -928,7 +928,15 @@ mod tests {
             state,
             &mut scratch,
             &mut assets,
-            vec![Event::PointerMoved(start), press(start, true)],
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: which,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
         ));
         for step in 1..=4 {
             let to = start + Vec2::new(12.0 * step as f32, 4.0);
@@ -967,6 +975,10 @@ mod tests {
             drag_from(&hidden, selector.center()),
             vec![UiAction::DragWindow]
         );
+        // By the left button alone.
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            assert_eq!(drag_with(button, &hidden, selector.center()), vec![]);
+        }
     }
 
     #[test]
