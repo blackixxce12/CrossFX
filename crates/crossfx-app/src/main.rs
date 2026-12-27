@@ -1960,18 +1960,17 @@ impl<'a> Shell<'a> {
     }
 
     /// The window size the viewport should have right now: the view's own, grown to fit
-    /// whichever pane is open inside it.
+    /// whichever pane is open inside it, where they have no windows of their own.
     fn window_size(&self) -> egui::Vec2 {
         let mut size = crossfx_ui::window_size(self.rt.app.state.view);
+        if self.windows.are_used() {
+            return size;
+        }
         if let Some(import) = &self.import {
             size = grown(size, ImportDialog::new(import).window_size());
         }
         if self.export.is_some() {
             size = grown(size, dialogs::presets::export::WINDOW_SIZE);
-        }
-        if self.windows.are_used() {
-            // The others are in windows of their own.
-            return size;
         }
         if self.settings.is_some() {
             size = grown(size, dialogs::settings::WINDOW_SIZE);
@@ -2042,14 +2041,7 @@ impl<'a> Shell<'a> {
     /// `true` while a pane owns the window; the menu stays shut meanwhile, as the original's
     /// modal dialogs keep it shut.
     fn pane_open(&self) -> bool {
-        self.pane_inside() || self.under_a_window()
-    }
-
-    /// `true` while a pane is drawn inside this window, over its view.
-    fn pane_inside(&self) -> bool {
-        self.import.is_some()
-            || self.export.is_some()
-            || (self.is_any_open() && !self.windows.are_used())
+        self.is_any_open()
     }
 
     /// `true` while a dialog in a window of its own is over this one, or about to be: of this one
@@ -2613,7 +2605,10 @@ impl<'a> Shell<'a> {
                 // the input: Settings is drawn under it and nothing it reports counts — its Escape
                 // and its clicks belong to the one on top, and an Escape that backs out of the
                 // question must not close Settings with it.
-                if self.is_covered(Pane::Changelog) {
+                if self.calibration.is_some()
+                    || self.output_calibration.is_some()
+                    || self.confirm.is_some()
+                {
                     self.settings = Some(state);
                     return;
                 }
@@ -2756,36 +2751,10 @@ impl<'a> Shell<'a> {
             return;
         };
         let question = confirm.question(ctx);
-        let mut choice = None;
-        let size = dialogs::message::WINDOW_SIZE;
-        // Named as the program is: the box has no title of its own (`FxMessage.h:77`).
-        let title = identity::PRODUCT;
-        let drawn = self.show_window(
-            ctx,
-            Pane::Question,
-            title,
-            size,
-            &mut |shell, ui, within| {
-                let assets = &mut shell.rt.app.assets;
-                let response =
-                    MessageBox::new(&question).show(ui, within.outer, palette, assets, "own");
-                if within.on_top && choice.is_none() {
-                    choice = response.choice;
-                }
-                // As the modal box has it, whose Escape is egui's.
-                if within.escaped || within.closes {
-                    choice = choice.or(Some(ConfirmChoice::Dismissed));
-                }
-                response.drag_started
-            },
-        );
+        let question = MessageBox::new(&question);
+        let (drawn, mut choice) = self.show_box(ctx, Pane::Question, question, palette);
         if drawn == Drawn::Inside {
-            choice = MessageBox::new(&question).show_modal(
-                ctx,
-                palette,
-                &mut self.rt.app.assets,
-                "crossfx.confirm",
-            );
+            choice = question.show_modal(ctx, palette, &mut self.rt.app.assets, "crossfx.confirm");
         }
         if let Some(choice) = choice {
             self.answer(choice);
@@ -2794,6 +2763,34 @@ impl<'a> Shell<'a> {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// Draw a message box in a window of its own, the one of `pane`, and say how it was answered.
+    /// [`Drawn::Inside`] leaves it to the caller, as [`Shell::show_window`] does.
+    fn show_box(
+        &mut self,
+        ctx: &egui::Context,
+        pane: Pane,
+        message: MessageBox<'_>,
+        palette: Palette,
+    ) -> (Drawn, Option<ConfirmChoice>) {
+        let mut choice = None;
+        // Named as the program is: the box has no title of its own (`FxMessage.h:77`).
+        let title = identity::PRODUCT;
+        let size = dialogs::message::WINDOW_SIZE;
+        let drawn = self.show_window(ctx, pane, title, size, &mut |shell, ui, within| {
+            let assets = &mut shell.rt.app.assets;
+            let response = message.show(ui, within.outer, palette, assets, "own");
+            if within.on_top && choice.is_none() {
+                choice = response.choice;
+            }
+            // As the modal box has it, whose Escape is egui's.
+            if within.escaped || within.closes {
+                choice = choice.or(Some(ConfirmChoice::Dismissed));
+            }
+            response.drag_started
+        });
+        (drawn, choice)
     }
 
     /// Questions the controller raised for the message box: queued so a prompt never replaces a
@@ -3163,19 +3160,54 @@ impl<'a> Shell<'a> {
 
     /// Draw the Import Presets pane, if it is open — the chooser, then the summary
     /// (`docs/spec/06-dialogs.md` §2).
-    fn show_import(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn show_import(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         self.poll_folder_picker();
         let window = self.window_rect();
+        let Some(state) = &self.import else {
+            return;
+        };
+        let size = ImportDialog::new(state).window_size();
+        let notice = state.in_front();
+        let title = tr("Import Presets");
+        let mut actions = Vec::new();
+        let drawn = self.show_window(ctx, Pane::Import, &title, size, &mut |shell, ui, within| {
+            let Some(state) = &shell.import else {
+                return false;
+            };
+            let dialog = ImportDialog::new(state).box_apart();
+            let assets = &mut shell.rt.app.assets;
+            let response = dialog.show(ui, within.outer, palette, assets, "main");
+            if within.on_top {
+                actions.extend(response.actions);
+                if within.closes {
+                    actions.push(PresetsAction::CloseImport);
+                }
+            }
+            response.drag_started
+        });
+        if drawn != Drawn::Inside
+            && let Some(notice) = notice
+        {
+            // Drawn inside from the next frame on, should there be no window for it.
+            let notice = MessageBox::ok(&notice);
+            let (_, choice) = self.show_box(ctx, Pane::ImportBox, notice, palette);
+            actions.extend(choice.map(|_| PresetsAction::DismissNotice));
+        }
         let Some(mut state) = self.import.take() else {
             return;
         };
-        dim_backdrop(ui, window, "import");
-        let dialog = ImportDialog::new(&state);
-        let outer = egui::Rect::from_center_size(window.center(), dialog.window_size());
-        let response = dialog.show(ui, outer, palette, &mut self.rt.app.assets, "main");
+        if drawn == Drawn::Inside {
+            dim_backdrop(ui, window, "import");
+            let outer = egui::Rect::from_center_size(window.center(), size);
+            actions = ImportDialog::new(&state)
+                .show(ui, outer, palette, &mut self.rt.app.assets, "main")
+                .actions;
+        } else if !actions.is_empty() {
+            ctx.request_repaint();
+        }
 
         let mut closed = false;
-        for action in &response.actions {
+        for action in &actions {
             match action {
                 // A native picker, not something this crate draws (§9.3).
                 PresetsAction::ChooseImportFolder => self.start_folder_picker(),
@@ -3191,22 +3223,57 @@ impl<'a> Shell<'a> {
     }
 
     /// Draw the Export Presets pane, if it is open (`docs/spec/06-dialogs.md` §3).
-    fn show_export(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn show_export(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         let window = self.window_rect();
-        let Some(mut state) = self.export.take() else {
+        let Some(state) = &mut self.export else {
             return;
         };
         // «Like the original FxSound LLC» and the end-band choice may have moved since the window
         // opened (a keybind, D-Bus): shown as they are now, and exported as shown.
-        self.rt.app.refresh_export_state(&mut state);
-        dim_backdrop(ui, window, "export");
-        let outer =
-            egui::Rect::from_center_size(window.center(), dialogs::presets::export::WINDOW_SIZE);
-        let response =
-            ExportDialog::new(&state).show(ui, outer, palette, &mut self.rt.app.assets, "main");
+        self.rt.app.refresh_export_state(state);
+        let in_front = state.in_front(ctx);
+        let size = dialogs::presets::export::WINDOW_SIZE;
+        let title = tr("Export Presets");
+        let mut actions = Vec::new();
+        let drawn = self.show_window(ctx, Pane::Export, &title, size, &mut |shell, ui, within| {
+            let Some(state) = &shell.export else {
+                return false;
+            };
+            let dialog = ExportDialog::new(state).box_apart();
+            let assets = &mut shell.rt.app.assets;
+            let response = dialog.show(ui, within.outer, palette, assets, "main");
+            if within.on_top {
+                actions.extend(response.actions);
+                if within.closes {
+                    actions.push(PresetsAction::CloseExport);
+                }
+            }
+            response.drag_started
+        });
+        let mut choice = None;
+        if drawn != Drawn::Inside
+            && let Some((message, style)) = in_front
+        {
+            // Drawn inside from the next frame on, should there be no window for it.
+            let message = MessageBox::new(&message).style(style);
+            (_, choice) = self.show_box(ctx, Pane::ExportBox, message, palette);
+        }
+        let Some(mut state) = self.export.take() else {
+            return;
+        };
+        actions.extend(choice.into_iter().flat_map(|choice| state.answered(choice)));
+        if drawn == Drawn::Inside {
+            dim_backdrop(ui, window, "export");
+            let outer = egui::Rect::from_center_size(window.center(), size);
+            actions = ExportDialog::new(&state)
+                .show(ui, outer, palette, &mut self.rt.app.assets, "main")
+                .actions;
+        } else if !actions.is_empty() {
+            ctx.request_repaint();
+        }
 
         let mut closed = false;
-        for action in &response.actions {
+        for action in &actions {
             closed |= self.rt.app.handle_export(action, &mut state);
         }
         if !closed {
@@ -3480,17 +3547,12 @@ impl Shell<'_> {
         self.show_changelog(&ctx, ui, palette);
         self.show_calibration(&ctx, ui, palette);
         self.show_output_calibration(&ctx, ui, palette);
-        self.show_import(ui, palette);
-        self.show_export(ui, palette);
+        self.show_import(&ctx, ui, palette);
+        self.show_export(&ctx, ui, palette);
         if blocked {
             let window = self.window_rect();
-            if self.pane_inside() {
-                let over = egui::Id::unique("crossfx.window.blocked");
-                ui.interact(window, over, egui::Sense::click_and_drag());
-            } else {
-                let state = &self.rt.app.state;
-                crossfx_ui::views::titlebar::block_all_but_the_window_itself(ui, state, window);
-            }
+            let state = &self.rt.app.state;
+            crossfx_ui::views::titlebar::block_all_but_the_window_itself(ui, state, window);
         }
         self.show_menu(&ctx, palette);
         self.show_confirmation(&ctx, palette);

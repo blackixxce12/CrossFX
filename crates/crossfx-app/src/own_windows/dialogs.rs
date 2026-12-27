@@ -12,7 +12,8 @@ use crossfx_core::messages::{AudioToUi, Meters, UiToAudio};
 use crossfx_core::{AudioStatus, DeviceDirection, ViewMode};
 use crossfx_ui::dialogs::output_calibration::{Listener, OcAction, OcPage};
 use crossfx_ui::dialogs::{
-    CalibrationPhase, CalibrationView, SettingsTab, changelog, output_calibration, settings,
+    CalibrationPhase, CalibrationView, SettingsTab, changelog, message, output_calibration,
+    presets, settings,
 };
 use egui::{Event, Key, Pos2, Vec2, pos2, vec2};
 use std::collections::HashMap;
@@ -63,6 +64,17 @@ fn open(shell: &mut Shell<'_>, pane: Pane) {
         Pane::Changelog => shell.changelog = true,
         Pane::Calibration => shell.open_calibration(),
         Pane::OutputCalibration => shell.open_output_calibration(),
+        Pane::Import => shell.open_import(),
+        Pane::ImportBox => {
+            let import = shell.import.as_mut().expect("under it");
+            import.notice = Some(presets::NO_PRESETS_FOUND.to_owned());
+        }
+        Pane::Export => shell.open_export(),
+        // The export itself would end with its folder open on the screen.
+        Pane::ExportBox => {
+            let export = shell.export.as_mut().expect("under it");
+            export.collisions = vec!["One".to_owned(), "Two".to_owned()];
+        }
         Pane::Question => shell.confirm = Some(Confirm::ResetPresets),
     }
     assert!(shell.is_open(pane), "{pane:?}");
@@ -142,16 +154,19 @@ fn told(engine: &FakeEngine, wanted: impl Fn(&UiToAudio) -> bool) -> bool {
     engine.take_sent().iter().any(wanted)
 }
 
-const FOUR: [Pane; 4] = [
+/// Those that open with nothing under them.
+const ALONE: [Pane; 6] = [
     Pane::Settings,
     Pane::Changelog,
     Pane::Calibration,
     Pane::OutputCalibration,
+    Pane::Import,
+    Pane::Export,
 ];
 
 #[test]
 fn each_dialog_has_a_window_of_its_size_and_the_main_one_neither_grows_nor_darkens() {
-    for pane in FOUR {
+    for pane in ALONE {
         with_devices(|shell, windows, _| {
             shell.rt.app.state.view = ViewMode::Lite;
             for _ in 0..3 {
@@ -168,6 +183,8 @@ fn each_dialog_has_a_window_of_its_size_and_the_main_one_neither_grows_nor_darke
                 Pane::Settings => settings::WINDOW_SIZE,
                 Pane::Changelog => changelog::WINDOW_SIZE,
                 Pane::Calibration => vec2(410.0, 277.0),
+                Pane::Import => presets::import::WINDOW_SIZE,
+                Pane::Export => presets::export::WINDOW_SIZE,
                 _ => output_calibration::layout::WINDOW_SIZE,
             };
             assert_eq!(size(windows, id), wanted, "{pane:?}");
@@ -331,6 +348,217 @@ fn windows_that_come_up_together_all_do_over_the_main_one() {
             assert_eq!(window.placed_over, Some(ROOT), "{pane:?}");
         }
     });
+}
+
+/// Import and Export Presets, and the message box each may have over it.
+const FILES: [(Pane, Pane); 2] = [
+    (Pane::Import, Pane::ImportBox),
+    (Pane::Export, Pane::ExportBox),
+];
+
+#[test]
+fn each_way_out_of_import_and_of_export_closes_it() {
+    for twice in [false, true] {
+        for (pane, _) in FILES {
+            for way in ["✕", "Escape", "Escape in the main window", "Alt+F4"] {
+                with_devices(|shell, windows, _| {
+                    if twice {
+                        draw_twice(windows, true);
+                    }
+                    let id = bring_up(shell, windows, pane);
+                    for _ in 0..5 {
+                        windows.frame(shell);
+                    }
+                    match way {
+                        "✕" => windows.click(shell, id, cross(size(windows, id))),
+                        "Escape" => windows.give(id, [key(Key::Escape)]),
+                        "Alt+F4" => windows.close(id),
+                        _ => windows.give(ROOT, [key(Key::Escape)]),
+                    }
+                    if shell.is_open(pane) {
+                        windows.frame(shell);
+                    }
+                    assert!(!shell.is_open(pane), "{pane:?}: {way}");
+                    if windows.window(id).is_some() {
+                        assert_eq!(windows.next_frame(), Duration::ZERO, "{pane:?}: {way}");
+                        windows.frame(shell);
+                    }
+                    assert!(windows.children().is_empty(), "{pane:?}: {way}");
+                    assert!(!shell.pane_open(), "the menu opens again");
+                });
+            }
+        }
+    }
+}
+
+/// The box is wider than Import itself, which a pane inside it would have cut.
+#[test]
+fn a_box_over_import_or_export_has_a_window_over_theirs_and_is_answered_once() {
+    for twice in [false, true] {
+        for (pane, over) in FILES {
+            for way in ["a button", "✕", "Escape", "Escape under it", "Alt+F4"] {
+                with_devices(|shell, windows, _| {
+                    if twice {
+                        draw_twice(windows, true);
+                    }
+                    let under = bring_up(shell, windows, pane);
+                    let id = bring_up(shell, windows, over);
+                    let window = |id| windows.window(id).expect("there");
+                    assert_eq!(window(id).owner, Some(under));
+                    assert_eq!(window(id).pixels, message::WINDOW_SIZE);
+                    let content = || format!("{:?}", texts(windows, under));
+                    assert!(!content().contains("OK"), "it is not drawn there too");
+                    // Under it the dialog answers nothing.
+                    windows.close(under);
+                    windows.frame(shell);
+                    windows.click(shell, under, cross(size(windows, under)));
+                    assert!(shell.is_open(over) && shell.is_open(pane), "{pane:?}");
+                    match way {
+                        "a button" => {
+                            let button = if pane == Pane::Import { "OK" } else { "No" };
+                            windows.click(shell, id, text(windows, id, button));
+                        }
+                        "✕" => windows.click(shell, id, cross(message::WINDOW_SIZE)),
+                        "Escape" => windows.give(id, [key(Key::Escape)]),
+                        "Escape under it" => windows.give(under, [key(Key::Escape)]),
+                        _ => windows.close(id),
+                    }
+                    windows.frame(shell);
+                    windows.frame(shell);
+                    while windows.children().len() > usize::from(pane == Pane::Import) {
+                        assert_eq!(windows.next_frame(), Duration::ZERO, "{pane:?}: {way}");
+                        windows.frame(shell);
+                    }
+                    assert!(!shell.is_open(over), "{pane:?}: {way}");
+                    // Import goes on; an export that is to write nothing is over.
+                    let left = if pane == Pane::Import {
+                        vec![under]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(windows.children(), left, "{pane:?}: {way}");
+                    assert_eq!(shell.is_open(pane), !left.is_empty(), "{pane:?}: {way}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_box_over_import_that_can_have_no_window_brings_all_of_it_inside() {
+    for (pane, over) in FILES {
+        with_devices(|shell, windows, _| {
+            bring_up(shell, windows, pane);
+            windows.opens.set(false);
+            open(shell, over);
+            for _ in 0..4 {
+                windows.frame(shell);
+            }
+            assert!(windows.children().is_empty());
+            assert!(shell.is_open(over) && shell.is_open(pane));
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            assert!(!shell.is_open(over), "the box's");
+        });
+    }
+}
+
+/// A folder is chosen, nothing in it is a preset, then something is: the window becomes the
+/// summary, taller, and OK closes it.
+#[test]
+fn presets_are_imported_from_the_folder_the_picker_answers_with() {
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, true);
+            }
+            let dir = tempfile::tempdir().expect("temp dir");
+            let id = bring_up(shell, windows, Pane::Import);
+            let import = || presets_button(windows, id, "Import");
+            windows.click(shell, id, import());
+            assert!(!shell.is_open(Pane::ImportBox), "no folder yet");
+            let (answer, picker) = crossbeam_channel::bounded(1);
+            shell.folder_picker = Some(picker);
+            // The picker has the focus, and is no window of this thread's.
+            windows.focus(None);
+            windows.frame(shell);
+            (answer.send(Some(dir.path().to_owned()))).expect("waited for");
+            windows.focus(Some(id));
+            windows.frame(shell);
+            assert!(shell.folder_picker.is_none());
+            windows.click(shell, id, import());
+            windows.frame(shell);
+            let notice = own(shell, Pane::ImportBox);
+            windows.focus(Some(notice));
+            windows.give(notice, [key(Key::Escape)]);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert_eq!(windows.children(), [id]);
+
+            let preset = crossfx_core::Preset {
+                name: "Mine".to_owned(),
+                ..crossfx_core::Preset::default()
+            };
+            crossfx_preset::save(&preset, &dir.path().join("Mine.fac")).expect("written");
+            windows.focus(Some(id));
+            windows.click(shell, id, import());
+            windows.frame(shell);
+            let summary = shell.import.as_ref().expect("open").summary.clone();
+            assert_eq!(summary.expect("done").imported, ["Mine"]);
+            let window = windows.window(id).expect("there");
+            assert_eq!(window.pixels, presets::summary::WINDOW_SIZE);
+            assert_eq!(window.kept_in_sight, [presets::summary::WINDOW_SIZE.y]);
+            assert_eq!(windows.created().len(), 2, "the same window");
+            windows.frame(shell);
+            windows.click(shell, id, text(windows, id, "OK"));
+            windows.frame(shell);
+            assert!(shell.import.is_none() && windows.children().is_empty());
+        });
+    }
+}
+
+/// The middle of the button `named` of a dialog whose title may say the same.
+fn presets_button(windows: &Windows, id: ViewportId, named: &str) -> Pos2 {
+    let found = texts(windows, id)
+        .into_iter()
+        .filter(|(text, _)| text == named);
+    found.last().expect("the button").1.center()
+}
+
+/// Settings come from the tray, and Import stays over them as it was (Р4 of the design).
+#[test]
+fn settings_asked_for_in_the_tray_come_up_under_import_and_export() {
+    for (pane, over) in FILES {
+        for with_box in [false, true] {
+            with_devices(|shell, windows, _| {
+                let mut top = bring_up(shell, windows, pane);
+                let lowest = top;
+                if with_box {
+                    top = bring_up(shell, windows, over);
+                }
+                let (tray, commands) = crossbeam_channel::unbounded();
+                shell.rt.tray_rx = commands;
+                (tray.send(crossfx_app::tray::TrayCommand::OpenSettings)).expect("heard");
+                windows.frame(shell);
+                let settings = own(shell, Pane::Settings);
+                let window = |id| windows.window(id).expect("there");
+                assert_eq!(window(settings).owner, Some(ROOT));
+                assert_eq!(window(lowest).owner, Some(settings));
+                assert_eq!(window(settings).builder.active, Some(false));
+                assert_eq!(shell.windows.top(), Some(top));
+                windows.frame(shell);
+                assert!(window(top).focused, "what `Open` raises hands the focus on");
+                windows.click(shell, settings, cross(settings::WINDOW_SIZE));
+                assert!(shell.settings.is_some() && shell.is_open(pane));
+                shell.import = None;
+                shell.export = None;
+                windows.frame(shell);
+                assert_eq!(windows.children(), [settings]);
+                windows.click(shell, settings, cross(settings::WINDOW_SIZE));
+                assert!(shell.settings.is_none(), "they answer now");
+            });
+        }
+    }
 }
 
 type Out<'a> = &'a dyn Fn(&mut Shell<'_>, &Windows, ViewportId);
@@ -1104,7 +1332,7 @@ impl eframe::App for Showing<'_, '_> {
 #[test]
 fn where_no_window_can_be_had_each_dialog_is_drawn_inside_the_main_one_and_closes_there() {
     for refuses_to in ["open", "be taken in"] {
-        for pane in FOUR {
+        for pane in ALONE {
             with_devices(|shell, windows, _| {
                 shell.rt.app.state.view = ViewMode::Lite;
                 windows.frame(shell);
@@ -1238,7 +1466,7 @@ fn nothing_asks_for_frames_while_the_dialogs_only_stand_there() {
     };
     with_devices(|shell, windows, _| {
         still(shell, windows, "the main window");
-        for pane in FOUR {
+        for pane in ALONE {
             bring_up(shell, windows, pane);
             still(shell, windows, &format!("{pane:?}"));
         }

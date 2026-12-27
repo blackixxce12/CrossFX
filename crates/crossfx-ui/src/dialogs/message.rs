@@ -239,6 +239,7 @@ pub struct MessageResponse {
 }
 
 /// The modal message box.
+#[derive(Clone, Copy)]
 pub struct MessageBox<'a> {
     text: &'a str,
     style: ConfirmStyle,

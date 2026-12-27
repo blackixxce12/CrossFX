@@ -45,17 +45,29 @@ pub enum Pane {
     Calibration,
     /// The calibration of speakers and headphones, from Settings.
     OutputCalibration,
+    /// Import Presets, from the menu, and Settings may be asked for under it in the tray.
+    Import,
+    /// The message box over that.
+    ImportBox,
+    /// Export Presets, likewise.
+    Export,
+    /// The message box over that.
+    ExportBox,
     /// The question in `Shell::confirm`.
     Question,
 }
 
 impl Pane {
     /// Every one of them.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 9] = [
         Self::Settings,
         Self::Changelog,
         Self::Calibration,
         Self::OutputCalibration,
+        Self::Import,
+        Self::ImportBox,
+        Self::Export,
+        Self::ExportBox,
         Self::Question,
     ];
 
@@ -286,11 +298,15 @@ impl Shell<'_> {
             Pane::Changelog => self.changelog,
             Pane::Calibration => self.calibration.is_some(),
             Pane::OutputCalibration => self.output_calibration.is_some(),
+            Pane::Import => self.import.is_some(),
+            Pane::ImportBox => (self.import.as_ref()).is_some_and(|it| it.notice.is_some()),
+            Pane::Export => self.export.is_some(),
+            Pane::ExportBox => (self.export.as_ref()).is_some_and(|it| it.has_box()),
             Pane::Question => self.confirm.is_some(),
         }
     }
 
-    /// Whether any of the dialogs that have windows of their own on Windows is open.
+    /// Whether any of the dialogs is open, wherever it is drawn.
     pub fn is_any_open(&self) -> bool {
         Pane::ALL.into_iter().any(|pane| self.is_open(pane))
     }
@@ -504,6 +520,11 @@ impl Shell<'_> {
         }
         for window in &gone {
             system.forget(window.id);
+        }
+        if !gone.is_empty() {
+            // The one that was under it answers from the next frame on, and may have something to
+            // say by itself: an export that is over closes its window.
+            ui.ctx().request_repaint();
         }
 
         let Some((top, lower)) = windows.standing.split_last() else {

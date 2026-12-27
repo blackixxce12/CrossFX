@@ -31,7 +31,7 @@
 //! original's two buttons onto [`OverwriteChoice::OverwriteAll`] and [`OverwriteChoice::SkipAll`],
 //! with dismissal cancelling the export outright.
 
-use super::message::{ConfirmChoice, MessageBox, message_with_name};
+use super::message::{ConfirmChoice, ConfirmStyle, MessageBox, message_with_name};
 use super::{
     DialogChrome, DialogResponse, TextButton, draw_fitted, draw_truncated, normal_font, small_font,
 };
@@ -40,8 +40,8 @@ use crate::theme::{FxColor, Palette};
 use crossfx_core::DeviceDirection;
 use crossfx_core::i18n::tr;
 use egui::{
-    Align2, CornerRadius, Id, Key, Mesh, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    Vec2, pos2, vec2,
+    Align2, Context, CornerRadius, Id, Key, Mesh, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, pos2, vec2,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -208,17 +208,37 @@ impl ImportState {
     pub const fn can_import(&self) -> bool {
         self.folder.is_some()
     }
+
+    /// What the message box in front of the window says, if there is one; whatever it is answered
+    /// is [`PresetsAction::DismissNotice`].
+    #[must_use]
+    pub fn in_front(&self) -> Option<String> {
+        // The app files the notice under its English key.
+        self.notice.as_deref().map(tr)
+    }
 }
 
 /// The import window and its summary.
 pub struct ImportDialog<'a> {
     state: &'a ImportState,
+    box_apart: bool,
 }
 
 impl<'a> ImportDialog<'a> {
     #[must_use]
     pub fn new(state: &'a ImportState) -> Self {
-        Self { state }
+        Self {
+            state,
+            box_apart: false,
+        }
+    }
+
+    /// The box in front of the window ([`ImportState::in_front`]) is the caller's to draw, who has
+    /// a window for it: it is wider than this one.
+    #[must_use]
+    pub fn box_apart(mut self) -> Self {
+        self.box_apart = true;
+        self
     }
 
     /// The outer size this window wants right now — the chooser and the summary are different
@@ -264,10 +284,10 @@ impl<'a> ImportDialog<'a> {
             self.chooser_content(ui, chrome.content, palette, id, &mut response);
         }
 
-        match &self.state.notice {
+        match self.state.in_front() {
+            Some(_) if self.box_apart => {}
             Some(notice) => {
-                // The app files the notice under its English key.
-                if MessageBox::ok(&tr(notice))
+                if MessageBox::ok(&notice)
                     .show_modal(ui.ctx(), palette, assets, id.with("notice"))
                     .is_some()
                 {
@@ -614,17 +634,72 @@ impl ExportState {
             .filter_map(|&index| self.presets.get(index).map(String::as_str))
             .collect()
     }
+
+    /// Whether a message box is in front of the window: the overwrite prompt, or the word that the
+    /// export is done.
+    #[must_use]
+    pub fn has_box(&self) -> bool {
+        !self.collisions.is_empty() || self.finished == Some(true)
+    }
+
+    /// What that box says, and its buttons.
+    #[must_use]
+    pub fn in_front(&self, ctx: &Context) -> Option<(String, ConfirmStyle)> {
+        if !self.has_box() {
+            return None;
+        }
+        // One name goes into the question, shortened in the middle if the box needs it to show the
+        // question whole (0.4.0 audit #49).
+        Some(match self.collisions.as_slice() {
+            [] => (tr(EXPORT_SUCCEEDED), ConfirmStyle::Ok),
+            [one] => (
+                message_with_name(ctx, &tr(OVERWRITE_MESSAGE), one),
+                ConfirmStyle::YesNo,
+            ),
+            many => (overwrite_message(many), ConfirmStyle::YesNo),
+        })
+    }
+
+    /// What `choice` in that box stands for.
+    #[must_use]
+    pub fn answered(&self, choice: ConfirmChoice) -> Vec<PresetsAction> {
+        if self.collisions.is_empty() {
+            // Announced: now open the export folder, then close — the original's order
+            // (`FxPresetExportDialog.cpp:193-200`).
+            return vec![
+                PresetsAction::RevealExportFolder,
+                PresetsAction::CloseExport,
+            ];
+        }
+        vec![PresetsAction::Overwrite(match choice {
+            ConfirmChoice::Yes => OverwriteChoice::OverwriteAll,
+            ConfirmChoice::No | ConfirmChoice::Ok => OverwriteChoice::SkipAll,
+            ConfirmChoice::Dismissed => OverwriteChoice::Cancel,
+        })]
+    }
 }
 
 /// The export window.
 pub struct ExportDialog<'a> {
     state: &'a ExportState,
+    box_apart: bool,
 }
 
 impl<'a> ExportDialog<'a> {
     #[must_use]
     pub fn new(state: &'a ExportState) -> Self {
-        Self { state }
+        Self {
+            state,
+            box_apart: false,
+        }
+    }
+
+    /// The box in front of the window ([`ExportState::in_front`]) is the caller's to draw, who has
+    /// a window for it: it is wider than this one.
+    #[must_use]
+    pub fn box_apart(mut self) -> Self {
+        self.box_apart = true;
+        self
     }
 
     /// Draw the window into `outer`, which should be [`export::WINDOW_SIZE`].
@@ -699,41 +774,26 @@ impl<'a> ExportDialog<'a> {
             response.push(PresetsAction::Export);
         }
 
-        if !self.state.collisions.is_empty() {
-            // One name goes into the question, shortened in the middle if the box needs it to
-            // show the question whole (0.4.0 audit #49).
-            let message = match self.state.collisions.as_slice() {
-                [one] => message_with_name(ui.ctx(), &tr(OVERWRITE_MESSAGE), one),
-                many => overwrite_message(many),
-            };
-            if let Some(choice) = MessageBox::new(&message).show_modal(
-                ui.ctx(),
-                palette,
-                assets,
-                id.with("overwrite"),
-            ) {
-                response.push(PresetsAction::Overwrite(match choice {
-                    ConfirmChoice::Yes => OverwriteChoice::OverwriteAll,
-                    ConfirmChoice::No | ConfirmChoice::Ok => OverwriteChoice::SkipAll,
-                    ConfirmChoice::Dismissed => OverwriteChoice::Cancel,
-                }));
-            }
-        } else if let Some(written) = self.state.finished {
-            if written {
-                // Announce it, then open the export folder, then close — the original's order
-                // (`FxPresetExportDialog.cpp:193-200`).
-                if MessageBox::ok(&tr(EXPORT_SUCCEEDED))
-                    .show_modal(ui.ctx(), palette, assets, id.with("done"))
-                    .is_some()
-                {
-                    response.push(PresetsAction::RevealExportFolder);
-                    response.push(PresetsAction::CloseExport);
-                }
+        if let Some((message, style)) = self.state.in_front(ui.ctx()) {
+            let salt = if self.state.collisions.is_empty() {
+                "done"
             } else {
-                // Nothing was written, so there is nothing to announce and nothing to reveal. The
-                // original closes the window all the same.
-                response.push(PresetsAction::CloseExport);
+                "overwrite"
+            };
+            if !self.box_apart
+                && let Some(choice) = MessageBox::new(&message).style(style).show_modal(
+                    ui.ctx(),
+                    palette,
+                    assets,
+                    id.with(salt),
+                )
+            {
+                response.actions.extend(self.state.answered(choice));
             }
+        } else if self.state.finished.is_some() {
+            // Nothing was written, so there is nothing to announce and nothing to reveal. The
+            // original closes the window all the same.
+            response.push(PresetsAction::CloseExport);
         } else {
             // Escape closes the export window (`FxPresetExportDialog.cpp:31-41`), unless a box is
             // in front of it answering Escape itself.
