@@ -110,6 +110,8 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     # The display's refresh, for the visualizer's pace (`win::display`).
     "Win32_Graphics_Dwm",
+    # Whether a dialog's window can be drawn in, and what its frames wait for (`win::dialog`).
+    "Win32_Graphics_OpenGL",
     "Win32_System_Performance",
     # "Run at startup": `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     "Win32_System_Registry",

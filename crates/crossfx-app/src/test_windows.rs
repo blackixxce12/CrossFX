@@ -16,17 +16,19 @@
 //! - a frame in which the root is asked to close and does not refuse is the last.
 //!
 //! What a window manager adds is the test's to say: showing a window gives it no focus here, a
-//! window that goes takes none of those over it along, and every window is at (0, 0). A new window
-//! starts on its parent's display here; in eframe it starts where Windows puts it, so its first
-//! pass may be at another scale. egui's own way of doing without child
+//! and every window is at (0, 0). A new window starts on its parent's display unless the test says
+//! otherwise ([`Windows::open_at_scale`]), as in eframe it starts where Windows puts it. What
+//! CrossFX asks of Windows itself is [`Windows::system`]'s, and a window that goes before one it
+//! owns is a failure, since Windows would take that one along. egui's own way of doing without child
 //! windows (`embed_viewports`) would not do: it adds a frame of its own, and the input stays the
 //! root's.
 
+use crate::own_windows::System;
 use eframe::egui::{
     self, Context, Event, FullOutput, ImmediateViewport, Pos2, RawInput, Rect, Vec2,
     ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, epaint,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// One window, as the last frame left it.
@@ -44,6 +46,10 @@ pub struct Window {
     pub visible: bool,
     pub minimised: bool,
     pub focused: bool,
+    /// The window it is kept over, once CrossFX has said.
+    pub owner: Option<ViewportId>,
+    /// Whether its last frame waits for the display, where that frame said.
+    pub waits: Option<bool>,
     /// Every command it was sent and every change of its builder, oldest first, until
     /// [`Windows::take_commands`].
     pub commands: Vec<ViewportCommand>,
@@ -70,6 +76,8 @@ impl Window {
             builder,
             minimised: false,
             focused: false,
+            owner: None,
+            waits: None,
             commands: Vec::new(),
             deferred: Vec::new(),
             shapes: Vec::new(),
@@ -87,11 +95,65 @@ struct Desk {
     time: f64,
     /// The root went: `run_native` returns.
     closed: bool,
+    /// The scale of the display new windows open on, if not their parent's.
+    new_scale: Option<f32>,
+}
+
+/// CrossFX's own part of Windows, on a [`Desk`].
+struct FakeSystem {
+    desk: Rc<RefCell<Desk>>,
+    opens: Rc<Cell<bool>>,
+}
+
+impl System for FakeSystem {
+    fn can_open(&mut self) -> bool {
+        self.opens.get()
+    }
+
+    fn adopt(&mut self, id: ViewportId, title: &str) {
+        let mut desk = self.desk.borrow_mut();
+        let called = |window: &&Window| window.builder.title.as_deref() == Some(title);
+        assert_eq!(desk.windows.iter().filter(called).count(), 1, "{title}");
+        let scale = desk.window(ViewportId::ROOT).scale;
+        let window = desk.window(id);
+        assert_eq!(window.builder.title.as_deref(), Some(title));
+        assert!(!window.visible, "it was seen where Windows had put it");
+        window.pixels = (window.pixels * scale / window.scale).round();
+        window.scale = scale;
+        window.owner = Some(ViewportId::ROOT);
+    }
+
+    fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
+        self.desk.borrow_mut().window(id).owner = Some(owner);
+    }
+
+    fn focus(&mut self, id: ViewportId) {
+        let mut desk = self.desk.borrow_mut();
+        assert!(desk.window(id).visible, "Windows gives it no focus");
+        desk.focus(Some(id));
+    }
+
+    fn forget(&mut self, _: ViewportId) {}
+
+    fn is_program_active(&self) -> bool {
+        self.desk
+            .borrow()
+            .windows
+            .iter()
+            .any(|window| window.focused)
+    }
+
+    fn wait_for_display(&self, ui: &egui::Ui, waits: bool) {
+        let id = ui.ctx().viewport_id();
+        self.desk.borrow_mut().window(id).waits = Some(waits);
+    }
 }
 
 /// The integration: see the module docs.
 pub struct Windows {
     pub ctx: Context,
+    /// Whether one more window can be had.
+    pub opens: Rc<Cell<bool>>,
     desk: Rc<RefCell<Desk>>,
 }
 
@@ -116,12 +178,30 @@ impl Windows {
             created: Vec::new(),
             time: 0.0,
             closed: false,
+            new_scale: None,
         }));
         let shown = Rc::clone(&desk);
         Context::set_immediate_viewport_renderer(move |ctx, viewport| {
             show_child(ctx, &shown, viewport);
         });
-        Self { ctx, desk }
+        Self {
+            ctx,
+            opens: Rc::new(Cell::new(true)),
+            desk,
+        }
+    }
+
+    /// What CrossFX is to take for Windows to have its dialogs in windows here.
+    pub fn system(&self) -> Box<dyn System> {
+        Box::new(FakeSystem {
+            desk: Rc::clone(&self.desk),
+            opens: Rc::clone(&self.opens),
+        })
+    }
+
+    /// Windows opens the next windows on a display of scale `scale`.
+    pub fn open_at_scale(&self, scale: f32) {
+        self.desk.borrow_mut().new_scale = Some(scale);
     }
 
     /// One frame of the program: `app`'s logic and the root's ui, and in it every child it shows.
@@ -301,7 +381,7 @@ impl Desk {
             }
             self.windows.retain(|window| window.id != id);
         }
-        let scale = self.window(parent).scale;
+        let scale = self.new_scale.unwrap_or(self.window(parent).scale);
         let mut window = Window::new(id, parent, builder, scale);
         let size = window.builder.inner_size.unwrap_or(Vec2::splat(800.0));
         window.pixels = (size * ctx.zoom_factor() * scale).round();
@@ -352,6 +432,13 @@ impl Desk {
         let left = std::mem::take(&mut output.viewport_output);
         output.drop_without_applying_deltas();
         self.windows.retain(|window| left.contains_key(&window.id));
+        for window in &self.windows {
+            assert!(
+                window.owner.is_none_or(|owner| left.contains_key(&owner)),
+                "Windows destroys {:?} with the window it is over, and eframe panics",
+                window.id
+            );
+        }
         for id in left.keys() {
             assert!(
                 self.windows.iter().any(|window| window.id == *id),

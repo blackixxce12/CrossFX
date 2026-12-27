@@ -110,6 +110,7 @@ mod tests {
             assert_eq!(shadow_line(&window), 0, "still none");
 
             assert!(!is_cloaked(&window), "not on another desktop");
+            super::super::dialog::tests::on_real_windows(events);
             self.0 = true;
             events.exit();
         }

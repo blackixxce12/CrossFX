@@ -40,6 +40,7 @@ pub mod audio;
 pub mod autostart;
 #[cfg(test)]
 mod crash_report;
+pub mod dialog;
 pub mod display;
 pub mod drag;
 pub mod frame;

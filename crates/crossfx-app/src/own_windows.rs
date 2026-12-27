@@ -1,0 +1,1026 @@
+//! Dialogs in windows of their own, as the original has them (design of 1.3.1,
+//! `crossfx_app::win::dialog` for what that takes of Windows).
+//!
+//! On Windows only: on Linux eframe's second window stays empty on some of the desktops there are
+//! (`ARCHITECTURE.md`, "no second window"), and the dialogs are drawn inside the main window,
+//! which grows for them. The same is done here for as long as the main window is up once a window
+//! for a dialog could not be had ([`OwnWindows::can_open`]).
+//!
+//! [`Shell::show_window`] is the whole of it for a dialog: it says what the dialog is called, how
+//! large it is, and draws it. The rest is the same for all of them:
+//!
+//! - **They stand one over another**, in the order `Shell::draw` shows them. Each is owned by the
+//!   one under it and the first by the main window, so Windows keeps them so, off the taskbar, and
+//!   minimises and hides them together. Windows also destroys what a destroyed window owned, which
+//!   eframe does not expect of its windows: one that stays is given another owner before the one
+//!   under it goes ([`Shell::settle_windows`]).
+//! - **Only the top one answers**, as the original's modal ones do. The others, and the main window
+//!   but for what moves, minimises and hides it, get no clicks and no keys; an Escape pressed there
+//!   is the top one's, and so is the focus once it comes there.
+//! - **The root draws them.** eframe calls a child's ui within the main window's, and only it asks
+//!   for the next frame: `request_repaint_of(ViewportId::ROOT)`.
+
+use crate::Shell;
+use crossfx_core::identity;
+use crossfx_ui::{dialogs::SHADOW_WIDTH, widgets::combo};
+use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
+
+/// Whether dialogs get windows of their own here.
+pub const OWN_WINDOWS: bool = cfg!(windows);
+
+/// A dialog with a window of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    /// The question in `Shell::confirm`.
+    Question,
+    /// One for the question to stand over.
+    #[cfg(test)]
+    Under,
+}
+
+/// What the windows need of the system past what eframe does. A window is named by the id egui has
+/// for it; the main one is [`ViewportId::ROOT`].
+pub trait System {
+    /// Whether one more window can be made and drawn in. eframe panics over one that cannot.
+    fn can_open(&mut self) -> bool;
+    /// `id` has just been made, hidden, with the title `title`, which no other window has: take
+    /// away what does not go with a dialog, and put it over the main window.
+    fn adopt(&mut self, id: ViewportId, title: &str);
+    /// Keep `id` over `owner` from now on.
+    fn set_owner(&mut self, id: ViewportId, owner: ViewportId);
+    /// Turn the keyboard to `id`.
+    fn focus(&mut self, id: ViewportId);
+    /// The window `id` is about to go.
+    fn forget(&mut self, id: ViewportId);
+    /// Whether the user is in one of CrossFX's windows.
+    fn is_program_active(&self) -> bool;
+    /// Whether the frame that `ui` is of waits for the display as it is put on the screen.
+    fn wait_for_display(&self, ui: &egui::Ui, waits: bool);
+}
+
+/// One window, from its first frame to its last.
+struct OwnWindow {
+    pane: Pane,
+    id: ViewportId,
+    /// The title it is made with, for [`System::adopt`].
+    made_as: String,
+    /// Whether it takes the focus as it comes up: not from another program.
+    active: bool,
+    /// [`System::adopt`] has had it.
+    adopted: bool,
+    /// It has been told to show itself.
+    shown: bool,
+    /// It was told to in an earlier frame, and has done so.
+    up: bool,
+    /// The scale its size was last asked for at.
+    scale: Option<f32>,
+    /// The window it is over.
+    owner: Option<ViewportId>,
+}
+
+/// The dialogs' windows.
+#[derive(Default)]
+pub struct OwnWindows {
+    /// `None` where dialogs are drawn inside the main window.
+    system: Option<Box<dyn System>>,
+    /// A window could not be had: no more are asked for.
+    refused: bool,
+    /// The windows there are, the lowest first, but those that `drawn` has already.
+    standing: Vec<OwnWindow>,
+    /// Those this frame has drawn so far.
+    drawn: Vec<OwnWindow>,
+    /// How many windows there have been: each has an id of its own, and nothing egui remembers of
+    /// an earlier one is taken for it.
+    made: u64,
+    /// The first frame of the main window, which comes up with it: a dialog waits for the next.
+    first_frame: Option<u64>,
+    /// Escape was pressed in the main window or a lower dialog.
+    escape: bool,
+    /// The focus was in the main window or a lower dialog, and the top one has been given it.
+    handed: bool,
+    /// The main window waits for the display by itself, as eframe made it.
+    paces_itself: bool,
+}
+
+/// What a dialog is told as it draws itself in its window.
+#[derive(Debug, Clone, Copy)]
+pub struct Within {
+    /// The dialog's rectangle, its shadow included.
+    pub outer: egui::Rect,
+    /// Escape was pressed for it.
+    pub escaped: bool,
+    /// The system asks for it to close: Alt+F4.
+    pub closes: bool,
+    /// No other dialog is over it. What one that is not on top reports does not count.
+    pub on_top: bool,
+}
+
+/// Where [`Shell::show_window`] has drawn a dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drawn {
+    /// Nowhere: it is for the caller to draw it inside the main window.
+    Inside,
+    /// Nowhere yet, or not now: its window waits for the main one.
+    Later,
+    /// In its window.
+    InWindow,
+}
+
+impl OwnWindows {
+    /// Windows for the dialogs, with the help of `system`.
+    pub fn new(system: Box<dyn System>) -> Self {
+        Self {
+            system: Some(system),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the dialogs are in windows of their own.
+    pub fn are_used(&self) -> bool {
+        self.system.is_some() && !self.refused
+    }
+
+    /// Whether the user is in one of CrossFX's windows, by the system's word. egui's, which it has
+    /// of each window apart and of the dialogs' a frame late, has moments with the focus nowhere
+    /// as it goes from one of them to another.
+    pub fn is_program_active(&self) -> Option<bool> {
+        self.system
+            .as_ref()
+            .map(|system| system.is_program_active())
+    }
+
+    /// Take the keys from the main window's coming frame while there is a dialog over it. Escape is
+    /// the top dialog's.
+    ///
+    /// A frame that runs the logic alone hands its input on to the next, which has none left here.
+    pub fn take_keys(&mut self, input: &mut egui::RawInput) {
+        if !self.are_used() || self.standing.is_empty() {
+            return;
+        }
+        self.escape |= input.events.iter().any(is_escape);
+        input.events.retain(|event| !is_typed(event));
+    }
+
+    /// Ask once whether a window for one more dialog can be had. If not, every dialog is drawn
+    /// inside the main window from here on: one there and another in a window would have the one
+    /// under it answer.
+    fn can_open(&mut self) -> bool {
+        let can = self.system.as_mut().is_some_and(|system| system.can_open());
+        if !can {
+            log::warn!("the dialogs are drawn inside the main window");
+            self.refused = true;
+        }
+        can
+    }
+
+    /// The top one of the windows there were at the end of the last frame.
+    #[cfg(test)]
+    pub fn top(&self) -> Option<ViewportId> {
+        self.standing.last().map(|window| window.id)
+    }
+}
+
+fn is_escape(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            pressed: true,
+            ..
+        }
+    )
+}
+
+/// Whether `event` is one for a window that may be typed in, or operated without the pointer. The
+/// release of a key is let through: a key held as the dialog came up must not stay down.
+fn is_typed(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { pressed: true, .. }
+            | Event::Text(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+            | Event::PasteImage(_)
+            | Event::Ime(_)
+            | Event::AccessKitActionRequest(_)
+    )
+}
+
+impl Shell<'_> {
+    /// The main window is about to be drawn, and the dialogs' in it.
+    pub fn begin_windows(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_frame_nr();
+        self.windows.first_frame.get_or_insert(frame);
+    }
+
+    /// Draw `pane` in its window, of `size` points and called `title`, making the window first if
+    /// there is none. It goes with the first frame that does not call this.
+    ///
+    /// `draw` draws the dialog and says whether a drag of its title bar began. egui may run it more
+    /// than once for a frame, and the input is there the first time alone: what the user did is to
+    /// be gathered from all of them, and acted on after this returns.
+    pub fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        pane: Pane,
+        title: &str,
+        size: egui::Vec2,
+        draw: &mut dyn FnMut(&mut Self, &mut egui::Ui, &Within) -> bool,
+    ) -> Drawn {
+        if !self.windows.are_used() {
+            return Drawn::Inside;
+        }
+        let there = (self.windows.standing.iter()).position(|window| window.pane == pane);
+        let mut window = if let Some(at) = there {
+            self.windows.standing.remove(at)
+        } else {
+            let first = self.windows.first_frame == Some(ctx.cumulative_frame_nr());
+            if first || self.minimised {
+                if first {
+                    ctx.request_repaint();
+                }
+                return Drawn::Later;
+            }
+            if !self.windows.can_open() {
+                ctx.request_repaint();
+                return Drawn::Inside;
+            }
+            // The lists of the window under it close, as they would for a click elsewhere.
+            egui::Popup::close_all(ctx);
+            self.windows.new_window(pane)
+        };
+
+        let builder = ViewportBuilder::default()
+            .with_title(if window.shown { title } else { &window.made_as })
+            .with_inner_size(size)
+            // Shown by a command once it has been drawn and put in its place.
+            .with_visible(false)
+            // Never another value for the same window: eframe would make it anew.
+            .with_active(window.active)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_taskbar(false)
+            .with_drag_and_drop(false);
+        let id = window.id;
+        if self.minimised {
+            // It is hidden with the main window, and would be closed if it were left out.
+            ctx.show_viewport_immediate(id, builder, |_, _| {});
+            self.windows.drawn.push(window);
+            return Drawn::Later;
+        }
+
+        let on_top = self.windows.standing.is_empty();
+        let escape = on_top && std::mem::take(&mut self.windows.escape);
+        let main_scale = ctx.native_pixels_per_point();
+        ctx.show_viewport_immediate(id, builder, |ui, _| {
+            let ctx = ui.ctx().clone();
+            let scale = ctx.native_pixels_per_point();
+            // Made on a display of another scale than the main window's, it is moved there now, and
+            // its next frame is the first of the right size.
+            let settled = window.adopted || scale == main_scale;
+            if window.scale.is_some() && window.scale != scale {
+                // On a display of another scale: the size goes out again.
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            }
+            window.scale = scale;
+            if !window.adopted
+                && let Some(system) = &mut self.windows.system
+            {
+                system.adopt(id, &window.made_as);
+                window.adopted = true;
+            }
+            if !settled {
+                ctx.request_repaint_of(ViewportId::ROOT);
+            } else if !window.shown {
+                ctx.send_viewport_cmd(ViewportCommand::Title(title.to_owned()));
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                window.shown = true;
+            }
+
+            let (escaped, closes) = ctx.input_mut(|input| {
+                let escaped = input.events.iter().any(is_escape);
+                if !on_top {
+                    input.events.retain(|event| !is_typed(event));
+                }
+                (escaped, input.viewport().close_requested())
+            });
+            if !on_top {
+                egui::Popup::close_all(&ctx);
+            }
+            let outer = egui::Rect::from_min_size(ui.max_rect().min, size);
+            let within = Within {
+                outer,
+                escaped: on_top && (escape || escaped),
+                closes: on_top && closes,
+                on_top,
+            };
+            // A list hangs inside the window it is of, and inside the window's shadow.
+            combo::set_popup_bounds(&ctx, outer.shrink(SHADOW_WIDTH));
+            let dragged = draw(self, ui, &within);
+            if on_top {
+                if dragged {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            } else {
+                self.windows.escape |= escaped;
+                let over = egui::Id::unique("crossfx.window.blocked");
+                ui.interact(ui.max_rect(), over, egui::Sense::click_and_drag());
+            }
+            if let Some(system) = &self.windows.system {
+                system.wait_for_display(ui, false);
+            }
+            self.hand.note(&ctx);
+        });
+        combo::set_popup_bounds(ctx, self.lists_hang_in);
+        self.windows.drawn.push(window);
+        Drawn::InWindow
+    }
+
+    /// Every dialog of this frame has been drawn: see to who is over whom and has the focus.
+    ///
+    /// The windows that were not drawn again are still there, and go once the main window's frame
+    /// is over.
+    pub fn settle_windows(&mut self, ui: &egui::Ui) {
+        let windows = &mut self.windows;
+        let Some(system) = &mut windows.system else {
+            return;
+        };
+        let gone = std::mem::replace(&mut windows.standing, std::mem::take(&mut windows.drawn));
+        let mut under = ViewportId::ROOT;
+        for window in &mut windows.standing {
+            if window.owner != Some(under) {
+                system.set_owner(window.id, under);
+                window.owner = Some(under);
+            }
+            under = window.id;
+        }
+        for window in &gone {
+            system.forget(window.id);
+        }
+
+        let Some((top, lower)) = windows.standing.split_last_mut() else {
+            windows.escape = false;
+            windows.handed = false;
+            // Once more after the last dialog has gone, and then as eframe made it.
+            if !std::mem::replace(&mut windows.paces_itself, true) {
+                system.wait_for_display(ui, true);
+            }
+            return;
+        };
+        // The main window alone waits for the display. Were each window's frame to, the frames
+        // would come at a half of its pace, or a third.
+        windows.paces_itself = false;
+        system.wait_for_display(ui, true);
+
+        // The focus is the top one's. A press on the main window's title bar is let finish first:
+        // it moves the window, minimises it or hides it.
+        let (focused, pressed) = ui.input(|input| {
+            let is = |id| (input.raw.viewports.get(&id)).is_some_and(|i| i.focused == Some(true));
+            let lower = lower.iter().any(|window| is(window.id));
+            (is(ViewportId::ROOT) || lower, input.pointer.any_down())
+        });
+        if !focused {
+            windows.handed = false;
+        } else if !windows.handed && !pressed && !self.minimised && top.up {
+            windows.handed = true;
+            system.focus(top.id);
+        }
+        // One that is only now being shown takes the focus by itself.
+        top.up = top.shown;
+    }
+}
+
+impl OwnWindows {
+    fn new_window(&mut self, pane: Pane) -> OwnWindow {
+        self.made += 1;
+        let made_as = format!("{} {}-{}", identity::PRODUCT, std::process::id(), self.made);
+        OwnWindow {
+            pane,
+            id: ViewportId::from_hash_of(&made_as),
+            made_as,
+            active: self.is_program_active() != Some(false),
+            adopted: false,
+            shown: false,
+            up: false,
+            scale: None,
+            owner: None,
+        }
+    }
+}
+
+/// The system of the main window eframe has just made; `None` where there is none here.
+pub fn system(main: &eframe::CreationContext<'_>) -> Option<Box<dyn System>> {
+    #[cfg(windows)]
+    return Some(Box::new(Win32 {
+        main: crossfx_app::win::dialog::Window::of(main.winit_window()?)?,
+        windows: Vec::new(),
+    }));
+    #[cfg(not(windows))]
+    {
+        let _ = main;
+        None
+    }
+}
+
+/// Windows, by way of `crossfx_app::win::dialog`.
+#[cfg(windows)]
+struct Win32 {
+    main: crossfx_app::win::dialog::Window,
+    windows: Vec<(ViewportId, crossfx_app::win::dialog::Window)>,
+}
+
+#[cfg(windows)]
+impl Win32 {
+    fn window(&self, id: ViewportId) -> Option<crossfx_app::win::dialog::Window> {
+        if id == ViewportId::ROOT {
+            return Some(self.main);
+        }
+        let mut windows = self.windows.iter();
+        windows.find(|(of, _)| *of == id).map(|&(_, window)| window)
+    }
+}
+
+#[cfg(windows)]
+impl System for Win32 {
+    fn can_open(&mut self) -> bool {
+        crossfx_app::win::dialog::can_open(self.main)
+    }
+
+    fn adopt(&mut self, id: ViewportId, title: &str) {
+        if let Some(window) = crossfx_app::win::dialog::adopt(title, self.main) {
+            self.windows.push((id, window));
+        }
+    }
+
+    fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
+        if let (Some(window), Some(owner)) = (self.window(id), self.window(owner)) {
+            crossfx_app::win::dialog::set_owner(window, owner);
+        }
+    }
+
+    fn focus(&mut self, id: ViewportId) {
+        if let Some(window) = self.window(id) {
+            crossfx_app::win::dialog::focus(window);
+        }
+    }
+
+    fn forget(&mut self, id: ViewportId) {
+        self.windows.retain(|(of, _)| *of != id);
+    }
+
+    fn is_program_active(&self) -> bool {
+        crossfx_app::win::dialog::is_program_active()
+    }
+
+    fn wait_for_display(&self, ui: &egui::Ui, waits: bool) {
+        // Told to the driver as the frame is painted, for the window then drawn in.
+        let frames = i32::from(waits);
+        let paint = eframe::egui_glow::CallbackFn::new(move |_, _| {
+            crossfx_app::win::dialog::set_swap_interval(frames);
+        });
+        ui.painter().add(egui::PaintCallback {
+            rect: ui.max_rect(),
+            callback: std::sync::Arc::new(paint),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Confirm, Runtime, test_windows::Windows};
+    use crossfx_core::{ThemeMode, ViewMode};
+    use crossfx_ui::{Palette, dialogs::message::WINDOW_SIZE, theme};
+    use egui::{Event, Key, Pos2, Vec2, pos2, vec2};
+
+    const ROOT: ViewportId = ViewportId::ROOT;
+
+    /// A shell whose dialogs have windows of `windows`.
+    fn shell<'a>(rt: &'a mut Runtime, windows: &Windows) -> Shell<'a> {
+        let palette = Palette::new(ThemeMode::Dark);
+        theme::apply(&windows.ctx, palette);
+        let mut shell = Shell::new(rt, palette);
+        shell.own_frame = false;
+        shell.windows = OwnWindows::new(windows.system());
+        shell
+    }
+
+    /// Run `test` on such a shell, whose window has been up for a frame.
+    fn with_shell(test: impl FnOnce(&mut Shell<'_>, &Windows)) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = crate::calibration_tests::runtime(dir.path(), false);
+        let windows = Windows::new(crossfx_ui::window_size(rt.app.state.view));
+        let mut shell = shell(&mut rt, &windows);
+        windows.frame(&mut shell);
+        test(&mut shell, &windows);
+    }
+
+    /// Ask a question and have its window come up with the focus, as Windows gives it.
+    fn ask(shell: &mut Shell<'_>, windows: &Windows) -> ViewportId {
+        shell.confirm = Some(Confirm::ResetPresets);
+        windows.frame(shell);
+        let [id] = windows.children()[..] else {
+            panic!("one window");
+        };
+        windows.focus(Some(id));
+        windows.frame(shell);
+        id
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The middle of the question's Yes and No, and of its ✕, in its window.
+    const YES: Pos2 = pos2(155.0, 171.0);
+    const NO: Pos2 = pos2(295.0, 171.0);
+
+    #[test]
+    fn a_question_comes_up_after_the_main_window_and_once_in_a_window_of_its_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = crate::calibration_tests::runtime(dir.path(), false);
+        rt.app.state.view = ViewMode::Lite;
+        let main = crossfx_ui::window_size(ViewMode::Lite);
+        let windows = Windows::new(main);
+        let mut shell = shell(&mut rt, &windows);
+        shell.confirm = Some(Confirm::ResetPresets);
+        windows.frame(&mut shell);
+        assert!(windows.children().is_empty(), "the main window comes first");
+        windows.frame(&mut shell);
+        let [id] = windows.children()[..] else {
+            panic!("one window");
+        };
+        let window = windows.window(id).expect("there");
+        assert!(window.visible);
+        assert_eq!(window.pixels, WINDOW_SIZE);
+        assert_eq!((window.owner, window.parent), (Some(ROOT), ROOT));
+        let builder = &window.builder;
+        assert_eq!(builder.visible, Some(false), "hidden until it is in place");
+        assert_eq!(builder.taskbar, Some(false));
+        assert_eq!(builder.decorations, Some(false));
+        assert_eq!(builder.resizable, Some(false));
+        assert!(builder.position.is_none() && builder.max_inner_size.is_none());
+        let commands = windows.take_commands(id);
+        let title = |command: &&ViewportCommand| matches!(command, ViewportCommand::Title(_));
+        assert_eq!(
+            commands.iter().find(title),
+            Some(&ViewportCommand::Title("CrossFX".to_owned()))
+        );
+        for _ in 0..3 {
+            windows.frame(&mut shell);
+        }
+        assert!(
+            !windows
+                .take_commands(id)
+                .contains(&ViewportCommand::Visible(true))
+        );
+        assert_eq!(windows.created(), [id]);
+        assert_eq!(
+            windows.window(ROOT).expect("there").pixels,
+            main,
+            "it grows for none"
+        );
+        assert!(shell.confirm.is_some());
+    }
+
+    #[test]
+    fn each_way_out_of_a_question_answers_it_once_and_takes_its_window_away() {
+        with_shell(|shell, windows| {
+            type Out<'a> = &'a dyn Fn(&mut Shell<'_>, ViewportId);
+            let ways: [(&str, Out<'_>); 6] = [
+                ("Yes", &|shell, id| windows.click(shell, id, YES)),
+                ("No", &|shell, id| windows.click(shell, id, NO)),
+                ("✕", &|shell, id| {
+                    let outer = egui::Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+                    let bar = crossfx_ui::dialogs::title_bar_rect(outer);
+                    let close = crossfx_ui::dialogs::close_button_rect(bar);
+                    windows.click(shell, id, close.center());
+                }),
+                ("Escape", &|_, id| windows.give(id, [key(Key::Escape)])),
+                ("Escape in the main window", &|_, _| {
+                    windows.give(ROOT, [key(Key::Escape)]);
+                }),
+                ("Alt+F4", &|_, id| windows.close(id)),
+            ];
+            for (way, out) in ways {
+                let id = ask(shell, windows);
+                // One more is waiting: an answer given twice would be its answer too.
+                shell.pending_confirms.push_back(Confirm::RemoveDriver);
+                out(shell, id);
+                windows.frame(shell);
+                assert_eq!(shell.confirm, Some(Confirm::RemoveDriver), "{way}");
+                shell.confirm = None;
+                windows.frame(shell);
+                windows.frame(shell);
+                assert!(windows.children().is_empty(), "{way}");
+            }
+        });
+    }
+
+    #[test]
+    fn under_a_question_the_main_window_can_be_moved_minimised_and_hidden_and_no_more() {
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            with_shell(|shell, windows| {
+                shell.rt.app.state.view = view;
+                windows.frame(shell);
+                windows.frame(shell);
+                let id = ask(shell, windows);
+                let chrome = crossfx_ui::views::titlebar::chrome(view);
+                let size = crossfx_ui::window_size(view);
+                let mut dead = vec![chrome.menu, chrome.power, chrome.flip]
+                    .into_iter()
+                    .map(|button| button.rect().center())
+                    .collect::<Vec<_>>();
+                for x in 1..20 {
+                    for y in [0.4, 0.55, 0.7, 0.9] {
+                        dead.push(pos2(size.x * x as f32 / 20.0, size.y * y));
+                    }
+                }
+                let before = format!("{:?}", shell.rt.app.state);
+                for at in dead {
+                    windows.click(shell, ROOT, at);
+                    assert!(!shell.menu.open, "{at:?}");
+                }
+                windows.give(ROOT, [key(Key::Space), Event::Text(" ".to_owned())]);
+                windows.frame(shell);
+                assert_eq!(format!("{:?}", shell.rt.app.state), before);
+
+                windows.take_commands(ROOT);
+                let press = |at, pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let bar = pos2(size.x / 2.0 - 60.0, 8.0);
+                for event in [
+                    Event::PointerMoved(bar),
+                    press(bar, true),
+                    Event::PointerMoved(bar + vec2(12.0, 0.0)),
+                    press(bar + vec2(12.0, 0.0), false),
+                ] {
+                    windows.give(ROOT, [event]);
+                    windows.frame(shell);
+                }
+                assert!(
+                    windows
+                        .take_commands(ROOT)
+                        .contains(&ViewportCommand::StartDrag)
+                );
+
+                windows.click(shell, ROOT, chrome.minimize.rect().center());
+                let minimised = ViewportCommand::Minimized(true);
+                assert!(windows.take_commands(ROOT).contains(&minimised));
+                windows.minimise(ROOT, false);
+                windows.frame(shell);
+                windows.frame(shell);
+                assert_eq!(windows.children(), [id], "still asked");
+                windows.click(shell, ROOT, chrome.close.rect().center());
+                assert!(
+                    windows
+                        .take_commands(ROOT)
+                        .contains(&ViewportCommand::Close)
+                );
+                windows.frame(shell);
+                assert!(windows.closed());
+            });
+        }
+    }
+
+    #[test]
+    fn a_question_is_moved_by_its_title_bar() {
+        with_shell(|shell, windows| {
+            let id = ask(shell, windows);
+            windows.take_commands(id);
+            let at = pos2(200.0, 30.0);
+            let press = Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for event in [
+                Event::PointerMoved(at),
+                press,
+                Event::PointerMoved(at + vec2(12.0, 0.0)),
+            ] {
+                windows.give(id, [event]);
+                windows.frame(shell);
+            }
+            assert_eq!(windows.take_commands(id), [ViewportCommand::StartDrag]);
+        });
+    }
+
+    #[test]
+    fn where_no_window_can_be_had_the_question_is_asked_inside_the_main_one() {
+        with_shell(|shell, windows| {
+            windows.opens.set(false);
+            shell.confirm = Some(Confirm::ResetPresets);
+            windows.frame(shell);
+            assert!(!shell.windows.are_used());
+            // Whatever becomes of the next: one there and one here would not know of each other.
+            windows.opens.set(true);
+            windows.frame(shell);
+            assert!(windows.children().is_empty() && shell.confirm.is_some());
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            assert!(shell.confirm.is_none());
+        });
+    }
+
+    #[test]
+    fn a_question_over_settings_is_answered_and_leaves_them_open() {
+        with_shell(|shell, windows| {
+            shell.open_settings();
+            windows.frame(shell);
+            let id = ask(shell, windows);
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            assert!(shell.confirm.is_none() && shell.settings.is_some());
+            windows.frame(shell);
+            assert!(windows.window(id).is_none());
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            assert!(shell.settings.is_none(), "the keys are its own again");
+        });
+    }
+
+    #[test]
+    fn an_escape_that_only_the_logic_has_seen_is_not_lost() {
+        with_shell(|shell, windows| {
+            ask(shell, windows);
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.logic_only(shell);
+            assert!(shell.confirm.is_some());
+            windows.frame(shell);
+            assert!(shell.confirm.is_none());
+        });
+    }
+
+    #[test]
+    fn a_window_that_opens_on_another_display_is_seen_once_it_has_its_size() {
+        with_shell(|shell, windows| {
+            windows.open_at_scale(1.5);
+            shell.confirm = Some(Confirm::ResetPresets);
+            windows.frame(shell);
+            let id = windows.children()[0];
+            assert!(!windows.window(id).expect("there").visible);
+            windows.frame(shell);
+            let window = windows.window(id).expect("there");
+            assert!(window.visible);
+            assert_eq!(window.pixels, WINDOW_SIZE);
+            windows.frame(shell);
+            // The user takes it to that display: asked for anew, whatever Windows has made of it.
+            windows.take_commands(id);
+            windows.set_scale(id, 1.5);
+            windows.frame(shell);
+            assert_eq!(
+                windows.take_commands(id),
+                [ViewportCommand::InnerSize(WINDOW_SIZE)]
+            );
+            windows.frame(shell);
+            assert_eq!(windows.take_commands(id), []);
+        });
+    }
+
+    #[test]
+    fn the_focus_goes_on_to_the_question_once_the_main_window_is_done_with() {
+        with_shell(|shell, windows| {
+            let id = ask(shell, windows);
+            let focused = || windows.window(id).expect("there").focused;
+            windows.focus(Some(ROOT));
+            let at = pos2(400.0, 8.0);
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            windows.give(ROOT, [Event::PointerMoved(at), button(true)]);
+            windows.frame(shell);
+            assert!(!focused(), "the title bar is being held");
+            windows.give(ROOT, [button(false)]);
+            windows.frame(shell);
+            assert!(focused());
+            // To another program: nothing takes it back from there.
+            windows.focus(None);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(!focused() && !windows.window(ROOT).expect("there").focused);
+            windows.focus(Some(ROOT));
+            windows.frame(shell);
+            assert!(focused());
+        });
+    }
+
+    #[test]
+    fn a_question_raised_behind_another_program_does_not_take_the_focus() {
+        with_shell(|shell, windows| {
+            windows.focus(None);
+            shell.confirm = Some(Confirm::ResetPresets);
+            windows.frame(shell);
+            let id = windows.children()[0];
+            let active = || windows.window(id).expect("there").builder.active;
+            assert_eq!(active(), Some(false));
+            windows.focus(Some(id));
+            windows.frame(shell);
+            assert_eq!(active(), Some(false), "another value makes the window anew");
+            assert_eq!(windows.created(), [id]);
+        });
+    }
+
+    #[test]
+    fn a_minimised_main_window_keeps_its_question_and_gets_no_new_one() {
+        with_shell(|shell, windows| {
+            let id = ask(shell, windows);
+            windows.minimise(ROOT, true);
+            windows.frame(shell);
+            windows.frame(shell);
+            let window = windows.window(id).expect("kept");
+            assert!(window.shapes.is_empty(), "drawn for nobody");
+            assert_eq!(windows.window(ROOT).expect("there").waits, Some(true));
+            windows.minimise(ROOT, false);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(!windows.window(id).expect("kept").shapes.is_empty());
+            assert_eq!(windows.created(), [id]);
+
+            shell.confirm = None;
+            windows.frame(shell);
+            windows.minimise(ROOT, true);
+            windows.frame(shell);
+            shell.confirm = Some(Confirm::ResetPresets);
+            windows.frame(shell);
+            assert!(windows.children().is_empty());
+        });
+    }
+
+    #[test]
+    fn the_main_window_alone_waits_for_the_display_and_goes_back_to_its_own_pace() {
+        with_shell(|shell, windows| {
+            let waits = |id| windows.window(id).expect("there").waits;
+            assert_eq!(waits(ROOT), Some(true));
+            let id = ask(shell, windows);
+            assert_eq!((waits(ROOT), waits(id)), (Some(true), Some(false)));
+            shell.confirm = None;
+            windows.frame(shell);
+            assert!(shell.windows.paces_itself);
+        });
+    }
+
+    /// Two dialogs, one over the other, and nothing else of the main window.
+    struct Stack<'a, 'b> {
+        shell: &'a mut Shell<'b>,
+        under: bool,
+        over: bool,
+        /// What each was told and had clicked last.
+        told: Vec<(Pane, Within)>,
+        clicked: Vec<Pane>,
+    }
+
+    impl eframe::App for Stack<'_, '_> {
+        fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+            self.shell.windows.take_keys(input);
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+            let ctx = ui.ctx().clone();
+            self.shell.begin_windows(&ctx);
+            self.told.clear();
+            self.clicked.clear();
+            for (pane, there) in [(Pane::Under, self.under), (Pane::Question, self.over)] {
+                if !there {
+                    continue;
+                }
+                let size = Vec2::splat(if pane == Pane::Under { 300.0 } else { 100.0 });
+                let (told, clicked) = (&mut self.told, &mut self.clicked);
+                self.shell
+                    .show_window(&ctx, pane, "a dialog", size, &mut |_, ui, within| {
+                        told.push((pane, *within));
+                        let id = egui::Id::unique("button");
+                        if ui
+                            .interact(within.outer, id, egui::Sense::click())
+                            .clicked()
+                        {
+                            clicked.push(pane);
+                        }
+                        false
+                    });
+            }
+            self.shell.settle_windows(ui);
+        }
+    }
+
+    fn with_stack(test: impl FnOnce(&mut Stack<'_, '_>, &Windows, ViewportId, ViewportId)) {
+        with_shell(|shell, windows| {
+            let mut stack = Stack {
+                shell,
+                under: true,
+                over: false,
+                told: Vec::new(),
+                clicked: Vec::new(),
+            };
+            windows.frame(&mut stack);
+            stack.over = true;
+            windows.frame(&mut stack);
+            let [under, over] = windows.children()[..] else {
+                panic!("two windows");
+            };
+            assert_eq!(stack.shell.windows.top(), Some(over));
+            windows.focus(Some(over));
+            windows.frame(&mut stack);
+            test(&mut stack, windows, under, over);
+        });
+    }
+
+    #[test]
+    fn a_window_whose_owner_goes_is_given_another_first() {
+        with_stack(|stack, windows, under, over| {
+            let owner = |id| windows.window(id).expect("there").owner;
+            assert_eq!((owner(under), owner(over)), (Some(ROOT), Some(under)));
+            // The windows here fail the test if one goes before what it owns.
+            stack.under = false;
+            windows.frame(stack);
+            assert_eq!(windows.children(), [over]);
+            assert_eq!(owner(over), Some(ROOT));
+            // One that comes back is under it again.
+            stack.under = true;
+            windows.frame(stack);
+            let new = windows.children()[1];
+            assert_ne!(new, under);
+            assert_eq!((owner(new), owner(over)), (Some(ROOT), Some(new)));
+            stack.under = false;
+            stack.over = false;
+            windows.frame(stack);
+            assert!(windows.children().is_empty());
+        });
+    }
+
+    #[test]
+    fn of_two_dialogs_the_top_one_alone_answers() {
+        with_stack(|stack, windows, under, over| {
+            let at = pos2(50.0, 50.0);
+            let told = |stack: &Stack<'_, '_>| {
+                let short = |(_, within): &(Pane, Within)| (within.escaped, within.closes);
+                stack.told.iter().map(short).collect::<Vec<_>>()
+            };
+            windows.click(stack, under, at);
+            assert_eq!(stack.clicked, []);
+            windows.click(stack, over, at);
+            assert_eq!(stack.clicked, [Pane::Question]);
+            for id in [ROOT, under, over] {
+                windows.give(id, [key(Key::Escape)]);
+                windows.frame(stack);
+                assert_eq!(told(stack), [(false, false), (true, false)]);
+                windows.frame(stack);
+                assert_eq!(told(stack), [(false, false), (false, false)]);
+            }
+            windows.close(under);
+            windows.frame(stack);
+            assert_eq!(told(stack), [(false, false), (false, false)]);
+            windows.close(over);
+            windows.frame(stack);
+            assert_eq!(told(stack), [(false, false), (false, true)]);
+            // The focus in the lower one goes on to the top one, and the lower one answers alone.
+            windows.focus(Some(under));
+            windows.frame(stack);
+            windows.frame(stack);
+            assert!(windows.window(over).expect("there").focused);
+            stack.over = false;
+            windows.frame(stack);
+            windows.click(stack, under, at);
+            assert_eq!(stack.clicked, [Pane::Under]);
+        });
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_had_brings_the_others_back_into_the_main_one() {
+        with_shell(|shell, windows| {
+            let mut stack = Stack {
+                shell,
+                under: true,
+                over: false,
+                told: Vec::new(),
+                clicked: Vec::new(),
+            };
+            windows.frame(&mut stack);
+            assert_eq!(windows.children().len(), 1);
+            windows.opens.set(false);
+            stack.over = true;
+            windows.frame(&mut stack);
+            windows.frame(&mut stack);
+            assert!(windows.children().is_empty() && stack.told.is_empty());
+        });
+    }
+}

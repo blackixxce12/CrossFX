@@ -342,6 +342,28 @@ fn drag_region(
     }
 }
 
+/// Take the pointer from all of `window`, the main one, but what moves it, minimises it and hides
+/// it: a dialog in a window of its own is over it. To be called once the window has been drawn.
+pub fn block_all_but_the_window_itself(ui: &Ui, state: &UiState, window: Rect) {
+    let origin = window.min;
+    let chrome = chrome(state.view);
+    let button = |button: crate::layout::ChromeButton| {
+        icon_button::hit_rect(at(origin, button.rect()), icon_button::MIN_HIT_SIZE)
+    };
+    let below = window.with_min_y(bar_rect(origin, window.width()).bottom());
+    let blocked = [
+        Some(below),
+        Some(button(chrome.menu)),
+        Some(button(chrome.power)),
+        Some(button(chrome.flip)),
+        crate::views::speed::selector_rect(state, origin),
+    ];
+    for (n, rect) in blocked.into_iter().flatten().enumerate() {
+        let id = Id::unique("fx_window_blocked").with(n);
+        ui.interact(rect, id, Sense::click_and_drag());
+    }
+}
+
 /// The wordmark's colour `fade` of the way from its plain variant to its highlighted one: the
 /// original logotype's own two, its `logo-white.svg`/`logo-black.svg` and
 /// `logo-red.svg`/`logo-blue.svg` — the palette's `HighlightedText` and `ImageButton`.

@@ -1,0 +1,564 @@
+//! What the dialogs' windows of their own need of Windows past what eframe does for them
+//! (`own_windows.rs` in the binary, which decides when).
+//!
+//! eframe makes a dialog's window as it makes any other: with a button on the taskbar, with nothing
+//! to keep it over CrossFX's main window, with Windows' frame round a frame of CrossFX's own
+//! ([`super::frame`]), and wherever Windows likes. It hands the window out to nobody, so
+//! [`adopt`] finds it by the title it was made with, while it is still hidden, and sees to all of
+//! that; [`set_owner`] puts it over another.
+//!
+//! Every function here is for windows of the thread that calls it, the GUI thread. A window is
+//! passed as [`Window`], a number that says nothing of whether it is still there: every call here
+//! fails on one that is not, and none reads through it.
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC,
+};
+use windows::Win32::Graphics::OpenGL::{
+    DescribePixelFormat, GetPixelFormat, PIXELFORMATDESCRIPTOR, SetPixelFormat,
+    wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress, wglMakeCurrent,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::{PCWSTR, s, w};
+use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+use super::wide;
+
+/// A top-level window of the GUI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window(isize);
+
+impl Window {
+    /// winit's `window`.
+    #[must_use]
+    pub fn of(window: &winit::window::Window) -> Option<Self> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(Self(handle.hwnd.get())),
+            _ => None,
+        }
+    }
+
+    fn raw(self) -> HWND {
+        HWND(self.0 as *mut _)
+    }
+}
+
+/// CrossFX's subclass of a dialog's window: `SetWindowSubclass` tells it from others by procedure
+/// and id.
+const SUBCLASS: usize = 1;
+
+/// Whether one more window like `main` can be made and drawn in now: tried on a window of its own,
+/// which is never shown and is gone when this returns.
+///
+/// eframe has no way to be told no. A window it cannot make, or cannot draw in, ends the program
+/// in a panic, and the sound with it: `show_viewport_immediate` expects its closure to have run,
+/// and a drawing context that would not go to the new window is lost for the main one. So the same
+/// steps are taken here first — a window, the main one's pixel format, the context on it — where a
+/// failure is only an answer. The context goes back to the window it was on. Should it not, because
+/// that window has gone, eframe finds it on none and moves it itself (`change_gl_context`).
+#[must_use]
+pub fn can_open(main: Window) -> bool {
+    // SAFETY: a system class, no parent, no parameter; the window is this thread's own.
+    let made = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let window = match made {
+        Ok(window) => window,
+        Err(err) => {
+            log::warn!("no more windows can be made: {err}");
+            return false;
+        }
+    };
+    let drawn_in = can_draw_in(window, main.raw());
+    // SAFETY: made above, on this thread, and used by nothing any more.
+    let _ = unsafe { DestroyWindow(window) };
+    if let Err(err) = &drawn_in {
+        log::warn!("another window could not be drawn in: {err}");
+    }
+    drawn_in.is_ok()
+}
+
+/// Whether the thread's drawing context goes to `window` given the pixel format of `main`.
+fn can_draw_in(window: HWND, main: HWND) -> windows::core::Result<()> {
+    // SAFETY: device contexts of windows of this thread, each given back below; the descriptor
+    // outlives the calls that read and write it; the context is this thread's current one, and only
+    // moves from one window to the other and back.
+    unsafe {
+        let context = wglGetCurrentContext();
+        if context.is_invalid() {
+            // Not drawn with WGL (eframe's EGL fallback): nothing to try.
+            return Ok(());
+        }
+        let before = wglGetCurrentDC();
+        let on_main = GetDC(Some(main));
+        let format = GetPixelFormat(on_main);
+        ReleaseDC(Some(main), on_main);
+        if format == 0 {
+            return Ok(());
+        }
+        let on_window = GetDC(Some(window));
+        let mut described = PIXELFORMATDESCRIPTOR::default();
+        let size = size_of::<PIXELFORMATDESCRIPTOR>() as u32;
+        DescribePixelFormat(on_window, format, size, Some(&raw mut described));
+        let drawn_in = SetPixelFormat(on_window, format, &raw const described)
+            .and_then(|()| wglMakeCurrent(on_window, context));
+        let _ = wglMakeCurrent(before, context);
+        ReleaseDC(Some(window), on_window);
+        drawn_in
+    }
+}
+
+/// Take in the window eframe made with the title `title`, hidden so far: no button on the taskbar,
+/// no frame of Windows', and in the middle of `main`, whole on its display. `None` when there is no
+/// such window.
+///
+/// Its place is set here and never again.
+#[must_use]
+pub fn adopt(title: &str, main: Window) -> Option<Window> {
+    let title = wide(title);
+    // SAFETY: a NUL-terminated string that outlives the call, and plain queries.
+    let found = unsafe {
+        FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+            .ok()
+            .filter(|&found| GetWindowThreadProcessId(found, None) == GetCurrentThreadId())
+    };
+    let Some(window) = found else {
+        log::warn!("a dialog's window was made and is not to be found");
+        return None;
+    };
+    // SAFETY: a window of this thread's, and a procedure with the signature subclasses have.
+    if !unsafe { SetWindowSubclass(window, Some(dialog_window), SUBCLASS, 0) }.as_bool() {
+        log::warn!("a dialog's window keeps Windows' frame: it could not be subclassed");
+    }
+    // SAFETY: as above; the attributes are a `DWORD` each, read from locals. Windows 10 refuses
+    // both, having neither.
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize));
+        for (attribute, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0),
+            (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE.cast_signed()),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                window,
+                attribute,
+                (&raw const value).cast(),
+                size_of_val(&value) as u32,
+            );
+        }
+        // Has Windows ask again how much of the window is frame: none, says `dialog_window`.
+        let _ = SetWindowPos(
+            window,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    place(window, main.raw());
+    Some(Window(window.0 as isize))
+}
+
+/// Put `window` in the middle of `main`, but whole on the display `main` is on.
+fn place(window: HWND, main: HWND) {
+    // SAFETY: plain queries, writing to locals that outlive them, and a move of a window of this
+    // thread's.
+    unsafe {
+        if IsIconic(main).as_bool() {
+            // It has no place to be in the middle of.
+            return;
+        }
+        let mut display = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        let monitor = MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST);
+        let mut over = RECT::default();
+        if !GetMonitorInfoW(monitor, &raw mut display).as_bool()
+            || GetWindowRect(main, &raw mut over).is_err()
+        {
+            return;
+        }
+        // Twice: on a display of another scale the window takes another size as it arrives.
+        for _ in 0..2 {
+            let mut own = RECT::default();
+            if GetWindowRect(window, &raw mut own).is_err() {
+                return;
+            }
+            let size = SIZE {
+                cx: own.right - own.left,
+                cy: own.bottom - own.top,
+            };
+            let at = middle(&over, size, &display.rcWork);
+            let _ = SetWindowPos(
+                window,
+                None,
+                at.x,
+                at.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Where a window of `size` goes to be in the middle of `over` and inside `work`; one larger than
+/// that keeps its title bar, at the top, inside.
+fn middle(over: &RECT, size: SIZE, work: &RECT) -> POINT {
+    let along = |from: i32, to: i32, size: i32, first: i32, last: i32| {
+        (from + (to - from - size) / 2).min(last - size).max(first)
+    };
+    POINT {
+        x: along(over.left, over.right, size.cx, work.left, work.right),
+        y: along(over.top, over.bottom, size.cy, work.top, work.bottom),
+    }
+}
+
+/// A dialog's window as CrossFX subclasses it, over winit's own procedure:
+///
+/// - all of it is content. winit keeps back a line at the top for Windows' shadow
+///   ([`super::frame`]), and only a winit window, which eframe does not hand out, can ask it not to;
+/// - no button on the taskbar: winit writes the window's whole style anew when it shows it, with
+///   the bit that asks for the button in it.
+unsafe extern "system" fn dialog_window(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: called by Windows on the window's own thread, for the window, while the subclass is
+    // installed; it takes itself away at the window's last message. `WM_STYLECHANGING` carries a
+    // `STYLESTRUCT` to be changed in place.
+    unsafe {
+        match message {
+            // The rectangle Windows proposes for the whole window is left as the content's.
+            WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+            WM_STYLECHANGING if wparam.0 as i32 == GWL_EXSTYLE.0 => {
+                let answer = DefSubclassProc(window, message, wparam, lparam);
+                if let Some(style) = (lparam.0 as *mut STYLESTRUCT).as_mut() {
+                    style.styleNew &= !WS_EX_APPWINDOW.0;
+                }
+                answer
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(dialog_window), SUBCLASS);
+                DefSubclassProc(window, message, wparam, lparam)
+            }
+            _ => DefSubclassProc(window, message, wparam, lparam),
+        }
+    }
+}
+
+/// Have Windows keep `window` over `owner`, minimise and bring it back with it, and turn to `owner`
+/// once `window` closes.
+///
+/// Windows destroys a window together with its owner. The window must be given another before that
+/// one goes.
+pub fn set_owner(window: Window, owner: Window) {
+    // SAFETY: windows of this thread's. For a window that is no child, this is its owner.
+    unsafe { SetWindowLongPtrW(window.raw(), GWLP_HWNDPARENT, owner.0) };
+}
+
+/// Turn the keyboard to `window`. winit's own way would do more: it makes up a press of Alt, which
+/// a row that records a shortcut would take for the user's.
+pub fn focus(window: Window) {
+    // SAFETY: a plain call. Windows allows it to the program the user is in, and only then is it
+    // asked for.
+    let _ = unsafe { SetForegroundWindow(window.raw()) };
+}
+
+/// Whether the user is in one of the GUI thread's windows. Windows moves this from one of them to
+/// another in one step, where egui, told of each window's focus apart, has a frame with none.
+#[must_use]
+pub fn is_program_active() -> bool {
+    // SAFETY: a plain query about this thread.
+    !unsafe { GetActiveWindow() }.is_invalid()
+}
+
+/// Have the next swap of the window being drawn wait for `frames` of the display. Called while
+/// eframe paints a window, whose context is then current; nothing without WGL.
+pub fn set_swap_interval(frames: i32) {
+    type SwapInterval = unsafe extern "system" fn(i32) -> i32;
+    thread_local! {
+        /// `wglSwapIntervalEXT`. One context is the GUI thread's for as long as it has windows, and
+        /// the next one is of the same driver's.
+        static SET: Option<SwapInterval> = {
+            // SAFETY: a plain query with a NUL-terminated name. The address is that function's, of
+            // the signature WGL_EXT_swap_control gives it.
+            unsafe {
+                wglGetProcAddress(s!("wglSwapIntervalEXT"))
+                    .map(|found| std::mem::transmute::<unsafe extern "system" fn() -> isize, SwapInterval>(found))
+            }
+        };
+    }
+    // SAFETY: the driver's function, on the thread and with the context it was asked for with.
+    SET.with(|set| set.map(|set| unsafe { set(frames) }));
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use windows::Win32::Graphics::OpenGL::{
+        ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
+        wglCreateContext, wglDeleteContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GW_OWNER, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+    };
+    use winit::event_loop::ActiveEventLoop;
+    use winit::platform::windows::WindowAttributesExtWindows as _;
+
+    /// A window made as egui-winit makes a dialog's, and never shown.
+    fn made(events: &ActiveEventLoop, title: &str, size: (f64, f64)) -> winit::window::Window {
+        let attributes = winit::window::Window::default_attributes()
+            .with_title(title)
+            .with_visible(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_undecorated_shadow(true)
+            .with_skip_taskbar(true)
+            .with_drag_and_drop(false)
+            .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+        events.create_window(attributes).expect("a window")
+    }
+
+    /// Let the windows that were dropped go: winit posts itself a message for it.
+    fn dispatch() {
+        let mut message = MSG::default();
+        // SAFETY: this thread's own messages, into a local.
+        unsafe {
+            while PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&raw const message);
+            }
+        }
+    }
+
+    fn rect(window: Window) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: a plain query into a local.
+        unsafe { GetWindowRect(window.raw(), &raw mut rect) }.expect("its place");
+        rect
+    }
+
+    fn there(window: Window) -> bool {
+        // SAFETY: a plain query, of a window that may have gone.
+        unsafe { IsWindow(Some(window.raw())) }.as_bool()
+    }
+
+    fn owner(window: Window) -> Option<HWND> {
+        // SAFETY: a plain query.
+        unsafe { GetWindow(window.raw(), GW_OWNER) }.ok()
+    }
+
+    fn on_the_taskbar(window: Window) -> bool {
+        // SAFETY: a plain query.
+        let style = unsafe { GetWindowLongPtrW(window.raw(), GWL_EXSTYLE) };
+        style & WS_EX_APPWINDOW.0 as isize != 0
+    }
+
+    /// What this module does to windows, on winit's own. Called from the one event loop this test
+    /// binary can have (`super::super::frame`).
+    pub(in super::super) fn on_real_windows(events: &ActiveEventLoop) {
+        let main_window = made(events, "crossfx test main", (800.0, 500.0));
+        let main = Window::of(&main_window).expect("its handle");
+        a_dialog_is_taken_in(events, main);
+        owned_windows_go_in_any_order(events, main);
+        a_window_that_cannot_be_drawn_in_is_only_an_answer(events, main);
+        assert!(there(main));
+    }
+
+    fn a_dialog_is_taken_in(events: &ActiveEventLoop, main: Window) {
+        assert_eq!(adopt("crossfx test: no such window", main), None);
+        let window = made(events, "crossfx test dialog", (460.0, 229.0));
+        let own = Window::of(&window).expect("its handle");
+        assert!(on_the_taskbar(own), "as winit makes it");
+        assert_eq!(adopt("crossfx test dialog", main), Some(own));
+
+        let plain = || {
+            let (outer, inner) = (window.outer_position(), window.inner_position());
+            assert_eq!(inner.expect("inside"), outer.expect("outside"), "no line");
+            assert_eq!(
+                window.inner_size(),
+                window.outer_size(),
+                "all of it is content"
+            );
+            assert!(!on_the_taskbar(own));
+        };
+        plain();
+        assert_eq!(window.inner_size(), winit::dpi::PhysicalSize::new(460, 229));
+        // SAFETY: plain queries into a local.
+        let work = unsafe {
+            let mut display = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..MONITORINFO::default()
+            };
+            let monitor = MonitorFromWindow(main.raw(), MONITOR_DEFAULTTONEAREST);
+            assert!(GetMonitorInfoW(monitor, &raw mut display).as_bool());
+            display.rcWork
+        };
+        let at = rect(own);
+        let middle = middle(&rect(main), SIZE { cx: 460, cy: 229 }, &work);
+        assert_eq!((at.left, at.top), (middle.x, middle.y));
+
+        // Each of these has winit write the window's styles anew, as showing it does.
+        window.set_resizable(true);
+        window.set_resizable(false);
+        window.set_enabled_buttons(winit::window::WindowButtons::CLOSE);
+        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(500, 300));
+        plain();
+        assert_eq!(window.inner_size(), winit::dpi::PhysicalSize::new(500, 300));
+        assert!(!is_program_active(), "nothing here is shown");
+        drop(window);
+        dispatch();
+        assert!(!there(own));
+    }
+
+    fn owned_windows_go_in_any_order(events: &ActiveEventLoop, main: Window) {
+        let pair = || {
+            let lower = made(events, "crossfx test lower", (300.0, 300.0));
+            let upper = made(events, "crossfx test upper", (100.0, 100.0));
+            let lower_own = adopt("crossfx test lower", main).expect("taken in");
+            let upper_own = adopt("crossfx test upper", main).expect("taken in");
+            set_owner(lower_own, main);
+            set_owner(upper_own, lower_own);
+            assert_eq!(owner(lower_own), Some(main.raw()));
+            assert_eq!(owner(upper_own), Some(lower_own.raw()));
+            ((lower, lower_own), (upper, upper_own))
+        };
+        // All at once, the owner first and last: the windows of a main window that goes.
+        for upper_first in [true, false] {
+            let ((lower, lower_own), (upper, upper_own)) = pair();
+            if upper_first {
+                drop(upper);
+                drop(lower);
+            } else {
+                drop(lower);
+                drop(upper);
+            }
+            dispatch();
+            assert!(!there(lower_own) && !there(upper_own) && there(main));
+        }
+        // The lower one alone, once the upper has another owner: that one stays, and winit has it.
+        let ((lower, lower_own), (upper, upper_own)) = pair();
+        set_owner(upper_own, main);
+        drop(lower);
+        dispatch();
+        assert!(!there(lower_own) && there(upper_own));
+        assert_eq!(owner(upper_own), Some(main.raw()));
+        assert_eq!(upper.inner_size().width, 100);
+        drop(upper);
+        dispatch();
+        // What that is for: Windows takes an owned window along.
+        let ((lower, _), (upper, upper_own)) = pair();
+        drop(lower);
+        dispatch();
+        assert!(!there(upper_own));
+        drop(upper);
+        dispatch();
+        assert!(there(main));
+    }
+
+    fn a_window_that_cannot_be_drawn_in_is_only_an_answer(events: &ActiveEventLoop, main: Window) {
+        assert!(can_open(main), "without WGL there is nothing to try");
+        let other = made(events, "crossfx test other", (100.0, 100.0));
+        let other_own = Window::of(&other).expect("its handle");
+        // SAFETY: the windows are this thread's and outlive their device contexts, the descriptor
+        // is a local, and the context is made, used and deleted here.
+        unsafe {
+            let on_main = GetDC(Some(main.raw()));
+            let wanted = PIXELFORMATDESCRIPTOR {
+                nSize: size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+                nVersion: 1,
+                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                iPixelType: PFD_TYPE_RGBA,
+                cColorBits: 32,
+                cAlphaBits: 8,
+                ..PIXELFORMATDESCRIPTOR::default()
+            };
+            let format = ChoosePixelFormat(on_main, &raw const wanted);
+            SetPixelFormat(on_main, format, &raw const wanted).expect("a format");
+            let context = wglCreateContext(on_main).expect("a context");
+            wglMakeCurrent(on_main, context).expect("current");
+
+            assert!(can_open(main));
+            assert_eq!(
+                (wglGetCurrentContext(), wglGetCurrentDC()),
+                (context, on_main)
+            );
+
+            // A window has one pixel format for life, so one that has another already will not take
+            // the main one's.
+            let on_other = GetDC(Some(other_own.raw()));
+            let another = if format == 1 { 2 } else { 1 };
+            SetPixelFormat(on_other, another, &raw const wanted).expect("another format");
+            assert!(can_draw_in(other_own.raw(), main.raw()).is_err());
+            assert_eq!(
+                (wglGetCurrentContext(), wglGetCurrentDC()),
+                (context, on_main)
+            );
+            ReleaseDC(Some(other_own.raw()), on_other);
+
+            // The driver's or, without one, nothing: no harm either way.
+            set_swap_interval(1);
+            let _ = wglMakeCurrent(on_main, windows::Win32::Graphics::OpenGL::HGLRC::default());
+            wglDeleteContext(context).expect("deleted");
+            ReleaseDC(Some(main.raw()), on_main);
+        }
+        drop(other);
+        dispatch();
+    }
+
+    #[test]
+    fn a_dialog_goes_to_the_middle_of_the_window_and_stays_on_its_display() {
+        let of = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = of(0, 0, 1920, 1040);
+        let size = SIZE { cx: 400, cy: 200 };
+        let at = |over, size| {
+            let at = middle(&over, size, &work);
+            (at.x, at.y)
+        };
+        assert_eq!(at(of(100, 100, 1100, 700), size), (400, 300));
+        assert_eq!(at(of(-900, 100, 100, 700), size), (0, 300));
+        assert_eq!(at(of(1800, 900, 2800, 1500), size), (1520, 840));
+        // Larger than the display: its top left corner is in sight.
+        assert_eq!(at(work, SIZE { cx: 3000, cy: 2000 }), (0, 0));
+    }
+}

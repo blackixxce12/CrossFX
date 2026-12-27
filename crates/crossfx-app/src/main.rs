@@ -151,11 +151,13 @@ use crossfx_ui::{
     widgets::{combo, window_frame},
 };
 use eframe::egui;
+use own_windows::{Drawn, OwnWindows, Pane};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod own_windows;
 #[cfg(test)]
 mod test_windows;
 
@@ -939,7 +941,13 @@ impl Runtime {
                 runtime.waker.attach(&cc.egui_ctx);
                 #[cfg(windows)]
                 crossfx_app::win::drag::window(Some(&cc.egui_ctx));
-                Ok(Box::new(Shell::new(runtime, palette)))
+                let mut shell = Shell::new(runtime, palette);
+                if own_windows::OWN_WINDOWS
+                    && let Some(system) = own_windows::system(cc)
+                {
+                    shell.windows = OwnWindows::new(system);
+                }
+                Ok(Box::new(shell))
             }),
         );
         // Whatever arrives now is the headless pump's to wait for.
@@ -1327,8 +1335,8 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
 #[cfg(not(windows))]
 const X11_ICON_SIZE: u32 = 64;
 
-/// CrossFX's icon on the window, for its taskbar button and Alt+Tab: every window CrossFX opens is
-/// this one, Settings and the preset windows being drawn in it.
+/// CrossFX's icon on the main window, for its taskbar button and Alt+Tab. A dialog's window has none:
+/// it is on neither ([`own_windows`]).
 ///
 /// On Linux a desktop finds the icon through the app id above. An X11 panel or window manager that
 /// knows nothing of desktop files takes it from the window (`_NET_WM_ICON`), which had none before
@@ -1459,6 +1467,11 @@ struct Shell<'a> {
     minimise_asked: Option<Instant>,
     /// What the user's hand is doing in the windows other than the main one ([`Hand`]).
     hand: Hand,
+    /// The windows of the dialogs that have their own: none where they are drawn in this one, on
+    /// Linux and in every test that does not say otherwise.
+    windows: OwnWindows,
+    /// Where the main window's menus and lists hang ([`Shell::popup_bounds`]).
+    lists_hang_in: egui::Rect,
 }
 
 /// What the user's hand is doing in CrossFX's windows, for what must not happen under it: the
@@ -1735,6 +1748,8 @@ impl<'a> Shell<'a> {
             frame_began: Instant::now(),
             profile_reader: None,
             hand: Hand::default(),
+            windows: OwnWindows::default(),
+            lists_hang_in: egui::Rect::NOTHING,
         }
     }
 
@@ -1838,8 +1853,10 @@ impl<'a> Shell<'a> {
         state.minimise_hides_to_tray =
             minimise_action(has_minimised_state(), tray) == MinimiseAction::HideToTray;
         self.was_focused = focused;
-        self.rt.app.set_window_focused(focused != Some(false));
-        let covered = self.pane_open() || self.menu.open;
+        // Of all the windows there are.
+        let active = (self.windows.is_program_active()).unwrap_or(focused != Some(false));
+        self.rt.app.set_window_focused(active);
+        let covered = self.pane_inside() || self.menu.open;
         self.rt.app.set_view_covered(covered);
     }
 
@@ -1946,7 +1963,7 @@ impl<'a> Shell<'a> {
         if let Some(calibration) = &self.output_calibration {
             size = grown(size, calibration.window_size());
         }
-        if self.confirm.is_some() {
+        if self.confirm.is_some() && !self.windows.are_used() {
             size = grown(size, dialogs::message::WINDOW_SIZE);
         }
         size
@@ -2006,13 +2023,24 @@ impl<'a> Shell<'a> {
     /// `true` while a pane owns the window; the menu stays shut meanwhile, as the original's
     /// modal dialogs keep it shut.
     fn pane_open(&self) -> bool {
+        self.pane_inside() || self.under_a_window()
+    }
+
+    /// `true` while a pane is drawn inside this window, over its view.
+    fn pane_inside(&self) -> bool {
         self.settings.is_some()
             || self.import.is_some()
             || self.export.is_some()
             || self.changelog
             || self.calibration.is_some()
             || self.output_calibration.is_some()
-            || self.confirm.is_some()
+            || (self.confirm.is_some() && !self.windows.are_used())
+    }
+
+    /// `true` while a dialog in a window of its own is over this one, or about to be: of this one
+    /// only what moves, minimises and hides it answers.
+    fn under_a_window(&self) -> bool {
+        self.confirm.is_some() && self.windows.are_used()
     }
 
     /// A pane owns the window: the Pro title bar's speed popup goes. The view under the panes is
@@ -2660,13 +2688,43 @@ impl<'a> Shell<'a> {
             return;
         };
         let question = confirm.question(ctx);
-        if let Some(choice) = MessageBox::new(&question).show_modal(
+        let mut choice = None;
+        let size = dialogs::message::WINDOW_SIZE;
+        // Named as the program is: the box has no title of its own (`FxMessage.h:77`).
+        let title = identity::PRODUCT;
+        let drawn = self.show_window(
             ctx,
-            palette,
-            &mut self.rt.app.assets,
-            "crossfx.confirm",
-        ) {
+            Pane::Question,
+            title,
+            size,
+            &mut |shell, ui, within| {
+                let assets = &mut shell.rt.app.assets;
+                let response =
+                    MessageBox::new(&question).show(ui, within.outer, palette, assets, "own");
+                if within.on_top && choice.is_none() {
+                    choice = response.choice;
+                }
+                // As the modal box has it, whose Escape is egui's.
+                if within.escaped || within.closes {
+                    choice = choice.or(Some(ConfirmChoice::Dismissed));
+                }
+                response.drag_started
+            },
+        );
+        if drawn == Drawn::Inside {
+            choice = MessageBox::new(&question).show_modal(
+                ctx,
+                palette,
+                &mut self.rt.app.assets,
+                "crossfx.confirm",
+            );
+        }
+        if let Some(choice) = choice {
             self.answer(choice);
+            if drawn == Drawn::InWindow {
+                // The window goes with the frame that does not draw it.
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -3108,6 +3166,7 @@ impl eframe::App for Shell<'_> {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.reserve_gutter(ctx, raw_input);
+        self.windows.take_keys(raw_input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3120,6 +3179,7 @@ impl Shell<'_> {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.hand.redraw();
+        self.begin_windows(&ctx);
         if self.rt.app.state.view == ViewMode::Pro {
             self.pace_visualizer(&ctx);
         }
@@ -3187,7 +3247,8 @@ impl Shell<'_> {
         let band = screen.left() - ui.max_rect().left();
         self.scratch.framed = band > 0.0;
         window_frame::paint_shadow(ui.painter(), self.window_rect(), band);
-        combo::set_popup_bounds(&ctx, self.popup_bounds(screen));
+        self.lists_hang_in = self.popup_bounds(screen);
+        combo::set_popup_bounds(&ctx, self.lists_hang_in);
         let mut content_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(content)
@@ -3198,7 +3259,8 @@ impl Shell<'_> {
         let ui = &mut content_ui;
 
         self.close_overlays_under_panes();
-        let response = match self.rt.app.state.view {
+        let blocked = self.under_a_window();
+        let mut response = match self.rt.app.state.view {
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,
                 &self.rt.app.state,
@@ -3215,6 +3277,12 @@ impl Shell<'_> {
             ),
         };
 
+        if blocked {
+            response.actions.retain(|action| {
+                use UiAction::{Close, DragWindow, Minimise};
+                matches!(action, Close | DragWindow | Minimise)
+            });
+        }
         for action in &response.actions {
             match action {
                 // The original's close button hides to the tray rather than quitting
@@ -3247,8 +3315,19 @@ impl Shell<'_> {
         self.show_output_calibration(ui, palette);
         self.show_import(ui, palette);
         self.show_export(ui, palette);
+        if blocked {
+            let window = self.window_rect();
+            if self.pane_inside() {
+                let over = egui::Id::unique("crossfx.window.blocked");
+                ui.interact(window, over, egui::Sense::click_and_drag());
+            } else {
+                let state = &self.rt.app.state;
+                crossfx_ui::views::titlebar::block_all_but_the_window_itself(ui, state, window);
+            }
+        }
         self.show_menu(&ctx, palette);
         self.show_confirmation(&ctx, palette);
+        self.settle_windows(ui);
 
         // The visualizer asks for its own frames, and no others are needed while sound plays.
         if self.rt.app.calibration_is_live() || self.rt.app.output_calibration_is_live() {

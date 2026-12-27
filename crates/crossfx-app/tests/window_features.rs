@@ -38,8 +38,9 @@ fn sources(dir: &std::path::Path, found: &mut Vec<(std::path::PathBuf, String)>)
 }
 
 /// On Windows every window CrossFX makes gives up the shadow, the border line and the rounding
-/// Windows 11 draws round it (`win::frame::plain_edges`), and nothing asks for them again:
-/// egui-winit puts the shadow back at each `ViewportCommand::Decorations`.
+/// Windows 11 draws round it, and nothing asks for them again: egui-winit puts the shadow back at
+/// each `ViewportCommand::Decorations`. The main window does at `win::frame::plain_edges`; the
+/// dialogs' are all made in one place, `Shell::show_window`, which has `win::dialog::adopt` do it.
 #[test]
 fn windows_draws_no_edges_of_its_own_round_the_window() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -48,6 +49,7 @@ fn windows_draws_no_edges_of_its_own_round_the_window() {
         sources(&crates.join(name).join("src"), &mut files);
     }
     let mut windows = 0;
+    let mut dialogs = Vec::new();
     for (path, text) in &files {
         let code = || {
             text.lines()
@@ -66,16 +68,30 @@ fn windows_draws_no_edges_of_its_own_round_the_window() {
             .count();
         assert_eq!(made, plain, "{}: a window with edges", path.display());
         windows += made;
+        // The tests', in modules at a file's end and in `test_windows.rs`, are on no screen.
+        let shows = code()
+            .take_while(|line| !(line.starts_with("mod ") && line.ends_with('{')))
+            .any(|line| line.contains(".show_viewport_"));
+        if shows && !path.ends_with("test_windows.rs") {
+            dialogs.push(path);
+        }
     }
-    assert_eq!(windows, 1, "CrossFX has one window");
+    assert_eq!(windows, 1, "CrossFX has one main window");
+    let [path] = dialogs[..] else {
+        panic!("windows are made in {dialogs:?}");
+    };
+    assert!(path.ends_with("own_windows.rs"));
+    let (_, text) = files.iter().find(|(file, _)| file == path).expect("it");
+    assert!(text.contains("system.adopt(id,") && text.contains("win::dialog::adopt("));
 }
 
-/// Where the window opens is the system's to choose, each time: CrossFX keeps no place of it and
-/// puts it nowhere. The band of its shadow made it larger than what shows of it (I-11); a place
+/// Where the main window opens is the system's to choose, each time: CrossFX keeps no place of it
+/// and puts it nowhere. A dialog's is put over it once, as it opens (`win::dialog::adopt`), and is
+/// the user's to move from there. The band of its shadow made it larger than what shows of it (I-11); a place
 /// kept or set would have to be that of the visible part, or the window would creep by the band's
 /// width at each start.
 #[test]
-fn crossfx_neither_keeps_nor_sets_the_place_of_its_window() {
+fn crossfx_neither_keeps_nor_sets_the_place_of_its_main_window() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for name in ["crossfx-app", "crossfx-ui"] {
@@ -94,6 +110,12 @@ fn crossfx_neither_keeps_nor_sets_the_place_of_its_window() {
             ] {
                 assert!(!line.contains(placing), "{}: {line}", path.display());
             }
+            // Windows' own way: a dialog's window, and never the main one.
+            assert!(
+                !line.contains("SetWindowPos(") || path.ends_with("dialog.rs"),
+                "{}: {line}",
+                path.display()
+            );
         }
     }
 }

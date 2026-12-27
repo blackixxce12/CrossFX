@@ -3653,15 +3653,23 @@ monitor picks up **everything** playing on that device, so anything else the mac
 buries the test signal. Point CrossFX at an idle device, or instrument the ring between its two
 nodes, rather than trusting a monitor capture.
 
-### Known limitation: no second window
+### Known limitation: no second window on Linux
 
 `eframe` 0.36's glow multi-viewport path (found on 0.36; the code of 0.38.1 was read again on
 2026-12-24 and nothing in it was found to fix this; not tried on hardware since) creates a child
 toplevel and its GL surface on Wayland and then never composites anything into it — confirmed here on Hyprland 0.56 with the NVIDIA driver,
 where the Settings window appeared in `hyprctl clients` at the right size while even a solid fill
-over its whole area stayed invisible. Settings is therefore drawn inside the main window over a
-dimmed backdrop, and the window grows to fit it. Worth re-testing against the wgpu backend and
-against a Mesa driver before calling it an upstream bug.
+over its whole area stayed invisible. On Linux Settings and the other dialogs are therefore drawn
+inside the main window over a dimmed backdrop, and the window grows to fit them. Worth re-testing
+against the wgpu backend and against a Mesa driver before calling it an upstream bug.
+
+On Windows a dialog has a window of its own, as in the original (`own_windows.rs` in the binary,
+`win/dialog.rs` in the library): owned by the main window or by the dialog under it, with no button
+on the taskbar, and the only one that answers while it is up. So far that is the question box alone;
+the other dialogs are still drawn inside the main window. Before each such window is asked for, one
+like it is made and drawn in out of sight: eframe panics over a window it cannot make, and a release
+build ends there, sound and all. If that trial fails, the dialogs are drawn inside the main window,
+as on Linux, until it is next opened.
 
 ## Documentation
 
