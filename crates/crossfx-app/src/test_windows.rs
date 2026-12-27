@@ -8,12 +8,17 @@
 //!
 //! - a child's [`ViewportInfo`], its focus among the rest, is read anew only as that child is
 //!   drawn, so the root sees it as the frame before left it;
-//! - commands are carried out once the root's pass is over, the ones to a child as well;
+//! - commands are carried out once the root's pass is over, the ones to a child as well, and what
+//!   changed in a child's builder once that child's own pass is;
 //! - with the root minimised and no other window up, only [`eframe::App::logic`] runs, and the
-//!   root's input waits.
+//!   root's input waits. So it does whatever is up when a redraw is overdue by 250 ms
+//!   ([`Windows::logic_only`]);
+//! - a frame in which the root is asked to close and does not refuse is the last.
 //!
-//! What a window manager adds is the test's to say: showing a window gives it no focus here, and a
-//! window that goes takes none of those over it along. egui's own way of doing without child
+//! What a window manager adds is the test's to say: showing a window gives it no focus here, a
+//! window that goes takes none of those over it along, and every window is at (0, 0). A new window
+//! starts on its parent's display here; in eframe it starts where Windows puts it, so its first
+//! pass may be at another scale. egui's own way of doing without child
 //! windows (`embed_viewports`) would not do: it adds a frame of its own, and the input stays the
 //! root's.
 
@@ -42,6 +47,8 @@ pub struct Window {
     /// Every command it was sent and every change of its builder, oldest first, until
     /// [`Windows::take_commands`].
     pub commands: Vec<ViewportCommand>,
+    /// What changed in its builder and is not carried out yet.
+    deferred: Vec<ViewportCommand>,
     /// What its last frame painted.
     pub shapes: Vec<epaint::ClippedShape>,
     /// How many frames it has drawn.
@@ -64,6 +71,7 @@ impl Window {
             minimised: false,
             focused: false,
             commands: Vec::new(),
+            deferred: Vec::new(),
             shapes: Vec::new(),
             frames: 0,
             info: ViewportInfo::default(),
@@ -77,6 +85,8 @@ struct Desk {
     windows: Vec<Window>,
     created: Vec<ViewportId>,
     time: f64,
+    /// The root went: `run_native` returns.
+    closed: bool,
 }
 
 /// The integration: see the module docs.
@@ -105,6 +115,7 @@ impl Windows {
             windows: vec![root],
             created: Vec::new(),
             time: 0.0,
+            closed: false,
         }));
         let shown = Rc::clone(&desk);
         Context::set_immediate_viewport_renderer(move |ctx, viewport| {
@@ -115,33 +126,57 @@ impl Windows {
 
     /// One frame of the program: `app`'s logic and the root's ui, and in it every child it shows.
     pub fn frame(&self, app: &mut dyn eframe::App) {
-        let mut frame = eframe::Frame::_new_kittest();
+        let up = |window: &Window| window.info.minimized != Some(true);
         let (mut input, shows) = {
             let mut desk = self.desk.borrow_mut();
-            desk.time += 1.0 / 60.0;
-            let input = desk.input(&self.ctx, ViewportId::ROOT);
-            let up = |window: &Window| window.info.minimized != Some(true);
+            let input = desk.begin(&self.ctx);
             (input, desk.windows.iter().any(up))
         };
-        app.raw_input_hook(&self.ctx, &mut input);
-        if shows {
-            let output = self.ctx.run_ui(input, |ui| {
-                app.logic(ui.ctx(), &mut frame);
-                app.ui(ui, &mut frame);
-            });
-            self.desk
-                .borrow_mut()
-                .finish(&self.ctx, ViewportId::ROOT, output);
-        } else {
-            let output = self.ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
-            let mut desk = self.desk.borrow_mut();
-            let root = desk.window(ViewportId::ROOT);
-            root.events = input.events;
-            root.info.events.clear();
-            for (id, commands) in output.viewport_commands {
-                desk.carry_out(&self.ctx, id, commands);
-            }
+        if !shows {
+            return self.logic_alone(app, input);
         }
+        let mut frame = eframe::Frame::_new_kittest();
+        app.raw_input_hook(&self.ctx, &mut input);
+        let closes = input.viewport().close_requested();
+        let output = self.ctx.run_ui(input, |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+        });
+        let mut desk = self.desk.borrow_mut();
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        desk.closed = closes && !commands.contains(&ViewportCommand::CancelClose);
+        desk.finish(&self.ctx, ViewportId::ROOT, output);
+    }
+
+    /// A frame whose redraw is overdue by more than 250 ms: `app`'s logic, and no window drawn.
+    pub fn logic_only(&self, app: &mut dyn eframe::App) {
+        let input = self.desk.borrow_mut().begin(&self.ctx);
+        self.logic_alone(app, input);
+    }
+
+    /// `update_logic_only`.
+    fn logic_alone(&self, app: &mut dyn eframe::App, mut input: RawInput) {
+        let mut frame = eframe::Frame::_new_kittest();
+        app.raw_input_hook(&self.ctx, &mut input);
+        let closes = input.viewport().close_requested();
+        let output = self.ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+        let mut desk = self.desk.borrow_mut();
+        let root = desk.window(ViewportId::ROOT);
+        root.events = input.events;
+        root.info.events.clear();
+        let refused = output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .is_some_and(|commands| commands.contains(&ViewportCommand::CancelClose));
+        desk.closed = closes && !refused;
+        for (id, commands) in output.viewport_commands {
+            desk.carry_out(&self.ctx, id, commands);
+        }
+    }
+
+    /// Whether the root has gone, and every window with it.
+    pub fn closed(&self) -> bool {
+        self.desk.borrow().closed
     }
 
     /// Give `id` alone `events`, for its next frame.
@@ -236,6 +271,13 @@ fn show_child(ctx: &Context, desk: &RefCell<Desk>, viewport: ImmediateViewport<'
 }
 
 impl Desk {
+    /// The root's input for a new frame.
+    fn begin(&mut self, ctx: &Context) -> RawInput {
+        assert!(!self.closed, "the program's window has gone");
+        self.time += 1.0 / 60.0;
+        self.input(ctx, ViewportId::ROOT)
+    }
+
     fn window(&mut self, id: ViewportId) -> &mut Window {
         self.windows
             .iter_mut()
@@ -254,7 +296,8 @@ impl Desk {
             window.parent = parent;
             let (changes, anew) = window.builder.patch(builder.clone());
             if !anew {
-                return self.carry_out(ctx, id, changes);
+                window.deferred.extend(changes);
+                return;
             }
             self.windows.retain(|window| window.id != id);
         }
@@ -309,6 +352,13 @@ impl Desk {
         let left = std::mem::take(&mut output.viewport_output);
         output.drop_without_applying_deltas();
         self.windows.retain(|window| left.contains_key(&window.id));
+        for id in left.keys() {
+            assert!(
+                self.windows.iter().any(|window| window.id == *id),
+                "{id:?} was sent a command or a repaint before it was shown: eframe would open a \
+                 blank window for it"
+            );
+        }
         for (id, viewport) in left {
             self.carry_out(ctx, id, viewport.commands);
         }
@@ -316,8 +366,11 @@ impl Desk {
 
     /// `process_viewport_commands`: those that change what is kept here; the rest is only noted.
     fn carry_out(&mut self, ctx: &Context, id: ViewportId, commands: Vec<ViewportCommand>) {
-        for command in commands {
-            if command == ViewportCommand::Focus {
+        let changed = std::mem::take(&mut self.window(id).deferred);
+        for command in changed.into_iter().chain(commands) {
+            let window = self.window(id);
+            // winit drops the request for a window that is hidden or minimised.
+            if command == ViewportCommand::Focus && window.visible && !window.minimised {
                 self.focus(Some(id));
             }
             let window = self.window(id);
@@ -482,6 +535,97 @@ mod tests {
         open.set(true);
         windows.frame(&mut app);
         assert_eq!(windows.created(), [id, inner, id, inner]);
+    }
+
+    #[test]
+    fn a_child_of_a_new_size_is_drawn_once_more_at_the_old_one() {
+        let windows = Windows::new(SIZE);
+        let (id, builder) = child("dialog");
+        let size = std::cell::Cell::new(vec2(100.0, 50.0));
+        let mut drawn = Vec::new();
+        let mut app = Drawn(|ui: &mut Ui| {
+            let builder = builder.clone().with_inner_size(size.get());
+            (ui.ctx()).show_viewport_immediate(id, builder, |ui, _| {
+                drawn.push(ui.input(|input| input.viewport_rect().width()));
+            });
+        });
+        windows.frame(&mut app);
+        size.set(vec2(200.0, 50.0));
+        windows.frame(&mut app);
+        windows.frame(&mut app);
+        assert_eq!(drawn, [100.0, 100.0, 200.0]);
+    }
+
+    #[test]
+    fn the_frame_that_closes_the_root_is_the_last_unless_it_refuses() {
+        #[derive(Default)]
+        struct Closing {
+            refuses: bool,
+            frames: usize,
+        }
+        impl eframe::App for Closing {
+            fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+                self.frames += 1;
+                if self.refuses && ctx.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                }
+            }
+            fn ui(&mut self, _: &mut Ui, _: &mut eframe::Frame) {}
+        }
+        for minimised in [false, true] {
+            let windows = Windows::new(SIZE);
+            let mut app = Closing {
+                refuses: true,
+                frames: 0,
+            };
+            windows.frame(&mut app);
+            windows.minimise(ROOT, minimised);
+            windows.frame(&mut app);
+            windows.close(ROOT);
+            windows.frame(&mut app);
+            assert!(!windows.closed(), "refused");
+            app.refuses = false;
+            windows.ctx.send_viewport_cmd(ViewportCommand::Close);
+            windows.frame(&mut app);
+            assert!(!windows.closed(), "asked to at the end of a frame");
+            windows.frame(&mut app);
+            assert!(windows.closed(), "minimised: {minimised}");
+            assert_eq!(app.frames, 5);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "eframe would open a blank window for it")]
+    fn a_command_to_a_window_not_shown_yet_is_no_small_thing() {
+        let windows = Windows::new(SIZE);
+        let (first, first_builder) = child("first");
+        let (second, second_builder) = child("second");
+        windows.frame(&mut Drawn(|ui: &mut Ui| {
+            let ctx = ui.ctx();
+            ctx.send_viewport_cmd_to(second, ViewportCommand::Focus);
+            ctx.show_viewport_immediate(first, first_builder.clone(), |_, _| {});
+            ctx.show_viewport_immediate(second, second_builder.clone(), |_, _| {});
+        }));
+    }
+
+    #[test]
+    fn a_hidden_window_gets_no_focus_however_it_is_asked() {
+        let windows = Windows::new(SIZE);
+        let (id, builder) = child("dialog");
+        let sent = RefCell::new(vec![ViewportCommand::Focus, ViewportCommand::Visible(true)]);
+        let mut app = Drawn(|ui: &mut Ui| {
+            let builder = builder.clone().with_visible(false);
+            ui.ctx().show_viewport_immediate(id, builder, |ui, _| {
+                for command in sent.take() {
+                    ui.ctx().send_viewport_cmd(command);
+                }
+            });
+        });
+        windows.frame(&mut app);
+        assert!(!windows.window(id).expect("shown").focused);
+        sent.replace(vec![ViewportCommand::Focus]);
+        windows.frame(&mut app);
+        assert!(windows.window(id).expect("shown").focused);
     }
 
     #[test]

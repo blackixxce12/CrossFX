@@ -309,7 +309,7 @@ impl<'a> MessageBox<'a> {
             let bar = title_bar_rect(outer);
             let close = hit_rect(close_button_rect(bar), MIN_HIT_SIZE);
             ui.interact(bar.with_max_x(close.left()), id.with("drag"), Sense::DRAG)
-                .drag_started()
+                .drag_started_by(egui::PointerButton::Primary)
         };
 
         let colour = palette.color(FxColor::DefaultText);

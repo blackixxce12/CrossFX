@@ -1457,8 +1457,7 @@ struct Shell<'a> {
     profile_reader: Option<crossbeam_channel::Receiver<Option<ProfileRead>>>,
     /// When the window was last asked to minimise.
     minimise_asked: Option<Instant>,
-    /// What the user's hand is doing, as far as the windows have noted it since the last
-    /// [`Shell::take_hand`].
+    /// What the user's hand is doing in the windows other than the main one ([`Hand`]).
     hand: Hand,
 }
 
@@ -1478,8 +1477,15 @@ struct Hand {
 }
 
 impl Hand {
-    /// Add what the window `ctx` is drawing now has. Only ever added to: a window drawn twice in
-    /// a frame has its input the first time alone.
+    /// The windows are about to be drawn, and to note anew what is held or open in them: one that
+    /// has gone holds nothing back. Their input stays noted: a frame drawn twice has it the first
+    /// time alone.
+    fn redraw(&mut self) {
+        self.held = false;
+        self.list = false;
+    }
+
+    /// Add what the window `ctx` is drawing now has.
     fn note(&mut self, ctx: &egui::Context) {
         let (input, held) = ctx.input(|i| (!i.events.is_empty(), i.pointer.any_down()));
         self.input |= input;
@@ -1733,11 +1739,13 @@ impl<'a> Shell<'a> {
     }
 
     /// What the hand is doing in all the windows: in the main one, whose pass this is, now, and in
-    /// the others as their last frame left it. Each note counts once, so a window that has gone
-    /// holds nothing back.
+    /// the others as their last frame left it. Input counts once; what is held or open there stays
+    /// so until they are drawn anew ([`Hand::redraw`]), for `logic` may run more than once between.
     fn take_hand(&mut self, ctx: &egui::Context) -> Hand {
-        self.hand.note(ctx);
-        std::mem::take(&mut self.hand)
+        let mut hand = self.hand;
+        self.hand.input = false;
+        hand.note(ctx);
+        hand
     }
 
     /// Carry out what a command line, the tray or a title-bar button asked of the window.
@@ -3111,6 +3119,7 @@ impl Shell<'_> {
     /// One frame of the window, on a surface `ui` spans.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.hand.redraw();
         if self.rt.app.state.view == ViewMode::Pro {
             self.pace_visualizer(&ctx);
         }
@@ -4917,6 +4926,7 @@ mod hand_tests {
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+            self.shell.hand.redraw();
             self.list(ui.ctx());
             if !self.child {
                 return;
@@ -5046,6 +5056,16 @@ mod hand_tests {
         windows.frame(&mut app);
         let held: Vec<bool> = app.taken.iter().map(|(taken, _)| taken.held).collect();
         assert_eq!(held, [false, false, true, false]);
+        // Nor is the hand let go of by a `logic` that no drawing follows.
+        app.child = true;
+        windows.frame(&mut app);
+        windows.give(child(), [button(true)]);
+        windows.frame(&mut app);
+        app.taken.clear();
+        windows.logic_only(&mut app);
+        windows.logic_only(&mut app);
+        let taken: Vec<Hand> = app.taken.iter().map(|(taken, _)| *taken).collect();
+        assert_eq!(taken, [hand(true, true, false), hand(false, true, false)]);
         // And the shell's own logic takes what there is to take.
         shell.hand = hand(true, true, true);
         windows.frame(&mut shell);

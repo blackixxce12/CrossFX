@@ -445,8 +445,9 @@ impl<'a> DialogChrome<'a> {
             // the ✕ takes clicks in, for egui gives a press where the two overlap to the bar alone.
             let mut bar = title_bar;
             bar.set_right(close_hit.left());
+            // By the left button: any other would begin a move that Windows sees no end of.
             ui.interact(bar, id.with("drag"), Sense::drag())
-                .drag_started()
+                .drag_started_by(egui::PointerButton::Primary)
         } else {
             false
         };
@@ -1220,6 +1221,17 @@ mod tests {
         by: Vec2,
         draw: &mut dyn FnMut(&mut Ui, Rect, &mut AssetCache) -> Said,
     ) -> Vec<Vec<Said>> {
+        presses_of(egui::PointerButton::Primary, size, points, by, draw)
+    }
+
+    /// [`presses`] of the mouse button `which`.
+    fn presses_of(
+        which: egui::PointerButton,
+        size: Vec2,
+        points: &[Pos2],
+        by: Vec2,
+        draw: &mut dyn FnMut(&mut Ui, Rect, &mut AssetCache) -> Said,
+    ) -> Vec<Vec<Said>> {
         let ctx = test_context();
         let mut assets = AssetCache::new();
         let outer = Rect::from_min_size(Pos2::ZERO, size);
@@ -1242,7 +1254,7 @@ mod tests {
             .map(|at| {
                 let button = |pos, pressed| Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button: which,
                     pressed,
                     modifiers: egui::Modifiers::default(),
                 };
@@ -1275,6 +1287,22 @@ mod tests {
                 let drags = said.iter().filter(|(drag, _)| *drag).count();
                 let actions: usize = said.iter().map(|(_, actions)| actions).sum();
                 assert_eq!((drags, actions), (1, 0), "{name}: {said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_button_but_the_left_drags_a_title_bar() {
+        for (name, size, mut draw) in every_dialog() {
+            let middle = title_bar_rect(Rect::from_min_size(Pos2::ZERO, size)).center();
+            for button in [
+                egui::PointerButton::Secondary,
+                egui::PointerButton::Middle,
+                egui::PointerButton::Extra1,
+            ] {
+                let said = presses_of(button, size, &[middle], vec2(9.0, 4.0), &mut draw);
+                let nothing = said.iter().flatten().all(|said| *said == Said::default());
+                assert!(nothing, "{name}, {button:?}: {said:?}");
             }
         }
     }

@@ -325,7 +325,8 @@ fn drag_region(
     // The selector is judged by where the press began: a drag starts a few points away from it,
     // and a press on the selector's edge that slides off it is still no window move.
     let pressed_at = ui.input(|input| input.pointer.press_origin());
-    if drag.drag_started()
+    // By the left button: any other would begin a move that Windows sees no end of.
+    if drag.drag_started_by(egui::PointerButton::Primary)
         && drag.interact_pointer_pos().is_some_and(|point| {
             is_draggable(chrome, origin, point)
                 && !selector.is_some_and(|selector| {
@@ -907,6 +908,11 @@ mod tests {
 
     /// Press at `start`, move 48 points right over four frames: every action.
     fn drag_from(state: &UiState, start: Pos2) -> Vec<UiAction> {
+        drag_with(PointerButton::Primary, state, start)
+    }
+
+    /// [`drag_from`] with the mouse button `which`.
+    fn drag_with(which: PointerButton, state: &UiState, start: Pos2) -> Vec<UiAction> {
         let ctx = test_context();
         let mut scratch = ViewScratch::new();
         let mut assets = AssetCache::new();
