@@ -3260,6 +3260,10 @@ impl Shell<'_> {
 
         self.close_overlays_under_panes();
         let blocked = self.under_a_window();
+        if blocked {
+            // It would be drawn over what keeps the clicks from this window.
+            self.menu.close();
+        }
         let response = match self.rt.app.state.view {
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,

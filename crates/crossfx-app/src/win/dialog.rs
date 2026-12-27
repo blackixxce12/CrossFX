@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::OpenGL::{
     DescribePixelFormat, GetPixelFormat, PIXELFORMATDESCRIPTOR, SetPixelFormat,
-    wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress, wglMakeCurrent,
+    wglGetCurrentContext, wglGetCurrentDC, wglMakeCurrent,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{PCWSTR, s, w};
+use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 use super::wide;
@@ -307,26 +307,6 @@ pub fn is_program_active() -> bool {
     !unsafe { GetActiveWindow() }.is_invalid()
 }
 
-/// Have the next swap of the window being drawn wait for `frames` of the display. Called while
-/// eframe paints a window, whose context is then current; nothing without WGL.
-pub fn set_swap_interval(frames: i32) {
-    type SwapInterval = unsafe extern "system" fn(i32) -> i32;
-    thread_local! {
-        /// `wglSwapIntervalEXT`. One context is the GUI thread's for as long as it has windows, and
-        /// the next one is of the same driver's.
-        static SET: Option<SwapInterval> = {
-            // SAFETY: a plain query with a NUL-terminated name. The address is that function's, of
-            // the signature WGL_EXT_swap_control gives it.
-            unsafe {
-                wglGetProcAddress(s!("wglSwapIntervalEXT"))
-                    .map(|found| std::mem::transmute::<unsafe extern "system" fn() -> isize, SwapInterval>(found))
-            }
-        };
-    }
-    // SAFETY: the driver's function, on the thread and with the context it was asked for with.
-    SET.with(|set| set.map(|set| unsafe { set(frames) }));
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -531,8 +511,6 @@ pub(super) mod tests {
             );
             ReleaseDC(Some(other_own.raw()), on_other);
 
-            // The driver's or, without one, nothing: no harm either way.
-            set_swap_interval(1);
             let _ = wglMakeCurrent(on_main, windows::Win32::Graphics::OpenGL::HGLRC::default());
             wglDeleteContext(context).expect("deleted");
             ReleaseDC(Some(main.raw()), on_main);

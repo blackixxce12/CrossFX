@@ -54,8 +54,6 @@ pub trait System {
     fn forget(&mut self, id: ViewportId);
     /// Whether the user is in one of CrossFX's windows.
     fn is_program_active(&self) -> bool;
-    /// Whether the frame that `ui` is of waits for the display as it is put on the screen.
-    fn wait_for_display(&self, ui: &egui::Ui, waits: bool);
 }
 
 /// One window, from its first frame to its last.
@@ -96,8 +94,6 @@ pub struct OwnWindows {
     escape: bool,
     /// The focus was in the main window or a lower dialog, and the top one has been given it.
     handed: bool,
-    /// The main window waits for the display by itself, as eframe made it.
-    paces_itself: bool,
 }
 
 /// What a dialog is told as it draws itself in its window.
@@ -336,9 +332,6 @@ impl Shell<'_> {
                 let over = egui::Id::unique("crossfx.window.blocked");
                 ui.interact(ui.max_rect(), over, egui::Sense::click_and_drag());
             }
-            if let Some(system) = &self.windows.system {
-                system.wait_for_display(ui, false);
-            }
             self.hand.note(&ctx);
         });
         combo::set_popup_bounds(ctx, self.lists_hang_in);
@@ -371,17 +364,8 @@ impl Shell<'_> {
         let Some((top, lower)) = windows.standing.split_last() else {
             windows.escape = false;
             windows.handed = false;
-            // Once more after the last dialog has gone, and then as eframe made it.
-            if !std::mem::replace(&mut windows.paces_itself, true) {
-                system.wait_for_display(ui, true);
-            }
             return;
         };
-        // The main window alone waits for the display. Were each window's frame to, the frames
-        // would come at a half of its pace, or a third.
-        windows.paces_itself = false;
-        system.wait_for_display(ui, true);
-
         // The focus is the top one's. A press on the main window's title bar is let finish first:
         // it moves the window, minimises it or hides it.
         let (focused, pressed) = ui.input(|input| {
@@ -482,18 +466,6 @@ impl System for Win32 {
 
     fn is_program_active(&self) -> bool {
         crossfx_app::win::dialog::is_program_active()
-    }
-
-    fn wait_for_display(&self, ui: &egui::Ui, waits: bool) {
-        // Told to the driver as the frame is painted, for the window then drawn in.
-        let frames = i32::from(waits);
-        let paint = eframe::egui_glow::CallbackFn::new(move |_, _| {
-            crossfx_app::win::dialog::set_swap_interval(frames);
-        });
-        ui.painter().add(egui::PaintCallback {
-            rect: ui.max_rect(),
-            callback: std::sync::Arc::new(paint),
-        });
     }
 }
 
@@ -733,6 +705,20 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_comes_up_by_itself_closes_the_menu() {
+        with_shell(|shell, windows| {
+            shell.menu.toggle();
+            windows.frame(shell);
+            assert!(shell.menu.open);
+            shell
+                .pending_confirms
+                .push_back(Confirm::RemoveDriverShared);
+            windows.frame(shell);
+            assert!(!shell.menu.open && windows.children().len() == 1);
+        });
+    }
+
+    #[test]
     fn a_question_is_moved_by_its_title_bar() {
         with_shell(|shell, windows| {
             let id = ask(shell, windows);
@@ -904,7 +890,6 @@ mod tests {
             windows.frame(shell);
             let window = windows.window(id).expect("kept");
             assert!(window.shapes.is_empty(), "drawn for nobody");
-            assert_eq!(windows.window(ROOT).expect("there").waits, Some(true));
             windows.minimise(ROOT, false);
             windows.frame(shell);
             windows.frame(shell);
@@ -918,19 +903,6 @@ mod tests {
             shell.confirm = Some(Confirm::ResetPresets);
             windows.frame(shell);
             assert!(windows.children().is_empty());
-        });
-    }
-
-    #[test]
-    fn the_main_window_alone_waits_for_the_display_and_goes_back_to_its_own_pace() {
-        with_shell(|shell, windows| {
-            let waits = |id| windows.window(id).expect("there").waits;
-            assert_eq!(waits(ROOT), Some(true));
-            let id = ask(shell, windows);
-            assert_eq!((waits(ROOT), waits(id)), (Some(true), Some(false)));
-            shell.confirm = None;
-            windows.frame(shell);
-            assert!(shell.windows.paces_itself);
         });
     }
 

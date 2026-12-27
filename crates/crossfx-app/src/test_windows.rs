@@ -48,8 +48,6 @@ pub struct Window {
     pub focused: bool,
     /// The window it is kept over, once CrossFX has said.
     pub owner: Option<ViewportId>,
-    /// Whether its last frame waits for the display, where that frame said.
-    pub waits: Option<bool>,
     /// Every command it was sent and every change of its builder, oldest first, until
     /// [`Windows::take_commands`].
     pub commands: Vec<ViewportCommand>,
@@ -77,7 +75,6 @@ impl Window {
             minimised: false,
             focused: false,
             owner: None,
-            waits: None,
             commands: Vec::new(),
             deferred: Vec::new(),
             shapes: Vec::new(),
@@ -141,11 +138,6 @@ impl System for FakeSystem {
             .windows
             .iter()
             .any(|window| window.focused)
-    }
-
-    fn wait_for_display(&self, ui: &egui::Ui, waits: bool) {
-        let id = ui.ctx().viewport_id();
-        self.desk.borrow_mut().window(id).waits = Some(waits);
     }
 }
 
