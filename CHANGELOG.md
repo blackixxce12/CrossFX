@@ -42,8 +42,8 @@ whose entries keep the names of their time. The format follows
   a held or fading chord played, CrossFX could lose track of how late the echo arrives, and the next
   beats after a pause then passed from the speakers into the microphone. In 41 recordings from one
   computer, run through the echo cancellation again, the beat after such a pause kept its echo in
-  59 % of the runs before the change and in none after it. The first second or two of loud music can
-  still pass. `--status --json` now has `delay_ms` in `apo.microphone.alignment`.
+  59 % of the runs before the change and in under 1 % after it. The first second or two of loud
+  music can still pass. `--status --json` now has `delay_ms` in `apo.microphone.alignment`.
 - **No more advice to install VB-CABLE while the APO is only being started (Windows).** Setting the
   effect up restarts the audio service, and for a moment the window said that there was no virtual
   playback device. It now waits for the APO, and says so when all it needs is a restart.
