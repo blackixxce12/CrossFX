@@ -100,6 +100,7 @@ struct Desk {
 struct FakeSystem {
     desk: Rc<RefCell<Desk>>,
     opens: Rc<Cell<bool>>,
+    adopts: Rc<Cell<bool>>,
 }
 
 impl System for FakeSystem {
@@ -107,7 +108,10 @@ impl System for FakeSystem {
         self.opens.get()
     }
 
-    fn adopt(&mut self, id: ViewportId, title: &str) {
+    fn adopt(&mut self, id: ViewportId, title: &str) -> bool {
+        if !self.adopts.get() {
+            return false;
+        }
         let mut desk = self.desk.borrow_mut();
         let called = |window: &&Window| window.builder.title.as_deref() == Some(title);
         assert_eq!(desk.windows.iter().filter(called).count(), 1, "{title}");
@@ -118,6 +122,7 @@ impl System for FakeSystem {
         window.pixels = (window.pixels * scale / window.scale).round();
         window.scale = scale;
         window.owner = Some(ViewportId::ROOT);
+        true
     }
 
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
@@ -146,6 +151,8 @@ pub struct Windows {
     pub ctx: Context,
     /// Whether one more window can be had.
     pub opens: Rc<Cell<bool>>,
+    /// Whether one that was made is found.
+    pub adopts: Rc<Cell<bool>>,
     desk: Rc<RefCell<Desk>>,
 }
 
@@ -179,6 +186,7 @@ impl Windows {
         Self {
             ctx,
             opens: Rc::new(Cell::new(true)),
+            adopts: Rc::new(Cell::new(true)),
             desk,
         }
     }
@@ -188,6 +196,7 @@ impl Windows {
         Box::new(FakeSystem {
             desk: Rc::clone(&self.desk),
             opens: Rc::clone(&self.opens),
+            adopts: Rc::clone(&self.adopts),
         })
     }
 

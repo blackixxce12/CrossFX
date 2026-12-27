@@ -4,7 +4,7 @@
 //! On Windows only: on Linux eframe's second window stays empty on some of the desktops there are
 //! (`ARCHITECTURE.md`, "no second window"), and the dialogs are drawn inside the main window,
 //! which grows for them. The same is done here for as long as the main window is up once a window
-//! for a dialog could not be had ([`OwnWindows::can_open`]).
+//! for a dialog could not be had ([`OwnWindows::refuse`]).
 //!
 //! [`Shell::show_window`] is the whole of it for a dialog: it says what the dialog is called, how
 //! large it is, and draws it. The rest is the same for all of them:
@@ -44,8 +44,9 @@ pub trait System {
     /// Whether one more window can be made and drawn in. eframe panics over one that cannot.
     fn can_open(&mut self) -> bool;
     /// `id` has just been made, hidden, with the title `title`, which no other window has: take
-    /// away what does not go with a dialog, and put it over the main window.
-    fn adopt(&mut self, id: ViewportId, title: &str);
+    /// away what does not go with a dialog, and put it over the main window. `false` when it is not
+    /// to be found.
+    fn adopt(&mut self, id: ViewportId, title: &str) -> bool;
     /// Keep `id` over `owner` from now on.
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId);
     /// Turn the keyboard to `id`.
@@ -157,16 +158,20 @@ impl OwnWindows {
             .retain(|event| !is_typed(event) && !matches!(event, egui::Event::MouseWheel { .. }));
     }
 
-    /// Ask once whether a window for one more dialog can be had. If not, every dialog is drawn
-    /// inside the main window from here on: one there and another in a window would have the one
-    /// under it answer.
+    /// Ask once whether a window for one more dialog can be had.
     fn can_open(&mut self) -> bool {
         let can = self.system.as_mut().is_some_and(|system| system.can_open());
         if !can {
-            log::warn!("the dialogs are drawn inside the main window");
-            self.refused = true;
+            self.refuse();
         }
         can
+    }
+
+    /// Every dialog is drawn inside the main window from here on: one there and another in a window
+    /// would have the one under it answer.
+    fn refuse(&mut self) {
+        log::warn!("the dialogs are drawn inside the main window");
+        self.refused = true;
     }
 
     /// The top one of the windows there were at the end of the last frame.
@@ -295,8 +300,15 @@ impl Shell<'_> {
             if window.adopted.is_none()
                 && let Some(system) = &mut self.windows.system
             {
-                system.adopt(id, &window.made_as);
-                window.adopted = Some(frame);
+                if system.adopt(id, &window.made_as) {
+                    window.adopted = Some(frame);
+                } else {
+                    self.windows.refuse();
+                }
+            }
+            if self.windows.refused {
+                // It goes unseen, with the first frame that does not call it.
+                return;
             }
             if !settled {
                 ctx.request_repaint_of(ViewportId::ROOT);
@@ -336,6 +348,10 @@ impl Shell<'_> {
             }
             self.hand.note(&ctx);
         });
+        if self.windows.refused {
+            ctx.request_repaint();
+            return Drawn::Inside;
+        }
         combo::set_popup_bounds(ctx, self.lists_hang_in);
         self.windows.drawn.push(window);
         Drawn::InWindow
@@ -444,10 +460,10 @@ impl System for Win32 {
         crossfx_app::win::dialog::can_open(self.main)
     }
 
-    fn adopt(&mut self, id: ViewportId, title: &str) {
-        if let Some(window) = crossfx_app::win::dialog::adopt(title, self.main) {
-            self.windows.push((id, window));
-        }
+    fn adopt(&mut self, id: ViewportId, title: &str) -> bool {
+        let window = crossfx_app::win::dialog::adopt(title, self.main);
+        self.windows.extend(window.map(|window| (id, window)));
+        window.is_some()
     }
 
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
@@ -790,6 +806,32 @@ mod tests {
             windows.frame(shell);
             assert!(shell.confirm.is_none());
         });
+    }
+
+    /// Windows' frame would be round it, and nothing would keep it over the main window.
+    #[test]
+    fn a_window_that_is_made_and_not_found_is_never_seen_and_the_question_is_asked_inside() {
+        for twice in [false, true] {
+            with_shell(|shell, windows| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                windows.adopts.set(false);
+                shell.confirm = Some(Confirm::ResetPresets);
+                windows.frame(shell);
+                for id in windows.children() {
+                    assert!(!windows.window(id).expect("there").visible);
+                }
+                assert!(!shell.windows.are_used());
+                windows.adopts.set(true);
+                windows.frame(shell);
+                assert!(windows.children().is_empty() && shell.confirm.is_some());
+                assert_eq!(windows.created().len(), 1);
+                windows.give(ROOT, [key(Key::Escape)]);
+                windows.frame(shell);
+                assert!(shell.confirm.is_none());
+            });
+        }
     }
 
     #[test]
