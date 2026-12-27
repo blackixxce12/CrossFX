@@ -433,20 +433,18 @@ impl<'a> DialogChrome<'a> {
         }
 
         let close = close_button_rect(title_bar);
-        let close_response = ui.interact(
-            hit_rect(close, crate::widgets::icon_button::MIN_HIT_SIZE),
-            id.with("close"),
-            Sense::click(),
-        );
+        let close_hit = hit_rect(close, crate::widgets::icon_button::MIN_HIT_SIZE);
+        let close_response = ui.interact(close_hit, id.with("close"), Sense::click());
         if close_response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         paint_close_glyph(ui.painter(), close, palette);
 
         let drag_started = if draggable {
-            // Everything but the close button drags the window (`FxWindow.cpp:339-358`).
+            // Everything but the close button drags the window (`FxWindow.cpp:339-358`): short of all
+            // the ✕ takes clicks in, for egui gives a press where the two overlap to the bar alone.
             let mut bar = title_bar;
-            bar.set_right(close.left());
+            bar.set_right(close_hit.left());
             ui.interact(bar, id.with("drag"), Sense::drag())
                 .drag_started()
         } else {
@@ -1285,9 +1283,14 @@ mod tests {
     fn a_click_on_the_close_button_of_every_dialog_closes_it_and_drags_nothing() {
         for (name, size, mut draw) in every_dialog() {
             let bar = title_bar_rect(Rect::from_min_size(Pos2::ZERO, size));
-            let close = close_button_rect(bar).shrink(0.5);
+            // All it takes clicks in, which is wider than what it draws.
+            let drawn = close_button_rect(bar);
+            let close = hit_rect(drawn, crate::widgets::icon_button::MIN_HIT_SIZE);
+            assert!(close.left() < drawn.left() - 4.0, "{close:?} {drawn:?}");
+            let close = close.shrink(0.5);
             let points = [
                 close.center(),
+                close.left_center(),
                 close.left_top(),
                 close.left_bottom(),
                 close.right_top(),
