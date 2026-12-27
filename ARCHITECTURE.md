@@ -3721,6 +3721,9 @@ small dialogs of Settings itself are still drawn inside Settings.
 - **The focus** goes to the top window, by `SetForegroundWindow`. eframe's own request makes up a
   press of Alt, which a row that records a keyboard shortcut would take for the user's; it is left for
   when Windows refuses the plain call, and by then no row records.
+- **The window under takes over.** Windows is sure to turn to the owner of a window that goes only if
+  that one is a `WS_POPUP`, which winit's are not: another program came to the front, over the main
+  window. So before a window goes with the user in it, the one under it is made active.
 - **Hiding to the tray** destroys them with the main window. Settings, the list of changes, import
   and export come up again over the next one; a calibration ends.
 - **When there is no window to be had.** Before each one is asked for, one like it is made and drawn

@@ -24,7 +24,7 @@ use windows::Win32::Graphics::OpenGL::{
     wglGetCurrentContext, wglGetCurrentDC, wglMakeCurrent,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow,
@@ -344,8 +344,8 @@ unsafe extern "system" fn dialog_window(
     }
 }
 
-/// Have Windows keep `window` over `owner`, minimise and bring it back with it, and turn to `owner`
-/// once `window` closes.
+/// Have Windows keep `window` over `owner`, and minimise and bring it back with it. It does not turn
+/// to `owner` once `window` goes: see [`hand_on`].
 ///
 /// Windows destroys a window together with its owner. The window must be given another before that
 /// one goes.
@@ -367,6 +367,25 @@ pub fn set_owner(window: Window, owner: Window) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+        }
+    }
+}
+
+/// The windows `gone` are about to be destroyed. If the user is in one of them, turn to `next` first.
+///
+/// Windows can be relied on to turn to the owner of an active window it destroys only if that window
+/// has the style `WS_POPUP`, which winit's have not. For others it may be another program's: so it
+/// was with Settings each time the list of changes had been open over them. That program then
+/// covers CrossFX's main window, which looks as if it had closed.
+///
+/// Nothing is taken from another program: while the user is in one, no window of this thread is
+/// active.
+pub fn hand_on(gone: &[Window], next: Window) {
+    // SAFETY: a plain query about this thread, and a change of its active window.
+    unsafe {
+        let active = GetActiveWindow();
+        if gone.iter().any(|window| window.raw() == active) {
+            let _ = SetActiveWindow(next.raw());
         }
     }
 }
@@ -396,14 +415,18 @@ pub fn is_program_active() -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
     use windows::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
         wglCreateContext, wglDeleteContext,
     };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-        ShowWindow,
+        GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, SW_HIDE, SW_SHOW, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, ShowWindow, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_WINDOWEDGE, WS_SYSMENU,
     };
     use winit::event_loop::ActiveEventLoop;
     use winit::platform::windows::WindowAttributesExtWindows as _;
@@ -710,6 +733,93 @@ pub(super) mod tests {
         }
         drop(other);
         dispatch();
+    }
+
+    /// On a desktop of the test's own, which nobody sees: windows are active there as they are on the
+    /// user's, and take nothing from it.
+    #[test]
+    fn the_window_under_one_that_goes_is_active_before_it_does() {
+        // A thread keeps its desktop for as long as it has windows.
+        let test = std::thread::spawn(|| {
+            // SAFETY: a name that outlives the call; the desktop is this thread's, which ends with
+            // it, and is closed after its windows are gone.
+            unsafe {
+                let name = wide(format!("crossfx-test-{}", std::process::id()));
+                let name = PCWSTR(name.as_ptr());
+                let all = GENERIC_ALL.0;
+                let desktop = CreateDesktopW(name, None, None, DESKTOP_CONTROL_FLAGS(0), all, None)
+                    .expect("a desktop");
+                SetThreadDesktop(desktop).expect("this thread's");
+                the_activation_goes_to_the_window_under();
+                let _ = CloseDesktop(desktop);
+            }
+        });
+        test.join().expect("the test's thread");
+    }
+
+    fn the_activation_goes_to_the_window_under() {
+        // The styles of winit's, `WS_POPUP` not among them.
+        let make = |over: Option<Window>| {
+            let style = WS_CAPTION | WS_SYSMENU | WS_CLIPSIBLINGS;
+            let (none, class) = (PCWSTR::null(), w!("STATIC"));
+            // SAFETY: a system class, no parent and no parameter: a window of this thread's.
+            let window = unsafe {
+                let ex = WS_EX_WINDOWEDGE;
+                CreateWindowExW(ex, class, none, style, 0, 0, 90, 90, None, None, None, None)
+            };
+            let window = Window(window.expect("a window").0 as isize);
+            if let Some(over) = over {
+                set_owner(window, over);
+            }
+            // SAFETY: a window of this thread's.
+            let _ = unsafe { ShowWindow(window.raw(), SW_SHOW) };
+            assert_eq!(active(), window.raw(), "as it comes up");
+            window
+        };
+        // SAFETY: a window of this thread's.
+        let destroy = |window: Window| unsafe { DestroyWindow(window.raw()) }.expect("destroyed");
+        let main = make(None);
+
+        // Where Windows would turn by itself is not the same every time: it has to be done before.
+        let go = |gone: &[Window], next: Window| {
+            hand_on(gone, next);
+            assert_eq!(active(), next.raw());
+            destroy(gone[0]);
+            assert!(!gone.iter().any(|&window| there(window)));
+            assert_eq!(active(), next.raw());
+        };
+
+        // One after another.
+        let settings = make(Some(main));
+        let changes = make(Some(settings));
+        go(&[changes], settings);
+        go(&[settings], main);
+
+        // Together: Windows destroys what the first one owns with it.
+        let settings = make(Some(main));
+        let changes = make(Some(settings));
+        go(&[settings, changes], main);
+
+        // The lower one alone: the user stays where they are.
+        let settings = make(Some(main));
+        let changes = make(Some(settings));
+        set_owner(changes, main);
+        hand_on(&[settings], main);
+        assert_eq!(active(), changes.raw());
+        go(&[settings], changes);
+
+        // The user is in a window that has nothing to do with it, and is left there.
+        let other = make(None);
+        hand_on(&[changes], main);
+        assert_eq!(active(), other.raw());
+        for window in [other, changes, main] {
+            destroy(window);
+        }
+    }
+
+    fn active() -> HWND {
+        // SAFETY: a plain query about this thread.
+        unsafe { GetActiveWindow() }
     }
 
     #[test]

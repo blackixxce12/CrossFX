@@ -17,6 +17,8 @@
 //! - **Only the top one answers**, as the original's modal ones do. The others, and the main window
 //!   but for what moves, minimises and hides it, get no clicks, no wheel and no keys; an Escape
 //!   pressed there is the top one's, and so is the focus once it comes there.
+//! - **Before one goes, the one under it takes over** ([`System::hand_on`]). Windows may turn to
+//!   another program instead, whose window then covers the main one.
 //! - **A window that loses the focus lets go** of whatever is held in it: Windows sends the button's
 //!   release to nobody then, and "Hold to compare" would hold for ever.
 //! - **The root draws them.** eframe calls a child's ui within the main window's, and only it asks
@@ -95,6 +97,9 @@ pub trait System {
     /// Turn the keyboard to `id`, and say whether it went there: Windows may leave it to the
     /// program the user is in.
     fn focus(&mut self, id: ViewportId) -> bool;
+    /// The windows `gone` are about to go: if the user is in one of them, turn to `next`. Windows
+    /// may turn to another program's window, and leave the main one under it.
+    fn hand_on(&mut self, gone: &[ViewportId], next: ViewportId);
     /// The window `id` is about to go.
     fn forget(&mut self, id: ViewportId);
     /// Whether the user is in one of CrossFX's windows.
@@ -528,8 +533,16 @@ impl Shell<'_> {
             }
             under = window.id;
         }
-        for window in &gone {
-            system.forget(window.id);
+        if !gone.is_empty() {
+            // To the top one of those the user sees, or to the main window.
+            let mut seen = windows.standing.iter().rev();
+            let next = (seen.find(|window| window.shown.is_some()))
+                .map_or(ViewportId::ROOT, |window| window.id);
+            let gone: Vec<_> = gone.iter().map(|window| window.id).collect();
+            system.hand_on(&gone, next);
+            for id in gone {
+                system.forget(id);
+            }
         }
 
         let Some((top, lower)) = windows.standing.split_last() else {
@@ -636,6 +649,13 @@ impl System for Win32 {
 
     fn focus(&mut self, id: ViewportId) -> bool {
         self.window(id).is_some_and(crossfx_app::win::dialog::focus)
+    }
+
+    fn hand_on(&mut self, gone: &[ViewportId], next: ViewportId) {
+        let gone: Vec<_> = gone.iter().filter_map(|&id| self.window(id)).collect();
+        if let Some(next) = self.window(next) {
+            crossfx_app::win::dialog::hand_on(&gone, next);
+        }
     }
 
     fn forget(&mut self, id: ViewportId) {

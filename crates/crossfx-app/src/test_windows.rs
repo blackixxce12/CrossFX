@@ -19,7 +19,8 @@
 //! and every window is at (0, 0). A new window starts on its parent's display unless the test says
 //! otherwise ([`Windows::open_at_scale`]), as in eframe it starts where Windows puts it. What
 //! CrossFX asks of Windows itself is [`Windows::system`]'s, and a window that goes before one it
-//! owns is a failure, since Windows would take that one along. egui's own way of doing without child
+//! owns is a failure, since Windows would take that one along. One that goes with the focus leaves
+//! it to another program. egui's own way of doing without child
 //! windows (`embed_viewports`) would not do: it adds a frame of its own, and the input stays the
 //! root's.
 
@@ -177,6 +178,14 @@ impl System for FakeSystem {
             desk.focus(Some(id));
         }
         !held
+    }
+
+    fn hand_on(&mut self, gone: &[ViewportId], next: ViewportId) {
+        let mut desk = self.desk.borrow_mut();
+        if gone.iter().any(|&id| desk.window(id).focused) {
+            assert!(desk.window(next).visible, "Windows gives it no focus");
+            desk.focus(Some(next));
+        }
     }
 
     fn forget(&mut self, _: ViewportId) {}
@@ -503,7 +512,12 @@ impl Desk {
             self.next_frame = delays.min().unwrap_or(Duration::MAX);
         }
         output.drop_without_applying_deltas();
-        self.windows.retain(|window| left.contains_key(&window.id));
+        let goes = |window: &Window| !left.contains_key(&window.id);
+        if self.windows.iter().any(|it| it.focused && goes(it)) {
+            // Windows may turn to another program, whatever the window was over (`win::dialog`).
+            self.focus(None);
+        }
+        self.windows.retain(|window| !goes(window));
         for window in &self.windows {
             assert!(
                 window.owner.is_none_or(|owner| left.contains_key(&owner)),

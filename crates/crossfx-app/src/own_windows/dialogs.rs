@@ -625,6 +625,73 @@ fn each_way_out_of_settings_and_of_the_list_of_changes_closes_that_one_alone() {
     }
 }
 
+/// Windows leaves it to another program, whose window then covers the main one: closing the list of
+/// changes and then Settings looked like CrossFX closing itself.
+#[test]
+fn the_focus_goes_to_the_window_under_each_that_closes() {
+    let stacks: [&[Pane]; 6] = [
+        &[Pane::Settings, Pane::Changelog],
+        &[Pane::Settings, Pane::Calibration, Pane::Question],
+        &[Pane::Settings, Pane::OutputCalibration, Pane::Question],
+        &[Pane::Import, Pane::ImportBox],
+        &[Pane::Export, Pane::ExportBox],
+        &[
+            Pane::Settings,
+            Pane::Import,
+            Pane::ImportBox,
+            Pane::Question,
+        ],
+    ];
+    let ways = ["✕", "Escape", "Alt+F4"];
+    for (stack, way) in stacks.into_iter().flat_map(|it| ways.map(|way| (it, way))) {
+        for twice in [false, true] {
+            with_devices(|shell, windows, _| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                let mut up: Vec<_> = (stack.iter())
+                    .map(|&pane| (pane, bring_up(shell, windows, pane)))
+                    .collect();
+                while let Some(&(pane, id)) = up.last() {
+                    match way {
+                        "✕" => windows.click(shell, id, cross(size(windows, id))),
+                        "Escape" => windows.give(id, [key(Key::Escape)]),
+                        _ => windows.close(id),
+                    }
+                    // The export goes with the box over it, one frame later.
+                    for _ in 0..5 {
+                        windows.frame(shell);
+                    }
+                    let case = format!("{stack:?}, {pane:?}, {way}, twice: {twice}");
+                    assert!(windows.window(id).is_none(), "{case}");
+                    up.retain(|&(pane, _)| shell.is_open(pane));
+                    let under = up.last().map_or(ROOT, |&(_, id)| id);
+                    assert!(windows.window(under).expect("there").focused, "{case}");
+                }
+                assert!(!windows.closed());
+            });
+        }
+    }
+}
+
+#[test]
+fn windows_that_go_together_leave_the_focus_to_the_main_one_and_take_it_from_no_other_program() {
+    for elsewhere in [false, true] {
+        with_devices(|shell, windows, _| {
+            bring_up(shell, windows, Pane::Settings);
+            bring_up(shell, windows, Pane::Changelog);
+            if elsewhere {
+                windows.focus(None);
+            }
+            (shell.settings, shell.changelog) = (None, false);
+            windows.frame(shell);
+            assert!(windows.children().is_empty());
+            let main = windows.window(ROOT).expect("there");
+            assert_eq!(main.focused, !elsewhere);
+        });
+    }
+}
+
 #[test]
 fn each_way_out_of_the_microphones_calibration_lets_the_microphone_go() {
     for twice in [false, true] {
