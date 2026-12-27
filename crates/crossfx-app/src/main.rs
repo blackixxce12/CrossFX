@@ -1379,7 +1379,7 @@ fn with_own_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
 ///
 /// Hiding to the tray destroys the window (see the module docs); the next window takes these
 /// back, so hiding and showing again looks the way it does in the original, whose window is only
-/// hidden. The hamburger menu is not kept — a popup closes with its window — and neither is the
+/// hidden. On Windows the dialogs' own windows go with it and come up anew over the next one. The hamburger menu is not kept — a popup closes with its window — and neither is the
 /// calibration wizard, whose run [`Runtime::run_window`] cancels rather than holding the
 /// microphone for a window that is not there.
 #[derive(Default)]
@@ -1572,7 +1572,8 @@ fn on_wayland() -> bool {
 /// What `--show`, a bare relaunch or D-Bus `Show()` does to the window there is ([`show_action`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShowAction {
-    /// Raise it: `ViewportCommand::Focus`.
+    /// Raise it, or the dialog that is over it in a window of its own: `ViewportCommand::Focus`,
+    /// where [`OwnWindows::raise`] does not do.
     Focus,
     /// Take it out of the minimised state, then raise it (X11).
     Restore,
@@ -1781,7 +1782,12 @@ impl<'a> Shell<'a> {
         }
         if shows(request, self.minimised) {
             match show_action(self.minimised, on_wayland()) {
-                ShowAction::Focus => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+                ShowAction::Focus => {
+                    if !self.windows.raise() {
+                        // A dialog over it has the focus from it (`Shell::settle_windows`).
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
                 ShowAction::Restore => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

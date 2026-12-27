@@ -1057,6 +1057,242 @@ fn a_row_records_keys_only_while_settings_have_the_focus_and_nothing_over_them()
     });
 }
 
+/// Ask for the window as the tray's Open and a second start of CrossFX do.
+fn show(shell: &mut Shell<'_>, windows: &Windows) {
+    let (tray, commands) = crossbeam_channel::unbounded();
+    shell.rt.tray_rx = commands;
+    (tray.send(crossfx_app::tray::TrayCommand::Open)).expect("heard");
+    windows.frame(shell);
+}
+
+/// winit makes up a press of Alt to raise a window that is not in front, and Settings are.
+#[cfg(windows)]
+#[test]
+fn the_window_asked_for_while_a_row_records_makes_up_no_key_and_the_row_goes_on() {
+    with_devices(|shell, windows, _| {
+        shell.rt.app.serve_no_hotkeys_for_tests();
+        let id = bring_up(shell, windows, Pane::Settings);
+        shell.settings.as_mut().expect("open").tab = SettingsTab::General;
+        let row = crossfx_core::hotkeys::HotkeyCommand::ALL[0];
+        shell.rt.app.record_hotkey(row);
+        windows.frame(shell);
+        windows.take_commands(ROOT);
+        for _ in 0..2 {
+            show(shell, windows);
+            windows.frame(shell);
+            assert!(
+                !windows
+                    .take_commands(ROOT)
+                    .contains(&ViewportCommand::Focus)
+            );
+            assert!(windows.window(id).expect("there").focused);
+            assert!(shell.rt.app.recording_hotkey().is_some());
+        }
+    });
+}
+
+#[test]
+fn the_window_asked_for_from_another_program_gives_the_focus_to_the_top_dialog() {
+    for locked in [false, true] {
+        for over in [Pane::Calibration, Pane::Question] {
+            with_devices(|shell, windows, _| {
+                bring_up(shell, windows, Pane::Settings);
+                let top = bring_up(shell, windows, over);
+                windows.focus(None);
+                windows.frame(shell);
+                windows.locked.set(locked);
+                windows.take_commands(ROOT);
+                show(shell, windows);
+                // Only where nothing else brings it to the front.
+                let asked = windows
+                    .take_commands(ROOT)
+                    .contains(&ViewportCommand::Focus);
+                assert_eq!(asked, locked, "{over:?}");
+                windows.frame(shell);
+                assert!(windows.window(top).expect("there").focused, "{over:?}");
+                assert!(shell.is_open(over) && shell.settings.is_some());
+            });
+        }
+    }
+}
+
+/// With no dialog it is as it was.
+#[test]
+fn the_window_asked_for_with_nothing_over_it_gets_the_focus_itself() {
+    with_devices(|shell, windows, _| {
+        windows.focus(None);
+        windows.frame(shell);
+        windows.take_commands(ROOT);
+        show(shell, windows);
+        assert!(
+            windows
+                .take_commands(ROOT)
+                .contains(&ViewportCommand::Focus)
+        );
+        assert!(windows.window(ROOT).expect("there").focused);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_minimised_window_asked_for_comes_back_with_its_dialogs_and_the_top_one_has_the_focus() {
+    with_devices(|shell, windows, _| {
+        let settings = bring_up(shell, windows, Pane::Settings);
+        let top = bring_up(shell, windows, Pane::Changelog);
+        windows.focus(None);
+        windows.minimise(ROOT, true);
+        for _ in 0..3 {
+            windows.frame(shell);
+        }
+        assert!(shell.minimised);
+        show(shell, windows);
+        assert!(!windows.window(ROOT).expect("there").minimised);
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(windows.window(top).expect("there").focused);
+        assert_eq!(windows.children(), [settings, top]);
+        assert_eq!(windows.created(), [settings, top]);
+        assert!(!windows.window(top).expect("there").shapes.is_empty());
+    });
+}
+
+/// Hide the window, or have it fail, and bring up the next one. `test` is given both ends.
+fn hidden_and_shown(
+    fails: bool,
+    before: impl FnOnce(&mut Shell<'_>, &Windows),
+    meanwhile: impl FnOnce(&mut Runtime),
+    after: impl FnOnce(&mut Shell<'_>, &Windows),
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut rt, _engine) = runtime(dir.path());
+    let size = crossfx_ui::window_size(rt.app.state.view);
+    let windows = Windows::new(size);
+    let mut first = shell(&mut rt, &windows);
+    windows.frame(&mut first);
+    before(&mut first, &windows);
+    windows.close(ROOT);
+    windows.frame(&mut first);
+    assert!(windows.closed());
+    drop(first);
+    if fails {
+        assert!(rt.window_failed(&"no window", true));
+    } else {
+        rt.window_closed(true);
+    }
+    meanwhile(&mut rt);
+    let windows = Windows::new(size);
+    let mut second = shell(&mut rt, &windows);
+    windows.frame(&mut second);
+    assert!(windows.children().is_empty(), "the main window comes first");
+    windows.frame(&mut second);
+    after(&mut second, &windows);
+}
+
+#[test]
+fn a_window_hidden_or_failed_and_shown_again_has_its_dialogs_over_it_in_order() {
+    for fails in [false, true] {
+        let (answer, picker) = crossbeam_channel::bounded(1);
+        let folder = std::path::PathBuf::from("presets");
+        let answered = folder.clone();
+        hidden_and_shown(
+            fails,
+            |shell, windows| {
+                bring_up(shell, windows, Pane::Settings);
+                shell.settings.as_mut().expect("open").tab = SettingsTab::Appearance;
+                bring_up(shell, windows, Pane::Changelog);
+                bring_up(shell, windows, Pane::Import);
+                shell.folder_picker = Some(picker);
+                bring_up(shell, windows, Pane::ImportBox);
+                shell
+                    .pending_confirms
+                    .push_back(Confirm::RemoveDriverShared);
+                windows.frame(shell);
+                assert_eq!(windows.children().len(), 4, "one at a time");
+            },
+            |rt| {
+                // The picker is a window of its own thread's, and outlives this one.
+                (answer.send(Some(answered))).expect("waited for");
+                rt.tick();
+            },
+            |shell, windows| {
+                let panes = [
+                    Pane::Settings,
+                    Pane::Changelog,
+                    Pane::Import,
+                    Pane::ImportBox,
+                ];
+                let ids = panes.map(|pane| own(shell, pane));
+                assert_eq!(windows.children(), ids);
+                let mut under = ROOT;
+                for id in ids {
+                    let window = windows.window(id).expect("there");
+                    assert!(window.visible);
+                    assert_eq!(window.owner, Some(under));
+                    assert_eq!(window.builder.active, Some(id == ids[3]));
+                    under = id;
+                }
+                let tab = shell.settings.as_ref().map(|it| it.tab);
+                assert_eq!(tab, Some(SettingsTab::Appearance));
+                let import = shell.import.as_ref().expect("open");
+                assert_eq!(import.folder.as_ref(), Some(&folder));
+                // The question that waited comes up once nothing is before it.
+                shell.import = None;
+                shell.changelog = false;
+                windows.frame(shell);
+                windows.frame(shell);
+                assert_eq!(shell.confirm, Some(Confirm::RemoveDriverShared));
+                let question = windows.window(own(shell, Pane::Question)).expect("there");
+                assert_eq!(question.owner, Some(ids[0]));
+            },
+        );
+    }
+}
+
+/// A display driver that would not have one more window may well do so later.
+#[test]
+fn dialogs_drawn_inside_for_want_of_a_window_are_in_windows_again_the_next_time() {
+    hidden_and_shown(
+        false,
+        |shell, windows| {
+            windows.opens.set(false);
+            open(shell, Pane::Settings);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(windows.children().is_empty() && !shell.windows.are_used());
+        },
+        |_| {},
+        |shell, windows| {
+            assert_eq!(windows.children(), [own(shell, Pane::Settings)]);
+        },
+    );
+}
+
+/// A start in the tray that found no tray, with Settings asked for meanwhile.
+#[cfg(windows)]
+#[test]
+fn a_window_that_starts_minimised_brings_its_dialogs_up_as_it_is_brought_back() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut rt, _engine) = runtime(dir.path());
+    rt.start_minimised = true;
+    rt.settings_requested = true;
+    let windows = Windows::new(crossfx_ui::window_size(rt.app.state.view));
+    windows.focus(None);
+    let mut shell = shell(&mut rt, &windows);
+    for _ in 0..4 {
+        windows.frame(&mut shell);
+        assert!(windows.children().is_empty() && shell.settings.is_some());
+    }
+    assert!(windows.window(ROOT).expect("there").minimised);
+    windows.minimise(ROOT, false);
+    windows.focus(Some(ROOT));
+    for _ in 0..3 {
+        windows.frame(&mut shell);
+    }
+    let settings = own(&shell, Pane::Settings);
+    let window = windows.window(settings).expect("there");
+    assert!(window.visible && window.focused);
+}
+
 #[test]
 fn device_effects_are_read_whenever_settings_get_the_focus_and_no_more() {
     let read = |engine: &FakeEngine| {

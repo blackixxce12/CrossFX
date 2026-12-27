@@ -27,11 +27,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -360,10 +360,16 @@ pub fn set_owner(window: Window, owner: Window) {
 
 /// Turn the keyboard to `window`. winit's own way would do more: it makes up a press of Alt, which
 /// a row that records a shortcut would take for the user's.
-pub fn focus(window: Window) {
-    // SAFETY: a plain call. Windows allows it to the program the user is in, and only then is it
-    // asked for.
-    let _ = unsafe { SetForegroundWindow(window.raw()) };
+///
+/// Returns whether it went there. Windows allows it to the program the user is in, to one whose tray
+/// icon was just clicked, and to one another program has let ([`super::pipe`]).
+pub fn focus(window: Window) -> bool {
+    // SAFETY: a plain call and a plain query. The first may answer yes for a button that only
+    // flashes on the taskbar.
+    unsafe {
+        let _ = SetForegroundWindow(window.raw());
+        GetForegroundWindow() == window.raw()
+    }
 }
 
 /// Whether the user is in one of the GUI thread's windows. Windows moves this from one of them to

@@ -92,8 +92,9 @@ pub trait System {
     /// `id` has just grown, downwards as windows do: move it up by what of it is past the bottom of
     /// its display.
     fn keep_in_sight(&mut self, id: ViewportId);
-    /// Turn the keyboard to `id`.
-    fn focus(&mut self, id: ViewportId);
+    /// Turn the keyboard to `id`, and say whether it went there: Windows may leave it to the
+    /// program the user is in.
+    fn focus(&mut self, id: ViewportId) -> bool;
     /// The window `id` is about to go.
     fn forget(&mut self, id: ViewportId);
     /// Whether the user is in one of CrossFX's windows.
@@ -223,6 +224,15 @@ impl OwnWindows {
     fn refuse(&mut self) {
         log::warn!("the dialogs are drawn inside the main window");
         self.refused = true;
+    }
+
+    /// Bring the top dialog's window to the front with the keyboard, for `--show` and the like, and
+    /// say whether it is there now. egui's own request to the main window, for when it is not, makes
+    /// up a press of Alt, and a row of Settings that records a shortcut would take that for the
+    /// user's. One records only while the user is in it, and then this does not fail.
+    pub fn raise(&mut self) -> bool {
+        let top = self.standing.last().filter(|top| top.shown.is_some());
+        (top.zip(self.system.as_mut())).is_some_and(|(top, system)| system.focus(top.id))
     }
 
     /// Whether there are windows of dialogs.
@@ -624,10 +634,8 @@ impl System for Win32 {
         }
     }
 
-    fn focus(&mut self, id: ViewportId) {
-        if let Some(window) = self.window(id) {
-            crossfx_app::win::dialog::focus(window);
-        }
+    fn focus(&mut self, id: ViewportId) -> bool {
+        self.window(id).is_some_and(crossfx_app::win::dialog::focus)
     }
 
     fn forget(&mut self, id: ViewportId) {

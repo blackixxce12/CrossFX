@@ -130,6 +130,7 @@ struct FakeSystem {
     opens: Rc<Cell<bool>>,
     adopts: Rc<Cell<bool>>,
     asked_to_adopt: Rc<Cell<usize>>,
+    locked: Rc<Cell<bool>>,
 }
 
 impl System for FakeSystem {
@@ -168,10 +169,14 @@ impl System for FakeSystem {
         window.kept_in_sight.push(window.pixels.y);
     }
 
-    fn focus(&mut self, id: ViewportId) {
+    fn focus(&mut self, id: ViewportId) -> bool {
+        let held = self.locked.get() && !self.is_program_active();
         let mut desk = self.desk.borrow_mut();
         assert!(desk.window(id).visible, "Windows gives it no focus");
-        desk.focus(Some(id));
+        if !held {
+            desk.focus(Some(id));
+        }
+        !held
     }
 
     fn forget(&mut self, _: ViewportId) {}
@@ -194,6 +199,9 @@ pub struct Windows {
     pub adopts: Rc<Cell<bool>>,
     /// How often CrossFX has looked for one.
     pub asked_to_adopt: Rc<Cell<usize>>,
+    /// Whether Windows leaves the focus to another program that has it, for all CrossFX asks. What
+    /// winit does for [`ViewportCommand::Focus`] gets round that.
+    pub locked: Rc<Cell<bool>>,
     desk: Rc<RefCell<Desk>>,
 }
 
@@ -230,6 +238,7 @@ impl Windows {
             opens: Rc::new(Cell::new(true)),
             adopts: Rc::new(Cell::new(true)),
             asked_to_adopt: Rc::default(),
+            locked: Rc::default(),
             desk,
         }
     }
@@ -241,6 +250,7 @@ impl Windows {
             opens: Rc::clone(&self.opens),
             adopts: Rc::clone(&self.adopts),
             asked_to_adopt: Rc::clone(&self.asked_to_adopt),
+            locked: Rc::clone(&self.locked),
         })
     }
 
