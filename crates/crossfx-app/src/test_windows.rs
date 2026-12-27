@@ -51,6 +51,8 @@ pub struct Window {
     pub focused: bool,
     /// The window it is kept over, once CrossFX has said.
     pub owner: Option<ViewportId>,
+    /// The window it was put in the middle of as it was made.
+    pub placed_over: Option<ViewportId>,
     /// The heights it had, in pixels, as it was to be kept in sight.
     pub kept_in_sight: Vec<f32>,
     /// Every command it was sent and every change of its builder, oldest first, until
@@ -96,6 +98,7 @@ impl Window {
             minimised: false,
             focused: false,
             owner: None,
+            placed_over: None,
             kept_in_sight: Vec::new(),
             commands: Vec::new(),
             deferred: Vec::new(),
@@ -134,7 +137,7 @@ impl System for FakeSystem {
         self.opens.get()
     }
 
-    fn adopt(&mut self, id: ViewportId, title: &str) -> bool {
+    fn adopt(&mut self, id: ViewportId, title: &str, over: ViewportId) -> bool {
         self.asked_to_adopt.set(self.asked_to_adopt.get() + 1);
         if !self.adopts.get() {
             return false;
@@ -144,13 +147,14 @@ impl System for FakeSystem {
         assert_eq!(desk.windows.iter().filter(called).count(), 1, "{title}");
         let main = desk.window(ViewportId::ROOT);
         assert!(!main.minimised, "there is no place over it");
-        let scale = main.scale;
+        assert!(desk.window(over).visible || over == ViewportId::ROOT);
+        let scale = desk.window(over).scale;
         let window = desk.window(id);
         assert_eq!(window.builder.title.as_deref(), Some(title));
         assert!(!window.visible, "it was seen where Windows had put it");
         window.pixels = (window.pixels * scale / window.scale).round();
         window.scale = scale;
-        window.owner = Some(ViewportId::ROOT);
+        window.placed_over = Some(over);
         true
     }
 

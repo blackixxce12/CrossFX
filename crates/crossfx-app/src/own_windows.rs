@@ -72,9 +72,9 @@ pub trait System {
     /// Whether one more window can be made and drawn in. eframe panics over one that cannot.
     fn can_open(&mut self) -> bool;
     /// `id` has just been made, hidden, with the title `title`, which no other window has: take
-    /// away what does not go with a dialog, and put it over the main window. `false` when it is not
-    /// to be found.
-    fn adopt(&mut self, id: ViewportId, title: &str) -> bool;
+    /// away what does not go with a dialog, and put it in the middle of `over`. `false` when it is
+    /// not to be found.
+    fn adopt(&mut self, id: ViewportId, title: &str, over: ViewportId) -> bool;
     /// Keep `id` over `owner` from now on.
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId);
     /// `id` has just grown, downwards as windows do: move it up by what of it is past the bottom of
@@ -384,14 +384,19 @@ impl Shell<'_> {
         let on_top = self.windows.standing.is_empty() && !covered;
         // Pressed elsewhere. To be given once, for this may be drawn twice.
         let mut escape = on_top && std::mem::take(&mut self.windows.escape);
-        let main_scale = ctx.native_pixels_per_point();
+        // It comes up in the middle of the one under it, which the user may have moved, to another
+        // display too; not of one that is itself being put in its place in this frame.
+        let below = (self.windows.drawn.last())
+            .filter(|window| window.shown.is_some_and(|shown| shown < frame))
+            .map_or(ViewportId::ROOT, |window| window.id);
+        let scale_below = ctx.input_for(below, |input| input.viewport().native_pixels_per_point);
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
             let scale = Some(ctx.pixels_per_point());
-            // Made on a display of another scale than the main window's, it is moved there now, and
+            // Made on a display of another scale than the one it goes to, it is moved there now, and
             // its next frame is the first of the right size.
             let adopted = window.adopted.is_some_and(|adopted| adopted < frame);
-            let settled = adopted || ctx.native_pixels_per_point() == main_scale;
+            let settled = adopted || ctx.native_pixels_per_point() == scale_below;
             if window.scale.is_some() && window.scale != scale {
                 // On a display of another scale, or zoomed: the size goes out again.
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -401,7 +406,7 @@ impl Shell<'_> {
                 && !self.windows.refused
                 && let Some(system) = &mut self.windows.system
             {
-                if system.adopt(id, &window.made_as) {
+                if system.adopt(id, &window.made_as, below) {
                     window.adopted = Some(frame);
                 } else {
                     self.windows.refuse();
@@ -584,8 +589,9 @@ impl System for Win32 {
         crossfx_app::win::dialog::can_open(self.main)
     }
 
-    fn adopt(&mut self, id: ViewportId, title: &str) -> bool {
-        let window = crossfx_app::win::dialog::adopt(title, self.main);
+    fn adopt(&mut self, id: ViewportId, title: &str, over: ViewportId) -> bool {
+        let over = self.window(over).unwrap_or(self.main);
+        let window = crossfx_app::win::dialog::adopt(title, over);
         self.windows.extend(window.map(|window| (id, window)));
         window.is_some()
     }

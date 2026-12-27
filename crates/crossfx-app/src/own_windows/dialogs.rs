@@ -286,6 +286,53 @@ fn settings_that_come_later_stand_under_the_question_that_is_there() {
     });
 }
 
+/// Settings can be moved away from the main window, and to another display.
+#[test]
+fn each_window_comes_up_over_the_one_under_it_and_on_its_display() {
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, false);
+            }
+            let settings = bring_up(shell, windows, Pane::Settings);
+            let placed = |id| windows.window(id).expect("there").placed_over;
+            assert_eq!(placed(settings), Some(ROOT));
+            windows.set_scale(settings, 1.5);
+            windows.frame(shell);
+            // eframe makes it at the main window's scale, and it goes to Settings'.
+            open(shell, Pane::Calibration);
+            windows.frame(shell);
+            let wizard = own(shell, Pane::Calibration);
+            assert_eq!(placed(wizard), Some(settings));
+            let window = || windows.window(wizard).expect("there");
+            assert!(!window().visible, "not of its size yet");
+            windows.frame(shell);
+            assert!(window().visible);
+            assert_eq!(window().pixels, (vec2(410.0, 277.0) * 1.5).round());
+        });
+    }
+}
+
+/// None of them is where it is to be when the next is put in its place.
+#[cfg(windows)]
+#[test]
+fn windows_that_come_up_together_all_do_over_the_main_one() {
+    with_devices(|shell, windows, _| {
+        windows.minimise(ROOT, true);
+        windows.frame(shell);
+        open(shell, Pane::Settings);
+        open(shell, Pane::Question);
+        windows.frame(shell);
+        windows.minimise(ROOT, false);
+        windows.frame(shell);
+        windows.frame(shell);
+        for pane in [Pane::Settings, Pane::Question] {
+            let window = windows.window(own(shell, pane)).expect("there");
+            assert_eq!(window.placed_over, Some(ROOT), "{pane:?}");
+        }
+    });
+}
+
 type Out<'a> = &'a dyn Fn(&mut Shell<'_>, &Windows, ViewportId);
 
 /// Every way out of a wizard's window, by which nothing it plays or listens to goes on.

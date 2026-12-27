@@ -146,12 +146,12 @@ fn can_draw_in(window: HWND, main: HWND) -> windows::core::Result<()> {
 }
 
 /// Take in the window eframe made with the title `title`, hidden so far: no button on the taskbar,
-/// no frame of Windows', and in the middle of `main`, whole on its display. `None` when there is no
+/// no frame of Windows', and in the middle of `over`, whole on its display. `None` when there is no
 /// such window.
 ///
 /// Its place is set here, and changed afterwards only by [`keep_in_sight`].
 #[must_use]
-pub fn adopt(title: &str, main: Window) -> Option<Window> {
+pub fn adopt(title: &str, over: Window) -> Option<Window> {
     let title = wide(title);
     // SAFETY: a NUL-terminated string that outlives the call, and plain queries.
     let found = unsafe {
@@ -194,24 +194,24 @@ pub fn adopt(title: &str, main: Window) -> Option<Window> {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    place(window, main.raw());
+    place(window, over.raw());
     Some(Window(window.0 as isize))
 }
 
-/// Put `window` in the middle of `main`, but whole on the display `main` is on.
-fn place(window: HWND, main: HWND) {
+/// Put `window` in the middle of `over`, but whole on the display `over` is on.
+fn place(window: HWND, over: HWND) {
     // SAFETY: plain queries, writing to locals that outlive them, and a move of a window of this
     // thread's.
     unsafe {
-        if IsIconic(main).as_bool() {
+        if IsIconic(over).as_bool() {
             // It has no place to be in the middle of.
             return;
         }
-        let mut over = RECT::default();
-        let Some(work) = work_area(main) else {
+        let mut under = RECT::default();
+        let Some(work) = work_area(over) else {
             return;
         };
-        if GetWindowRect(main, &raw mut over).is_err() {
+        if GetWindowRect(over, &raw mut under).is_err() {
             return;
         }
         // Twice: on a display of another scale the window takes another size as it arrives.
@@ -224,7 +224,7 @@ fn place(window: HWND, main: HWND) {
                 cx: own.right - own.left,
                 cy: own.bottom - own.top,
             };
-            let at = middle(&over, size, &work);
+            let at = middle(&under, size, &work);
             let _ = SetWindowPos(
                 window,
                 None,
