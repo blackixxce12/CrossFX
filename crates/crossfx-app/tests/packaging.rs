@@ -689,7 +689,7 @@ fn files_under(dir: &str) -> Vec<String> {
 }
 
 #[test]
-fn debian_copyright_gives_the_fonts_and_the_vendored_rnnoise_the_licences_they_carry() {
+fn debian_copyright_gives_the_fonts_and_the_vendored_crates_the_licences_they_carry() {
     let copyright = text(repo().join("packaging/debian/copyright"));
     let paragraphs = dep5(&copyright);
 
@@ -702,6 +702,9 @@ fn debian_copyright_gives_the_fonts_and_the_vendored_rnnoise_the_licences_they_c
     };
     for path in files_under("crates/crossfx-rnnoise") {
         expect(&path, "BSD-3-Clause");
+    }
+    for path in files_under("crates/sonora-aec3") {
+        expect(&path, "BSD-3-Clause-WebRTC");
     }
     for path in files_under("assets/fonts") {
         let name = path.rsplit('/').next().expect("a file name");

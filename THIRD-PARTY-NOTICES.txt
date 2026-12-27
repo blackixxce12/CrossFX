@@ -10857,7 +10857,7 @@ Text 150 of 202
 
 Crates:
   sonora 0.3.0 (LICENSE)
-  sonora-aec3 0.3.0 (LICENSE of sonora 0.3.0)
+  sonora-aec3 0.3.0 (LICENSE)
   sonora-agc2 0.3.0 (LICENSE)
   sonora-common-audio 0.3.0 (LICENSE)
   sonora-fft 0.3.0 (LICENSE)

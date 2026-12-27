@@ -14,6 +14,7 @@ members = [
     "crates/crossfx-driver-setup",
     "crates/crossfx-msi-actions",
     "crates/crossfx-apo-setup",
+    "crates/sonora-aec3",
 ]
 
 [workspace.package]
@@ -149,3 +150,11 @@ opt-level = 2
 # sample by sample, which an unoptimised test build takes over a minute for.
 [profile.dev.package.crossfx-aec]
 opt-level = 2
+
+[profile.dev.package.sonora-aec3]
+opt-level = 2
+
+# The echo canceller inside `sonora`, vendored so that its delay estimate can be changed
+# (`crates/sonora-aec3/README.md`). `apo/Cargo.toml` has the same.
+[patch.crates-io]
+sonora-aec3 = { path = "crates/sonora-aec3" }

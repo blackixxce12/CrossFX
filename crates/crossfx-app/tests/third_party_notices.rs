@@ -21,7 +21,8 @@
 //! helper and the `apo/` workspace's packages) for each build of a shipped binary ([`BUILDS`]),
 //! with the package selection that build uses and its Cargo.lock (the root workspace's and
 //! `apo/Cargo.lock` for the APO DLL); the
-//! workspace's own crates are left out, and a proc-macro crate that generates part of the code is
+//! workspace's own crates are left out, bar the changed copies of registry crates ([`VENDORED`]),
+//! and a proc-macro crate that generates part of the code is
 //! kept, with what it depends on. Each crate's texts are those its sources ship in the cargo
 //! registry: the files named `LICENSE*`, `COPYING*`, `NOTICE*`, `COPYRIGHT*` or `UNLICENSE*`,
 //! and every file of a `LICENSES` folder, in its top folder and in the folders below, those of
@@ -112,6 +113,14 @@ const SHIPPED: [&str; 6] = [
     "crossfx-apo-harness",
 ];
 
+/// The registry crates the tree has a changed copy of, which `[patch.crates-io]` puts in their
+/// place: their notices are given as those of the registry's crates are.
+const VENDORED: [&str; 1] = ["sonora-aec3"];
+
+fn vendored(name: &str) -> bool {
+    VENDORED.contains(&name)
+}
+
 /// The prefixes, in lower case, of the names of the files that carry a crate's licence or notice.
 const PREFIXES: [&str; 6] = [
     "license",
@@ -183,7 +192,8 @@ fn cargo(args: &[&str]) -> Vec<u8> {
 
 /// Every registry package of one workspace's lockfile (`manifest`: `None` the root
 /// workspace, `Some` another workspace's manifest), for every target, by `(name, version)`;
-/// workspace members and any other package that is not from a registry are left out.
+/// workspace members and any other package that is not from a registry are left out, the
+/// [`VENDORED`] ones aside.
 fn packages_in(manifest: Option<&str>) -> HashMap<(String, String), Krate> {
     let mut args = vec!["metadata", "--format-version", "1"];
     if let Some(manifest) = manifest {
@@ -195,7 +205,9 @@ fn packages_in(manifest: Option<&str>) -> HashMap<(String, String), Krate> {
         .as_array()
         .expect("packages")
         .iter()
-        .filter(|package| !package["source"].is_null())
+        .filter(|package| {
+            !package["source"].is_null() || package["name"].as_str().is_some_and(vendored)
+        })
         .map(|package| {
             let manifest = package["manifest_path"].as_str().expect("manifest_path");
             let krate = Krate {
@@ -222,7 +234,7 @@ fn packages_in(manifest: Option<&str>) -> HashMap<(String, String), Krate> {
 
 /// Every registry package of the root `Cargo.lock` and the APO workspace's `apo/Cargo.lock`,
 /// for every target, by `(name, version)`; workspace members and any other package that is not
-/// from a registry are left out.
+/// from a registry are left out, the [`VENDORED`] ones aside.
 fn packages() -> HashMap<(String, String), Krate> {
     let mut all = packages_in(None);
     for (key, krate) in packages_in(Some("apo/Cargo.toml")) {
@@ -305,13 +317,6 @@ const EXTRA: [(&str, &str); 4] = [
     ),
 ];
 
-/// Crates published without the licence file their project's other crates of the same version
-/// ship, as `(crate, sibling)`: `sonora-aec3` 0.3.0 has neither a `LICENSE` nor `authors`, while
-/// `sonora` 0.3.0, of the same repository and under the same BSD-3-Clause, ships the project's
-/// `LICENSE` (as `-agc2`, `-common-audio`, `-fft`, `-ns` and `-simd` do, byte for byte). The
-/// crate is listed with its sibling's top-level licence files, which the list's line names.
-const SIBLING: [(&str, &str); 1] = [("sonora-aec3", "sonora")];
-
 /// Notices of code a crate bundles whose own sources do not carry them, as `(crate, label,
 /// note, text)`: `sonora-fft` is a Rust port of the PFFFT (from FFTPACK) and Ooura FFTs that
 /// WebRTC bundles, and sonora's crates ship WebRTC's `LICENSE` without them. Their texts as
@@ -390,43 +395,6 @@ const OOURA: &str = r#"/*
  * commercial use) and without fee. Please refer to this package when you modify
  * this code.
  */"#;
-
-/// The top-level licence files of the sibling that stands in for `krate`'s ([`SIBLING`]), as
-/// `(name, text)`, the name saying whose they are; `None` for a crate with no sibling there.
-fn sibling_texts(
-    krate: &Krate,
-    crates: &BTreeMap<(String, String), Krate>,
-) -> Option<Vec<(String, String)>> {
-    let (_, sibling) = SIBLING.iter().find(|(name, _)| *name == krate.name)?;
-    let other = crates
-        .get(&(sibling.to_string(), krate.version.clone()))
-        .unwrap_or_else(|| {
-            panic!(
-                "{} stands in {sibling} {} for its licence file, which is not compiled in",
-                krate.label(),
-                krate.version
-            )
-        });
-    assert_eq!(
-        other.licence,
-        krate.licence,
-        "{} and {} are not under the same licence",
-        krate.label(),
-        other.label()
-    );
-    let texts: Vec<(String, String)> = texts_of(other)
-        .into_iter()
-        .filter(|(path, _)| !path.contains('/'))
-        .map(|(path, text)| (format!("{path} of {}", other.label()), text))
-        .collect();
-    assert!(
-        !texts.is_empty(),
-        "{}, which stands in for {}'s licence file, ships none",
-        other.label(),
-        krate.label()
-    );
-    Some(texts)
-}
 
 /// The standard text of the MIT licence, which follows the copyright line.
 const MIT: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -602,15 +570,11 @@ fn generate() -> String {
             .map(|(name, text)| (None, name, text))
             .collect();
         if !files.iter().any(|(_, name, _)| !name.contains('/')) {
-            if let Some(texts) = sibling_texts(krate, &crates) {
-                files.extend(texts.into_iter().map(|(name, text)| (None, name, text)));
-            } else {
-                files.extend(
-                    standard_texts(krate)
-                        .into_iter()
-                        .map(|(note, text)| (Some(note), "standard text".to_string(), text)),
-                );
-            }
+            files.extend(
+                standard_texts(krate)
+                    .into_iter()
+                    .map(|(note, text)| (Some(note), "standard text".to_string(), text)),
+            );
         }
         for (name, label, note, text) in BUNDLED {
             if name == krate.name {
@@ -877,9 +841,9 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         "zbus ",
         "ksni ",
         "Copyright (c) Emil Ernerfeldt",
-        // The echo canceller of the Windows build: sonora-aec3 ships no licence file and takes
-        // sonora's, and sonora-fft's ports of PFFFT/FFTPACK and of Ooura's FFT carry their notices.
-        "sonora-aec3 0.3.0 (LICENSE of sonora 0.3.0)",
+        // The echo canceller of the Windows build: sonora-aec3 is the tree's copy, and
+        // sonora-fft's ports of PFFFT/FFTPACK and of Ooura's FFT carry their notices.
+        "sonora-aec3 0.3.0 (LICENSE)",
         "sonora-fft 0.3.0 (bundled: PFFFT, after FFTPACK)",
         "sonora-fft 0.3.0 (bundled: Ooura's FFT)",
         "Julien Pommier",

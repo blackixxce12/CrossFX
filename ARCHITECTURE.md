@@ -111,9 +111,9 @@ The binary lands at `target/release/crossfx` and can be run straight from there.
 
 ## The crates
 
-The workspace has thirteen crates: eight make up the program, and five are for Windows alone, mostly
+The workspace has fourteen crates: nine make up the program, and five are for Windows alone, mostly
 the installers' and helpers' side (`crossfx-policy` is linked by the engine too). The dependencies
-point one way. `crossfx-core`, `crossfx-rnnoise`, `crossfx-aec` and `crossfx-policy` depend on no
+point one way. `crossfx-core`, `crossfx-rnnoise`, `sonora-aec3` and `crossfx-policy` depend on no
 other crate of the workspace; the rest build on `crossfx-core`.
 
 | Crate | What it is |
@@ -122,6 +122,7 @@ other crate of the workspace; the rest build on `crossfx-core`.
 | `crossfx-dsp` | the engine ported from the original: biquads, the graphic equalizer, the five effects, the limiter, the volume leveller, the spectrum, the voice chain; nothing allocates, locks or blocks once constructed |
 | `crossfx-rnnoise` | RNNoise, vendored from `nnnoiseless`, with an in-place reset and its band gains exposed (BSD-3-Clause) |
 | `crossfx-aec` | the echo canceller of the Windows microphone lane: WebRTC's AEC3 through `sonora`, a pure-Rust port (BSD-3-Clause, from crates.io), with only the canceller switched on |
+| `sonora-aec3` | the AEC3 inside `sonora`, vendored from crates.io under its own name for one change to its delay estimate (`crates/sonora-aec3/README.md`), and put in the registry crate's place by `[patch.crates-io]` in both workspaces (BSD-3-Clause) |
 | `crossfx-preset` | the `.fac` reader and writer, the TOML voice presets, the preset stores, the trash |
 | `crossfx-audio` | the audio backends: PipeWire on Linux (two lanes, per-application routes, echo cancellation), WASAPI on Windows (two lanes on a virtual device; the sound modes' facts, the default devices, the exclusive-mode back-off, the guard's lane duty, the FxSound endpoint's level rule, and the APO mode: facts probe, CAPX transport, path U and the lease/blobs writer) |
 | `crossfx-ui` | the egui front end: palettes, geometry, widgets, views and dialogs, among them the sound-mode and audio-input panes; it has no audio dependency and renders what it is handed |
@@ -3752,7 +3753,9 @@ package installs their text beside `LICENSE` (the `.deb` in its `copyright` file
 suppression in `crates/crossfx-rnnoise`, Joe Neeman's `nnnoiseless` port of Xiph's RNNoise with its
 model, is BSD-3-Clause (`COPYING.rnnoise`), and the Noto fallback faces and the Manrope interface
 faces are SIL OFL 1.1, each with its own notice (`OFL.noto`, from `assets/fonts/OFL.txt`, and
-`OFL.manrope`, from `assets/fonts/OFL-Manrope.txt`).
+`OFL.manrope`, from `assets/fonts/OFL-Manrope.txt`). `crates/sonora-aec3`, the changed
+copy of a registry crate, is BSD-3-Clause too; its notice stands in `THIRD-PARTY-NOTICES.txt` with
+those of the other `sonora` crates.
 
 The binary is also built from crates that `Cargo.lock` resolves from crates.io, and the Windows
 APO and helper from the crates of `apo/Cargo.lock` beside it, which are not in the tree. Each comes

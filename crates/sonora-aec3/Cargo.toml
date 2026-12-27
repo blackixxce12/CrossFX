@@ -1,0 +1,38 @@
+[package]
+name = "sonora-aec3"
+# The version it was vendored from: `[patch.crates-io]` puts it in the registry crate's place.
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.91"
+# BSD-3-Clause, not the workspace's AGPL: this is `sonora-aec3` 0.3.0, the echo canceller of the
+# `sonora` project (a pure-Rust port of WebRTC's AEC3), vendored with the project's `LICENSE`. See
+# README.md for what was changed and why; every change is marked `// crossfx:` in the source.
+license = "BSD-3-Clause"
+repository = "https://github.com/dignifiedquire/sonora"
+description = "WebRTC's AEC3 as a pure-Rust port (vendored sonora-aec3 0.3.0)"
+publish = false
+
+[dependencies]
+sonora-common-audio = "0.3.0"
+sonora-fft = "0.3.0"
+sonora-simd = "0.3.0"
+
+# As upstream sets them, and `needless_range_loop`, which its code has and newer versions of clippy
+# find in it.
+[lints.clippy]
+absolute_paths = "warn"
+needless_range_loop = "allow"
+allow_attributes_without_reason = "warn"
+approx_constant = "allow"
+excessive_precision = "allow"
+manual_let_else = "warn"
+mod_module_files = "deny"
+or_fun_call = "warn"
+unused_async = "warn"
+use_self = "warn"
+
+[lints.rust]
+elided_lifetimes_in_paths = "warn"
+missing_debug_implementations = "warn"
+unnameable_types = "warn"
+unreachable_pub = "warn"

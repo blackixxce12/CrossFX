@@ -4,11 +4,12 @@ Upstream-Contact: https://github.com/blackixxce12/CrossFX/issues
 Source: https://github.com/blackixxce12/CrossFX
 Comment:
  A note on what this file does and does not cover. Everything described below
- is a file that is actually in the source tarball, and three parts of it are
- not AGPL: the RNNoise code under crates/crossfx-rnnoise (BSD-3-Clause), and
+ is a file that is actually in the source tarball, and four parts of it are
+ not AGPL: the RNNoise code under crates/crossfx-rnnoise and the echo canceller
+ under crates/sonora-aec3 (each under a BSD-3-Clause licence of its own), and
  the Noto and the Manrope faces under assets/fonts (SIL OFL 1.1, each with its
- own notice). All three are compiled into the binary, and the stanzas below
- reproduce their notices and licences, which is what both licences make the
+ own notice). All four are compiled into the binary, and the stanzas below
+ reproduce their notices and licences, which is what these licences make the
  condition of shipping it. Three faces of egui's, which are not in the tree,
  are compiled in too, as the paragraph on egui below says.
  .
@@ -132,6 +133,46 @@ Comment:
  with its COPYING, its AUTHORS and its model, src/weights.rnn, which is
  compiled into the binary. CrossFX's changes to it are marked `// crossfx:`
  in the source, listed in its README.md, and under the same licence.
+
+Files: crates/sonora-aec3/*
+Copyright:
+ 2011 The WebRTC Project Authors
+ 2016 Arun Raghavan and contributors
+ 2026 dignifiedquire
+ 2026 CrossFX contributors
+License: BSD-3-Clause-WebRTC
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are
+ met:
+ .
+   * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+ .
+   * Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+ .
+   * Neither the name of Google nor the names of its contributors may
+     be used to endorse or promote products derived from this software
+     without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+Comment:
+ sonora-aec3 0.3.0 of the sonora project, a pure-Rust port of WebRTC's echo
+ canceller AEC3, vendored with the project's LICENSE. CrossFX's change to it is
+ marked `// crossfx:` in the source, described in its README.md, and under the
+ same licence.
 
 Files: assets/fonts/Noto* assets/fonts/OFL.txt
 Copyright:
