@@ -951,7 +951,7 @@ countries: no
 "The list could not be saved. It is here only until this window closes." = "Listen kunne ikke lagres. Den finnes bare til vinduet lukkes."
 "The list is full: only the first %s rules work." = "Listen er full: bare de første %s reglene virker."
 "The live meter starts after Windows restarts" = "Direktemåleren starter etter omstart av Windows"
-"Unprocessed until the program using the microphone reopens it" = "Uten behandling til programmet åpner mikrofonen på nytt"
+"Unprocessed until no program has the microphone open" = "Uten behandling til ingen programmer lenger har mikrofonen åpen"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Produsentens effekter starter også, hvis enheten har noen. Fjerner du effekten til CrossFX, slås forbedringene av igjen."
 "The maker's own effects" = "Produsentens egne effekter"
 "The measured places differ too much in part of the range, so that part is left alone." = "Målestedene avviker for mye i en del av området, så den delen blir stående urørt."

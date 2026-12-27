@@ -948,7 +948,7 @@ countries: sl
 "The list could not be saved. It is here only until this window closes." = "Seznama ni bilo mogoče shraniti. Tu bo le do zaprtja okna."
 "The list is full: only the first %s rules work." = "Seznam je poln: deluje le prvih %s pravil."
 "The live meter starts after Windows restarts" = "Kazalnik ravni deluje po ponovnem zagonu Windows"
-"Unprocessed until the program using the microphone reopens it" = "Brez obdelave, dokler program znova ne odpre mikrofona"
+"Unprocessed until no program has the microphone open" = "Brez obdelave, dokler vsi programi ne zaprejo mikrofona"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Zaženejo se tudi učinki proizvajalca, če jih naprava ima. Odstranitev učinka CrossFX izboljšave spet izklopi."
 "The maker's own effects" = "Učinki proizvajalca"
 "The measured places differ too much in part of the range, so that part is left alone." = "Izmerjena mesta se v delu območja preveč razlikujejo, zato ta del ostane nespremenjen."

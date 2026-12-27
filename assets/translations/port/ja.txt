@@ -946,7 +946,7 @@ countries: ja
 "The list could not be saved. It is here only until this window closes." = "一覧を保存できませんでした。このウィンドウを閉じるまでだけ使えます。"
 "The list is full: only the first %s rules work." = "一覧がいっぱいです。有効なのは最初の %s 件のルールだけです。"
 "The live meter starts after Windows restarts" = "ライブメーターは Windows の再起動後に動きます"
-"Unprocessed until the program using the microphone reopens it" = "プログラムがマイクを開き直すまで処理なし"
+"Unprocessed until no program has the microphone open" = "マイクを開いているプログラムがなくなるまで処理なし"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "デバイスにメーカーの効果があれば、それも始まります。CrossFX の効果を削除すると、拡張機能はまたオフになります。"
 "The maker's own effects" = "メーカー独自の効果"
 "The measured places differ too much in part of the range, so that part is left alone." = "一部の帯域で測定位置ごとの差が大きすぎるため、その部分はそのままにします。"

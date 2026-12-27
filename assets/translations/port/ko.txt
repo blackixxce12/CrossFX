@@ -946,7 +946,7 @@ countries: kr
 "The list could not be saved. It is here only until this window closes." = "목록을 저장하지 못했습니다. 이 창을 닫을 때까지만 남습니다."
 "The list is full: only the first %s rules work." = "목록이 가득 찼습니다: 처음 %s개 규칙만 작동합니다."
 "The live meter starts after Windows restarts" = "실시간 미터는 Windows 재시작 후 작동합니다"
-"Unprocessed until the program using the microphone reopens it" = "프로그램이 마이크를 다시 열 때까지 처리 없음"
+"Unprocessed until no program has the microphone open" = "모든 프로그램이 마이크를 닫을 때까지 처리 없음"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "장치에 제조사 효과가 있으면 함께 시작됩니다. CrossFX 효과를 제거하면 향상 기능이 다시 꺼집니다."
 "The maker's own effects" = "제조사 자체 효과"
 "The measured places differ too much in part of the range, so that part is left alone." = "일부 대역에서 측정 위치 간 차이가 너무 커서 그 부분은 그대로 둡니다."

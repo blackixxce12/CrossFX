@@ -947,7 +947,7 @@ countries: vn
 "The list could not be saved. It is here only until this window closes." = "Không lưu được danh sách. Nó chỉ còn đến khi đóng cửa sổ này."
 "The list is full: only the first %s rules work." = "Danh sách đã đầy: chỉ %s quy tắc đầu hoạt động."
 "The live meter starts after Windows restarts" = "Đồng hồ mức chạy sau khi Windows khởi động lại"
-"Unprocessed until the program using the microphone reopens it" = "Không xử lý cho đến khi chương trình mở lại micrô"
+"Unprocessed until no program has the microphone open" = "Không xử lý cho đến khi không còn chương trình nào mở micrô"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Hiệu ứng của hãng cũng chạy, nếu thiết bị có. Gỡ hiệu ứng CrossFX sẽ tắt lại cải tiến âm thanh."
 "The maker's own effects" = "Hiệu ứng riêng của hãng"
 "The measured places differ too much in part of the range, so that part is left alone." = "Các vị trí đo khác nhau quá nhiều ở một phần dải, nên phần đó được giữ nguyên."

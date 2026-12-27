@@ -947,7 +947,7 @@ countries: ru
 "The list could not be saved. It is here only until this window closes." = "Список не удалось сохранить. Он есть только до закрытия этого окна."
 "The list is full: only the first %s rules work." = "Список полон: действуют только первые %s правил."
 "The live meter starts after Windows restarts" = "Индикатор уровня заработает после перезапуска Windows"
-"Unprocessed until the program using the microphone reopens it" = "Без обработки, пока программа не откроет микрофон заново"
+"Unprocessed until no program has the microphone open" = "Без обработки, пока микрофон не закроют все программы"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Заработают и эффекты производителя, если они есть у устройства. При удалении эффекта CrossFX улучшения снова выключатся."
 "The maker's own effects" = "Эффекты производителя"
 "The measured places differ too much in part of the range, so that part is left alone." = "В части диапазона измеренные точки слишком различаются, поэтому эта часть не меняется."

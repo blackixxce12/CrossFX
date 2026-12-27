@@ -4460,9 +4460,8 @@ pub const MIC_METERS_LISTENING_MAIN_WINDOW: &str =
 /// No live meters: Windows still runs the effect of an earlier version.
 pub const MIC_METERS_OLD_EFFECT: &str = "The live meter starts after Windows restarts";
 /// No live meters, and no processing: a program had the microphone open before CrossFX was
-/// switched on, and the effect starts with the next opening.
-pub const MIC_METERS_HELD_BEFORE: &str =
-    "Unprocessed until the program using the microphone reopens it";
+/// switched on, and the effect starts with the first opening after no program has it open.
+pub const MIC_METERS_HELD_BEFORE: &str = "Unprocessed until no program has the microphone open";
 /// No live meters: Windows' microphone privacy setting is off for programs.
 pub const MIC_METERS_DENIED: &str =
     "Windows' privacy settings do not let CrossFX use the microphone";

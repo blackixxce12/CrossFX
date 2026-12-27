@@ -947,7 +947,7 @@ countries: id
 "The list could not be saved. It is here only until this window closes." = "Daftar tidak bisa disimpan. Daftar hanya ada sampai jendela ini ditutup."
 "The list is full: only the first %s rules work." = "Daftar penuh: hanya %s aturan pertama yang berlaku."
 "The live meter starts after Windows restarts" = "Meter langsung mulai setelah Windows dimulai ulang"
-"Unprocessed until the program using the microphone reopens it" = "Tanpa pemrosesan sampai program membuka ulang mikrofon"
+"Unprocessed until no program has the microphone open" = "Tanpa pemrosesan sampai semua program menutup mikrofon"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Efek pabrikan juga akan berjalan jika perangkat memilikinya. Menghapus efek CrossFX menonaktifkan lagi peningkatan."
 "The maker's own effects" = "Efek bawaan pabrikan"
 "The measured places differ too much in part of the range, so that part is left alone." = "Titik-titik pengukuran terlalu berbeda di sebagian rentang, jadi bagian itu dibiarkan."

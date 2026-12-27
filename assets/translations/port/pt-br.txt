@@ -948,7 +948,7 @@ countries: br
 "The list could not be saved. It is here only until this window closes." = "Não foi possível salvar a lista. Ela fica só até esta janela fechar."
 "The list is full: only the first %s rules work." = "A lista está cheia: só as primeiras %s regras funcionam."
 "The live meter starts after Windows restarts" = "O medidor ao vivo inicia depois de reiniciar o Windows"
-"Unprocessed until the program using the microphone reopens it" = "Sem processamento até o programa reabrir o microfone"
+"Unprocessed until no program has the microphone open" = "Sem processamento até todos os programas fecharem o microfone"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Os efeitos do fabricante também iniciam, se o dispositivo tiver. Remover o efeito do CrossFX desliga os aprimoramentos de novo."
 "The maker's own effects" = "Efeitos próprios do fabricante"
 "The measured places differ too much in part of the range, so that part is left alone." = "Os pontos medidos diferem demais em parte da faixa, então essa parte fica como está."

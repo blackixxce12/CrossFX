@@ -945,7 +945,7 @@ countries: th
 "The list could not be saved. It is here only until this window closes." = "บันทึกรายการไม่ได้ รายการจะอยู่จนกว่าจะปิดหน้าต่างนี้เท่านั้น"
 "The list is full: only the first %s rules work." = "รายการเต็ม: ใช้ได้เฉพาะ %s กฎแรก"
 "The live meter starts after Windows restarts" = "มาตรวัดสดจะเริ่มหลังรีสตาร์ต Windows"
-"Unprocessed until the program using the microphone reopens it" = "ไม่ประมวลผลจนกว่าโปรแกรมจะเปิดไมโครโฟนใหม่"
+"Unprocessed until no program has the microphone open" = "ไม่ประมวลผลจนกว่าทุกโปรแกรมจะปิดไมโครโฟน"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "เอฟเฟกต์ของผู้ผลิตจะเริ่มด้วย หากอุปกรณ์มี การลบเอฟเฟกต์ CrossFX จะปิดการปรับปรุงเสียงอีกครั้ง"
 "The maker's own effects" = "เอฟเฟกต์ของผู้ผลิต"
 "The measured places differ too much in part of the range, so that part is left alone." = "ตำแหน่งที่วัดต่างกันมากเกินไปในบางช่วง จึงไม่แก้ไขช่วงนั้น"

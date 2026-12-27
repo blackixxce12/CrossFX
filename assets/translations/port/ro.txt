@@ -948,7 +948,7 @@ countries: ro
 "The list could not be saved. It is here only until this window closes." = "Lista nu a putut fi salvată. Rămâne doar până se închide fereastra."
 "The list is full: only the first %s rules work." = "Lista este plină: funcționează doar primele %s reguli."
 "The live meter starts after Windows restarts" = "Indicatorul în timp real pornește după repornirea Windows"
-"Unprocessed until the program using the microphone reopens it" = "Fără procesare până când programul redeschide microfonul"
+"Unprocessed until no program has the microphone open" = "Fără procesare până când toate programele închid microfonul"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Pornesc și efectele producătorului, dacă există. Eliminarea efectului CrossFX dezactivează din nou îmbunătățirile."
 "The maker's own effects" = "Efecte ale producătorului"
 "The measured places differ too much in part of the range, so that part is left alone." = "Locurile măsurate diferă prea mult într-o parte a gamei, așa că acea parte rămâne neschimbată."
