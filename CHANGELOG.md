@@ -47,8 +47,8 @@ whose entries keep the names of their time. The format follows
   has `held_before` in `apo.microphone.meters`.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
-- **The whole of a dialog's close button answers a click.** A strip along its edge dragged the
-  dialog instead.
+- **The whole of a dialog's close button answers a click.** A click on a strip along its left edge
+  did nothing.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
   Dolby's effect declares its leveler to Windows even at a strength of 0, as in the "Game" profile
   of many laptops. CrossFX now checks Dolby's and Realtek's own settings.
