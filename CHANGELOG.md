@@ -30,6 +30,9 @@ whose entries keep the names of their time. The format follows
   switched off, or you remove it.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
+- **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
+  Dolby's effect declares its leveler to Windows even at a strength of 0, as in the "Game" profile
+  of many laptops. CrossFX now checks Dolby's and Realtek's own settings.
 
 ## [1.3.0] - 2026-12-25
 

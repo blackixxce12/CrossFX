@@ -6,6 +6,8 @@ use super::*;
 struct Source {
     asked_packs: Cell<usize>,
     no_pack: bool,
+    /// The products whose settings say whether they level the volume.
+    levels: Vec<(&'static str, bool)>,
 }
 
 fn file(path: &str, company: &str) -> names::EffectFile {
@@ -45,6 +47,11 @@ impl EffectsSource for Source {
         } else {
             Vec::new()
         }
+    }
+
+    fn levels_volume(&self, _: &str, product: &str) -> Option<bool> {
+        let known = self.levels.iter().find(|(name, _)| *name == product);
+        known.map(|(_, levels)| *levels)
     }
 
     fn enhancements_disabled(&self, _: &str) -> Option<bool> {
@@ -139,4 +146,28 @@ fn a_read_turns_the_answers_into_facts_and_no_answer_into_nothing_known() {
             .iter()
             .all(|microphone| microphone.voice_clarity.is_none())
     );
+}
+
+/// Dolby's effect declares a leveler of no strength as one that runs ("Game" on the owner's laptop).
+#[test]
+fn a_declared_levelling_goes_only_when_every_maker_says_nothing_is_levelled() {
+    let levelling = |levels: &[(&'static str, bool)]| {
+        let source = Source {
+            levels: levels.to_vec(),
+            ..Source::default()
+        };
+        let facts = read(
+            &source,
+            &[wanted("{0.0.0.00000000}.{real}", DeviceDirection::Output)],
+        );
+        let kinds = facts.outputs[0].kinds.clone().expect("known");
+        assert!(kinds.contains(&Kind::VirtualSurround), "the others stay");
+        kinds.contains(&Kind::LoudnessEqualizer)
+    };
+    assert!(!levelling(&[("Dolby", false), ("Realtek", false)]));
+    assert!(levelling(&[("Dolby", true), ("Realtek", false)]));
+    assert!(levelling(&[("Dolby", false), ("Realtek", true)]));
+    // Unknown is not "off".
+    assert!(levelling(&[("Dolby", false)]));
+    assert!(levelling(&[]));
 }

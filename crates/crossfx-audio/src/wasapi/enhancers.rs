@@ -6,7 +6,9 @@
 //! are installed on it and whether its "Audio enhancements" are switched off; for every active
 //! microphone whether Voice Clarity is on ([`EffectsSource`], which `com::effects` answers from
 //! Windows). Without administrator rights, without a stream, and nothing is written. What fails is
-//! unknown, never "off".
+//! unknown, never "off". Windows repeats of an output's effects what each declares of itself, and
+//! Dolby's declares a volume leveler of no strength too: that one kind is checked against the
+//! makers' own settings, and left out when all of them say that nothing is levelled.
 //!
 //! # When
 //!
@@ -65,6 +67,9 @@ pub(super) trait EffectsSource {
     fn kinds(&self, path: &str) -> Option<Vec<i32>>;
     /// The files of the effects installed on the output.
     fn installed(&self, id: &str) -> Vec<names::EffectFile>;
+    /// Whether an effect of `product` ([`names::product`]) levels the volume of the output, by that
+    /// product's own settings.
+    fn levels_volume(&self, id: &str, product: &str) -> Option<bool>;
     /// Whether the output's "Audio enhancements" are switched off.
     fn enhancements_disabled(&self, id: &str) -> Option<bool>;
     /// The ID of Voice Clarity's effects pack, where Windows has it.
@@ -117,15 +122,26 @@ pub(super) fn read(source: &impl EffectsSource, wanted: &[Wanted]) -> EffectFact
                         products.push(product);
                     }
                 }
+                let mut kinds: Option<Vec<Kind>> = source
+                    .kinds(&path)
+                    .map(|kinds| kinds.into_iter().map(Kind::of).collect());
+                if let Some(kinds) = &mut kinds
+                    && kinds.contains(&Kind::LoudnessEqualizer)
+                    && !products.is_empty()
+                    && products
+                        .iter()
+                        .all(|product| source.levels_volume(id, product) == Some(false))
+                {
+                    // Declared, and by the settings of all who could have declared it without effect.
+                    kinds.retain(|kind| *kind != Kind::LoudnessEqualizer);
+                }
                 facts.outputs.push(OutputFacts {
                     id: id.clone(),
                     label: label.clone(),
                     spatial: source
                         .spatial(&path)
                         .and_then(|(supported, active)| Spatial::of(supported, &active)),
-                    kinds: source
-                        .kinds(&path)
-                        .map(|kinds| kinds.into_iter().map(Kind::of).collect()),
+                    kinds,
                     products,
                     program: names::device(label),
                     enhancements_disabled: source.enhancements_disabled(id),

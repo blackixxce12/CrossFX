@@ -15,6 +15,7 @@
 
 use crate::device_notices;
 
+pub mod dolby;
 pub mod names;
 
 /// Which of the output lane's two devices spatial sound belongs on.

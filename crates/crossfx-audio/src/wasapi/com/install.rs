@@ -59,7 +59,7 @@ pub(super) fn value(key: &str, name: &str) -> Option<RegValue> {
 
 /// Value `name` of `HKLM\<key>` in the 64-bit view: its type and its bytes.
 #[allow(unsafe_code)]
-fn raw(key: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+pub(super) fn raw(key: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
     let key = wide(key);
     let name = wide(name);
     let flags = RRF_RT_ANY | RRF_SUBKEY_WOW6464KEY;

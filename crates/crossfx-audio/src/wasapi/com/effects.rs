@@ -1,11 +1,14 @@
 //! The effects Windows and the devices' makers apply, asked of Windows (`super::super::enhancers`).
 //!
 //! Read only, with no stream opened and no DLL of an effect loaded: the `Windows.Media` classes,
-//! the endpoints' keys under `HKLM`, and the version information of the effects' files. Called on a
+//! the endpoints' keys under `HKLM`, the version information of the effects' files, and Dolby's own
+//! settings files. Called on a
 //! worker thread in the multithreaded apartment, never on the control thread.
 
+use std::io::Read as _;
 use std::path::PathBuf;
 
+use crossfx_core::enhancers::dolby;
 use crossfx_core::enhancers::names::EffectFile;
 use crossfx_core::fxvad::RegValue;
 use windows::Media::Audio::{AudioEffectsPackConfiguration, SpatialAudioDeviceConfiguration};
@@ -18,13 +21,14 @@ use windows::Win32::Storage::FileSystem::{
     VerQueryValueW,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows_core::{HSTRING, IUnknown, PCWSTR, PWSTR};
 
-use super::install::{ENDPOINTS_KEY, value, wide};
+use super::install::{ENDPOINTS_KEY, raw, value, wide};
 use crate::wasapi::enhancers::EffectsSource;
 
 /// `PKEY_FX_*` (`audioenginebaseapo.h`): the effects registered on an endpoint, as one CLSID each
@@ -34,6 +38,23 @@ const FX_VALUES: [u32; 8] = [1, 2, 5, 6, 7, 13, 14, 15];
 
 /// `PKEY_AudioEndpoint_Disable_SysFx`.
 const DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
+/// The switches of loudness equalization among an endpoint's effect properties: Realtek's, and the
+/// one of Windows' own effect.
+const LOUDNESS_SWITCHES: [&str; 2] = [
+    "{e0a941a0-88a2-4df5-8d6b-dd20bb06e8fb},4",
+    "{fc52a749-4be9-4510-896e-966ba6525980},3",
+];
+
+/// `PKEY_AudioEndpoint_FormFactor`, and its `Speakers`.
+const FORM_FACTOR: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0";
+const SPEAKERS: u32 = 1;
+
+/// The hardware ID of the device an endpoint belongs to (`DEVPKEY_Device_MatchingDeviceId`).
+const HARDWARE_ID: &str = "{a8b865dd-2e3d-4094-ad97-e593a70c75d6},8";
+
+/// The most read of one settings file of a maker's: the largest tuning known is 0.1 MB.
+const MOST_SETTINGS: u64 = 4 << 20;
 
 /// Where Windows keeps its effects packs, under `HKLM`.
 const PACKS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\EffectsPacks";
@@ -99,6 +120,14 @@ impl EffectsSource for WindowsEffects {
             .collect()
     }
 
+    fn levels_volume(&self, id: &str, product: &str) -> Option<bool> {
+        match product {
+            "Dolby" => dolby_levels_volume(id),
+            "Realtek" => realtek_levels_volume(id),
+            _ => None,
+        }
+    }
+
     fn enhancements_disabled(&self, id: &str) -> Option<bool> {
         match value(&fx_properties(id)?, DISABLE_SYSFX)? {
             RegValue::Dword(disabled) => Some(disabled != 0),
@@ -124,6 +153,104 @@ impl EffectsSource for WindowsEffects {
         let status = AudioEffectsPackConfiguration::GetForDeviceId(&pack.into(), &path.into())
             .and_then(|configuration| configuration.Status());
         known("Voice Clarity", path, status).map(|status| status.0)
+    }
+}
+
+/// Whether Dolby levels the volume of the output `id`, by its own files ([`dolby`]).
+fn dolby_levels_volume(id: &str) -> Option<bool> {
+    let data = std::env::var_os("ProgramData")?;
+    let runtime = settings_text(&PathBuf::from(data).join(r"Dolby\DAX3\Runtime.xml"))?;
+    let (_, guid) = id.rsplit_once('.')?;
+    let tunings = match dolby::peripheral(&runtime) {
+        Some((device, tuning)) if device.eq_ignore_ascii_case(guid) => {
+            vec![settings_text(&PathBuf::from(local_path(tuning)?))?]
+        }
+        _ => {
+            let properties = format!(r"{ENDPOINTS_KEY}\Render\{guid}\Properties");
+            // The tunings by the device's hardware ID are for the laptop's own speakers.
+            if value(&properties, FORM_FACTOR) != Some(RegValue::Dword(SPEAKERS)) {
+                return None;
+            }
+            let RegValue::Sz(hardware) = value(&properties, HARDWARE_ID)? else {
+                return None;
+            };
+            tunings(&dolby::tuning_file(&hardware)?)?
+        }
+    };
+    dolby::levels_volume(&runtime, &tunings)
+}
+
+/// Dolby's tuning files whose names begin with `name`, of every version of its driver kept here.
+fn tunings(name: &str) -> Option<Vec<String>> {
+    let kernel = PathBuf::from(local_path("kernel32.dll")?);
+    let drivers = kernel.parent()?.join(r"DriverStore\FileRepository");
+    let begins = |entry: &std::fs::DirEntry, with: &str| {
+        let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+        name.starts_with(&with.to_ascii_uppercase())
+    };
+    let mut tunings = Vec::new();
+    for driver in std::fs::read_dir(drivers).ok()?.flatten() {
+        if !begins(&driver, "dax3_ext") || !driver.path().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(driver.path()).ok()?.flatten() {
+            if begins(&file, name) {
+                tunings.push(settings_text(&file.path())?);
+            }
+        }
+    }
+    Some(tunings)
+}
+
+/// A maker's settings file as text. `None` for one that is not there, or larger than any of them.
+fn settings_text(path: &std::path::Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MOST_SETTINGS + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MOST_SETTINGS).then_some(())?;
+    match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(wide) => {
+            let words = wide.as_chunks::<2>().0.iter().copied();
+            String::from_utf16(&words.map(u16::from_le_bytes).collect::<Vec<_>>()).ok()
+        }
+        None => String::from_utf8(bytes).ok(),
+    }
+}
+
+/// Whether Realtek's loudness equalization is on at the output `id`: known only where its driver
+/// keeps the switch, and off only where no place an effect's settings may be in has it on.
+fn realtek_levels_volume(id: &str) -> Option<bool> {
+    let fx = fx_properties(id)?;
+    let mut places = vec![fx.clone()];
+    for context in subkeys(&fx) {
+        let context = format!(r"{fx}\{context}");
+        places.extend(["Default", "User", "Volatile"].map(|kept| format!(r"{context}\{kept}")));
+        places.push(context);
+    }
+    let mut known = None;
+    for place in &places {
+        for name in LOUDNESS_SWITCHES {
+            let Some((kind, bytes)) = raw(place, name) else {
+                continue;
+            };
+            if switch(kind, &bytes)? {
+                return Some(true);
+            }
+            known = Some(false);
+        }
+    }
+    known
+}
+
+/// A switch as a driver keeps it: a number, or a `VT_BOOL` as Windows writes a property's bytes.
+fn switch(kind: REG_VALUE_TYPE, bytes: &[u8]) -> Option<bool> {
+    match (kind, bytes) {
+        (REG_DWORD, [a, b, c, d]) => Some([a, b, c, d] != [&0; 4]),
+        (REG_BINARY, [0x0B, 0, _, _, _, _, _, _, low, high, ..]) => Some([low, high] != [&0; 2]),
+        _ => None,
     }
 }
 
@@ -367,6 +494,17 @@ mod tests {
         .expect("another thread");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(kind, APTTYPE_MTA);
+    }
+
+    #[test]
+    fn a_switch_is_a_number_or_a_property_of_its_type() {
+        let property = |low: u8| [0x0B, 0, 0, 0, 1, 0, 0, 0, low, low, 0, 0];
+        assert_eq!(switch(REG_DWORD, &[0; 4]), Some(false));
+        assert_eq!(switch(REG_DWORD, &[1, 0, 0, 0]), Some(true));
+        assert_eq!(switch(REG_BINARY, &property(0)), Some(false));
+        assert_eq!(switch(REG_BINARY, &property(0xFF)), Some(true));
+        assert_eq!(switch(REG_BINARY, &[0x41, 0, 0, 0, 1, 0, 0, 0, 0, 0]), None);
+        assert_eq!(switch(REG_BINARY, &[]), None);
     }
 
     #[test]
