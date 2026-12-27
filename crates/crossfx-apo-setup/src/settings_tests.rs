@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crossfx_core::apo::{CLSID_CAPTURE_APO, MODE_DEFAULT, MODE_RAW, MODE_SPEECH};
+use crossfx_core::apo::{CLSID_CAPTURE_APO, MIC_ON_CABLE, MODE_DEFAULT, MODE_RAW, MODE_SPEECH};
 use crossfx_core::apo_vendor::{SYSTEM_CONTAINER, VendorMode};
 use crossfx_hardening::deadline::Deadline;
 
@@ -1008,7 +1008,7 @@ fn two_microphones() -> FakeOs {
 }
 
 #[test]
-fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
+fn a_microphone_stays_registered_whichever_one_is_due() {
     let task = |os: &mut FakeOs| {
         let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
     };
@@ -1018,11 +1018,10 @@ fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
             .map(capture_endpoint_listed)
             .collect()
     };
-    // Unplugged: Windows moved on, the app says to keep the first.
+    // Another one is due, picked in CrossFX or made the default by Windows.
     let mut os = two_microphones();
     let held = values(&mut os);
     os.mic_apo_due = Some(OTHER_MIC.to_owned());
-    os.mic_apo_keep = Some(format!("{{0.0.1.00000000}}.{MIC}"));
     task(&mut os);
     assert_eq!(values(&mut os), held);
     assert!(os.engine_repair_task_present);
@@ -1032,29 +1031,27 @@ fn an_unplugged_microphone_stays_registered_until_it_is_given_up() {
     // A failed set-up of a third takes back that one alone.
     os.capture_endpoints.push(capture_mic(THIRD_MIC));
     os.mic_apo_due = Some(THIRD_MIC.to_owned());
-    os.mic_apo_keep = Some(format!("{MIC};{OTHER_MIC}"));
     os.fail_install_repair_task = true;
     assert_eq!(run(&mut os, PLAIN).exit, Exit::Failed);
     os.clear_faults();
     assert_eq!(listed(&os), [true, true, false]);
     assert!(com_present(&os.capture_com));
-    // Another microphone was chosen in CrossFX: the first is given up, its maker's values back.
-    os.mic_apo_due = Some(OTHER_MIC.to_owned());
-    os.mic_apo_keep = Some(String::new());
-    task(&mut os);
-    assert_eq!(listed(&os), [false, true, false]);
-    assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
-    // The mode is off: a list left behind spares nothing.
-    os.mic_apo_due = Some(String::new());
-    os.mic_apo_keep = Some(OTHER_MIC.to_owned());
+    // None is due, or the record is damaged or gone: 1.3.0 wrote the empty string with the
+    // processing switched off, and another user of the computer may have it in theirs.
+    for due in [Some(""), Some(" "), Some("{not-a-guid}"), Some("apo"), None] {
+        os.mic_apo_due = due.map(str::to_owned);
+        task(&mut os);
+        assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing, "{due:?}");
+        run_output(&mut os, PLAIN);
+        assert_eq!(listed(&os), [true, true, false], "{due:?}");
+        assert!(com_present(&os.capture_com) && os.engine_repair_task_present);
+    }
+    // A cable carries the microphone: all of them go, the maker's values back.
+    os.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
     task(&mut os);
     assert_eq!(listed(&os), [false, false, false]);
+    assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
     assert!(!com_present(&os.capture_com));
-    // An app of 1.2.x writes no list: only the due one stays, as before.
-    let mut os = two_microphones();
-    os.mic_apo_due = Some(OTHER_MIC.to_owned());
-    task(&mut os);
-    assert_eq!(listed(&os), [false, false]);
 }
 
 #[test]
@@ -1155,18 +1152,13 @@ fn a_run_about_the_output_leaves_a_microphone_the_user_decides_about() {
         assert!(os.engine_repair_task_present, "{what}");
 
         type GiveUp = fn(&mut FakeOs);
-        let ways: [(&str, GiveUp); 6] = [
-            ("another one is due", |os| {
-                os.capture_endpoints.push(capture_mic(OTHER_MIC));
-                os.mic_apo_due = Some(OTHER_MIC.to_owned());
+        let ways: [(&str, GiveUp); 5] = [
+            ("on a cable", |os| {
+                os.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
                 run_output(os, PLAIN);
             }),
-            ("none is due", |os| {
-                os.mic_apo_due = Some(String::new());
-                run_output(os, PLAIN);
-            }),
-            ("none is due, by the task", |os| {
-                os.mic_apo_due = Some(String::new());
+            ("on a cable, by the task", |os| {
+                os.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
                 let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
             }),
             ("remove --capture-only", |os| {
@@ -1211,7 +1203,6 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         os.capture_endpoints[0].present = false;
         os.capture_endpoints.push(other);
         os.mic_apo_due = Some(OTHER_MIC.to_owned());
-        os.mic_apo_keep = Some(MIC.to_owned());
         os
     };
     let port = Request {
@@ -1250,8 +1241,7 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
         assert_eq!(values(&mut os), held);
     }
 
-    // Picked by hand, or by an app of 1.2.x: no list spares the former port. It stays all the same
-    // until its choices are taken over, whatever runs first.
+    // The former port stays until its choices are taken over, whatever runs first, and after that.
     let task = |os: &mut FakeOs| {
         let _ = engine::task_c(os, &Deadline::starting_now(Duration::from_secs(60)));
     };
@@ -1261,9 +1251,8 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
             .map(capture_endpoint_listed)
             .collect()
     };
-    for keep in [None, Some(String::new())] {
+    {
         let mut os = moved();
-        os.mic_apo_keep = keep;
         let held = values(&mut os);
         task(&mut os);
         assert_eq!(run(&mut os, PLAIN).exit, Exit::Nothing);
@@ -1287,14 +1276,11 @@ fn a_microphone_in_another_port_takes_its_choices_along() {
             os.setting(Flow::Capture, OTHER_MIC, SettingKey::ExclusiveAllowed),
             Some(RawValue::dword(0))
         );
-        // Now the former port is given up, and what its maker had there is back.
         task(&mut os);
-        assert_eq!(listed(&os), [false, true]);
-        assert_eq!(strings(&mut os, SettingKey::ModeList), [V1, V2]);
+        assert_eq!(listed(&os), [true, true]);
         assert!(com_present(&os.capture_com));
         // A removal spares neither.
         let mut os = moved();
-        os.mic_apo_keep = None;
         assert_eq!(remove(&mut os, true).exit, Exit::Changed);
         assert_eq!(listed(&os), [false, false]);
         assert_eq!(os.settings_record, None);
@@ -1766,7 +1752,6 @@ fn plan_says_what_was_chosen() {
             "previous_port": null
         })
     );
-    assert_eq!(json["microphone"]["kept"], serde_json::json!([]));
     assert_eq!(json["output_due"], OUTPUT);
 }
 

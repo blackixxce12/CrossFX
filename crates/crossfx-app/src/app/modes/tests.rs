@@ -7,7 +7,7 @@ use crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
 #[cfg(windows)]
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::ApoMicrophoneSnapshot;
-use crossfx_core::apo::MicApo;
+use crossfx_core::apo::{MIC_ON_CABLE, MicApo};
 use crossfx_core::audio_mode::{
     ApoFacts, CrossfxDriverFacts, DriverState, Edition, InputFacts, InputPath, InputReason,
     InputResolution, ModeFacts, Resolution, SelectedMicrophone, UpgradeNotice,
@@ -2506,14 +2506,19 @@ fn capture_due_is_kept_during_input_setup_and_cleared_on_switch_or_ineligible() 
         DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
         wakes_before
     );
-    // Explicit cable with a free cable: path cable, due cleared and wake called.
+    // Explicit cable with a free cable: once it carries the microphone, the effect is taken off.
     let cable = InputFacts {
+        capture_registered: true,
         cable_installed: true,
         cable_free: true,
         ..base_input_facts()
     };
     tell_input(&mut a, &AudioInputMode::Cable, cable);
-    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    a.settings.audio_input_mode = AudioInputMode::Cable;
+    assert_eq!(a.mic_apo_due(), None);
+    tell_microphone_lane(&mut a, true);
+    assert_eq!(a.mic_apo_due().as_deref(), Some(MIC_ON_CABLE));
+    a.settings.audio_input_mode = AudioInputMode::Apo;
     assert_eq!(
         DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
         wakes_before + 1
@@ -2598,15 +2603,17 @@ fn a_transient_microphone_loss_during_an_apo_helper_keeps_the_stored_due() {
     a.note_mode_record();
     assert_eq!(a.mic_apo_due(), None);
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), wakes);
-    // An explicit cable still clears the due during a run.
+    // An explicit cable that carries the microphone still takes the effect off during a run.
     a.settings.audio_input_mode = AudioInputMode::Cable;
     let cable = InputFacts {
+        capture_registered: true,
         cable_installed: true,
         cable_free: true,
         ..base_input_facts()
     };
     tell_input(&mut a, &AudioInputMode::Cable, cable);
-    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    tell_microphone_lane(&mut a, true);
+    assert_eq!(a.mic_apo_due().as_deref(), Some(MIC_ON_CABLE));
     assert_eq!(
         DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed),
         wakes + 1
@@ -2769,7 +2776,7 @@ fn startup_resolution_then_capture_snapshot_never_clears_a_stored_due_with_an_em
         Some(stored)
     );
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
-    // A different eligible microphone the user picked -> updated and wakes.
+    // A different eligible microphone the user picked -> updated; nothing is removed for it.
     snap.endpoint = Some("{0.0.1.00000000}.{33333333-3333-4333-8333-333333333333}".to_owned());
     a.users_microphone.clone_from(&snap.endpoint);
     a.receive(AudioToUi::ApoMicrophone(Some(snap)));
@@ -2779,7 +2786,7 @@ fn startup_resolution_then_capture_snapshot_never_clears_a_stored_due_with_an_em
             .map(|record| record.mic_apo_due.as_str()),
         Some("{33333333-3333-4333-8333-333333333333}")
     );
-    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -2798,6 +2805,7 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
     let connected = InputFacts {
         output_apo: true,
+        capture_registered: true,
         ..base_input_facts()
     };
     let unplugged = InputFacts {
@@ -2850,7 +2858,7 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
         assert_eq!(a.mic_apo_due(), Some(mic_guid.to_owned()));
         assert_eq!(wakes(), 0);
     }
-    // What does decide against the APO still clears it, unplugged or not: the cable chosen, a
+    // Nor does what decides against the APO, with the microphone unplugged: the cable chosen, a
     // free cable under `auto`, another output under `auto`, the PC's sound along with the
     // microphone, and the processing switched off.
     for (mode, away) in [
@@ -2874,12 +2882,10 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
         let mut a = start(&AudioInputMode::Apo);
         a.settings.audio_input_mode = mode.clone();
         tell_input(&mut a, &mode, away);
-        assert_eq!(a.mic_apo_due(), Some(String::new()), "{mode:?} {away:?}");
-        assert_eq!(stored(&a), "");
-        assert_eq!(wakes(), 1);
+        assert_eq!(a.mic_apo_due(), None, "{mode:?} {away:?}");
+        assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0));
     }
-    // With no microphone left it waits; another live one takes the place when the user picks it,
-    // one registration at a time.
+    // With no microphone left it waits; another live one is due when the user picks it.
     let mut a = start(&AudioInputMode::Apo);
     tell_input(&mut a, &AudioInputMode::Apo, unplugged);
     a.receive(gone());
@@ -2891,12 +2897,12 @@ fn an_unplugged_microphone_keeps_its_due_and_never_wakes_the_removal_task() {
     snapshot.endpoint = Some(format!("{{0.0.1.00000000}}.{other}"));
     a.users_microphone.clone_from(&snapshot.endpoint);
     a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
-    assert_eq!((stored(&a).as_str(), wakes()), (other, 1));
+    assert_eq!((stored(&a).as_str(), wakes()), (other, 0));
     // The processing switched off.
     let mut a = start(&AudioInputMode::Apo);
     tell_input(&mut a, &AudioInputMode::Apo, unplugged);
     a.settings.input_enabled = false;
-    assert_eq!(a.mic_apo_due(), Some(String::new()));
+    assert_eq!(a.mic_apo_due(), None);
 }
 
 /// The cable's entry can be chosen with no cable installed, and the owner of 1.3.0 did, out of
@@ -2989,7 +2995,8 @@ fn choosing_a_cable_that_is_not_there_leaves_the_microphones_effect_set_up() {
     let path = tell_input(&mut a, &AudioInputMode::Cable, free).path;
     assert_eq!(path, InputPath::Cable);
     shown(&mut a, &path);
-    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+    tell_microphone_lane(&mut a, true);
+    assert_eq!((stored(&a).as_str(), wakes()), (MIC_ON_CABLE, 1));
 }
 
 /// "Computer's sound with the microphone" needs a cable: switched on and off again without one, it
@@ -3045,13 +3052,239 @@ fn the_pcs_sound_without_a_cable_leaves_the_microphones_effect_set_up() {
             (InputPath::Apo, mic_guid.to_owned())
         );
         assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
-        // A cable that does carry both takes the effect's place.
+        // A cable that does carry both takes the effect's place, unless the APO is the choice: it
+        // would be gone with the PC's sound switched off again.
         let cable = InputFacts {
             cable_installed: true,
             cable_free: true,
             ..on
         };
-        assert_eq!(shown(&mut a, cable), (InputPath::Cable, String::new()));
+        assert_eq!(shown(&mut a, cable).0, InputPath::Cable);
+        tell_microphone_lane(&mut a, true);
+        let due = if mode == AudioInputMode::Apo {
+            mic_guid
+        } else {
+            MIC_ON_CABLE
+        };
+        assert_eq!(a.mode_record.mic_apo_due(), due, "{mode:?}");
+    }
+}
+
+/// The engine's word on whether the microphone's lane carries sound.
+fn tell_microphone_lane(a: &mut App, processing: bool) {
+    a.receive(AudioToUi::Status {
+        direction: DeviceDirection::Input,
+        status: crossfx_core::AudioStatus {
+            processing,
+            ..crossfx_core::AudioStatus::default()
+        },
+    });
+}
+
+/// Only another administrator prompt brings the microphone's effect back, so CrossFX never takes
+/// it off by itself while no cable carries the microphone: whatever stands in the way of the
+/// effect, whatever is chosen or switched off, and whichever microphone is picked. Every reason
+/// the engine can give is here.
+#[test]
+fn nothing_but_a_cable_that_carries_the_microphone_takes_its_effect_off() {
+    let _due_guard = DUE_TEST_LOCK.lock().expect("due lock");
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    const MIC: &str = "{11111111-1111-4111-8111-111111111111}";
+    const PICKED: &str = "{0.0.1.00000000}.{44444444-4444-4444-8444-444444444444}";
+    let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
+    let working = InputFacts {
+        output_apo: true,
+        capture_registered: true,
+        ..base_input_facts()
+    };
+    let start = |mode: &AudioInputMode| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.wake_capture_task = count_due_wake;
+        a.settings.audio_mode = AudioMode::Apo;
+        a.settings.audio_input_mode = AudioInputMode::Apo;
+        a.settings.input_enabled = true;
+        a.settings.power = true;
+        tell(&mut a, resolved(&AudioMode::Apo, ModeFacts::default()));
+        tell_input(&mut a, &AudioInputMode::Apo, working);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "apo", "engaged", None,
+        ))));
+        // The effect's own status is the lane's too.
+        tell_microphone_lane(&mut a, true);
+        assert_eq!(a.mode_record.mic_apo_due(), MIC);
+        DUE_WAKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        a.settings.audio_input_mode = mode.clone();
+        a
+    };
+    let microphone = |reason: &'static str| InputFacts {
+        selected: SelectedMicrophone::Ineligible { reason },
+        ..working
+    };
+    let taken = InputFacts {
+        cable_installed: true,
+        ..working
+    };
+    let in_the_way = |reason: InputReason| match reason {
+        InputReason::NotSetUp => InputFacts {
+            selected: SelectedMicrophone::Eligible { registered: false },
+            ..working
+        },
+        InputReason::RestartPending => InputFacts {
+            restart_pending: true,
+            capture_pending: true,
+            ..working
+        },
+        InputReason::NotLoaded => InputFacts {
+            load_failed: true,
+            ..working
+        },
+        InputReason::Windows10 => InputFacts {
+            windows_11: false,
+            ..working
+        },
+        InputReason::Arm64 => InputFacts {
+            arm64: true,
+            ..working
+        },
+        InputReason::NotInstalled => InputFacts {
+            installed: false,
+            ..working
+        },
+        InputReason::SmartAppControl => InputFacts {
+            smart_app_control: true,
+            ..working
+        },
+        InputReason::OtherSession => InputFacts {
+            outside_console: true,
+            ..working
+        },
+        InputReason::MicApoNone => InputFacts {
+            mic_apo: MicApo::None,
+            ..working
+        },
+        InputReason::NoCable => InputFacts {
+            output_apo: false,
+            ..working
+        },
+        InputReason::NeedsSecondCable => InputFacts {
+            output_claims_cable: true,
+            ..taken
+        },
+        InputReason::CableInUse => InputFacts {
+            cable_in_use: true,
+            ..taken
+        },
+        InputReason::EnhancementsOff
+        | InputReason::VendorEffects
+        | InputReason::EffectPack
+        | InputReason::DeviceFormat
+        | InputReason::Ineligible => microphone(reason.code()),
+        InputReason::InputOff => InputFacts {
+            input_enabled: false,
+            ..working
+        },
+        InputReason::NoMicrophone => InputFacts {
+            selected: SelectedMicrophone::None,
+            ..working
+        },
+        InputReason::PcSoundInMic => InputFacts {
+            pc_sound_in_mic: true,
+            ..working
+        },
+    };
+    let modes = [
+        AudioInputMode::Apo,
+        AudioInputMode::Auto,
+        AudioInputMode::Cable,
+    ];
+    for reason in InputReason::ALL {
+        for mode in &modes {
+            for (enabled, power) in [(true, true), (false, true), (true, false)] {
+                for picked in [None, Some(PICKED)] {
+                    let what = format!("{reason:?} {mode:?} {enabled} {power} {picked:?}");
+                    let facts = in_the_way(reason);
+                    let mut a = start(mode);
+                    a.settings.input_enabled = enabled;
+                    a.settings.power = power;
+                    a.note_mode_record();
+                    assert_eq!(wakes(), 0, "{what}: the switch alone");
+                    if let Some(picked) = picked {
+                        a.users_microphone = Some(picked.to_owned());
+                    }
+                    let facts = InputFacts {
+                        input_enabled: facts.input_enabled && enabled,
+                        ..facts
+                    };
+                    let resolution = tell_input(&mut a, mode, facts);
+                    if enabled && *mode == AudioInputMode::Apo {
+                        let said = [
+                            resolution.path.reason(),
+                            resolution
+                                .status(crossfx_core::audio_mode::InputEntry::Apo)
+                                .reason,
+                            resolution
+                                .status(crossfx_core::audio_mode::InputEntry::Cable)
+                                .reason,
+                        ];
+                        assert!(said.contains(&Some(reason)), "{what}: {said:?}");
+                    }
+                    let state = resolution
+                        .path
+                        .reason()
+                        .map_or("engaged", InputReason::code);
+                    let mut snapshot = capture_snapshot(resolution.path.key(), state, None);
+                    if facts.selected == SelectedMicrophone::None {
+                        snapshot.endpoint = None;
+                    } else if let Some(picked) = picked {
+                        snapshot.endpoint = Some(picked.to_owned());
+                    }
+                    a.receive(AudioToUi::ApoMicrophone(Some(snapshot)));
+                    tell_microphone_lane(&mut a, true);
+                    tell_microphone_lane(&mut a, false);
+                    assert_ne!(a.mode_record.mic_apo_due(), MIC_ON_CABLE, "{what}");
+                    if picked.is_none() {
+                        assert_eq!(a.mode_record.mic_apo_due(), MIC, "{what}");
+                    }
+                    assert_eq!(wakes(), 0, "{what}");
+                }
+            }
+        }
+    }
+    // A cable: once it carries the microphone, not when it is chosen, and not where it only stands
+    // in for the APO the user chose.
+    let free = InputFacts {
+        cable_free: true,
+        ..taken
+    };
+    let stands_in = InputFacts {
+        pc_sound_in_mic: true,
+        ..free
+    };
+    for (mode, facts, takes) in [
+        (AudioInputMode::Cable, free, true),
+        (AudioInputMode::Auto, free, true),
+        (AudioInputMode::Cable, stands_in, true),
+        (AudioInputMode::Apo, stands_in, false),
+    ] {
+        let mut a = start(&mode);
+        let path = tell_input(&mut a, &mode, facts).path;
+        assert_eq!(path, InputPath::Cable);
+        a.receive(AudioToUi::ApoMicrophone(Some(capture_snapshot(
+            "cable",
+            "disengaged",
+            None,
+        ))));
+        tell_microphone_lane(&mut a, false);
+        assert_eq!((a.mode_record.mic_apo_due(), wakes()), (MIC, 0), "{mode:?}");
+        tell_microphone_lane(&mut a, true);
+        let (due, woken) = if takes { (MIC_ON_CABLE, 1) } else { (MIC, 0) };
+        assert_eq!(
+            (a.mode_record.mic_apo_due(), wakes()),
+            (due, woken),
+            "{mode:?}"
+        );
     }
 }
 
@@ -3134,14 +3367,15 @@ fn a_copy_no_installer_made_never_gives_up_the_installations_microphone() {
     tell_input(&mut a, &AudioInputMode::Apo, off);
     assert_eq!(stored(&a).as_deref(), Some(mic_guid));
     assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
-    // The installation itself, its microphone switched off, gives the effect up as before.
+    // Nor does the installation itself, its microphone switched off.
     let installed = InputFacts {
         installed: true,
+        capture_registered: true,
         ..off
     };
     tell_input(&mut a, &AudioInputMode::Apo, installed);
-    assert_eq!(stored(&a).as_deref(), Some(""));
-    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(stored(&a).as_deref(), Some(mic_guid));
+    assert_eq!(DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -3227,7 +3461,8 @@ fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto(
         assert_eq!((stored(&a).as_str(), wakes()), (mic_guid, 0), "{mode:?}");
     }
     // Another output there is what `auto` takes even with the headset back, or the output chosen:
-    // that decides, and so does the PC's sound along with the microphone.
+    // that decides, and so does the PC's sound along with the microphone. Nothing is set up here,
+    // so there is nothing to take off.
     let mut a = start(&AudioMode::Auto);
     let with_cable = ModeFacts {
         cable: true,
@@ -3236,7 +3471,7 @@ fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto(
     a.settings.audio_mode = AudioMode::Cable;
     tell(&mut a, resolved(&AudioMode::Cable, with_cable));
     tell_input(&mut a, &AudioInputMode::Auto, unplugged);
-    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+    assert_eq!((stored(&a).as_str(), wakes()), ("", 0));
     let mut a = start(&AudioMode::Auto);
     tell(&mut a, resolved(&AudioMode::Auto, no_output));
     let pc_sound = InputFacts {
@@ -3244,7 +3479,7 @@ fn a_headset_that_was_also_the_only_output_keeps_its_microphones_due_under_auto(
         ..without_output
     };
     tell_input(&mut a, &AudioInputMode::Auto, pc_sound);
-    assert_eq!((stored(&a).as_str(), wakes()), ("", 1));
+    assert_eq!((stored(&a).as_str(), wakes()), ("", 0));
 }
 
 #[test]
@@ -3260,6 +3495,7 @@ fn a_microphone_windows_moved_to_takes_nothing_from_the_one_that_is_registered()
     let wakes = || DUE_WAKES.load(std::sync::atomic::Ordering::Relaxed);
     let facts = |selected| InputFacts {
         output_apo: true,
+        capture_registered: true,
         selected,
         ..base_input_facts()
     };
@@ -3328,16 +3564,17 @@ fn a_microphone_windows_moved_to_takes_nothing_from_the_one_that_is_registered()
                 on(&mut a, &mode, HEADSET, registered);
                 assert_eq!((stored(&a), wakes()), (guid(HEADSET), 0));
             }
-            // The user picks the built-in one themselves: that decides, whatever it can have.
+            // The user picks the built-in one themselves: it is the due one if it can have the
+            // effect, and the headset stays set up either way.
             let mut a = start(&mode);
             a.handle(&[crossfx_ui::state::UiAction::SelectInput(1)]);
             assert_eq!((stored(&a), wakes()), (guid(HEADSET), 0), "not there yet");
             on(&mut a, &mode, BUILT_IN, other);
             let due = match other {
                 SelectedMicrophone::Eligible { .. } => guid(BUILT_IN),
-                _ => String::new(),
+                _ => guid(HEADSET),
             };
-            assert_eq!((stored(&a), wakes()), (due, 1), "{mode:?} {other:?}");
+            assert_eq!((stored(&a), wakes()), (due, 0), "{mode:?} {other:?}");
         }
         // Or sets the effect up while Windows is on it, from either tab.
         for input in [false, true] {
@@ -3351,7 +3588,7 @@ fn a_microphone_windows_moved_to_takes_nothing_from_the_one_that_is_registered()
             }
             assert_eq!(
                 (stored(&a), wakes()),
-                (guid(BUILT_IN), 1),
+                (guid(BUILT_IN), 0),
                 "{mode:?} {input}"
             );
         }

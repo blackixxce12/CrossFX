@@ -41,8 +41,6 @@ pub const PKEY_CONTAINER_ID: &str = "{8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c},2";
 /// The container every built-in and virtual device shares: it says "this computer", not which
 /// device, so it never tells two microphones apart.
 pub const SYSTEM_CONTAINER: &str = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
-/// How many absent microphones the app asks the helper to keep registered at most.
-pub const KEEP_MAX: usize = 8;
 
 /// How CrossFX's microphone effect joins the maker's own effects, chosen by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,72 +258,6 @@ pub fn former_port<'a>(endpoint: &str, all: &[PortFacts<'a>]) -> Option<&'a str>
     (same.next().is_none() && only.registered && !only.present).then_some(only.endpoint)
 }
 
-/// The microphones that stay registered although another one is due (`mic_apo_keep`).
-///
-/// When the default microphone is unplugged, Windows makes the next one the default at once.
-/// CrossFX then processes that one, but the first was not given up by anybody: taking its
-/// registration away would ask for the administrator's consent again when it is plugged back in.
-/// A registered microphone that is not the selected one costs nothing: without the engine's lease
-/// the effect passes the sound through.
-///
-/// `due` is the new due microphone (empty: none), `previous_due` the one it replaces.
-/// `chosen_by_user`: the microphone was picked in CrossFX, so the old one was given up.
-/// `present`: whether Windows has an endpoint connected now.
-#[must_use]
-pub fn next_keep(
-    previous_keep: &[String],
-    previous_due: Option<&str>,
-    due: &str,
-    chosen_by_user: bool,
-    present: &dyn Fn(&str) -> bool,
-) -> Vec<String> {
-    if due.trim().is_empty() || chosen_by_user {
-        return Vec::new();
-    }
-    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-    let returning = previous_keep.iter().any(|kept| same(kept, due));
-    let mut keep: Vec<String> = Vec::new();
-    if let Some(old) = previous_due.map(str::trim)
-        && !old.is_empty()
-        && !same(old, due)
-        // Unplugged; or the due one has just come back and the other was only standing in for it.
-        && (!present(old) || returning)
-    {
-        keep.push(old.to_owned());
-    }
-    for kept in previous_keep {
-        if !same(kept, due) && !keep.iter().any(|known| same(known, kept)) {
-            keep.push(kept.clone());
-        }
-    }
-    keep.truncate(KEEP_MAX);
-    keep
-}
-
-/// The text of a `mic_apo_keep` value.
-#[must_use]
-pub fn keep_text(keep: &[String]) -> String {
-    keep.join(";")
-}
-
-/// The endpoints a `mic_apo_keep` value names, as bare endpoint GUIDs. Anything that is not one is
-/// left out: this list only ever *spares* a registration, so nothing is lost by ignoring an entry.
-#[must_use]
-pub fn parse_keep(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for part in text.split(';') {
-        if let Some(guid) = crate::apo::canonical_endpoint_guid(part)
-            && !out.iter().any(|known| known.eq_ignore_ascii_case(&guid))
-        {
-            out.push(guid);
-        }
-        if out.len() == KEEP_MAX {
-            break;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,38 +414,5 @@ mod tests {
             former_port(A, &[facts(A, Some(C), false, false), old]),
             None
         );
-    }
-
-    #[test]
-    fn an_unplugged_microphone_keeps_its_registration_until_it_is_given_up() {
-        let none: [String; 0] = [];
-        // A is unplugged, Windows moves to B.
-        let keep = next_keep(&none, Some(A), B, false, &|id| id != A);
-        assert_eq!(keep, [A]);
-        // B is unplugged as well.
-        assert_eq!(next_keep(&keep, Some(B), C, false, &|id| id == C), [B, A]);
-        // A comes back: B only stood in for it and stays registered.
-        assert_eq!(next_keep(&keep, Some(B), A, false, &|_| true), [B]);
-        // The user changed the Windows default with both connected: A was given up.
-        assert!(next_keep(&none, Some(A), B, false, &|_| true).is_empty());
-        // Chosen in CrossFX, or the mode is off.
-        assert!(next_keep(&keep, Some(B), C, true, &|_| false).is_empty());
-        assert!(next_keep(&keep, Some(B), "", false, &|_| false).is_empty());
-        // Nothing changed: the list stays.
-        assert_eq!(next_keep(&keep, Some(B), B, false, &|_| true), keep);
-        // Bounded.
-        let many: Vec<String> = (0..20).map(|n| format!("id{n}")).collect();
-        assert_eq!(
-            next_keep(&many, Some(A), B, false, &|_| false).len(),
-            KEEP_MAX
-        );
-    }
-
-    #[test]
-    fn the_keep_value_round_trips_and_ignores_what_is_not_an_endpoint() {
-        let keep = vec![A.to_owned(), format!("{{0.0.1.00000000}}.{B}")];
-        assert_eq!(parse_keep(&keep_text(&keep)), [A, B]);
-        assert_eq!(parse_keep(&format!("x;;{A};{A};../{B}x")), [A]);
-        assert!(parse_keep("").is_empty());
     }
 }

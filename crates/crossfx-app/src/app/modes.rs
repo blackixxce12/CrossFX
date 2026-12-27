@@ -26,6 +26,7 @@
 //! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
 //! and `--audio-mode` only saves the choice.
 
+use crossfx_core::apo::MIC_ON_CABLE;
 use crossfx_core::audio_mode::{
     A9, Entry, InputEntry, InputPath, InputReason, InputResolution, Reason, Resolution,
     SelectedMicrophone, Unavailable, UpgradeNotice, a9,
@@ -229,6 +230,8 @@ impl App {
             .as_ref()
             .and_then(|r| r.unavailable.zip(r.effective));
         let n7_now = resolution.unavailable.zip(resolution.effective);
+        // What the lane said before is about another path.
+        self.microphone_on_cable &= resolution.path == InputPath::Cable;
         self.audio_input = Some(resolution);
         self.clear_apo_completion_when_resolved();
         if let Some((unavailable, effective)) = n7_now
@@ -305,13 +308,59 @@ impl App {
         self.apo_microphone.as_ref()
     }
 
-    /// The selected microphone endpoint the capture APO is due on (`mic_apo_due`, plan 2.2):
-    /// the bare braced endpoint GUID (helper canonical), or the empty string when it is known not
-    /// due. `None` means it is not known: the engine has not reported any capture snapshot yet
-    /// (startup ordering, before the first `ApoMicrophone`), the selected microphone is not
-    /// connected, or Windows and not the user chose it. The caller must then preserve the stored record and never clear a registration.
+    /// `mic_apo_due` (plan 2.2): the bare braced GUID of the microphone the capture APO is due on
+    /// (helper canonical); the empty string when it is due on none; or [`MIC_ON_CABLE`], the one
+    /// word that has it taken off. `None` leaves the stored record as it is: nothing is known yet,
+    /// or the effect is set up and out of use.
+    ///
+    /// Only another administrator prompt brings a registration back, and one that is not in use
+    /// passes the voice on as it is. So nothing but a cable that does carry the microphone in its
+    /// place takes it off here, by a choice that is not the APO: neither the processing switched
+    /// off, nor an entry that cannot run, nor another microphone. The user's own "Remove APO…" and
+    /// the uninstaller do not go through the record.
     #[must_use]
     pub fn mic_apo_due(&self) -> Option<String> {
+        let due = self.due_microphone()?;
+        let set_up = self
+            .audio_input
+            .as_ref()
+            .is_some_and(InputResolution::capture_registered);
+        if !due.is_empty() || !set_up {
+            return Some(due);
+        }
+        self.cable_took_the_microphone()
+            .then(|| MIC_ON_CABLE.to_owned())
+    }
+
+    /// Whether the microphone's sound runs through a virtual cable now, chosen or found by `auto`.
+    /// A cable that only stands in for the APO the user chose does not take its place.
+    fn cable_took_the_microphone(&self) -> bool {
+        self.microphone_on_cable
+            && self.settings.audio_input_mode.chosen() != AudioInputMode::Apo
+            && self.audio_input.as_ref().is_some_and(|resolution| {
+                resolution.path == InputPath::Cable
+                    && resolution.chosen.chosen() != AudioInputMode::Apo
+            })
+    }
+
+    /// The engine's status of the microphone's lane, for [`Self::cable_took_the_microphone`].
+    pub(super) fn note_microphone_lane(&mut self, processing: bool) {
+        let on_cable = processing
+            && self
+                .audio_input
+                .as_ref()
+                .is_some_and(|resolution| resolution.path == InputPath::Cable);
+        if self.microphone_on_cable != on_cable {
+            self.microphone_on_cable = on_cable;
+            self.note_mode_record();
+        }
+    }
+
+    /// The microphone the capture APO is due on by the choices and facts alone, the empty string
+    /// for none, `None` while that is not known: the engine has not reported any capture snapshot
+    /// yet (startup ordering, before the first `ApoMicrophone`), the selected microphone is not
+    /// connected, or Windows and not the user chose it.
+    fn due_microphone(&self) -> Option<String> {
         // The registration is the installation's. A copy no installer made (the `.zip`) shares the
         // record with an installed CrossFX and can neither use the effect nor set it up again: it
         // says nothing, or trying it out would take the microphone's effect off that installation.
@@ -346,26 +395,6 @@ impl App {
                 .settings
                 .lane_enabled(crossfx_core::DeviceDirection::Input)
             && !resolution.facts.input_enabled
-        {
-            return None;
-        }
-        // The cable was chosen, or the PC's sound along with the microphone, which only a cable can
-        // carry, but there is none that could take the microphone: nothing stands in
-        // the effect's place, and a look at the other entry is no reason to take it off, since only
-        // another set-up would put it back. It goes once a cable does carry the microphone; until
-        // then it is not engaged and passes the voice on as it is. Not once the user has removed
-        // it: the record would have the next set-up of the output put it back unasked.
-        if (resolution.chosen.chosen() == AudioInputMode::Cable || resolution.facts.pc_sound_in_mic)
-            && resolution.capture_registered()
-            && matches!(
-                resolution.path,
-                InputPath::None(
-                    InputReason::NoCable
-                        | InputReason::NeedsSecondCable
-                        | InputReason::CableInUse
-                        | InputReason::PcSoundInMic
-                )
-            )
         {
             return None;
         }
@@ -672,20 +701,13 @@ impl App {
 
     /// Keep the paper record `HKCU\Software\CrossFX\Mode` (Windows) up to date with the saved
     /// choice, the effective entry and `mic_apo_due`; best-effort, a test's writer keeps it in
-    /// memory. A change of `mic_apo_due` wakes the hidden capture-removal task best-effort.
+    /// memory. [`MIC_ON_CABLE`] wakes the hidden capture-removal task best-effort.
     pub(super) fn note_mode_record(&mut self) {
         if !PLATFORM.audio_modes {
             return;
         }
         let mode = self.settings.audio_mode.key().to_owned();
         let due = self.mic_apo_due();
-        if self.microphone_run.is_none()
-            && let Some(due) = due.as_deref()
-            && due != self.mode_record.mic_apo_due()
-        {
-            let keep = self.microphones_to_keep(due);
-            self.mode_record.set_mic_apo_keep(keep);
-        }
         let changed = if let Some(resolution) = &self.audio_mode {
             self.mode_record.update(
                 &mode,
@@ -698,7 +720,8 @@ impl App {
             // effective="" ahead of the first resolution).
             self.mode_record.mirror_choice(&mode, due.as_deref())
         };
-        if changed {
+        // The task has something to do on that word alone.
+        if changed && due.as_deref() == Some(MIC_ON_CABLE) {
             (self.wake_capture_task)();
         }
     }

@@ -271,6 +271,10 @@ pub const APO_STATE_KEY: &str = r"SOFTWARE\CrossFX\EngineState";
 /// Fixed name of the hidden SYSTEM scheduled task running `crossfx-apo-setup task-c` (capture
 /// APO removal; plan 2.3): never dynamic and never carries user-controlled arguments.
 pub const ENGINE_REPAIR_TASK_NAME: &str = "CrossFX Engine Repair";
+/// The `mic_apo_due` of `HKCU\Software\CrossFX\Mode` while a virtual cable carries the microphone:
+/// the one word that has that task take the capture APO off. An absent, empty or damaged value
+/// does not, so that none of them costs what only another administrator prompt brings back.
+pub const MIC_ON_CABLE: &str = "cable";
 
 /// Fixed render APO CLSID, `{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}`. Fixed across releases
 /// (D12); the other AI's removed `{4A7F2C81-…}` class is never used.

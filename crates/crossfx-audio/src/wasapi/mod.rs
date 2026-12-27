@@ -2454,6 +2454,8 @@ pub(crate) struct Engine<S: System> {
     capture_retry_at: Option<Instant>,
     capture_load_failed: bool,
     capture_broken_removal_attempted: bool,
+    /// Since when every reading of the capture registration has found it broken.
+    capture_broken_since: Option<Instant>,
     /// A fresh heartbeat of any state has been seen since this capture registration/target was
     /// armed: proves the capture effect loaded (§4.4), so the watchdog gives no negative verdict.
     capture_load_evidence: bool,
@@ -2672,6 +2674,7 @@ impl<S: System> Engine<S> {
             capture_retry_at: None,
             capture_load_failed: false,
             capture_broken_removal_attempted: false,
+            capture_broken_since: None,
             capture_load_evidence: false,
             capture_restart_verified: false,
             capture_measurement: false,

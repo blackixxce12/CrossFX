@@ -959,11 +959,6 @@ pub trait Os {
     /// # Errors
     /// The task exists and could not be deleted.
     fn delete_engine_repair_task(&mut self) -> Result<bool, OsError>;
-    /// The active console user's `mic_apo_keep`: microphones that stay registered although another
-    /// one is due, because they are only unplugged ([`crossfx_core::apo_vendor::next_keep`]).
-    /// `None` when absent or unreadable, which reads as an empty list.
-    fn read_mic_apo_keep(&mut self) -> Option<String>;
-
     // ---- the values of others, changed on the user's word (`crate::settings`) ----
 
     /// The active console user's `apo_output_due`: the output the app plays to, which the

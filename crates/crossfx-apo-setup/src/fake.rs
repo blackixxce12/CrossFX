@@ -177,8 +177,6 @@ pub struct FakeOs {
     pub fail_capture_mfx_for: Option<String>,
     /// Fail `list_capture_endpoints` (CAS rescan error handling).
     pub fail_list_capture_endpoints: bool,
-    /// The console user's `mic_apo_keep`.
-    pub mic_apo_keep: Option<String>,
     /// The console user's `apo_output_due`.
     pub apo_output_due: Option<String>,
     /// The exact bytes of endpoint values: the switches live here alone; a list's entry counts
@@ -295,7 +293,6 @@ impl Default for FakeOs {
             fail_wake_repair_task: false,
             fail_capture_mfx_for: None,
             fail_list_capture_endpoints: false,
-            mic_apo_keep: None,
             apo_output_due: None,
             raw_settings: BTreeMap::new(),
             settings_record: None,
@@ -496,7 +493,6 @@ impl FakeOs {
                     | "list_capture_endpoints"
                     | "read_capture_endpoint"
                     | "read_mic_apo_due"
-                    | "read_mic_apo_keep"
                     | "read_apo_output_due"
                     | "read_setting"
                     | "read_settings_record"
@@ -986,11 +982,6 @@ impl Os for FakeOs {
     fn read_mic_apo_due(&mut self) -> Option<String> {
         self.log("read_mic_apo_due");
         self.mic_apo_due.clone()
-    }
-
-    fn read_mic_apo_keep(&mut self) -> Option<String> {
-        self.log("read_mic_apo_keep");
-        self.mic_apo_keep.clone()
     }
 
     fn read_apo_output_due(&mut self) -> Option<String> {

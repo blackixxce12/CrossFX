@@ -3035,10 +3035,6 @@ impl Os for WindowsOs {
         read_console_mode_value("mic_apo_due")
     }
 
-    fn read_mic_apo_keep(&mut self) -> Option<String> {
-        read_console_mode_value("mic_apo_keep")
-    }
-
     fn read_apo_output_due(&mut self) -> Option<String> {
         read_console_mode_value("apo_output_due")
     }

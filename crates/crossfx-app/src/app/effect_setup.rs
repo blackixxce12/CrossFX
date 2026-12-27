@@ -19,7 +19,6 @@ use crossfx_core::apo::{MIC_APO, canonical_endpoint_guid};
 use crossfx_core::apo_offers::{
     Consent, DevicePlan, EffectPlan, PlanFailure, PlanReading, Side, same_endpoint,
 };
-use crossfx_core::apo_vendor::{KEEP_MAX, next_keep};
 use crossfx_core::audio_mode::{InputEntry, InputReason};
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_ui::dialogs::effect_setup::{
@@ -215,7 +214,6 @@ pub(super) struct MicrophoneRun {
     /// Its GUID, as the record names it.
     pub(super) guid: String,
     due_before: String,
-    keep_before: Vec<String>,
     users_before: Option<String>,
 }
 
@@ -259,13 +257,6 @@ impl App {
             .iter()
             .find(|device| device.direction == direction && device.name == endpoint)
             .map_or_else(|| endpoint.to_owned(), |device| device.description.clone())
-    }
-
-    /// Windows has this microphone connected now.
-    fn microphone_connected(&self, guid: &str) -> bool {
-        self.state.devices.iter().any(|device| {
-            device.direction == DeviceDirection::Input && same_endpoint(&device.name, guid)
-        })
     }
 
     /// Open the dialog for `side`'s device, with nothing ticked, and ask the helper about it.
@@ -639,8 +630,7 @@ impl App {
     }
 
     /// Fix the microphone of a set-up or a repair that is about to start, `named` by the dialog
-    /// or else the one selected, and spare the one that was due before: until the helper has
-    /// succeeded nothing of that is given up, whatever becomes of the prompt.
+    /// or else the one selected.
     pub(super) fn begin_microphone_run(&mut self, named: Option<&str>) {
         let selected = || {
             let eligible = self.audio_input.as_ref().is_some_and(|input| {
@@ -663,16 +653,8 @@ impl App {
             endpoint: endpoint.clone(),
             guid,
             due_before: self.mode_record.mic_apo_due().to_owned(),
-            keep_before: self.mode_record.mic_apo_keep().to_vec(),
             users_before: self.users_microphone.replace(endpoint),
         };
-        let mut keep: Vec<String> = std::iter::once(&run.due_before)
-            .chain(&run.keep_before)
-            .filter(|kept| !kept.is_empty() && !same_endpoint(kept, &run.guid))
-            .cloned()
-            .collect();
-        keep.truncate(KEEP_MAX);
-        self.mode_record.set_mic_apo_keep(keep);
         self.microphone_run = Some(run);
     }
 
@@ -684,59 +666,20 @@ impl App {
         })
     }
 
-    /// The microphone's run ended. Failed, cancelled or never started (`None`), everything is as
-    /// before it; otherwise the one that was due before is given up, unless it is only unplugged.
-    ///
-    /// "Nothing to do" is no success to give anything up for: the helper says it of a microphone
-    /// that was unplugged under the prompt, too. The one from before stays spared then, which
-    /// costs nothing where the other was indeed set up already.
-    ///
-    /// A helper that did not end in time may still finish: its microphone stays the recorded
-    /// one, or the removal task would undo what it does, and the others stay spared.
+    /// The microphone's run ended. Failed, cancelled or never started (`None`), the record is as
+    /// before it. A helper that did not end in time may still finish: its microphone stays the
+    /// recorded one.
     pub(super) fn end_microphone_run(&mut self, result: Option<&ApoHelperResult>) {
         if result == Some(&ApoHelperResult::Timeout) {
             self.microphone_run = None;
             return;
         }
-        if !result.is_some_and(ApoHelperResult::succeeded) {
-            if let Some(run) = self.microphone_run.take() {
-                self.users_microphone = run.users_before;
-                self.mode_record.set_mic_apo_keep(run.keep_before);
-                self.mode_record.restore_mic_apo_due(&run.due_before);
-            }
-            return;
+        if !result.is_some_and(ApoHelperResult::succeeded)
+            && let Some(run) = self.microphone_run.take()
+        {
+            self.users_microphone = run.users_before;
+            self.mode_record.restore_mic_apo_due(&run.due_before);
         }
-        if result == Some(&ApoHelperResult::Nothing) {
-            return;
-        }
-        let Some(run) = &self.microphone_run else {
-            return;
-        };
-        let keep = next_keep(
-            &run.keep_before,
-            Some(&run.due_before),
-            &run.guid,
-            false,
-            &|guid| self.microphone_connected(guid),
-        );
-        if self.mode_record.set_mic_apo_keep(keep) {
-            (self.wake_capture_task)();
-        }
-    }
-
-    /// The microphones to spare next to `due`, as it becomes the recorded one outside a run.
-    pub(super) fn microphones_to_keep(&self, due: &str) -> Vec<String> {
-        let users = self
-            .users_microphone
-            .as_deref()
-            .is_some_and(|users| same_endpoint(users, due));
-        next_keep(
-            self.mode_record.mic_apo_keep(),
-            Some(self.mode_record.mic_apo_due()),
-            due,
-            users,
-            &|guid| self.microphone_connected(guid),
-        )
     }
 }
 

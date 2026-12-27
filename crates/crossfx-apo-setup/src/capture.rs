@@ -15,11 +15,11 @@
 //! values, and never restarts Audiosrv.
 
 use crossfx_core::apo::{
-    CAPTURE_CLSID_LIST_PIDS, CAPTURE_EMPTY_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, MicApo,
-    PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid, capture_channels_in_scope,
-    capture_mode_list,
+    CAPTURE_CLSID_LIST_PIDS, CAPTURE_EMPTY_CLSID_LIST_PIDS, CLSID_CAPTURE_APO, MIC_ON_CABLE,
+    MicApo, PKEY_CAPTURE_MFX_MODES, PKEY_COMPOSITE_MFX, canonical_endpoint_guid,
+    capture_channels_in_scope, capture_mode_list,
 };
-use crossfx_core::apo_vendor::{PortFacts, former_port, parse_keep};
+use crossfx_core::apo_vendor::{PortFacts, former_port};
 use serde::Serialize;
 
 use crate::decide::{self, MalformedFx, normalized_list};
@@ -338,14 +338,27 @@ pub fn engine_repair_task_xml(exe: &str, console_sid: &str) -> Result<String, Os
     ))
 }
 
-/// Canonical bare braced endpoint GUID for a due record value (full WASAPI endpoint id or bare
-/// GUID). `None` for empty or invalid text.
-fn canonical_due(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
+/// What the app's `mic_apo_due` asks of this helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Due {
+    /// Nothing: no value, one that cannot be read or is no endpoint, or the empty string, no
+    /// microphone being due. Nothing is registered, and what is registered stays.
+    Nothing,
+    /// A virtual cable carries the microphone: every registration goes.
+    OnCable,
+    /// The microphone a set-up is about, as a bare braced endpoint GUID.
+    Microphone(String),
+}
+
+/// Read a due record value: a full WASAPI endpoint id or a bare GUID, or [`MIC_ON_CABLE`]. Only
+/// that word has anything removed: an absent, empty or damaged record never costs a registration
+/// that only another administrator prompt brings back.
+fn parse_due(text: Option<&str>) -> Due {
+    match text.map(str::trim) {
+        Some(MIC_ON_CABLE) => Due::OnCable,
+        Some(text) => canonical_endpoint_guid(text).map_or(Due::Nothing, Due::Microphone),
+        None => Due::Nothing,
     }
-    canonical_endpoint_guid(trimmed)
 }
 
 /// Validate a capture mode list: absent/empty or exactly what we would write (all entries valid
@@ -776,43 +789,31 @@ pub fn cas_remove_capture_endpoint<O: Os>(
     Ok(changed)
 }
 
-/// The microphones a run leaves registered: the due one, those the app says are only unplugged
-/// (`mic_apo_keep`, item «absent is not given up»), and the due one's own former port while the
-/// new port is not registered. The app cannot be relied on for the last: it lists nothing for a
-/// microphone the user picked by hand, and an app of 1.2.x writes no list at all. Taking the former
-/// port out would lose the choices that `--microphone-previous-port` is there to take over, before
-/// anything is set up in the new one. Once the new port is registered there is no former port any
-/// more, and the next task C takes the old registration out.
-///
-/// Nothing due: none, whatever the list says.
-fn kept_microphones<O: Os>(os: &mut O, due: Option<&str>) -> Vec<String> {
-    let Some(due) = due else {
-        return Vec::new();
-    };
-    let mut keep = vec![due.to_owned()];
-    keep.extend(
-        os.read_mic_apo_keep()
-            .map(|text| parse_keep(&text))
-            .unwrap_or_default(),
-    );
-    if let Ok(endpoints) = os.list_capture_endpoints() {
-        let facts: Vec<PortFacts<'_>> = endpoints.iter().map(port_facts).collect();
-        if let Some(former) = former_port(due, &facts)
-            && !keep.iter().any(|known| known.eq_ignore_ascii_case(former))
-        {
-            keep.push(former.to_owned());
-        }
-    }
-    keep
+/// Which microphones a removal is about.
+#[derive(Debug, Clone, Copy)]
+enum Removing<'a> {
+    /// Every one.
+    All,
+    /// This one alone.
+    Only(&'a str),
 }
 
-fn remove_capture_entries_except<O: Os>(
+impl Removing<'_> {
+    fn spares(self, guid: &str) -> bool {
+        match self {
+            Self::All => false,
+            Self::Only(only) => !only.eq_ignore_ascii_case(guid),
+        }
+    }
+}
+
+fn remove_capture_entries<O: Os>(
     os: &mut O,
     journal: &mut Option<Journal>,
-    keep: &[String],
+    removing: Removing<'_>,
     restore_modes: bool,
 ) -> Result<(bool, usize), OsError> {
-    let kept = |guid: &str| keep.iter().any(|known| known.eq_ignore_ascii_case(guid));
+    let kept = |guid: &str| removing.spares(guid);
     let mut changed = false;
     let mut failed = 0_usize;
     let mut failed_guids: Vec<String> = Vec::new();
@@ -851,7 +852,6 @@ fn remove_capture_entries_except<O: Os>(
     let endpoints = os.list_capture_endpoints()?;
     for ep in endpoints {
         if kept(&ep.guid) {
-            // Never remove the due microphone's registration in task C; it never adds either.
             continue;
         }
         if succeeded_guids
@@ -965,14 +965,6 @@ fn cleanup_capture_com_if_unreferenced<O: Os>(
     Ok(changed)
 }
 
-/// Whether a set-up microphone that is ineligible for `reason` is the user's to decide about: the
-/// maker's effects and switched-off enhancements can both be agreed to in the effect's options, and
-/// the app keeps such a microphone in `mic_apo_due` for that. It is given up by a due record that
-/// no longer names it and by a removal, never by a run that was not asked about it.
-fn for_the_user_to_decide(reason: &str) -> bool {
-    matches!(reason, "vendor_effects" | "enhancements_off")
-}
-
 /// One capture sync report (for logging and tests).
 #[derive(Debug, Clone, Default)]
 pub struct CaptureReport {
@@ -989,17 +981,16 @@ pub struct CaptureReport {
 }
 
 /// Path E capture sync (after the render path-E flow): called by `repair` and explicit `register`.
-/// With `mic_apo == None` only removes any stale capture registration. Otherwise registers the
-/// single console-due microphone if eligible, and CAS-removes any capture registration named
-/// neither by the due record nor by the list of microphones that are only unplugged. Capture COM is
-/// written only here, never by `register --from-installer`; task C is installed when a capture
-/// endpoint is registered.
+/// It registers the single console-due microphone if eligible. Whatever is registered already
+/// stays, on this microphone and on any other: a registration that is not in use passes the voice
+/// on as it is, and only another administrator prompt would bring it back. It goes when the record
+/// says that a cable carries the microphone, or with `mic_apo == None`. Capture COM is written
+/// only here, never by `register --from-installer`; task C is installed when a capture endpoint is
+/// registered.
 ///
 /// `request` is what the command line asks for about the due microphone beyond the registration
 /// itself; an empty one keeps the choices of earlier runs. A request that cannot be met fails the
 /// run and leaves a registered microphone as it is.
-/// Without one, a registered microphone that has only become ineligible for something the user can
-/// decide about ([`for_the_user_to_decide`]) stays as it is too.
 #[allow(clippy::too_many_lines)]
 pub fn path_e<O: Os>(
     os: &mut O,
@@ -1017,50 +1008,34 @@ pub fn path_e<O: Os>(
     let mut journal = load_capture_journal(os);
     let before_journal = journal.clone();
     let due_raw = os.read_mic_apo_due();
-    // Tri-state due: absent/unreadable (`None`) is no change for path E (old records and a
-    // failed console-hive read must not wipe a working capture registration); the empty string
-    // is an explicit "not due" (remove all); a GUID registers only that microphone.
-    let due = match (mic_apo, due_raw.as_deref()) {
-        (MicApo::None, _) => None,
-        (_, None) => {
+    let due = match (mic_apo, parse_due(due_raw.as_deref())) {
+        (MicApo::None, _) | (_, Due::OnCable) => None,
+        (_, Due::Nothing) => {
             out.lines
-                .push("capture: mic_apo_due absent or unreadable; capture unchanged".to_owned());
+                .push("capture: no microphone is due; capture unchanged".to_owned());
             // The registration, if any, stays: the caller must not drop its pending marker.
             out.registered = any_capture_reference_left(os).unwrap_or(true);
             return out;
         }
-        (_, Some(text)) if text.trim().is_empty() => None,
-        (_, Some(text)) => match canonical_due(text) {
-            Some(guid) => Some(guid),
-            None => {
-                out.lines.push(format!(
-                    "capture: microphone id {:?} is not a valid endpoint id; removing ours",
-                    text.trim()
-                ));
-                None
-            }
-        },
+        (_, Due::Microphone(guid)) => Some(guid),
     };
     let mut failed = false;
-    let mut removed_any = false;
     let mut ahead_prior: Option<Option<EngineState>> = None;
-    // Remove capture registrations not named by the due record (or all when none due).
-    let keep = kept_microphones(os, due.as_deref());
-    match remove_capture_entries_except(os, &mut journal, &keep, true) {
-        Ok((changed, fails)) => {
-            out.changed |= changed;
-            removed_any |= changed;
-            if fails > 0 {
-                failed = true;
-                out.lines.push(format!(
-                    "capture: {} endpoint(s) could not be unhooked",
-                    fails
-                ));
+    if due.is_none() {
+        match remove_capture_entries(os, &mut journal, Removing::All, true) {
+            Ok((changed, fails)) => {
+                out.changed |= changed;
+                if fails > 0 {
+                    failed = true;
+                    out.lines.push(format!(
+                        "capture: {fails} endpoint(s) could not be unhooked"
+                    ));
+                }
             }
-        }
-        Err(_) => {
-            failed = true;
-            out.lines.push("capture: cleanup read failed".to_owned());
+            Err(_) => {
+                failed = true;
+                out.lines.push("capture: cleanup read failed".to_owned());
+            }
         }
     }
     let mut registered_guid: Option<String> = None;
@@ -1091,58 +1066,24 @@ pub fn path_e<O: Os>(
                             "capture: microphone {due_guid} cannot be set up as asked ({reason}); it stays as it was"
                         ));
                         }
-                        Ok((CaptureVerdict::Ineligible { reason }, _))
-                            if capture_endpoint_listed(&ep)
-                                && (!ep.present || for_the_user_to_decide(reason)) =>
-                        {
-                            // Unplugged says nothing about the microphone: it stays set up for
-                            // when it is plugged in again. And this run was not asked about it (a
-                            // repair of the output comes here too): taking its set-up away would
-                            // cost the user every choice agreed to for it.
-                            registered_guid = Some(due_guid.to_owned());
-                            was_listed = true;
-                            let why = if ep.present {
-                                "cannot be set up again as it is"
+                        Ok((CaptureVerdict::Ineligible { reason }, _)) => {
+                            // Unplugged, or with something in its way for now: this run was not
+                            // asked about that (a repair of the output comes here too), and taking
+                            // its set-up away would cost the user every choice agreed to for it.
+                            let what = if !capture_endpoint_listed(&ep) {
+                                "skipped"
                             } else {
-                                "is not connected"
+                                registered_guid = Some(due_guid.to_owned());
+                                was_listed = true;
+                                if ep.present {
+                                    "cannot be set up again as it is; it stays as it was"
+                                } else {
+                                    "is not connected; it stays as it was"
+                                }
                             };
                             out.lines.push(format!(
-                                "capture: due microphone {due_guid} {why} ({reason}); it stays as it was"
+                                "capture: due microphone {due_guid} {what} ({reason})"
                             ));
-                        }
-                        Ok((CaptureVerdict::Ineligible { reason }, _)) => {
-                            out.lines.push(format!(
-                                "capture: due microphone {due_guid} skipped ({reason})"
-                            ));
-                            if capture_endpoint_listed(&ep) {
-                                let existing = journal
-                                    .as_ref()
-                                    .and_then(|j| capture_entry(j, due_guid))
-                                    .cloned();
-                                match cas_remove_capture_endpoint(
-                                    os,
-                                    due_guid,
-                                    existing.as_ref(),
-                                    true,
-                                ) {
-                                    Ok(changed) => {
-                                        out.changed |= changed;
-                                        removed_any |= changed;
-                                        if let Some(j) = journal.as_mut() {
-                                            j.endpoints.retain(|e| {
-                                                !(e.flow == "capture"
-                                                    && e.guid.eq_ignore_ascii_case(due_guid))
-                                            });
-                                        }
-                                    }
-                                    Err(error) => {
-                                        failed = true;
-                                        out.lines.push(format!(
-                                        "capture: removing ineligible microphone failed: {error}"
-                                    ));
-                                    }
-                                }
-                            }
                         }
                         Ok((CaptureVerdict::Eligible(plan), chosen)) => {
                             was_listed = capture_endpoint_listed(&ep);
@@ -1233,13 +1174,12 @@ pub fn path_e<O: Os>(
             }
         }
     }
-    // When nothing is registered keep no capture COM/context/task (references decide, not a
-    // removed_any flag: an orphan after a failed removal/rescan is cleaned too); when registered
+    // When nothing is registered keep no capture COM/context/task (references decide: an orphan
+    // after a failed removal/rescan is cleaned too); when registered
     // install task C, and roll a new registration back if the task cannot be installed (a
     // registration without its SYSTEM removal task would otherwise leave dead capture state). One
     // that was there before this run stays: a passing Task Scheduler failure in a repair must not
     // cost the user a working microphone effect.
-    let _ = removed_any;
     if registered_guid.is_none() {
         if let Err(error) = cleanup_capture_com_if_unreferenced(os, &mut journal, true) {
             failed = true;
@@ -1253,15 +1193,11 @@ pub fn path_e<O: Os>(
             "capture: installing the repair task failed: {error}"
         ));
         if !was_listed {
-            // Roll back this run's new capture registration/context/COM and the pending marker; a
-            // microphone kept from earlier runs stays.
-            let others: Vec<String> = keep
-                .iter()
-                .filter(|guid| Some(guid.as_str()) != due.as_deref())
-                .cloned()
-                .collect();
-            if let Err(rollback_error) =
-                remove_capture_entries_except(os, &mut journal, &others, true)
+            // Roll back this run's new capture registration/context/COM and the pending marker; the
+            // other microphones' stay.
+            if let Some(due_guid) = due.as_deref()
+                && let Err(rollback_error) =
+                    remove_capture_entries(os, &mut journal, Removing::Only(due_guid), true)
             {
                 out.lines.push(format!(
                     "capture: rolling back after task install failure failed: {rollback_error}"
@@ -1276,7 +1212,7 @@ pub fn path_e<O: Os>(
         }
     }
     out.registered = registered_guid.is_some()
-        || (keep.len() > 1 && any_capture_reference_left(os).unwrap_or(true));
+        || (due.is_some() && any_capture_reference_left(os).unwrap_or(true));
     // Persist the capture journal entries only when this run changed capture state; an idempotent
     // path-E run must not rewrite the journal (render idempotency contract).
     let journal_changed = journal != before_journal;
@@ -1314,7 +1250,7 @@ pub fn path_e<O: Os>(
         ));
     }
     if out.changed || registered_guid.is_some() || failed {
-        // wake task C so a removed non-due microphone is cleaned without waiting for the tick
+        // Task C clears what a failed removal left without waiting for its tick.
         let _ = os.wake_engine_repair_task();
     }
     out.failed = failed;
@@ -1747,43 +1683,29 @@ fn revert_capture_endpoint<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<(
 }
 
 /// The hidden SYSTEM verb `task-c` (executed by the scheduled task `CrossFX Engine Repair`):
-/// reads the console user's `mic_apo_due` once. Absent/unreadable/no console user → no change.
-/// Empty → removes every capture registration. A GUID X → removes every capture registration
-/// except X and those `mic_apo_keep` names as only unplugged (never adds). Never restarts Audiosrv, never writes `Disable_SysFx` or vendor values,
-/// never touches foreign CLSIDs; with a missing/tampered journal it performs a bounded rescan
-/// removing only our CLSID from capture `,14` and leaves the mode list alone (safe direction).
+/// reads the console user's `mic_apo_due` once and removes every capture registration if it says
+/// that a cable carries the microphone. Anything else (absent, unreadable, no console user, empty,
+/// damaged, a microphone) changes no registration. Never adds, never restarts Audiosrv, never
+/// writes `Disable_SysFx` or vendor values, never touches foreign CLSIDs; with a missing/tampered
+/// journal it performs a bounded rescan removing only our CLSID from capture `,14` and leaves the
+/// mode list alone (safe direction).
 pub fn task_c<O: Os>(os: &mut O, mic_apo: MicApo) -> CaptureReport {
     let mut out = CaptureReport::default();
     let due = os.read_mic_apo_due();
-    let keep = if mic_apo == MicApo::None {
-        None
-    } else {
-        match due.as_deref() {
-            None => {
-                out.lines
-                    .push("task-c: mic_apo_due absent or unreadable; nothing changed".to_owned());
-                // Strictly no change: registrations, COM, context and task are left untouched.
-                return out;
-            }
-            Some("") => None,
-            Some(text) if text.trim().is_empty() => None,
-            Some(text) => match canonical_due(text) {
-                Some(guid) => Some(guid),
-                None => {
-                    out.lines.push(format!(
-                        "task-c: mic_apo_due {:?} is not a valid endpoint id; removing ours",
-                        text.trim()
-                    ));
-                    None
-                }
-            },
+    if mic_apo != MicApo::None && parse_due(due.as_deref()) != Due::OnCable {
+        // Registrations, COM, context and task are left untouched; only the marker of a restart
+        // that has happened since is cleared.
+        if due.is_some() {
+            clear_capture_pending_if_stale_or_unreferenced(os);
         }
-    };
+        out.lines
+            .push("task-c: no cable carries the microphone; nothing removed".to_owned());
+        return out;
+    }
     let journal_valid = load_capture_journal(os);
     let had_journal = journal_valid.is_some();
     let mut journal = journal_valid;
-    let keep = kept_microphones(os, keep.as_deref());
-    match remove_capture_entries_except(os, &mut journal, &keep, had_journal) {
+    match remove_capture_entries(os, &mut journal, Removing::All, had_journal) {
         Ok((changed, failed)) => {
             out.changed = changed;
             out.failed = failed > 0;
@@ -1791,9 +1713,8 @@ pub fn task_c<O: Os>(os: &mut O, mic_apo: MicApo) -> CaptureReport {
                 out.lines
                     .push(format!("task-c: {failed} capture endpoint(s) not removed"));
             } else if changed {
-                out.lines.push(
-                    "task-c: removed capture registrations that are no longer due".to_owned(),
-                );
+                out.lines
+                    .push("task-c: removed the capture registrations".to_owned());
             }
         }
         Err(error) => {
@@ -1906,7 +1827,7 @@ pub fn cleanup_for_removal<O: Os>(
         if settings::unreadable(os) {
             out.lines.push(settings::UNREADABLE.to_owned());
         }
-        match remove_capture_entries_except(os, &mut journal, &[], true) {
+        match remove_capture_entries(os, &mut journal, Removing::All, true) {
             Ok((c, fails)) => {
                 changed |= c;
                 if fails > 0 {
@@ -2066,8 +1987,6 @@ pub struct MicrophoneDocument {
     pub restart_pending: bool,
     /// The due microphone's [`CaptureEndpointDocument::setup`]; `null` when it is not there.
     pub setup: Option<MicrophoneOffers>,
-    /// The microphones `mic_apo_keep` names: they stay registered while unplugged.
-    pub kept: Vec<String>,
 }
 
 /// Read-only plan/status capture documents (`capture_endpoints`, `microphone`).
@@ -2090,17 +2009,10 @@ pub fn plan_capture<O: Os>(
         )
     });
     let due_raw = os.read_mic_apo_due();
-    let due = due_raw
-        .as_deref()
-        .map(str::trim)
-        .map(|text| {
-            if text.is_empty() {
-                Some(String::new())
-            } else {
-                canonical_due(text)
-            }
-        })
-        .unwrap_or(None);
+    let due = match parse_due(due_raw.as_deref()) {
+        Due::Microphone(guid) => Some(guid),
+        Due::Nothing | Due::OnCable => None,
+    };
     let mut docs = Vec::with_capacity(endpoints.len());
     struct DueEval {
         eligible: bool,
@@ -2191,10 +2103,6 @@ pub fn plan_capture<O: Os>(
         planned_modes,
         restart_pending,
         setup,
-        kept: os
-            .read_mic_apo_keep()
-            .map(|text| parse_keep(&text))
-            .unwrap_or_default(),
     };
     Ok((docs, microphone))
 }
@@ -2460,7 +2368,7 @@ mod capture_tests {
     }
 
     #[test]
-    fn path_e_registers_only_the_due_microphone_and_at_most_one() {
+    fn path_e_registers_only_the_due_microphone_and_takes_none_away() {
         let mut fake = FakeOs {
             dll_final_present: true,
             capture_endpoints: vec![mic(A), mic(B)],
@@ -2517,25 +2425,21 @@ mod capture_tests {
                 .composite_mfx,
             FxValue::Present(vec![CAPTURE_CLSID.to_owned()])
         );
-        // Switching the due microphone moves the registration: B registered, A removed.
+        // With another microphone due, B is registered beside A.
         fake.mic_apo_due = Some(B.to_owned());
         let moved = path_e(&mut fake, &h, dll, Some("run3"), MicApo::Default);
         assert!(!moved.failed, "{:?}", moved.lines);
         let a = fake.capture_endpoints.iter().find(|e| e.guid == A).unwrap();
         let b = fake.capture_endpoints.iter().find(|e| e.guid == B).unwrap();
-        assert!(matches!(a.composite_mfx, FxValue::Absent));
-        assert_eq!(
-            b.composite_mfx,
-            FxValue::Present(vec![CAPTURE_CLSID.to_owned()])
-        );
-        assert!(a.capture_modes == FxValue::Absent);
-        // Due empty removes the last registration, COM and task.
-        fake.mic_apo_due = Some(String::new());
+        assert!(capture_endpoint_listed(a) && capture_endpoint_listed(b));
+        // A cable that carries the microphone removes the registrations, COM and task.
+        fake.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
         let removed = path_e(&mut fake, &h, dll, Some("run4"), MicApo::Default);
         assert!(!removed.failed, "{:?}", removed.lines);
-        let b = fake.capture_endpoints.iter().find(|e| e.guid == B).unwrap();
-        assert!(matches!(b.composite_mfx, FxValue::Absent));
-        assert!(b.capture_modes == FxValue::Absent);
+        for ep in &fake.capture_endpoints {
+            assert!(matches!(ep.composite_mfx, FxValue::Absent));
+            assert!(ep.capture_modes == FxValue::Absent);
+        }
         assert_eq!(fake.capture_com, ComState::default());
         assert!(!fake.engine_repair_task_present);
     }
@@ -2583,12 +2487,12 @@ mod capture_tests {
     }
 
     #[test]
-    fn path_e_leaves_the_due_microphone_alone_when_only_the_user_can_decide() {
+    fn path_e_leaves_a_registered_microphone_alone_whatever_stands_in_its_way() {
         type Spoil = fn(&mut CaptureEndpointSnapshot);
         const VENDOR: &str = "{44444444-4444-4444-8444-444444444444}";
         let h = host();
         let dll = r"C:\Program Files\CrossFX\crossfx_apo.dll";
-        let spoil: [(&str, Spoil); 2] = [
+        let spoil: [(&str, Spoil); 6] = [
             ("vendor_effects", |ep| {
                 ep.clsid_lists
                     .insert(5, FxValue::Present(vec![VENDOR.to_owned()]));
@@ -2596,6 +2500,13 @@ mod capture_tests {
             ("enhancements_off", |ep| {
                 ep.disable_sysfx = FxValue::Present(1);
             }),
+            ("effect_pack", |ep| {
+                ep.effect_pack_active = FxValue::Present(true);
+                ep.effect_pack_name = FxValue::Present("Voice Clarity".to_owned());
+            }),
+            ("device_format", |ep| ep.format_channels = FxValue::Absent),
+            ("not_hardware", |ep| ep.combined_bluetooth = true),
+            ("missing_fx_properties", |ep| ep.has_fx_properties = false),
         ];
         for (reason, spoil) in spoil {
             let registered = || {
@@ -2628,18 +2539,11 @@ mod capture_tests {
                 assert!(com_present(&fake.capture_com));
                 assert!(fake.engine_repair_task_present);
             }
-            // Any other reason still takes it out.
-            let mut fake = registered();
-            fake.capture_endpoints[0].combined_bluetooth = true;
-            let report = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
-            assert!(report.changed && !report.registered, "{:?}", report.lines);
-            assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
-            assert!(!com_present(&fake.capture_com));
         }
     }
 
     #[test]
-    fn task_c_removes_only_ours_and_never_adds_with_forged_or_absent_due() {
+    fn task_c_removes_only_ours_on_the_cables_word_alone_and_never_adds() {
         let mut fake = FakeOs {
             capture_endpoints: vec![mic(A), mic(B)],
             mic_apo_due: Some(A.to_owned()),
@@ -2648,29 +2552,18 @@ mod capture_tests {
         let h = host();
         let dll = r"C:\Program Files\CrossFX\crossfx_apo.dll";
         let _ = path_e(&mut fake, &h, dll, Some("run1"), MicApo::Default);
-        // Due names B: task C removes A (never adds B).
-        fake.mic_apo_due = Some(B.to_owned());
-        let out = task_c(&mut fake, MicApo::Default);
-        assert!(!out.failed);
-        assert!(out.changed);
-        let a = fake.capture_endpoints.iter().find(|e| e.guid == A).unwrap();
-        let b = fake.capture_endpoints.iter().find(|e| e.guid == B).unwrap();
-        assert!(matches!(a.composite_mfx, FxValue::Absent));
-        assert!(a.capture_modes == FxValue::Absent);
-        assert!(
-            matches!(b.composite_mfx, FxValue::Absent),
-            "task C never adds"
-        );
-        // Forged id: safe direction removes ours, adds nothing.
-        fake.mic_apo_due = Some("{not-a-guid}".to_owned());
-        let _ = task_c(&mut fake, MicApo::Default);
-        assert!(matches!(
-            fake.capture_endpoints[1].composite_mfx,
-            FxValue::Absent
-        ));
-        // Register again, then absent/unreadable due means no change.
-        fake.mic_apo_due = Some(A.to_owned());
-        let _ = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
+        // Due names B, nothing or no endpoint: A stays, and B is not added.
+        for due in [B, "", "{not-a-guid}"] {
+            fake.mic_apo_due = Some(due.to_owned());
+            let out = task_c(&mut fake, MicApo::Default);
+            assert!(!out.failed && !out.changed, "{due}: {:?}", out.lines);
+            assert!(capture_endpoint_listed(&fake.capture_endpoints[0]), "{due}");
+            assert!(
+                !capture_endpoint_listed(&fake.capture_endpoints[1]),
+                "{due}"
+            );
+        }
+        // Absent/unreadable due means no change either.
         fake.mic_apo_due = None;
         let writes_before = fake.journal_writes;
         let out = task_c(&mut fake, MicApo::Default);
@@ -2693,7 +2586,7 @@ mod capture_tests {
             CAPTURE_CLSID.to_owned(),
             "{55555555-5555-4555-8555-555555555555}".to_owned(),
         ]);
-        fake.mic_apo_due = Some(String::new());
+        fake.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
         let out = task_c(&mut fake, MicApo::Default);
         assert!(!out.failed, "{:?}", out.lines);
         assert_eq!(
@@ -2771,14 +2664,14 @@ mod capture_tests {
         assert_eq!(microphone.due.as_deref(), Some(A));
         assert!(microphone.listed);
         assert!(microphone.restart_pending);
-        // Task C with the full id of the same microphone keeps it; another full id removes it.
+        // Task C keeps it with its own full id and with another's.
         let kept = task_c(&mut fake, MicApo::Default);
         assert!(!kept.failed && !kept.changed, "{:?}", kept.lines);
         assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
         fake.mic_apo_due = Some(full_b.clone());
-        let removed = task_c(&mut fake, MicApo::Default);
-        assert!(!removed.failed && removed.changed, "{:?}", removed.lines);
-        assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
+        let kept = task_c(&mut fake, MicApo::Default);
+        assert!(!kept.failed && !kept.changed, "{:?}", kept.lines);
+        assert!(capture_endpoint_listed(&fake.capture_endpoints[0]));
         // Bare GUID is accepted identically.
         fake.mic_apo_due = Some(A.to_owned());
         let bare = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
@@ -2789,7 +2682,7 @@ mod capture_tests {
     }
 
     #[test]
-    fn absent_or_unreadable_due_is_no_change_and_empty_or_none_clears() {
+    fn absent_or_unreadable_due_is_no_change_and_the_cable_or_no_apo_clears() {
         let h = host();
         let dll = r"C:\Program Files\CrossFX\crossfx_apo.dll";
         let mut fake = FakeOs {
@@ -2819,10 +2712,10 @@ mod capture_tests {
         assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
         assert_eq!(fake.capture_com, ComState::default());
         assert!(!fake.engine_repair_task_present);
-        // Re-register, then the explicit empty string removes all in task C too.
+        // Re-register, then the cable's word removes all in task C too.
         fake.mic_apo_due = Some(A.to_owned());
         let _ = path_e(&mut fake, &h, dll, Some("run4"), MicApo::Default);
-        fake.mic_apo_due = Some(String::new());
+        fake.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
         let task_empty = task_c(&mut fake, MicApo::Default);
         assert!(!task_empty.failed && task_empty.changed);
         assert!(!capture_endpoint_listed(&fake.capture_endpoints[0]));
@@ -2934,7 +2827,7 @@ mod capture_tests {
         // A registration removed by task C leaves no unreferenced pending flag either.
         fake.audiosrv.pid = 1000;
         let _ = path_e(&mut fake, &h, dll, Some("run2"), MicApo::Default);
-        fake.mic_apo_due = Some(String::new());
+        fake.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
         let _ = task_c(&mut fake, MicApo::Default);
         assert!(!fake.state.as_ref().unwrap().capture_restart_pending);
     }
@@ -3090,7 +2983,7 @@ mod capture_tests {
         };
         fake.mic_apo_due = Some(A.to_owned());
         let _ = path_e(&mut fake, &h, dll, Some("run1"), MicApo::Default);
-        fake.mic_apo_due = Some(String::new());
+        fake.mic_apo_due = Some(MIC_ON_CABLE.to_owned());
         fake.fail_read_endpoint = Some(A.to_owned());
         let out = task_c(&mut fake, MicApo::Default);
         assert!(out.failed, "{:?}", out.lines);

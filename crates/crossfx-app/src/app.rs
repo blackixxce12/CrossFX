@@ -818,7 +818,7 @@ pub struct App {
     /// (`AudioToUi::ApoMicrophone`, plan 3.2): `--status`'s `apo.microphone`, `--watch`, the
     /// selector, the microphone pane and the `mic_apo_due` record.
     apo_microphone: Option<crossfx_core::apo::ApoMicrophoneSnapshot>,
-    /// Wakes the hidden SYSTEM capture-removal task best-effort when `mic_apo_due` changed; a
+    /// Wakes the hidden SYSTEM capture-removal task best-effort when a cable took the microphone; a
     /// no-op in tests and off Windows.
     wake_capture_task: fn(),
     /// What `EngineState` says for the status: `registered_by` and `pending_removal`.
@@ -843,6 +843,8 @@ pub struct App {
     /// the one selected as they started a set-up, repair or removal of its effect. Only that word
     /// moves or clears `mic_apo_due` over a microphone; one Windows made the default does not.
     users_microphone: Option<String>,
+    /// The microphone's lane was last heard to carry its sound to a virtual cable.
+    microphone_on_cable: bool,
     /// The microphone a set-up or repair of its effect is about, from its start until the engine
     /// has seen its end ([`effect_setup`]).
     microphone_run: Option<effect_setup::MicrophoneRun>,
@@ -1054,6 +1056,7 @@ impl App {
             apo_busy: false,
             apo_completion_pending: false,
             users_microphone: None,
+            microphone_on_cable: false,
             microphone_run: None,
             effect_setup: effect_setup::EffectSetups::new(persist),
             apo_calls_notified: false,
@@ -1381,6 +1384,9 @@ impl App {
                 }
                 self.audio_status[lane_index(direction)] = status;
                 self.note_audio(direction);
+                if direction == DeviceDirection::Input {
+                    self.note_microphone_lane(processing);
+                }
             }
             // What a lane is really attached to, and the engine's answer to whatever the lane was
             // asked to do: the request ends here, and the combo shows the attachment (see
@@ -1640,7 +1646,7 @@ impl App {
             }
             // The capture APO's live status (Windows; plan 3.2): kept for `--status --json`'s
             // `apo.microphone`, `--watch`, the selector, the microphone pane and the
-            // `mic_apo_due` record; a change of the due microphone wakes the removal task.
+            // `mic_apo_due` record; a cable in the effect's place wakes the removal task.
             AudioToUi::ApoMicrophone(snapshot) => {
                 if self.apo_microphone != snapshot {
                     // `Off` is a lane's word to the strip: its meters come with the sound. The
@@ -4443,6 +4449,7 @@ impl App {
             apo_busy: false,
             apo_completion_pending: false,
             users_microphone: None,
+            microphone_on_cable: false,
             microphone_run: None,
             effect_setup: effect_setup::EffectSetups::new(false),
             apo_calls_notified: false,

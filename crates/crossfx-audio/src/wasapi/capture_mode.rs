@@ -132,8 +132,8 @@ impl<S: System> Engine<S> {
         probe
     }
 
-    /// Re-read the capture facts, run the broken-registration path U once per episode (console
-    /// only, never with Smart App Control enforcing), and resolve the path. Returns whether
+    /// Re-read the capture facts, run path U once per episode for a registration that stays broken
+    /// (console only), and resolve the path. Returns whether
     /// anything changed.
     pub(crate) fn reprobe_capture_facts(&mut self, now: Instant) -> bool {
         let selected_id = self.capture_selected_microphone_id();
@@ -190,7 +190,13 @@ impl<S: System> Engine<S> {
             && (probe.smart_app_control || !probe.com_ok || !probe.missing_context.is_empty())
             && !probe.restart_pending;
         let mut changed = probe != old || selected_changed;
-        if broken && !self.capture_broken_removal_attempted && self.console {
+        let confirmed = broken
+            && now.saturating_duration_since(*self.capture_broken_since.get_or_insert(now))
+                >= capture_apo::CAPTURE_BROKEN_CONFIRM;
+        if !broken {
+            self.capture_broken_since = None;
+        }
+        if confirmed && !self.capture_broken_removal_attempted && self.console {
             self.capture_broken_removal_attempted = true;
             self.capture_load_failed = true;
             let mut ids = if !probe.com_ok || probe.smart_app_control {
@@ -1113,15 +1119,15 @@ impl<S: System> Engine<S> {
         log::warn!(
             "capture APO: no fresh Processing heartbeat while {target} is captured for \
              {CAPTURE_LOAD_TIMEOUT:?}: marking the capture APO not loaded and removing \
-             {CLSID_CAPTURE_APO} from the microphone endpoints (path U)"
+             {CLSID_CAPTURE_APO} from it (path U)"
         );
         self.capture_load_failed = true;
         self.capture_broken_removal_attempted = true;
-        let mut ids = self.capture_probe.listed.clone();
-        if !ids.iter().any(|id| id == target) {
-            ids.push(target.to_owned());
-        }
-        self.run_capture_path_u(&ids, "capture without a Processing heartbeat");
+        // The other microphones' effects have not failed.
+        self.run_capture_path_u(
+            &[target.to_owned()],
+            "capture without a Processing heartbeat",
+        );
         self.reprobe_capture_facts(now);
         self.publish_capture_status(now, true);
     }

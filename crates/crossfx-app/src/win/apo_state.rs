@@ -605,27 +605,6 @@ fn write_mode_text(name: &str, text: &str) -> Result<(), u32> {
     result
 }
 
-/// Write `mic_apo_keep`: the microphones the capture APO stays on although another one is due
-/// ([`crossfx_core::apo_vendor::keep_text`]). Before the `mic_apo_due` it goes with.
-///
-/// # Errors
-///
-/// The Win32 error code of the failing registry call.
-pub fn write_mic_apo_keep(text: &str) -> Result<(), u32> {
-    write_mode_text("mic_apo_keep", text)
-}
-
-/// The microphones `mic_apo_keep` names; none where it is absent (up to 1.2.x) or no text.
-#[must_use]
-pub fn read_mic_apo_keep() -> Vec<String> {
-    match reg_get_raw(HKEY_CURRENT_USER, MODE_KEY, "mic_apo_keep") {
-        Some((kind, bytes)) if kind == REG_SZ.0 => decode_sz(&bytes)
-            .map(|text| crossfx_core::apo_vendor::parse_keep(&text))
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
 /// Write `apo_output_due`: the playback device the helper's next `--output-…` run is about.
 /// Returns success.
 #[must_use]

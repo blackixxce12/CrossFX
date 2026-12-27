@@ -623,12 +623,51 @@ fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid
     assert_eq!(h.fake().capture_shared_probes_asked, 0);
 }
 
+/// The registration reads the same for as long as path U asks for.
+fn outlast_the_confirmation(h: &mut Harness) {
+    for _ in 0..=capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() {
+        h.tick(apo::APO_PROBE_PERIOD);
+    }
+}
+
+/// The helper puts a new DLL in place, or an antivirus holds it, while CrossFX runs: for a moment
+/// the registration reads as broken, and every microphone lost its effect for good.
+#[test]
+fn a_registration_broken_for_a_moment_leaves_every_microphone_set_up() {
+    let healthy = || {
+        let mut probe = mic_probe(&microphone().id);
+        probe.listed.push(mic2().id);
+        probe.registered.push(mic2().id);
+        probe
+    };
+    let endpoints = vec![speakers(), microphone(), mic2()];
+    let mut h = capture_harness_with(endpoints, AudioMode::Apo, healthy());
+    start_capture(&mut h);
+    for _ in 0..3 {
+        h.fake().capture_probe.com_ok = false;
+        for _ in 1..capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() {
+            h.tick(apo::APO_PROBE_PERIOD);
+        }
+        h.fake().capture_probe.com_ok = true;
+        h.tick(apo::APO_PROBE_PERIOD);
+    }
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    assert!(!h.engine.capture_load_failed);
+    assert_eq!(h.engine.capture_status_snapshot().path, "apo");
+    // The effect failing on one microphone says nothing about the other one's.
+    fresh_graph_without_heartbeat(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    assert_eq!(h.fake().capture_removed_clsid, [microphone().id]);
+}
+
 #[test]
 fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
     let mut probe = mic_probe(&microphone().id);
     probe.com_ok = false;
     let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
     start_capture(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake().capture_removed_clsid,
         vec![microphone().id.clone()]
@@ -644,6 +683,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
     let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
     h.fake().console = false;
     start_capture(&mut h);
+    outlast_the_confirmation(&mut h);
     assert!(h.fake().capture_removed_clsid.is_empty());
 
     // A listed microphone missing its context key is a broken registration: path U removes the
@@ -656,6 +696,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
     let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
     h.fake().capture_remove_succeeds = true;
     start_capture(&mut h);
+    outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake().capture_removed_clsid,
         vec![microphone().id.clone()],
@@ -673,7 +714,7 @@ fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
     h.fake().capture_probe.missing_context = vec![microphone().id.clone()];
     h.fake().capture_probe.selected = Some(SelectedMicrophone::Eligible { registered: false });
     h.engine.capture_load_failed = false;
-    h.tick(apo::APO_PROBE_PERIOD);
+    outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake()
             .capture_removed_clsid
@@ -1385,6 +1426,7 @@ fn capture_console_loss_disengages_and_sac_still_runs_broken_path_u() {
     probe.com_ok = false;
     let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
     start_capture(&mut h);
+    outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake().capture_removed_clsid,
         vec![microphone().id.clone()],
@@ -1402,6 +1444,7 @@ fn capture_console_loss_disengages_and_sac_still_runs_broken_path_u() {
     probe.restart_pending = true;
     let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
     start_capture(&mut h);
+    outlast_the_confirmation(&mut h);
     assert!(h.fake().capture_removed_clsid.is_empty());
     assert!(h.fake().capture_writes.is_empty());
     // SAC is the honest public reason while the pending flag still suppresses path U.
