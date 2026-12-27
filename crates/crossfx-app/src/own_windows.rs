@@ -519,7 +519,11 @@ mod tests {
 
     /// Ask a question and have its window come up with the focus, as Windows gives it.
     fn ask(shell: &mut Shell<'_>, windows: &Windows) -> ViewportId {
-        shell.confirm = Some(Confirm::ResetPresets);
+        ask_this(shell, windows, Confirm::ResetPresets)
+    }
+
+    fn ask_this(shell: &mut Shell<'_>, windows: &Windows, question: Confirm) -> ViewportId {
+        shell.confirm = Some(question);
         windows.frame(shell);
         let [id] = windows.children()[..] else {
             panic!("one window");
@@ -635,12 +639,15 @@ mod tests {
                 ("Alt+F4", &|_, id| windows.close(id)),
             ];
             for (way, out) in ways {
-                let id = ask(shell, windows);
+                // Its answer is kept in the settings, Yes and anything else.
+                let id = ask_this(shell, windows, Confirm::UpdateCheck);
                 // One more is waiting: an answer given twice would be its answer too.
                 shell.pending_confirms.push_back(Confirm::RemoveDriver);
                 out(shell, id);
                 windows.frame(shell);
                 assert_eq!(shell.confirm, Some(Confirm::RemoveDriver), "{way}");
+                let answered = shell.rt.app.settings_state().settings.update_check;
+                assert_eq!(answered, Some(way == "Yes"), "{way}");
                 shell.confirm = None;
                 windows.frame(shell);
                 windows.frame(shell);
@@ -996,6 +1003,8 @@ mod tests {
         });
     }
 
+    /// On Windows alone: in a Wayland session the shell does not take the system's word for it.
+    #[cfg(windows)]
     #[test]
     fn a_minimised_main_window_keeps_its_question_and_gets_no_new_one() {
         with_shell(|shell, windows| {
