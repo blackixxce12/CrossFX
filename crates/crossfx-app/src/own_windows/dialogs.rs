@@ -541,6 +541,88 @@ fn a_minimised_main_window_stops_a_wizards_sound_and_keeps_its_window() {
     });
 }
 
+#[test]
+fn the_system_going_to_sleep_stops_a_wizards_sound_and_leaves_its_window_open() {
+    with_devices(|shell, windows, engine| {
+        let (says, heard) = crossbeam_channel::unbounded();
+        shell.rt.sleep_rx = heard;
+        bring_up(shell, windows, Pane::Settings);
+        let id = bring_up(shell, windows, Pane::OutputCalibration);
+        play(shell, windows, engine);
+        says.send(true).expect("heard");
+        windows.frame(shell);
+        let sent = engine.take_sent();
+        let at = |wanted: fn(&UiToAudio) -> bool| sent.iter().position(wanted);
+        let stopped = at(|sent| matches!(sent, UiToAudio::StopProbe)).expect("the sound");
+        let slept = at(|sent| matches!(sent, UiToAudio::SystemSleeping(true))).expect("told");
+        assert!(stopped < slept, "before the engine sleeps");
+        assert!(!shell.rt.app.output_calibration_is_live());
+        says.send(false).expect("heard");
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(shell.rt.app.output_calibration_open());
+        assert_eq!(own(shell, Pane::OutputCalibration), id);
+        assert!(!told(engine, |sent| matches!(
+            sent,
+            UiToAudio::PlayProbe(_)
+        )));
+        // It can be played again.
+        shell.rt.app.handle_output_calibration(OcAction::Play(0));
+        assert!(shell.rt.app.output_calibration_is_live());
+    });
+}
+
+/// The calibration is of the device it was opened for.
+#[test]
+fn another_device_closes_the_outputs_calibration_and_its_window_and_leaves_settings() {
+    for place in [Some("{0.0.0.00000000}.{headphones}"), None] {
+        with_devices(|shell, windows, engine| {
+            let settings = bring_up(shell, windows, Pane::Settings);
+            bring_up(shell, windows, Pane::OutputCalibration);
+            play(shell, windows, engine);
+            let place = place.map(|device| (device.to_owned(), String::new()));
+            engine.feed(AudioToUi::CalibrationPlace(place));
+            windows.frame(shell);
+            assert!(told(engine, |sent| matches!(sent, UiToAudio::StopProbe)));
+            assert!(!shell.rt.app.output_calibration_open());
+            windows.frame(shell);
+            assert_eq!(windows.children(), [settings]);
+            windows.give(settings, [key(Key::Escape)]);
+            windows.frame(shell);
+            assert!(shell.settings.is_none(), "it answers again");
+        });
+    }
+}
+
+#[test]
+fn the_microphone_going_ends_its_measurement_and_leaves_the_window_to_say_so() {
+    with_devices(|shell, windows, engine| {
+        bring_up(shell, windows, Pane::Settings);
+        let id = bring_up(shell, windows, Pane::Calibration);
+        windows.click(shell, id, text(windows, id, "Start"));
+        let sounding = Meters {
+            input_rms_db: -60.0,
+            active: true,
+            ..Meters::default()
+        };
+        engine.set_meters(DeviceDirection::Input, sounding);
+        windows.frame(shell);
+        windows.frame(shell);
+        let phase = |shell: &Shell<'_>| shell.rt.app.calibration_view().expect("open").phase;
+        assert_eq!(phase(shell), CalibrationPhase::Silence);
+        engine.feed(AudioToUi::Devices(Vec::new()));
+        engine.feed(AudioToUi::Attached {
+            direction: DeviceDirection::Input,
+            node_name: None,
+        });
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(!shell.rt.app.calibration_is_live());
+        assert_eq!(phase(shell), CalibrationPhase::Failed);
+        assert_eq!(own(shell, Pane::Calibration), id);
+    });
+}
+
 /// Take the output's calibration to the page of a profile that can be compared.
 fn on_a_profile(shell: &mut Shell<'_>, windows: &Windows) {
     let app = &mut shell.rt.app;
