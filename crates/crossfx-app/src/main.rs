@@ -1391,7 +1391,8 @@ struct Panes {
     pending_confirms: std::collections::VecDeque<Confirm>,
 }
 
-/// The eframe application: one window, one frame at a time, over a borrowed [`Runtime`].
+/// The eframe application: the main window, and in its frames the dialogs that have windows of
+/// their own ([`own_windows`]), over a borrowed [`Runtime`].
 ///
 /// Built each time a window is shown, from the [`Panes`] the last window left, and giving them
 /// back when it is dropped; the applied size and theme, the menu and the textures are the
