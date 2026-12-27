@@ -1070,6 +1070,31 @@ fn settings_asked_for_while_the_main_window_is_minimised_come_up_with_it_and_sta
     });
 }
 
+/// The tray's Settings with the main window minimised under a question: it is told to come back and
+/// drawn in the same frame, before it does, since eframe draws a minimised window that has another.
+#[cfg(windows)]
+#[test]
+fn settings_asked_for_with_the_minimised_window_and_a_question_wait_for_it_to_be_back() {
+    with_devices(|shell, windows, _| {
+        let question = bring_up(shell, windows, Pane::Question);
+        windows.minimise(ROOT, true);
+        windows.frame(shell);
+        windows.frame(shell);
+        let (tray, commands) = crossbeam_channel::unbounded();
+        shell.rt.tray_rx = commands;
+        (tray.send(crossfx_app::tray::TrayCommand::OpenSettings)).expect("heard");
+        windows.frame(shell);
+        assert!(!shell.minimised && shell.settings.is_some());
+        assert_eq!(windows.children(), [question], "it was minimised so far");
+        assert_eq!(windows.next_frame(), Duration::ZERO);
+        windows.frame(shell);
+        let settings = own(shell, Pane::Settings);
+        let window = |id| windows.window(id).expect("there");
+        assert!(window(settings).visible);
+        assert_eq!(window(question).owner, Some(settings));
+    });
+}
+
 #[test]
 fn nothing_asks_for_frames_while_the_dialogs_only_stand_there() {
     let still = |shell: &mut Shell<'_>, windows: &Windows, which: &str| {

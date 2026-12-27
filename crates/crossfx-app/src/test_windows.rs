@@ -142,7 +142,9 @@ impl System for FakeSystem {
         let mut desk = self.desk.borrow_mut();
         let called = |window: &&Window| window.builder.title.as_deref() == Some(title);
         assert_eq!(desk.windows.iter().filter(called).count(), 1, "{title}");
-        let scale = desk.window(ViewportId::ROOT).scale;
+        let main = desk.window(ViewportId::ROOT);
+        assert!(!main.minimised, "there is no place over it");
+        let scale = main.scale;
         let window = desk.window(id);
         assert_eq!(window.builder.title.as_deref(), Some(title));
         assert!(!window.visible, "it was seen where Windows had put it");

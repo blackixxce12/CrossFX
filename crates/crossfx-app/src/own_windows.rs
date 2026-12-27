@@ -332,7 +332,10 @@ impl Shell<'_> {
             self.windows.standing.remove(at)
         } else {
             let first = self.windows.first_frame == Some(frame);
-            if first || self.minimised {
+            // By the system's word too: asked to come back in this very frame, the main window has
+            // not yet, and there is nowhere to put another. It asks for the next frame itself.
+            let minimised = ctx.input(|input| input.viewport().minimized) == Some(true);
+            if first || self.minimised || minimised {
                 if first {
                     ctx.request_repaint();
                 }
