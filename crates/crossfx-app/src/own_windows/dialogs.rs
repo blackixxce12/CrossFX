@@ -415,10 +415,20 @@ fn each_way_out_of_the_outputs_calibration_stops_its_sound() {
 #[test]
 fn the_main_window_going_ends_both_calibrations() {
     use crate::WindowExit;
-    for (exit, fails) in [
-        (WindowExit::Hidden, false),
-        (WindowExit::Quit, false),
-        (WindowExit::Hidden, true),
+    #[derive(Debug, Clone, Copy)]
+    enum Goes {
+        Closed(WindowExit),
+        /// With a tray icon to stay in or without.
+        Failed(bool),
+        /// One that «Like the original FxSound LLC» had raised for a command line.
+        FailedRaised,
+    }
+    for goes in [
+        Goes::Closed(WindowExit::Hidden),
+        Goes::Closed(WindowExit::Quit),
+        Goes::Failed(true),
+        Goes::Failed(false),
+        Goes::FailedRaised,
     ] {
         for wizard in [Pane::Calibration, Pane::OutputCalibration] {
             let dir = tempfile::tempdir().expect("temp dir");
@@ -439,15 +449,21 @@ fn the_main_window_going_ends_both_calibrations() {
             windows.frame(&mut shell);
             assert!(windows.closed());
             drop(shell);
-            if fails {
-                assert!(rt.window_failed(&"no window", true));
-            } else {
-                rt.exit = exit;
-                rt.window_closed(true);
+            match goes {
+                Goes::Closed(exit) => {
+                    rt.exit = exit;
+                    rt.window_closed(true);
+                }
+                Goes::Failed(tray) => assert_eq!(rt.window_failed(&"no window", tray), tray),
+                Goes::FailedRaised => {
+                    rt.only_raised_like_windows = true;
+                    assert!(rt.window_failed(&"no window", false));
+                }
             }
             assert!(!rt.app.calibration_open() && !rt.app.output_calibration_open());
             if wizard == Pane::OutputCalibration {
-                assert!(told(&engine, |sent| matches!(sent, UiToAudio::StopProbe)));
+                let stop = |sent: &UiToAudio| matches!(sent, UiToAudio::StopProbe);
+                assert!(told(&engine, stop), "{goes:?}");
             }
             assert!(
                 rt.panes.settings.is_some(),

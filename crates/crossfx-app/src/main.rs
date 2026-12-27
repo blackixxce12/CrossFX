@@ -1012,7 +1012,12 @@ impl Runtime {
     /// or not: the line did what it said, and quitting over it would stop the sound of an instance
     /// that has no display to open a window on at every such line. It is logged, and CrossFX runs
     /// on as it was, with no notification: the next such line would bring another.
+    ///
+    /// A window that did open and failed later may have had a wizard in it: whatever comes next, its
+    /// run stops, as in [`Runtime::window_closed`].
     fn window_failed(&mut self, err: &dyn std::fmt::Display, tray_visible: bool) -> bool {
+        self.app.cancel_calibration();
+        self.app.cancel_output_calibration();
         if std::mem::take(&mut self.only_raised_like_windows) {
             log::warn!(
                 "the window «Like the original FxSound LLC» raises for a command line could not be \
@@ -1037,8 +1042,6 @@ impl Runtime {
         log::error!(
             "the window could not be run: {err}; CrossFX keeps running in the notification area"
         );
-        self.app.cancel_calibration();
-        self.app.cancel_output_calibration();
         self.announce(&AppEvent::Window { visible: false });
         self.app.window_unavailable();
         // Nothing asks for the window again on its own: a Settings item chosen in the tray would
