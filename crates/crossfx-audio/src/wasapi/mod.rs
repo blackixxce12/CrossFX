@@ -2371,13 +2371,15 @@ pub(crate) struct Engine<S: System> {
     apo_registered: Vec<String>,
     /// Eligible render endpoints listing our CLSID (whether or not the context key exists), sorted.
     apo_listed: Vec<String>,
-    /// The engine's negative load verdict for this run (path U ran; cleared by `RefreshApo` or a
-    /// fresh Processing heartbeat).
-    apo_load_failed: bool,
-    /// Whether path U was already attempted in the current broken-registration episode (or since
-    /// `RefreshApo`): at most one removal attempt per episode, failed removal included, so the
+    /// The outputs Windows did not load the effect on in this run (path U ran on them; cleared by
+    /// `RefreshApo` or a fresh Processing heartbeat): what fails on one says nothing of the others.
+    apo_load_failed: std::collections::BTreeSet<String>,
+    /// Whether path U was already attempted on the current fault of the registration (or since
+    /// `RefreshApo`): at most one removal attempt per fault, failed removal included, so the
     /// 1 s probe does not retry path U every second.
     apo_broken_removal_attempted: bool,
+    /// The fault that every reading of the registration has found lately.
+    apo_broken: Option<apo::BrokenRegistration>,
     /// The APO control blob writer's session state.
     apo_session: apo::ApoSession,
     /// How many distinct CAPX write failures were logged for the current error episode (test
@@ -2456,7 +2458,7 @@ pub(crate) struct Engine<S: System> {
     capture_load_failed: std::collections::BTreeSet<String>,
     capture_broken_removal_attempted: bool,
     /// The fault that every reading of the capture registration has found lately.
-    capture_broken: Option<capture_apo::BrokenRegistration>,
+    capture_broken: Option<apo::BrokenRegistration>,
     /// A fresh heartbeat of any state has been seen since this capture registration/target was
     /// armed: proves the capture effect loaded (§4.4), so the watchdog gives no negative verdict.
     capture_load_evidence: bool,
@@ -2637,8 +2639,9 @@ impl<S: System> Engine<S> {
             apo_facts: ApoFacts::default(),
             apo_registered: Vec::new(),
             apo_listed: Vec::new(),
-            apo_load_failed: false,
+            apo_load_failed: std::collections::BTreeSet::new(),
             apo_broken_removal_attempted: false,
+            apo_broken: None,
             apo_session: apo::ApoSession::default(),
             #[cfg(test)]
             apo_write_warn_count: 0,
@@ -3570,31 +3573,83 @@ impl<S: System> Engine<S> {
             .apo_facts(&self.endpoints, &self.scan, self.console)
     }
 
-    /// Whether `probe`'s endpoint registration is broken: our CLSID is listed while the context
-    /// key is missing on an endpoint, the COM class/DLL/`AudioEngine` registration is missing
-    /// (`com_ok` false, not merely "no runnable target"), or Smart App Control enforces.
-    /// Disabled or effect-pack endpoints with a healthy COM/DLL and context key are not broken.
-    /// `restart_pending` is not broken (D32).
-    fn probe_registration_broken(probe: &apo::ApoProbe) -> bool {
-        !probe.facts.restart_pending
-            && (!probe.missing_context.is_empty()
-                || (!probe.com_ok && !probe.listed.is_empty())
-                || (probe.facts.smart_app_control && !probe.listed.is_empty()))
+    /// What is broken in the registration `probe` read, if anything: whether it is what every output
+    /// shares — the COM class, the `AudioEngine` entry or the DLL is not as it should be (`com_ok`
+    /// false, not merely "no runnable target"), or Smart App Control enforces — or only the context
+    /// keys of some, and the outputs path U would take the effect off. Outputs with their
+    /// enhancements off or an effect pack are not broken, and nor is a pending restart (D32).
+    fn broken_registration(probe: &apo::ApoProbe) -> Option<(bool, Vec<String>)> {
+        let everywhere = !probe.com_ok || probe.facts.smart_app_control;
+        let ids = if everywhere {
+            &probe.listed
+        } else {
+            &probe.missing_context
+        };
+        (!probe.facts.restart_pending && !ids.is_empty()).then(|| (everywhere, ids.clone()))
     }
 
-    /// The endpoints path U must clean when a fresh registration probe is broken (SEC-1): every
-    /// listed endpoint for a broken COM/DLL/context registration or SAC enforcement, the
-    /// endpoints missing their context key, plus the active target. Empty when nothing is broken
-    /// or the console rule / a pending restart forbids removal (D32).
-    fn broken_registration_targets(probe: &apo::ApoProbe, console: bool) -> Vec<String> {
-        if !console || !Self::probe_registration_broken(probe) {
-            return Vec::new();
+    /// The output the user hears: the main default, or the device the output lane plays to while
+    /// that default is the lane's own virtual one.
+    fn heard_output(&self) -> Option<&str> {
+        let defaults = self.defaults.get(DeviceDirection::Output);
+        defaults
+            .main_role()
+            .and_then(|role| defaults.get(role))
+            .filter(|id| !self.is_virtual(id))
+            .or(self.lanes.output.target.as_deref())
+    }
+
+    /// Whether Windows did not load the effect where it is needed: on the output the user hears, or
+    /// on every one it was set up on.
+    fn apo_load_failed(&self) -> bool {
+        !self.apo_load_failed.is_empty()
+            && (self.apo_registered.is_empty()
+                || self
+                    .heard_output()
+                    .is_some_and(|id| self.apo_load_failed.contains(id)))
+    }
+
+    /// Whether APO mode would run, were the output `id` the one the user hears: the effect is set up
+    /// there and not on the default device, and there is no lane to follow the pick of `id`.
+    fn apo_waits_for(&self, id: &str) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|mode| mode.effective.is_none())
+            && self.apo_broken.is_none()
+            && self.apo_registered.iter().any(|set_up| set_up == id)
+            && matches!(
+                self.apo_facts.reason(),
+                Some(audio_mode::Reason::ApoNotLoaded | audio_mode::Reason::ApoNotSetUp)
+            )
+    }
+
+    /// Whether a fault of the registration read in `probe`, which may be a moment's, is left without
+    /// a word: APO mode goes on as before while the effect is heard to work or nothing plays that
+    /// would go past it. Otherwise the mode is left at once, and comes back with the registration.
+    /// `first`: the reading before found no fault, so there is nothing to come back from.
+    fn outlasts_the_fault(&mut self, probe: &mut apo::ApoProbe, first: bool) -> bool {
+        if !(first || self.apo_effective()) {
+            return false;
         }
-        let all_listed = !probe.com_ok || probe.facts.smart_app_control;
-        if all_listed {
-            probe.listed.clone()
-        } else {
-            probe.missing_context.clone()
+        let missing = &probe.missing_context;
+        let before = self.apo_registered.iter();
+        probe
+            .registered
+            .extend(before.filter(|id| missing.contains(id)).cloned());
+        probe.registered.sort();
+        let is_in = |ids: &[String], id: &str| ids.iter().any(|other| other == id);
+        let lost = self
+            .heard_output()
+            .is_some_and(|id| is_in(missing, id) && !is_in(&probe.registered, id));
+        if probe.registered.is_empty() || lost {
+            return false;
+        }
+        let engaged = self.apo_session.engaged;
+        match self.apo_session.active_endpoint.clone() {
+            Some(target) if engaged && !self.apo_heartbeat_fresh => {
+                !self.system.sessions(&target).iter().any(|&(_, on)| on)
+            }
+            _ => true,
         }
     }
 
@@ -3613,23 +3668,39 @@ impl<S: System> Engine<S> {
     }
 
     /// Apply one probe to the cached facts, overlaying the build constants, the console rule and
-    /// the engine's own dynamic `load_failed` verdict. Whether any input of the resolver changed.
-    fn apply_apo_probe(&mut self, probe: apo::ApoProbe) -> bool {
+    /// the engine's own word on the load: `outlasted` is [`Self::outlasts_the_fault`]'s. Whether any
+    /// input of the resolver changed.
+    fn apply_apo_probe(&mut self, mut probe: apo::ApoProbe, outlasted: bool) -> bool {
+        let fault = Self::broken_registration(&probe).filter(|_| !outlasted);
+        // Where Windows did not load it, the effect may be set up still and is of no use.
+        probe
+            .registered
+            .retain(|id| !self.apo_load_failed.contains(id));
+        let lists_changed =
+            probe.registered != self.apo_registered || probe.listed != self.apo_listed;
+        self.apo_registered = probe.registered;
+        self.apo_listed = probe.listed;
+
+        let heard = |ids: &[String]| {
+            self.heard_output()
+                .is_some_and(|heard| ids.iter().any(|id| id == heard))
+        };
         let mut facts = probe.facts;
         facts.shipped = crossfx_core::apo::APO_SHIPPED;
         facts.default_on = crossfx_core::apo::APO_DEFAULT_ON;
         facts.outside_console = !self.console;
-        // The engine's own negative verdict, or a registration broken between the endpoints and
-        // the COM/DLL/context keys (our CLSID listed with missing COM/DLL/context or under SAC):
-        // negative load evidence. A healthy disabled/effect-pack endpoint is not broken.
-        let probe_broken = Self::probe_registration_broken(&probe);
-        facts.load_failed = self.apo_load_failed || probe_broken;
-        let changed = facts != self.apo_facts
-            || probe.registered != self.apo_registered
-            || probe.listed != self.apo_listed;
+        // An effect that has gone from the output the user hears is not made up for by another
+        // output's: the sound would go past it, and nothing would say so.
+        facts.registered = (facts.registered || outlasted)
+            && !self.apo_registered.is_empty()
+            && !heard(&probe.dropped);
+        // A fault in the keys of an output that is not heard says nothing of the one that is.
+        facts.load_failed = self.apo_load_failed()
+            || fault.is_some_and(|(everywhere, ids)| {
+                everywhere || self.apo_registered.is_empty() || heard(&ids)
+            });
+        let changed = lists_changed || facts != self.apo_facts;
         self.apo_facts = facts;
-        self.apo_registered = probe.registered;
-        self.apo_listed = probe.listed;
         let listed = &self.apo_listed;
         self.apo_load_evidence
             .retain(|(id, _)| listed.iter().any(|listed| listed == id));
@@ -3679,43 +3750,53 @@ impl<S: System> Engine<S> {
     }
 
     /// Re-read the read-only APO facts (rev 4 R4-D42) and overlay the engine's dynamic verdicts:
-    /// `load_failed` and the console rule. A fresh probe that shows the registration broken (COM/
-    /// DLL/context missing, wrong PE, SAC enforcing) triggers path U here, without waiting for
-    /// playback: one removal attempt per broken episode or `RefreshApo`, failed removal included
-    /// (SEC-1). A pending restart never removes (D32) and only the console session does. Whether
-    /// any input of the resolver changed.
-    fn reprobe_apo_facts(&mut self) -> bool {
+    /// the load and the console rule. A registration that stays broken for
+    /// [`apo::BROKEN_CONFIRM`] has path U run on it, without waiting for playback: one removal
+    /// attempt per fault or `RefreshApo`, failed removal included (SEC-1), and only from the
+    /// console session. Until then a fault may be a moment's ([`Self::outlasts_the_fault`]).
+    /// Whether any input of the resolver changed.
+    fn reprobe_apo_facts(&mut self, now: Instant) -> bool {
         let mut probe = self.read_apo_probe();
-        let affected = Self::broken_registration_targets(&probe, self.console);
-        if !affected.is_empty() && !self.apo_broken_removal_attempted {
-            self.apo_broken_removal_attempted = true;
-            self.apo_load_failed = true;
-            let mut ids = affected;
-            if let Some(active) = self.apo_session.active_endpoint.clone()
-                && !ids.iter().any(|id| id == &active)
-            {
-                ids.push(active);
+        let before = self.apo_broken.take();
+        let mut outlasted = false;
+        if let Some((everywhere, mut ids)) = Self::broken_registration(&probe) {
+            let (fault, another) =
+                apo::BrokenRegistration::read(before.as_ref(), everywhere, ids.clone(), now);
+            self.apo_broken_removal_attempted &= !another;
+            let confirmed = fault.confirmed();
+            self.apo_broken = Some(fault);
+            if confirmed && !self.apo_broken_removal_attempted && self.console {
+                self.apo_broken_removal_attempted = true;
+                let active = self.apo_session.active_endpoint.clone();
+                let active = active.filter(|id| everywhere && !ids.contains(id));
+                ids.extend(active);
+                self.apo_load_failed.extend(ids.iter().cloned());
+                log::warn!(
+                    "APO path U: the registration has read broken for {:?}: marking the APO not \
+                     loaded and removing {CLSID} from {} endpoint(s)",
+                    apo::BROKEN_CONFIRM,
+                    ids.len(),
+                    CLSID = crossfx_core::apo::CLSID_RENDER_APO
+                );
+                self.run_path_u(&ids, "broken registration");
+                probe = self.read_apo_probe();
+            } else if !confirmed {
+                outlasted = self.outlasts_the_fault(&mut probe, before.is_none());
             }
-            log::warn!(
-                "APO path U: the registration probe shows a broken registration: marking the APO \
-                 not loaded and removing {CLSID} from {} endpoint(s)",
-                ids.len(),
-                CLSID = crossfx_core::apo::CLSID_RENDER_APO
-            );
-            self.run_path_u(&ids, "broken probe");
-            probe = self.read_apo_probe();
-        } else if affected.is_empty() && !probe.facts.smart_app_control && probe.facts.registered {
+        } else if !probe.facts.smart_app_control && probe.facts.registered {
             // The registration works: a later break is a new episode with its own attempt.
             self.apo_broken_removal_attempted = false;
         }
-        self.apply_apo_probe(probe)
+        self.apply_apo_probe(probe, outlasted)
     }
 
     /// `RefreshApo` (rev 4 R4-D42): clear the load verdict, read the APO facts again and resolve.
     fn refresh_apo(&mut self, now: Instant) {
         self.last_now = now;
         self.apo_suspended = false;
-        self.apo_load_failed = false;
+        self.apo_load_failed.clear();
+        // What was just put in place has its own time to be read.
+        self.apo_broken = None;
         self.apo_broken_removal_attempted = false;
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;
@@ -3723,7 +3804,7 @@ impl<S: System> Engine<S> {
         self.apo_load_probed_at = None;
         self.forget_apo_load_evidence();
         self.devices_dirty = true;
-        self.reprobe_apo_facts();
+        self.reprobe_apo_facts(now);
         self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
         if self.mode.is_some() {
             self.resolve_mode();
@@ -4212,7 +4293,7 @@ impl<S: System> Engine<S> {
                     None
                 }
             }),
-            load_failed: self.apo_load_failed,
+            load_failed: self.apo_facts.load_failed,
             applied_change_generation: self.apo_applied_change_generation,
         }
     }
@@ -4316,10 +4397,9 @@ impl<S: System> Engine<S> {
         }
         if self.apo_heartbeat_processing {
             self.apo_playing_without_hb_since = None;
-            if self.apo_load_failed {
-                self.apo_load_failed = false;
+            if self.apo_load_failed.remove(target) {
                 self.apo_broken_removal_attempted = false;
-                if self.reprobe_apo_facts() && self.mode.is_some() {
+                if self.reprobe_apo_facts(now) && self.mode.is_some() {
                     self.resolve_mode();
                 }
             }
@@ -4375,7 +4455,7 @@ impl<S: System> Engine<S> {
 
     /// The load watchdog (rev 4 R4-D39; SEC-1): while the target plays audio, the effect must have
     /// shown itself there within [`apo::APO_LOAD_TIMEOUT`]; otherwise the verdict is negative and
-    /// path U removes our CLSID from every listed endpoint.
+    /// path U removes our CLSID from it.
     ///
     /// A session plays the same whatever its stream's mode, and an exclusive stream goes past every
     /// effect: playback with no heartbeat proves nothing by itself. So the verdict needs an effect
@@ -4443,25 +4523,22 @@ impl<S: System> Engine<S> {
         self.apo_negative_load_verdict(target, now);
     }
 
-    /// Negative load verdict (SEC-1): remove our CLSID from every listed endpoint (path U), set
-    /// `load_failed`, read the facts again, resolve the mode (leaving APO and waiting for the
+    /// Negative load verdict (SEC-1) on `target` alone: remove our CLSID from it (path U), remember
+    /// that it failed, read the facts again, resolve the mode (leaving APO and waiting for the
     /// disengage acknowledgement before a lane starts) and tell the GUI.
     fn apo_negative_load_verdict(&mut self, target: &str, now: Instant) {
         self.last_now = now;
         log::warn!(
             "APO mode: no heartbeat of the effect while {target} plays for {:?}: marking the \
-             APO not loaded and removing {CLSID} from the endpoints (path U)",
+             APO not loaded there and removing {CLSID} from it (path U)",
             apo::APO_LOAD_TIMEOUT,
             CLSID = crossfx_core::apo::CLSID_RENDER_APO
         );
-        self.apo_load_failed = true;
+        self.apo_load_failed.insert(target.to_owned());
         self.apo_broken_removal_attempted = true;
-        let mut ids = self.apo_listed.clone();
-        if !ids.iter().any(|id| id == target) {
-            ids.push(target.to_owned());
-        }
-        self.run_path_u(&ids, "playback without a heartbeat");
-        self.reprobe_apo_facts();
+        // The effect has not failed on the other outputs.
+        self.run_path_u(&[target.to_owned()], "playback without a heartbeat");
+        self.reprobe_apo_facts(now);
         self.resolve_mode();
         self.publish_apo_status(now, true);
     }
@@ -4815,6 +4892,13 @@ impl<S: System> Engine<S> {
     /// engine's `select_device`): the pick is recorded rather than forced onto the system's
     /// default, as `docs/spec/12-audio-io.md` open question 8 asks.
     fn select_device(&mut self, direction: DeviceDirection, node_name: String, now: Instant) {
+        if direction == DeviceDirection::Output && self.apo_waits_for(&node_name) {
+            for role in [Role::Console, Role::Multimedia] {
+                self.write_default(DeviceDirection::Output, &node_name, role);
+            }
+            self.reprobe_apo_facts(now);
+            self.resolve_mode();
+        }
         if direction == DeviceDirection::Output && self.apo_effective() {
             // TECH-9: in APO mode a real registered eligible endpoint becomes the target and the
             // Windows Console/Multimedia default; a virtual or non-eligible device is ignored.
@@ -5893,7 +5977,7 @@ impl<S: System> Engine<S> {
             if self.refresh_endpoints(now) {
                 // The sound mode first: what the output lane may stand on, and so what is
                 // CrossFX's, follows from it. The APO facts are read on every device change too.
-                self.reprobe_apo_facts();
+                self.reprobe_apo_facts(now);
                 self.resolve_mode();
                 self.reprobe_capture_facts(now);
                 self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
@@ -5924,7 +6008,7 @@ impl<S: System> Engine<S> {
         }
         if now >= self.apo_next_probe {
             self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
-            if self.reprobe_apo_facts() && self.mode.is_some() {
+            if self.reprobe_apo_facts(now) && self.mode.is_some() {
                 self.resolve_mode();
             }
             self.reprobe_capture_facts(now);

@@ -90,6 +90,14 @@ pub(crate) const APO_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long leaving APO for a lane waits for the effect's disengage acknowledgement before it
 /// starts the lane stream anyway (TECH-11).
 pub(crate) const APO_DISENGAGE_WAIT: Duration = Duration::from_secs(2);
+/// For how long a registration, an output's or a microphone's, is read as broken before path U takes
+/// it off. The DLL is out of place for a moment while the helper puts a new one there, and
+/// unreadable while an antivirus looks at it; only another administrator prompt brings a
+/// registration back.
+pub(crate) const BROKEN_CONFIRM: Duration = Duration::from_secs(30);
+/// Readings farther apart than this, a second being the usual, are not in a row: the computer slept
+/// between them.
+pub(crate) const BROKEN_GAP: Duration = Duration::from_secs(5);
 /// How far the helper's `BootId` may differ from the boot time computed from the current clock.
 pub(crate) const BOOT_ID_TOLERANCE_TICKS: u64 = 120 * 10_000_000;
 
@@ -172,6 +180,7 @@ struct ProbeSummary {
     registered: Vec<String>,
     listed: Vec<String>,
     missing_context: Vec<String>,
+    dropped: Vec<String>,
     any_context_key: bool,
 }
 
@@ -196,6 +205,9 @@ impl ProbeSummary {
         let runnable = !state.enhancements_off && !state.effect_pack;
         if state.lists_clsid && state.context && runnable {
             self.registered.push(id.to_owned());
+        }
+        if !state.lists_clsid && state.context && runnable {
+            self.dropped.push(id.to_owned());
         }
     }
 
@@ -237,6 +249,7 @@ impl ProbeSummary {
             registered: self.registered,
             listed: self.listed,
             missing_context: self.missing_context,
+            dropped: self.dropped,
             com_ok: env.com_ok,
         }
     }
@@ -256,6 +269,46 @@ struct ProbeEnvironment {
     state_registered: bool,
 }
 
+/// A registration that reads as broken, one reading after another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrokenRegistration {
+    /// What every device shares is broken, not only the keys of `ids`.
+    pub(crate) everywhere: bool,
+    pub(crate) ids: Vec<String>,
+    since: Instant,
+    /// The last reading that found it.
+    last: Instant,
+}
+
+impl BrokenRegistration {
+    /// The fault that a reading at `now` found, `before` being what the reading before it did, and
+    /// whether it is another one than that: another fault has a time and an attempt of its own.
+    pub(crate) fn read(
+        before: Option<&Self>,
+        everywhere: bool,
+        ids: Vec<String>,
+        now: Instant,
+    ) -> (Self, bool) {
+        let same = before.filter(|before| before.everywhere == everywhere && before.ids == ids);
+        // In a row: a reading before the computer slept and one after it are two moments.
+        let since = same
+            .filter(|before| now.saturating_duration_since(before.last) <= BROKEN_GAP)
+            .map_or(now, |before| before.since);
+        let fault = Self {
+            everywhere,
+            ids,
+            since,
+            last: now,
+        };
+        (fault, same.is_none())
+    }
+
+    /// Whether it has lasted long enough to be no moment's.
+    pub(crate) fn confirmed(&self) -> bool {
+        self.last.saturating_duration_since(self.since) >= BROKEN_CONFIRM
+    }
+}
+
 /// The facts probe's answer (plain data).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ApoProbe {
@@ -266,10 +319,13 @@ pub(crate) struct ApoProbe {
     pub(crate) registered: Vec<String>,
     /// Eligible render endpoints that list our CLSID in composite EFX `,15`, with or without the
     /// context key (enhancements off or an effect pack included); sorted. Path U removes our
-    /// CLSID from all of these.
+    /// CLSID from all of these where the COM class or the DLL is broken.
     pub(crate) listed: Vec<String>,
     /// Listed endpoints that lack the CAPX context key (their registration is broken); sorted.
     pub(crate) missing_context: Vec<String>,
+    /// Runnable endpoints with our context key that no longer list our CLSID: set up once, and
+    /// taken off since by path U, which leaves the key, or by the maker's software.
+    pub(crate) dropped: Vec<String>,
     /// The COM class, `AudioEngine` entry and compiled x64 DLL check passed for this probe:
     /// false means the COM/DLL registration itself is missing or wrong, not merely that no
     /// runnable endpoint lists the CLSID.
@@ -3158,6 +3214,20 @@ mod tests {
         assert!(probe.facts.registered);
         assert_eq!(probe.facts.reason(), None);
         assert_eq!(probe.registered, vec![listed_ep.id.clone()]);
+        assert!(probe.dropped.is_empty());
+        // ...and one whose list has lost our CLSID, its context key left, was set up once...
+        let mut data = good_reg_data();
+        data.composite_efx = FxValue::Absent;
+        let mut summary = ProbeSummary::default();
+        let gone = probe_endpoint(&listed_ep, &data, &mut machine).expect("eligible");
+        summary.add(&listed_ep.id, gone);
+        data.context_key = false;
+        let never = probe_endpoint(&unlisted_ep, &data, &mut machine).expect("eligible");
+        summary.add(&unlisted_ep.id, never);
+        assert_eq!(
+            summary.finish(probe_env(true)).dropped,
+            [listed_ep.id.as_str()]
+        );
         // ...but with COM/DLL broken it is not usable, while the listed residue still shows
         // itself so the engine's broken-registration path U can clean it.
         let mut summary = ProbeSummary::default();

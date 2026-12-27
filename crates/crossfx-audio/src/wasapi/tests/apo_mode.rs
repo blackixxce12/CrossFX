@@ -35,6 +35,7 @@ pub(super) fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
         registered: registered.iter().map(|id| (*id).to_owned()).collect(),
         listed: registered.iter().map(|id| (*id).to_owned()).collect(),
         missing_context: Vec::new(),
+        dropped: Vec::new(),
         com_ok: true,
     }
 }
@@ -853,7 +854,7 @@ fn negative_load_verdict_runs_path_u_falls_back_and_shows_not_loaded() {
     assert!(h.fake().apo_removed_clsid.is_empty());
     h.tick(apo::APO_HEARTBEAT_POLL); // and still no heartbeat, with the playback going on
     assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-    assert!(h.engine.apo_load_failed);
+    assert!(h.engine.apo_load_failed());
     let writes: Vec<(String, ApoControlBlob)> = std::mem::take(&mut h.fake().apo_writes);
     assert!(
         writes
@@ -926,7 +927,7 @@ fn fresh_processing_heartbeat_while_playing_prevents_the_negative_verdict() {
     );
     h.tick(Duration::from_secs(4));
     assert!(h.fake().apo_removed_clsid.is_empty());
-    assert!(!h.engine.apo_load_failed);
+    assert!(!h.engine.apo_load_failed());
     assert!(h.engine.apo_session.engaged);
     // A fresh heartbeat from the new clock keeps it healthy past another period.
     let now_ft = h.fake().filetime;
@@ -989,11 +990,11 @@ fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
     h.tick(apo::APO_HEARTBEAT_POLL);
     h.tick(apo::APO_LOAD_TIMEOUT);
     h.tick(apo::APO_HEARTBEAT_POLL);
-    assert!(h.engine.apo_load_failed);
+    assert!(h.engine.apo_load_failed());
     assert!(!h.engine.apo_session.engaged);
     // RefreshApo clears the verdict; the fake still reports the removed registration.
     h.send(UiToAudio::RefreshApo);
-    assert!(!h.engine.apo_load_failed);
+    assert!(!h.engine.apo_load_failed());
     let resolution = h.engine.mode.clone().expect("resolved");
     assert_eq!(
         resolution.status(Entry::Apo).reason,
@@ -1033,12 +1034,17 @@ fn broken_registration_probe_runs_path_u_without_playback_then_shows_not_loaded_
     h.fake().apo_probe.facts.registration_present = true;
     h.fake().apo_probe.com_ok = false;
     h.start();
+    assert!(
+        h.fake().apo_removed_clsid.is_empty(),
+        "it may be a moment's"
+    );
+    outlast_the_confirmation(&mut h);
     assert_eq!(
         h.fake().apo_removed_clsid,
         [speakers().id.clone()],
-        "path U removes our CLSID from the listed endpoint at once"
+        "path U removes our CLSID from the listed endpoint once it stays so"
     );
-    assert!(h.engine.apo_load_failed);
+    assert!(h.engine.apo_load_failed());
     let resolution = h.engine.mode.clone().expect("resolved");
     assert_eq!(
         resolution.status(Entry::Apo).reason,
@@ -1048,7 +1054,7 @@ fn broken_registration_probe_runs_path_u_without_playback_then_shows_not_loaded_
     assert_ne!(resolution.effective, Some(Entry::Apo));
     // RefreshApo clears the verdict; nothing lists our CLSID any more: not_set_up.
     h.send(UiToAudio::RefreshApo);
-    assert!(!h.engine.apo_load_failed);
+    assert!(!h.engine.apo_load_failed());
     let resolution = h.engine.mode.clone().expect("resolved");
     assert_eq!(
         resolution.status(Entry::Apo).reason,
@@ -1074,8 +1080,9 @@ fn broken_probe_removal_is_always_reported_as_not_loaded_even_for_wrong_pe_and_s
         let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
         mutate(&mut h.fake().apo_probe);
         h.start();
+        outlast_the_confirmation(&mut h);
         assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
-        assert!(h.engine.apo_load_failed);
+        assert!(h.engine.apo_load_failed());
         let resolution = h.engine.mode.clone().expect("resolved");
         assert_eq!(
             resolution.status(Entry::Apo).reason,
@@ -1088,6 +1095,12 @@ fn broken_probe_removal_is_always_reported_as_not_loaded_even_for_wrong_pe_and_s
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.fake().apo_probe.facts.smart_app_control = true;
     h.start();
+    assert_eq!(
+        mode_and_reason(&h),
+        (None, Some(Reason::SmartAppControl)),
+        "the mode is left at once"
+    );
+    outlast_the_confirmation(&mut h);
     assert_eq!(h.fake().apo_removed_clsid, [speakers().id.clone()]);
     let resolution = h.engine.mode.clone().expect("resolved");
     assert_eq!(
@@ -1106,6 +1119,7 @@ fn pending_restart_never_removes_and_broken_removal_is_not_retried_every_second(
     h.fake().apo_probe.facts.registration_present = true;
     h.fake().apo_probe.com_ok = false;
     h.start();
+    outlast_the_confirmation(&mut h);
     assert!(h.fake().apo_removed_clsid.is_empty());
     let resolution = h.engine.mode.clone().expect("resolved");
     assert_eq!(
@@ -1120,6 +1134,7 @@ fn pending_restart_never_removes_and_broken_removal_is_not_retried_every_second(
     h.fake().apo_probe.com_ok = false;
     h.fake().apo_remove_succeeds = false;
     h.start();
+    outlast_the_confirmation(&mut h);
     assert_eq!(h.fake().apo_removed_clsid.len(), 1);
     for _ in 0..3 {
         h.tick(apo::APO_PROBE_PERIOD + Duration::from_millis(1));
@@ -1129,9 +1144,15 @@ fn pending_restart_never_removes_and_broken_removal_is_not_retried_every_second(
         1,
         "a failed removal is attempted once per episode, not every probe"
     );
-    assert!(h.engine.apo_load_failed);
+    assert!(h.engine.apo_load_failed());
     h.fake().apo_remove_succeeds = true;
     h.send(UiToAudio::RefreshApo);
+    assert_eq!(
+        h.fake().apo_removed_clsid.len(),
+        1,
+        "what was just repaired has its own time"
+    );
+    outlast_the_confirmation(&mut h);
     assert_eq!(h.fake().apo_removed_clsid.len(), 2);
     assert_eq!(
         h.engine
@@ -1216,7 +1237,7 @@ fn an_effect_seen_loaded_is_never_unregistered_by_playback_that_bypasses_it() {
         h.fake().playing.insert(speakers().id, vec![42]);
         run_for(&mut h, Duration::from_secs(60));
         assert!(h.fake().apo_removed_clsid.is_empty(), "{state:?}");
-        assert!(!h.engine.apo_load_failed);
+        assert!(!h.engine.apo_load_failed());
         assert!(h.engine.apo_session.engaged);
         assert_eq!(h.fake().render_shared_probes_asked, 0);
     }
@@ -1234,7 +1255,7 @@ fn an_endpoint_held_exclusively_from_the_start_gives_no_load_verdict() {
         h.fake().playing.insert(speakers().id, vec![42]);
         run_for(&mut h, Duration::from_secs(60));
         assert!(h.fake().apo_removed_clsid.is_empty(), "{answer:?}");
-        assert!(!h.engine.apo_load_failed);
+        assert!(!h.engine.apo_load_failed());
         assert!(h.engine.apo_session.engaged);
         let asked = h.fake().render_shared_probes_asked;
         assert!((2..=12).contains(&asked), "once a timeout: {asked}");
@@ -1622,7 +1643,7 @@ fn mixed_healthy_disabled_or_pack_listing_and_runnable_unlisted_endpoint_is_not_
     );
     assert_eq!(h.engine.lanes.output.target, None);
     assert!(
-        !h.engine.apo_load_failed,
+        !h.engine.apo_load_failed(),
         "a healthy disabled/pack listing is not negative load evidence"
     );
     let resolution = h.engine.mode.clone().expect("resolved");
@@ -1641,7 +1662,7 @@ fn mixed_healthy_disabled_or_pack_listing_and_runnable_unlisted_endpoint_is_not_
     h.tick(apo::APO_PROBE_PERIOD + Duration::from_millis(1));
     assert!(h.fake().apo_removed_clsid.is_empty());
     assert_eq!(h.engine.lanes.output.target, None);
-    assert!(!h.engine.apo_load_failed);
+    assert!(!h.engine.apo_load_failed());
 }
 
 #[test]
@@ -2997,4 +3018,385 @@ fn leaving_apo_mode_and_coming_back_moves_the_watch() {
     run_beating(&mut h, &speakers().id, ApoAckState::Processing, 5);
     assert_eq!(h.fake().watched_apps, Some(speakers().id));
     assert_eq!(told_in_force(&mut h), vec![Some("game.exe".to_owned())]);
+}
+
+// ---- a registration that reads as broken --------------------------------------------------------
+
+/// The DLL cannot be read: the helper is putting a new one there, or an antivirus looks at it.
+fn dll_gone(h: &mut Harness, gone: bool) {
+    let probe = &mut h.fake().apo_probe;
+    probe.com_ok = !gone;
+    probe.facts.registered = !gone && !probe.registered.is_empty();
+}
+
+/// The speakers and the headphones set up, a cable beside them, and music playing to the speakers
+/// through the effect.
+fn two_outputs() -> Harness {
+    let [cable_in, cable_out] = cable();
+    let mut h = apo_harness(
+        vec![speakers(), headphones(), microphone(), cable_in, cable_out],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones().id.as_str()],
+    );
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h
+}
+
+/// `seconds` readings of the facts, the effect processing on the speakers meanwhile if `heard`.
+fn readings(h: &mut Harness, seconds: u64, heard: bool) {
+    for _ in 0..seconds {
+        if heard {
+            show(h, ApoAckState::Processing);
+        }
+        h.tick(apo::APO_PROBE_PERIOD);
+    }
+}
+
+fn mode_and_reason(h: &Harness) -> (Option<Entry>, Option<Reason>) {
+    let mode = h.engine.mode.as_ref().expect("resolved");
+    (mode.effective, mode.status(Entry::Apo).reason)
+}
+
+/// What the user would notice: another mode, a notice, another default device.
+fn noticed(h: &Harness) -> Vec<String> {
+    let told = h.messages().into_iter().filter(|message| {
+        matches!(
+            message,
+            AudioToUi::AudioMode(_) | AudioToUi::Error { .. } | AudioToUi::Warning { .. }
+        )
+    });
+    let did = h.did().into_iter();
+    let did = did.filter(|did| matches!(did, Did::SetDefault(..) | Did::Started(OUT, ..)));
+    told.map(|told| format!("{told:?}"))
+        .chain(did.map(|did| format!("{did:?}")))
+        .collect()
+}
+
+/// The registration reads the same for as long as path U asks for.
+fn outlast_the_confirmation(h: &mut Harness) {
+    readings(h, apo::BROKEN_CONFIRM.as_secs() + 1, false);
+}
+
+fn removed(h: &mut Harness) -> Vec<String> {
+    h.fake().apo_removed_clsid.clone()
+}
+
+/// The context key of the output `id` cannot be read.
+fn context_gone(h: &mut Harness, id: &str) {
+    let probe = &mut h.fake().apo_probe;
+    probe.missing_context = vec![id.to_owned()];
+    probe.registered.retain(|set_up| set_up != id);
+    probe.facts.registered = !probe.registered.is_empty();
+}
+
+/// The registration reads as broken for a moment, again and again: a single reading took the
+/// effect off every output for good, and moved the sound to a cable.
+#[test]
+fn a_registration_broken_for_a_moment_changes_nothing() {
+    let faults: [fn(&mut Harness); 2] =
+        [|h| dll_gone(h, true), |h| context_gone(h, &speakers().id)];
+    for fault in faults {
+        for (seconds, heard) in [
+            (1, true),
+            (apo::BROKEN_CONFIRM.as_secs() - 1, true),
+            (4, false),
+        ] {
+            let mut h = two_outputs();
+            if !heard {
+                h.fake().playing.clear();
+            }
+            let healthy = h.fake().apo_probe.clone();
+            h.start();
+            readings(&mut h, 3, heard);
+            h.forget();
+            for _ in 0..3 {
+                fault(&mut h);
+                readings(&mut h, seconds, heard);
+                h.fake().apo_probe = healthy.clone();
+                readings(&mut h, 1, heard);
+            }
+            assert_eq!(removed(&mut h), Vec::<String>::new());
+            assert_eq!(noticed(&h), Vec::<String>::new());
+            assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+            assert!(h.engine.apo_session.engaged);
+            assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        }
+    }
+}
+
+/// An antivirus looks at the DLL as Windows starts, or as a set-up has just put it there.
+#[test]
+fn a_moment_without_the_dll_at_the_start_or_after_a_set_up_changes_nothing() {
+    let mut h = two_outputs();
+    h.fake().playing.clear();
+    dll_gone(&mut h, true);
+    h.start();
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    dll_gone(&mut h, false);
+    readings(&mut h, 2, false);
+    h.forget();
+    h.send(UiToAudio::DisengageApo);
+    dll_gone(&mut h, true);
+    readings(&mut h, 5, false);
+    h.send(UiToAudio::RefreshApo);
+    readings(&mut h, 2, false);
+    dll_gone(&mut h, false);
+    readings(&mut h, 2, false);
+    assert_eq!(noticed(&h), Vec::<String>::new());
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+    assert!(h.engine.apo_session.engaged);
+
+    // Set up for the first time, in place of the cable.
+    let mut h = two_outputs();
+    h.fake().playing.clear();
+    let set_up = std::mem::replace(&mut h.fake().apo_probe, usable_probe(&[]));
+    h.fake().apo_probe.facts.eligible_endpoints = 2;
+    h.start();
+    assert_eq!(
+        mode_and_reason(&h),
+        (Some(Entry::Cable), Some(Reason::ApoNotSetUp))
+    );
+    h.fake().apo_probe = set_up;
+    dll_gone(&mut h, true);
+    h.send(UiToAudio::RefreshApo);
+    readings(&mut h, 2, false);
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    dll_gone(&mut h, false);
+    readings(&mut h, 60, false);
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+}
+
+/// The fault is no moment's: the effect is taken off, the sound goes to the cable, and the window
+/// says why, once.
+#[test]
+fn a_registration_that_stays_broken_goes_and_the_cable_takes_over() {
+    let mut h = two_outputs();
+    h.start();
+    readings(&mut h, 3, true);
+    dll_gone(&mut h, true);
+    readings(&mut h, apo::BROKEN_CONFIRM.as_secs(), true);
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+    readings(&mut h, 1, true);
+    let taken = [speakers().id, headphones().id];
+    assert_eq!(removed(&mut h).len(), 2);
+    assert!(taken.iter().all(|id| removed(&mut h).contains(id)));
+    readings(&mut h, 60, false);
+    assert_eq!(
+        mode_and_reason(&h),
+        (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
+    );
+    assert!(!h.engine.apo_session.engaged, "never processed twice");
+    assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+    assert_eq!(removed(&mut h).len(), 2);
+    let told = h.messages().into_iter();
+    let told = told.filter(|told| matches!(told, AudioToUi::AudioMode(_)));
+    assert_eq!(told.count(), 2, "at the start, and as the mode was left");
+}
+
+/// Music goes past the effect while its DLL is not to be read: it is not let go on so, and the
+/// registration has its time all the same.
+#[test]
+fn sound_that_goes_past_a_broken_effect_leaves_the_mode_at_once() {
+    let mut h = two_outputs();
+    h.start();
+    readings(&mut h, 3, true);
+    dll_gone(&mut h, true);
+    readings(&mut h, 8, false);
+    assert_eq!(
+        mode_and_reason(&h),
+        (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
+    );
+    readings(&mut h, 8, false);
+    assert_eq!(mode_and_reason(&h).0, Some(Entry::Cable), "it stays there");
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+    dll_gone(&mut h, false);
+    readings(&mut h, 3, true);
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+}
+
+#[test]
+fn broken_readings_hours_apart_are_not_in_a_row() {
+    let mut h = two_outputs();
+    h.fake().playing.clear();
+    h.start();
+    dll_gone(&mut h, true);
+    h.tick(apo::APO_PROBE_PERIOD);
+    h.tick(Duration::from_secs(3 * 3600));
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+    outlast_the_confirmation(&mut h);
+    assert_eq!(removed(&mut h).len(), 2);
+}
+
+/// The keys of the headphones are damaged: they alone lose the effect, and the speakers in use play
+/// on through it.
+#[test]
+fn another_outputs_fault_leaves_the_one_in_use() {
+    let mut h = two_outputs();
+    h.start();
+    readings(&mut h, 3, true);
+    h.forget();
+    context_gone(&mut h, &headphones().id);
+    readings(&mut h, 60, true);
+    assert_eq!(removed(&mut h), [headphones().id]);
+    assert_eq!(noticed(&h), Vec::<String>::new());
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    assert!(h.engine.apo_session.engaged);
+    assert!(!h.engine.apo_status_snapshot().load_failed);
+}
+
+/// A long fault of one output's keys does not lend its time to a moment without the DLL, nor its
+/// attempt to a lasting one. And no other output takes the place of one with a fault.
+#[test]
+fn each_fault_of_the_registration_has_its_own_time() {
+    let mut h = two_outputs();
+    h.fake().apo_remove_succeeds = false;
+    h.start();
+    context_gone(&mut h, &headphones().id);
+    readings(&mut h, apo::BROKEN_CONFIRM.as_secs() - 2, true);
+    dll_gone(&mut h, true);
+    readings(&mut h, 4, true);
+    dll_gone(&mut h, false);
+    readings(&mut h, 1, true);
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+    readings(&mut h, apo::BROKEN_CONFIRM.as_secs() + 1, true);
+    assert_eq!(removed(&mut h), [headphones().id]);
+    dll_gone(&mut h, true);
+    readings(&mut h, apo::BROKEN_CONFIRM.as_secs() + 1, true);
+    assert!(removed(&mut h)[1..].contains(&speakers().id));
+
+    // At the start already, with nothing known from before.
+    let mut h = two_outputs();
+    context_gone(&mut h, &speakers().id);
+    h.start();
+    readings(&mut h, 3, false);
+    assert_eq!(
+        mode_and_reason(&h),
+        (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
+    );
+    assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+    assert_eq!(removed(&mut h), Vec::<String>::new());
+}
+
+/// Windows did not load the effect on the speakers: they are played through the cable, the
+/// headphones keep their effect, and the sound does not go to them by itself.
+#[test]
+fn a_verdict_on_one_output_is_not_the_next_ones() {
+    for removable in [true, false] {
+        let mut h = two_outputs();
+        h.fake().apo_remove_succeeds = removable;
+        h.start();
+        readings(&mut h, 8, false);
+        assert_eq!(removed(&mut h), [speakers().id]);
+        for _ in 0..20 {
+            readings(&mut h, 1, false);
+            assert_eq!(
+                mode_and_reason(&h),
+                (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
+            );
+        }
+        assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        assert!(h.engine.lanes.output.stream.is_some());
+        assert!(!h.engine.apo_session.engaged);
+
+        h.fake().playing.clear();
+        h.send(UiToAudio::SelectDevice {
+            node_name: headphones().id,
+            direction: OUT,
+        });
+        readings(&mut h, 20, false);
+        assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+        assert!(h.engine.apo_session.engaged);
+        assert_eq!(h.engine.lanes.output.target, Some(headphones().id));
+        let default = h.defaults(OUT);
+        assert_eq!(
+            default.get(Role::Multimedia),
+            Some(headphones().id.as_str())
+        );
+        assert_eq!(removed(&mut h), [speakers().id]);
+
+        // Windows' default put back on the speakers: the verdict on them still stands.
+        h.fake().defaults.output = all_roles(&speakers().id);
+        for role in Role::ALL {
+            h.event(Event::DefaultChanged {
+                direction: OUT,
+                role,
+                id: Some(speakers().id),
+            });
+        }
+        readings(&mut h, 10, false);
+        assert_eq!(
+            mode_and_reason(&h),
+            (Some(Entry::Cable), Some(Reason::ApoNotLoaded))
+        );
+        assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        assert!(!h.engine.apo_session.engaged);
+    }
+}
+
+/// With no cable to fall back to, the sound of an output the effect failed on is not processed, and
+/// the window says so; the other output, picked there, is.
+#[test]
+fn an_output_picked_after_a_verdict_is_processed_without_a_cable() {
+    let mut h = apo_harness(
+        vec![speakers(), headphones(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        AudioMode::Apo,
+        &[speakers().id.as_str(), headphones().id.as_str()],
+    );
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.start();
+    readings(&mut h, 20, false);
+    assert_eq!(removed(&mut h), [speakers().id]);
+    assert_eq!(mode_and_reason(&h), (None, Some(Reason::ApoNotLoaded)));
+    assert_eq!(
+        h.defaults(OUT).get(Role::Multimedia),
+        Some(speakers().id.as_str())
+    );
+    h.forget();
+    h.send(UiToAudio::SelectDevice {
+        node_name: headphones().id,
+        direction: OUT,
+    });
+    readings(&mut h, 20, false);
+    assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+    assert!(h.engine.apo_session.engaged);
+    assert_eq!(h.engine.lanes.output.target, Some(headphones().id));
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|told| matches!(told, AudioToUi::Error { .. }))
+    );
+}
+
+/// The effect has gone from the speakers alone, and CrossFX starts anew: it does not run it on the
+/// headphones while the speakers play past it without a word.
+#[test]
+fn an_effect_gone_from_the_output_in_use_is_not_run_on_another_instead() {
+    for restore in [false, true] {
+        let mut h = two_outputs();
+        let healthy = h.fake().apo_probe.clone();
+        let probe = &mut h.fake().apo_probe;
+        probe.listed.retain(|id| *id != speakers().id);
+        probe.registered.retain(|id| *id != speakers().id);
+        probe.dropped = vec![speakers().id];
+        h.start();
+        readings(&mut h, 5, false);
+        assert_eq!(
+            mode_and_reason(&h),
+            (Some(Entry::Cable), Some(Reason::ApoNotSetUp))
+        );
+        assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        if restore {
+            h.fake().apo_probe = healthy;
+            h.send(UiToAudio::RefreshApo);
+            readings(&mut h, 3, true);
+            assert_eq!(mode_and_reason(&h), (Some(Entry::Apo), None));
+            assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        }
+    }
 }

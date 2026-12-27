@@ -19,6 +19,7 @@ use crossfx_core::apo::{
 use crossfx_core::audio_mode::{InputFacts, MicApoPath, SelectedMicrophone, resolve_input};
 use crossfx_core::messages::{AudioToUi, InputDspParams};
 
+use super::apo;
 use super::capture_apo::{
     self, CAPTURE_DISENGAGE_BOUND, CAPTURE_LOAD_TIMEOUT, CaptureHeartbeatView, CaptureProbe,
 };
@@ -202,26 +203,17 @@ impl<S: System> Engine<S> {
         } else {
             probe.missing_context.clone()
         };
-        // In a row: a reading before the computer slept and one after it are two moments, and
-        // another fault has a time and an attempt of its own.
         let before = self.capture_broken.take();
-        let same = before.filter(|before| before.everywhere == everywhere && before.ids == ids);
-        if broken && same.is_none() {
-            self.capture_broken_removal_attempted = false;
+        if broken {
+            let (fault, another) =
+                apo::BrokenRegistration::read(before.as_ref(), everywhere, ids.clone(), now);
+            self.capture_broken_removal_attempted &= !another;
+            self.capture_broken = Some(fault);
         }
-        let since = same
-            .filter(|before| {
-                now.saturating_duration_since(before.last) <= capture_apo::CAPTURE_BROKEN_GAP
-            })
-            .map_or(now, |before| before.since);
-        let confirmed =
-            broken && now.saturating_duration_since(since) >= capture_apo::CAPTURE_BROKEN_CONFIRM;
-        self.capture_broken = broken.then(|| capture_apo::BrokenRegistration {
-            everywhere,
-            ids: ids.clone(),
-            since,
-            last: now,
-        });
+        let confirmed = self
+            .capture_broken
+            .as_ref()
+            .is_some_and(apo::BrokenRegistration::confirmed);
         if confirmed && !self.capture_broken_removal_attempted && self.console {
             self.capture_broken_removal_attempted = true;
             if everywhere

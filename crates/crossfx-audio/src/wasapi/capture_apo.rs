@@ -288,24 +288,6 @@ pub(crate) struct CaptureWatchdog {
 /// Time a capture stream may run without a fresh heartbeat before one negative transition is
 /// counted.
 pub(crate) const CAPTURE_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
-/// For how long the registration is read as broken before path U takes it off. The DLL is out of
-/// place for a moment while the helper puts a new one there, and unreadable while an antivirus
-/// looks at it; only another administrator prompt brings a registration back.
-pub(crate) const CAPTURE_BROKEN_CONFIRM: Duration = Duration::from_secs(30);
-/// Readings farther apart than this, a second being the usual, are not in a row: the computer slept
-/// between them.
-pub(crate) const CAPTURE_BROKEN_GAP: Duration = Duration::from_secs(5);
-
-/// A capture registration that reads as broken, one reading after another.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BrokenRegistration {
-    /// What every microphone shares is broken, not only the keys of `ids`.
-    pub everywhere: bool,
-    pub ids: Vec<String>,
-    pub since: Instant,
-    /// The last reading that found it.
-    pub last: Instant,
-}
 /// How often the active capture stream check is made.
 pub(crate) const CAPTURE_WATCHDOG_POLL: Duration = Duration::from_millis(200);
 /// P6-style acknowledgement bound for the calibration wizard's disengage (plan default 2 s; P6

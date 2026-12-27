@@ -44,6 +44,7 @@ fn render_probe(registered: &[&str]) -> apo::ApoProbe {
         registered: registered.iter().map(|id| (*id).to_owned()).collect(),
         listed: registered.iter().map(|id| (*id).to_owned()).collect(),
         missing_context: Vec::new(),
+        dropped: Vec::new(),
         com_ok: true,
     }
 }
@@ -625,7 +626,7 @@ fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid
 
 /// The registration reads the same for as long as path U asks for.
 fn outlast_the_confirmation(h: &mut Harness) {
-    for _ in 0..=capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() {
+    for _ in 0..=apo::BROKEN_CONFIRM.as_secs() {
         h.tick(apo::APO_PROBE_PERIOD);
     }
 }
@@ -645,7 +646,7 @@ fn a_registration_broken_for_a_moment_leaves_every_microphone_set_up() {
     start_capture(&mut h);
     for _ in 0..3 {
         h.fake().capture_probe.com_ok = false;
-        for _ in 1..capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() {
+        for _ in 1..apo::BROKEN_CONFIRM.as_secs() {
             h.tick(apo::APO_PROBE_PERIOD);
         }
         h.fake().capture_probe.com_ok = true;
@@ -732,7 +733,7 @@ fn each_fault_of_the_registration_has_its_own_time() {
     let endpoints = vec![speakers(), microphone(), mic2()];
     let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
     start_capture(&mut h);
-    for _ in 0..capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() - 2 {
+    for _ in 0..apo::BROKEN_CONFIRM.as_secs() - 2 {
         h.tick(apo::APO_PROBE_PERIOD);
     }
     h.fake().capture_probe.com_ok = false;
