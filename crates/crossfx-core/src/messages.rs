@@ -1324,8 +1324,11 @@ pub enum AudioToUi {
     DesktopPick {
         direction: DeviceDirection,
         node_name: String,
-        /// Made in APO mode, or the mode began with it. A ranking decides nothing there, so the pick
-        /// is kept with one too. By now it may have ended that mode. Always `false` on Linux.
+        /// Made in APO mode, or the mode began with it, and the effect is set up on `node_name` or
+        /// the pick ends the mode, which it may have done by now. A ranking decides nothing there,
+        /// so the pick is kept with one too. `false` for an output that the mode passes by
+        /// unprocessed: Windows may have gone there by itself, and the next start would too. Always
+        /// `false` on Linux.
         in_apo_mode: bool,
     },
     /// Whether echo cancellation is running — the module loaded and its source present — and,

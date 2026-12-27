@@ -681,8 +681,10 @@ went, whose place the rules fill; without a ranking, the user's pick that is bac
 pick of an output the effect failed on or has gone from, or after either of one it was never set up
 on, in CrossFX or in Windows' settings, ends the mode and the lane goes there, with a ranking too. A
 pick made in Windows' settings in APO mode is saved, with a ranking too
-(`AudioToUi::DesktopPick::in_apo_mode`). At a start the lane chooses by the ranking or the saved
-device, as in every other mode.
+(`AudioToUi::DesktopPick::in_apo_mode`), if the effect is set up on that output or the pick ends the
+mode. With a ranking, one that APO mode passes by is not saved: Windows may have gone there by itself,
+to a monitor that woke, and the next start would leave the sound there unprocessed. At a start the
+lane chooses by the ranking or the saved device, as in every other mode.
 
 **The capture effect (the microphone's APO).** The capture object is a second COM class in
 `crossfx-apo` (`capture.rs`, `capture_shell.rs`), with non-delegating inner/outer `IUnknown`,

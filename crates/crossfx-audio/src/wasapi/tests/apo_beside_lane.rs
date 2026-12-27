@@ -398,11 +398,19 @@ fn an_output_without_the_effect_picked_after_a_verdict_is_processed() {
                 pick(&mut h, x);
                 assert_eq!(listen(&mut h, 20, &[x]).1.last(), Some(&APO), "{case}");
             }
+            h.forget();
             if in_windows {
                 default_to(&mut h, m);
             } else {
                 pick(&mut h, m);
             }
+            // It ends the mode, so it is kept for the next start.
+            let kept = AudioToUi::DesktopPick {
+                direction: OUT,
+                node_name: m.id.clone(),
+                in_apo_mode: true,
+            };
+            assert_eq!(h.messages().contains(&kept), in_windows, "{case}");
             let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
             assert_eq!(outputs, [m.id.as_str()], "{case}");
             assert_eq!(modes, [CABLE], "{case}");
@@ -645,6 +653,58 @@ fn a_pick_in_windows_that_begins_the_mode_is_kept() {
         in_apo_mode: true,
     }));
     assert_eq!(listen(&mut h, 20, &[x]), (vec![x.id.clone()], vec![APO]));
+}
+
+/// The next start after Windows' default went to another output in APO mode, nothing having failed.
+/// A pick of the headphones, which have the effect, is kept. A monitor without it that woke, and got
+/// the sound from Windows itself, is not: the start is on the output the user chose, and processed.
+#[test]
+fn an_output_the_mode_passes_by_is_not_kept_for_the_next_start() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    for ranked in [[s, x, m], [m, x, s]] {
+        for (went_to, starts_on) in [(x, x), (m, s)] {
+            let case = format!("{} first, to {}", ranked[0].id, went_to.id);
+            let mut h = machine(&[s, x], cable().to_vec(), &[s, x], &ranked);
+            h.start();
+            pick(&mut h, s);
+            listen(&mut h, 5, &[s, x]);
+            h.forget();
+            plug_in(&mut h, m, false);
+            default_to(&mut h, went_to);
+            assert_eq!(listen(&mut h, 20, &[s, x]).1, [APO], "{case}");
+            // With a ranking the app keeps what the engine says was picked in APO mode.
+            let kept = h.messages().into_iter().rev().find_map(|told| match told {
+                AudioToUi::DesktopPick {
+                    direction: OUT,
+                    node_name,
+                    in_apo_mode: true,
+                } => Some(node_name),
+                _ => None,
+            });
+            let saved = kept.unwrap_or_else(|| s.id.clone());
+            let options = StartOptions {
+                audio_mode: AudioMode::Auto,
+                output_device: saved.clone(),
+                output_priority: DevicePriority {
+                    names: ranked.iter().map(|output| output.id.clone()).collect(),
+                    new_devices_first: false,
+                },
+                ..StartOptions::default()
+            };
+            h.engine.shutdown();
+            let mut next = harness_after(&mut h, &options);
+            next.fake().apo_probe = h.fake().apo_probe.clone();
+            next.start();
+            listen(&mut next, 1, &[s, x]);
+            next.send(UiToAudio::SelectDevice {
+                node_name: saved,
+                direction: OUT,
+            });
+            let told = listen(&mut next, 60, &[s, x]);
+            assert_eq!(told, (vec![starts_on.id.clone()], vec![APO]), "{case}");
+            assert!(is_processed(&mut next), "{case}");
+        }
+    }
 }
 
 /// Without a ranking the user's pick is the stronger word: the speakers, picked before they went,

@@ -5901,6 +5901,13 @@ impl<S: System> Engine<S> {
         if !lane.enabled || ranked {
             return false;
         }
+        // Without a failure the mode goes on past an output without the effect. Windows may have
+        // gone there by itself, to a monitor that woke: kept, it would begin the next start.
+        let in_apo_mode = if apo {
+            self.is_set_up(picked) || self.apo_ends_on(picked)
+        } else {
+            in_apo
+        };
         let memory = self.memory.get_mut(direction);
         if memory.user_selected != picked {
             log::info!(
@@ -5911,7 +5918,7 @@ impl<S: System> Engine<S> {
             self.notify(AudioToUi::DesktopPick {
                 direction,
                 node_name: picked.to_owned(),
-                in_apo_mode: apo || in_apo,
+                in_apo_mode,
             });
         }
         let preference = self.preference.get_mut(direction);

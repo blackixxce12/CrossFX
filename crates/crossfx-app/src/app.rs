@@ -1563,8 +1563,8 @@ impl App {
             // there (0.4.0 began on the device last picked in CrossFX). Nothing goes back to the
             // engine, which has moved the lane already; and with the priority list in force
             // meanwhile, a pick on its way is the list's to decide, and not kept. In APO mode the
-            // list decides nothing, and the pick is kept with one too: but for a cable, where the
-            // next start would leave the sound unheard.
+            // list decides nothing, and a pick the engine marks so is kept with one too: but for a
+            // cable, where the next start would leave the sound unheard.
             AudioToUi::DesktopPick {
                 direction,
                 node_name,
