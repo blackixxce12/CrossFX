@@ -1457,6 +1457,35 @@ struct Shell<'a> {
     profile_reader: Option<crossbeam_channel::Receiver<Option<ProfileRead>>>,
     /// When the window was last asked to minimise.
     minimise_asked: Option<Instant>,
+    /// What the user's hand is doing, as far as the windows have noted it since the last
+    /// [`Shell::take_hand`].
+    hand: Hand,
+}
+
+/// What the user's hand is doing in CrossFX's windows, for what must not happen under it: the
+/// automatic preset switches (item 3.6, design S §4.1).
+///
+/// egui keeps the input and the open lists of each window apart, so each notes its own: the main
+/// window as [`Shell::take_hand`] asks, one of the others at the end of its ui.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Hand {
+    /// Any input came.
+    input: bool,
+    /// A pointer button is down.
+    held: bool,
+    /// A list or another popup of egui's is open.
+    list: bool,
+}
+
+impl Hand {
+    /// Add what the window `ctx` is drawing now has. Only ever added to: a window drawn twice in
+    /// a frame has its input the first time alone.
+    fn note(&mut self, ctx: &egui::Context) {
+        let (input, held) = ctx.input(|i| (!i.events.is_empty(), i.pointer.any_down()));
+        self.input |= input;
+        self.held |= held;
+        self.list |= egui::Popup::is_any_open(ctx);
+    }
 }
 
 /// Whether `request` shows the window there is: asked to, or a toggle — the tray's click,
@@ -1699,7 +1728,16 @@ impl<'a> Shell<'a> {
             was_focused: None,
             frame_began: Instant::now(),
             profile_reader: None,
+            hand: Hand::default(),
         }
+    }
+
+    /// What the hand is doing in all the windows: in the main one, whose pass this is, now, and in
+    /// the others as their last frame left it. Each note counts once, so a window that has gone
+    /// holds nothing back.
+    fn take_hand(&mut self, ctx: &egui::Context) -> Hand {
+        self.hand.note(ctx);
+        std::mem::take(&mut self.hand)
     }
 
     /// Carry out what a command line, the tray or a title-bar button asked of the window.
@@ -3018,12 +3056,12 @@ impl eframe::App for Shell<'_> {
         // §4.1): a held pointer button, any preset popup, menu or question, and any input to the
         // window for the tuning wait's 60 s.
         let now = self.frame_began;
-        let (input, held) = ctx.input(|i| (!i.events.is_empty(), i.pointer.any_down()));
-        if input {
+        let hand = self.take_hand(ctx);
+        if hand.input {
             self.rt.app.note_window_input(now);
         }
-        self.rt.app.set_rule_control_held(held, now);
-        let dialog = self.menu.open || self.confirm.is_some() || egui::Popup::is_any_open(ctx);
+        self.rt.app.set_rule_control_held(hand.held, now);
+        let dialog = self.menu.open || self.confirm.is_some() || hand.list;
         self.rt.app.set_preset_dialog_open(dialog, now);
         // A start in the tray that found no tray icon: minimised where the compositor has such a
         // thing, or into the tray after all should an icon have come up since.
@@ -4829,6 +4867,189 @@ mod backdrop_tests {
     #[test]
     fn the_pane_s_own_controls_still_answer_the_pointer() {
         assert_eq!(press(PANE_BUTTON.center(), true), (false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod hand_tests {
+    use super::*;
+    use egui::{Event, Id, PointerButton, Popup, Pos2, ViewportBuilder, ViewportId, vec2};
+    use test_windows::Windows;
+
+    /// The shell's own way with the hand, over a main window with nothing in it and, while
+    /// `child` is on, one more window.
+    struct Hands<'s, 'a> {
+        shell: &'s mut Shell<'a>,
+        child: bool,
+        /// The child draws twice in every frame.
+        twice: bool,
+        /// Whose list is open.
+        list: Option<ViewportId>,
+        /// What `logic` had in each frame, and what it read of the main window before there were
+        /// others.
+        taken: Vec<(Hand, Hand)>,
+    }
+
+    const ROOT: ViewportId = ViewportId::ROOT;
+
+    fn child() -> ViewportId {
+        ViewportId::from_hash_of("child")
+    }
+
+    impl Hands<'_, '_> {
+        /// Hold the list open where it is said to be, opened anew in every frame.
+        fn list(&self, ctx: &egui::Context) {
+            let id = Id::unique("list");
+            if self.list == Some(ctx.viewport_id()) {
+                Popup::open_id(ctx, id);
+            } else {
+                Popup::close_id(ctx, id);
+            }
+        }
+    }
+
+    impl eframe::App for Hands<'_, '_> {
+        fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+            let (input, held) = ctx.input(|i| (!i.events.is_empty(), i.pointer.any_down()));
+            let list = Popup::is_any_open(ctx);
+            let alone = Hand { input, held, list };
+            self.taken.push((self.shell.take_hand(ctx), alone));
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+            self.list(ui.ctx());
+            if !self.child {
+                return;
+            }
+            ui.ctx()
+                .show_viewport_immediate(child(), ViewportBuilder::default(), |ui, _| {
+                    self.list(ui.ctx());
+                    self.shell.hand.note(ui.ctx());
+                    if self.twice {
+                        ui.ctx().request_discard("drawn twice");
+                    }
+                });
+        }
+    }
+
+    fn button(pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: Pos2::new(20.0, 20.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Press in `id`, wait, let go, wait, open a list, close it and wait, a frame for each: what
+    /// `logic` had.
+    fn play(id: ViewportId, twice: bool, with_child: bool) -> Vec<(Hand, Hand)> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        let windows = Windows::new(vec2(300.0, 200.0));
+        let mut app = Hands {
+            shell: &mut shell,
+            child: with_child,
+            twice,
+            list: None,
+            taken: Vec::new(),
+        };
+        windows.frame(&mut app);
+        windows.frame(&mut app);
+        app.taken.clear();
+        for (events, list) in [
+            (
+                vec![Event::PointerMoved(Pos2::new(20.0, 20.0)), button(true)],
+                false,
+            ),
+            (Vec::new(), false),
+            (vec![button(false)], false),
+            (Vec::new(), false),
+            (Vec::new(), true),
+            (Vec::new(), false),
+            (Vec::new(), false),
+        ] {
+            windows.give(id, events);
+            app.list = list.then_some(id);
+            windows.frame(&mut app);
+        }
+        app.taken
+    }
+
+    fn hand(input: bool, held: bool, list: bool) -> Hand {
+        Hand { input, held, list }
+    }
+
+    #[test]
+    fn with_the_main_window_alone_the_hand_is_what_its_input_says() {
+        for with_child in [false, true] {
+            let taken = play(ROOT, false, with_child);
+            for (taken, alone) in &taken {
+                assert_eq!(taken, alone, "the main window's own, frame by frame");
+            }
+            let taken: Vec<Hand> = taken.into_iter().map(|(taken, _)| taken).collect();
+            // The list opens after `logic` has run, and is seen by the next.
+            let expected = [
+                hand(true, true, false),
+                hand(false, true, false),
+                hand(true, false, false),
+                hand(false, false, false),
+                hand(false, false, false),
+                hand(false, false, true),
+                hand(false, false, false),
+            ];
+            assert_eq!(taken, expected);
+        }
+    }
+
+    #[test]
+    fn what_another_window_noted_reaches_the_next_logic_once_drawn_twice_or_not() {
+        for twice in [false, true] {
+            let taken = play(child(), twice, true);
+            assert!(
+                taken.iter().all(|(_, alone)| *alone == Hand::default()),
+                "the main window knows nothing of it"
+            );
+            let taken: Vec<Hand> = taken.into_iter().map(|(taken, _)| taken).collect();
+            let expected = [
+                hand(false, false, false),
+                hand(true, true, false),
+                hand(false, true, false),
+                hand(true, false, false),
+                hand(false, false, false),
+                hand(false, false, true),
+                hand(false, false, false),
+            ];
+            assert_eq!(taken, expected, "twice: {twice}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_goes_with_the_button_down_holds_nothing_after_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        let windows = Windows::new(vec2(300.0, 200.0));
+        let mut app = Hands {
+            shell: &mut shell,
+            child: true,
+            twice: false,
+            list: None,
+            taken: Vec::new(),
+        };
+        windows.frame(&mut app);
+        windows.give(child(), [button(true)]);
+        windows.frame(&mut app);
+        app.child = false;
+        windows.frame(&mut app);
+        windows.frame(&mut app);
+        let held: Vec<bool> = app.taken.iter().map(|(taken, _)| taken.held).collect();
+        assert_eq!(held, [false, false, true, false]);
+        // And the shell's own logic takes what there is to take.
+        shell.hand = hand(true, true, true);
+        windows.frame(&mut shell);
+        assert_eq!(shell.hand, Hand::default());
     }
 }
 
