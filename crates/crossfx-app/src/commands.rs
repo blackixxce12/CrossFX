@@ -1856,6 +1856,9 @@ pub struct ApoAlignmentStatus {
     pub late_frames: u64,
     pub dropped_frames: u64,
     pub jumps: u64,
+    /// The delay of the echo the canceller works with, in ms: the one it found, or before that the
+    /// one it started from. `null` while echo cancellation is off, and from an effect before 1.3.1.
+    pub delay_ms: Option<u32>,
 }
 
 impl ApoAlignmentStatus {
@@ -1869,6 +1872,7 @@ impl ApoAlignmentStatus {
             late_frames: alignment.late_frames,
             dropped_frames: alignment.dropped_frames,
             jumps: alignment.jumps,
+            delay_ms: alignment.delay_ms,
         }
     }
 }

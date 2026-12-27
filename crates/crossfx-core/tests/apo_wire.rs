@@ -458,10 +458,16 @@ fn capture_meters_round_trip_and_hold_foreign_values_in_range() {
             late_frames: 3,
             dropped_frames: 4,
             jumps: 5,
+            delay_ms: Some(0),
         },
     };
     let bytes = encode_capture_meters(&sent);
     assert_eq!(decode_capture_meters(&bytes), Some(sent));
+    // An effect before 1.3.1 leaves the delay's bytes at zero.
+    let mut before = bytes;
+    before[144..148].fill(0);
+    let read = decode_capture_meters(&before).expect("decodes");
+    assert_eq!(read.alignment.delay_ms, None);
 
     assert!(decode_capture_meters(&bytes[..APO_CAPTURE_METERS_LEN - 1]).is_none());
     for at in [0, 4] {

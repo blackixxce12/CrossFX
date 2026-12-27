@@ -1054,6 +1054,11 @@ impl CaptureShell {
                 late_frames: far.stats.late_frames,
                 dropped_frames: far.stats.dropped_frames,
                 jumps: far.stats.jumps,
+                delay_ms: self
+                    .canceller
+                    .as_ref()
+                    .filter(|_| self.echo_cancel_on)
+                    .and_then(|canceller| canceller.stats().delay_ms),
             },
             ..ApoCaptureMeters::default()
         })

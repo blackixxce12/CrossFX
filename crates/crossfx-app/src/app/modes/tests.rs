@@ -1802,6 +1802,7 @@ fn capture_snapshot(
             late_frames: 2,
             dropped_frames: 3,
             jumps: 4,
+            delay_ms: Some(12),
         }),
         microphones: Vec::new(),
     }
@@ -1864,10 +1865,11 @@ fn the_status_carries_apo_microphone_additively_and_prefers_the_capture_apo_noti
         .expect("object")
         .keys()
         .collect();
-    assert_eq!(keys.len(), 8, "{keys:?}");
+    assert_eq!(keys.len(), 9, "{keys:?}");
     assert_eq!(mic["alignment"]["stamps_used"], true);
     assert_eq!(mic["alignment"]["reference_age_us"], -20_000);
     assert_eq!(mic["alignment"]["jumps"], 4);
+    assert_eq!(mic["alignment"]["delay_ms"], 12);
     assert_eq!(
         a.state.capture_meters,
         crossfx_core::apo::CaptureMetersState::Listening,

@@ -1160,6 +1160,10 @@ pub struct CaptureAlignment {
     pub dropped_frames: u64,
     /// Times the reference was aligned anew.
     pub jumps: u64,
+    /// The delay between the reference and its echo that the canceller works with, in ms: the one
+    /// it found, or before that the one it started from, and nothing here says which. `None` while
+    /// echo cancellation is off or has no canceller, and from an effect before 1.3.1.
+    pub delay_ms: Option<u32>,
 }
 
 /// The calibration wizard's capture-hold acknowledgement states (plan 3.2, P6 bound).
@@ -2158,8 +2162,8 @@ fn meter_values(m: &mut crate::messages::Meters) -> [(&mut f32, f32, f32); 12] {
 
 /// Encode capture meters into their fixed layout: magic (4), schema (4), pid (4), lock serial
 /// (4), written_at (8), processed samples (8), sample rate (4), latency in frames (4), flags (4),
-/// echo verdict (4), twelve readings (48), ten bands (40), two ages in µs (8), reserved (16)
-/// and five counters (40). Little-endian.
+/// echo verdict (4), twelve readings (48), ten bands (40), two ages in µs (8), the
+/// canceller's delay in ms plus one, or zero (4), reserved (12) and five counters (40). Little-endian.
 #[must_use]
 pub fn encode_capture_meters(m: &ApoCaptureMeters) -> [u8; APO_CAPTURE_METERS_LEN] {
     let mut out = [0_u8; APO_CAPTURE_METERS_LEN];
@@ -2192,7 +2196,9 @@ pub fn encode_capture_meters(m: &ApoCaptureMeters) -> [u8; APO_CAPTURE_METERS_LE
     }
     put(&m.alignment.mic_age_us.to_le_bytes());
     put(&m.alignment.reference_age_us.to_le_bytes());
-    put(&[0; 16]);
+    let delay = m.alignment.delay_ms.map_or(0, |ms| ms.saturating_add(1));
+    put(&delay.to_le_bytes());
+    put(&[0; 12]);
     let a = &m.alignment;
     for counter in [
         a.packets,
@@ -2261,6 +2267,7 @@ pub fn decode_capture_meters(bytes: &[u8]) -> Option<ApoCaptureMeters> {
             late_frames: long(176)?,
             dropped_frames: long(184)?,
             jumps: long(192)?,
+            delay_ms: word(144)?.checked_sub(1),
         },
     })
 }

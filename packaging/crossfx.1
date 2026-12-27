@@ -1920,7 +1920,13 @@ and
 (how the echo reference meets the microphone, or
 .B null
 without live meters:
-.BR stamps_used ", " mic_age_us ", " reference_age_us ", " packets ", " gap_frames ", " late_frames ", " dropped_frames " and " jumps ).
+.BR stamps_used ", " mic_age_us ", " reference_age_us ", " packets ", " gap_frames ", " late_frames ", " dropped_frames ", " jumps ;
+since 1.3.1 also
+.BR delay_ms ,
+the delay in milliseconds at which the canceller looks for the echo: the one it
+found, or before that the one it started from;
+.B null
+while echo cancellation is off, and from an effect before 1.3.1).
 Outside
 .B path = "apo"
 the public object keeps
