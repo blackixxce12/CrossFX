@@ -530,6 +530,14 @@ impl App {
         self.device_notices.covered = covered;
     }
 
+    /// What [`App::set_view_covered`] was last told: for the window's tests, which are in another
+    /// crate.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_view_covered(&self) -> bool {
+        self.device_notices.covered
+    }
+
     /// Whether the dialog "Device effects" is open in the window in front: said with every frame.
     /// The effects are read again whenever it comes to be.
     pub fn device_effects_in_front(&mut self, in_front: bool) {

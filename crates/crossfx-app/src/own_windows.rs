@@ -718,6 +718,21 @@ mod tests {
         });
     }
 
+    /// What waits for the view to be seen again, as the notice of an effect that works twice does,
+    /// waits for the answer too: the question is over the view, whichever window it is in.
+    #[test]
+    fn the_view_is_covered_for_as_long_as_the_question_stands() {
+        with_shell(|shell, windows| {
+            assert!(!shell.rt.app.is_view_covered());
+            ask(shell, windows);
+            assert!(shell.windows.are_used() && shell.rt.app.is_view_covered());
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(shell.confirm.is_none() && !shell.rt.app.is_view_covered());
+        });
+    }
+
     #[test]
     fn a_question_is_moved_by_its_title_bar() {
         with_shell(|shell, windows| {

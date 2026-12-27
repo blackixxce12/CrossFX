@@ -1857,7 +1857,7 @@ impl<'a> Shell<'a> {
         // Of all the windows there are.
         let active = (self.windows.is_program_active()).unwrap_or(focused != Some(false));
         self.rt.app.set_window_focused(active);
-        let covered = self.pane_inside() || self.menu.open;
+        let covered = self.pane_open() || self.menu.open;
         self.rt.app.set_view_covered(covered);
     }
 
