@@ -703,6 +703,11 @@ mod tests {
                 assert!(windows.take_commands(ROOT).contains(&minimised));
                 windows.minimise(ROOT, false);
                 windows.frame(shell);
+                let main = windows.window(ROOT).expect("there");
+                assert!(
+                    !main.shapes.is_empty(),
+                    "in sight, whatever was asked just now"
+                );
                 windows.frame(shell);
                 assert_eq!(windows.children(), [id], "still asked");
                 windows.click(shell, ROOT, chrome.close.rect().center());
@@ -953,15 +958,17 @@ mod tests {
     fn a_minimised_main_window_keeps_its_question_and_gets_no_new_one() {
         with_shell(|shell, windows| {
             let id = ask(shell, windows);
+            let drawn = |id| !windows.window(id).expect("kept").shapes.is_empty();
+            assert!(drawn(ROOT) && drawn(id));
             windows.minimise(ROOT, true);
             windows.frame(shell);
             windows.frame(shell);
-            let window = windows.window(id).expect("kept");
-            assert!(window.shapes.is_empty(), "drawn for nobody");
+            assert!(!drawn(ROOT) && !drawn(id), "drawn for nobody");
             windows.minimise(ROOT, false);
             windows.frame(shell);
+            assert!(drawn(ROOT));
             windows.frame(shell);
-            assert!(!windows.window(id).expect("kept").shapes.is_empty());
+            assert!(drawn(id));
             assert_eq!(windows.created(), [id]);
 
             shell.confirm = None;

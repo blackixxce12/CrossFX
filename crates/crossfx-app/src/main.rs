@@ -56,8 +56,9 @@
 //! and the other tiling compositors, which have no minimised state to put a window in, and on a
 //! desktop CrossFX does not know, it hides to the tray while a tray icon is there to come back
 //! from, and minimises when there is none (0.4.0 audit #43). A minimised window is still there:
-//! eframe runs [`Shell`]'s `logic` for it and no frame, at the keepalive's pace; it counts as out
-//! of sight for the notices and the microphone's meters; the tray's click and `--toggle-window`
+//! eframe runs [`Shell`]'s `logic` for it, at the keepalive's pace, and no frame unless a dialog has
+//! a window of its own, and then the view is left out of it ([`Shell::draw`]); it counts as out of
+//! sight for the notices and the microphone's meters; the tray's click and `--toggle-window`
 //! bring it back rather than hide it; and a start finds it open, not in the tray. ✕ hides either way: CrossFX processes the whole session's sound,
 //! and a close that quit would stop it; with no tray the one-time notice says how to get the
 //! window back (`crossfx --show`, or launching CrossFX again). Either brings a minimised window
@@ -132,7 +133,7 @@ use crossfx_app::{
 };
 use crossfx_core::{SpeedMode, ThemeMode, ViewMode, i18n::tr, identity};
 use crossfx_ui::{
-    FrameStart, FxColor, Palette, UiAction,
+    FrameStart, FxColor, Palette, UiAction, UiResponse,
     dialogs::{
         self, CalibrationDialog, CalibrationView, ConfirmChoice, ExportDialog, ExportState,
         ImportDialog, ImportState, MessageBox, PresetsAction,
@@ -3158,8 +3159,8 @@ impl eframe::App for Shell<'_> {
             || self.rt.app.effect_plan_reading()
             || self.rt.app.driver_busy()
         {
-            // Measured behind a minimised window too, which has no frames; an APO helper run is
-            // polled for its finish on the tick.
+            // Measured behind a minimised window too, whose view asks for no frames; an APO helper
+            // run is polled for its finish on the tick.
             interval = interval.min(FRAME_INTERVAL);
         }
         ctx.request_repaint_after(interval);
@@ -3265,7 +3266,13 @@ impl Shell<'_> {
             // It would be drawn over what keeps the clicks from this window.
             self.menu.close();
         }
+        // eframe draws a minimised window for as long as a dialog has one of its own, and the view
+        // would go on asking for the frames of what moves in it. By the system's word:
+        // `self.minimised` may lag behind it, and the window is in sight again by then. The dialogs
+        // are still gone through, since a window that is left out closes.
+        let unseen = ctx.input(|i| i.viewport().minimized) == Some(true);
         let response = match self.rt.app.state.view {
+            _ if unseen => UiResponse::default(),
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,
                 &self.rt.app.state,
