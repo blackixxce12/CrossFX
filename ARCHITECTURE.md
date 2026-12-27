@@ -1808,7 +1808,11 @@ code asks Windows whether it has the class, since the `windows` crate would othe
 `Windows.Media.Audio.dll` in CrossFX's own folder on an older Windows 10. A read that comes back
 late is taken, and no second one starts meanwhile. The facts are
 `crossfx_core::enhancers::EffectFacts`, every one an `Option`: **unknown is not "off"**, and a
-finding needs known facts on both sides.
+finding needs known facts on both sides. `AudioEffectsManager` repeats what each effect declares of
+itself, and Dolby's declares its volume leveler even at a strength of 0, so a declared loudness
+equalizer is checked against the settings of Dolby (`Runtime.xml` and the device's tuning file,
+`enhancers/dolby.rs`) and Realtek, and dropped only when every product on the device is known to
+level nothing.
 
 `enhancers::findings` is a pure function of the facts and of what CrossFX itself does (the power,
 the noise reduction): `SpatialTwice` (spatial sound at both devices of the output lane) and
