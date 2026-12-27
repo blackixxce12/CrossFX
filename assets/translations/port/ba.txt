@@ -908,6 +908,7 @@ countries: ba
 "The list could not be saved. It is here only until this window closes." = "Listu nije bilo moguće sačuvati. Tu je samo dok se prozor ne zatvori."
 "The list is full: only the first %s rules work." = "Lista je puna: radi samo prvih %s pravila."
 "The live meter starts after Windows restarts" = "Pokazivač nivoa radi nakon ponovnog pokretanja Windows"
+"Unprocessed until the program using the microphone reopens it" = "Bez obrade dok program ponovo ne otvori mikrofon"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Pokreću se i proizvođačevi efekti, ako ih uređaj ima. Uklanjanje efekta CrossFX opet isključuje poboljšanja."
 "The maker's own effects" = "Efekti proizvođača"
 "The measured places differ too much in part of the range, so that part is left alone." = "Izmjerena mjesta se previše razlikuju u dijelu opsega, pa taj dio ostaje nepromijenjen."

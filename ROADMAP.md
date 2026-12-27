@@ -102,7 +102,7 @@ and speaker calibration were not available in APO render mode until 1.3.0.
   bypass it where supported, exclusive-mode streams bypass it, a wrong-format reference reports
   `reference_format`, there is no live microphone meter, Voice Clarity is likely off while it is
   set up and returns when the effect is removed, and the hidden task "CrossFX Engine Repair"
-  removes the capture registration within about a minute once the microphone is no longer due.
+  removes the capture registration once a virtual cable chosen by the user carries the microphone.
   A virtual cable installed wins and keeps the microphone on its ordinary lane. Calibration of
   the voice chain works in this path through a temporary capture-only measurement stream; PC
   sound along with the microphone needs the cable/lane path. The capture release-gate rows

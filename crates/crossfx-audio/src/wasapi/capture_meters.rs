@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::AudioStatus;
 use crossfx_core::apo::{
-    APO_CAPTURE_BLOB_MINOR_METERS, ApoCaptureHeartbeat, ApoCaptureMeters, CaptureMetersState,
+    APO_CAPTURE_BLOB_MINOR_METERS, APO_CAPTURE_MODE_RAW, ApoAckState, ApoCaptureHeartbeat,
+    ApoCaptureMeters, CaptureMetersState,
 };
 use crossfx_core::messages::Meters;
 
@@ -54,6 +55,9 @@ const LISTEN_AFTER: Duration = Duration::from_millis(700);
 const LISTEN_RETRY: Duration = Duration::from_secs(5);
 /// How long an open microphone may bring no meters before it is closed.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// For how long the effect is to pass sound on unprocessed, though told to process it, before that
+/// is said: one that has just been told answers within a second.
+const HELD_FOR: Duration = Duration::from_secs(3);
 /// How long the word of an effect without meters is taken for true while nobody records: Windows
 /// may load the new one before it is restarted, when its audio engine has nothing to do.
 const OLD_EFFECT_FOR: Duration = Duration::from_secs(300);
@@ -208,6 +212,9 @@ pub(crate) struct CaptureMetersView {
     no_answer: bool,
     /// When an effect without meters last spoke.
     old_effect: Option<Instant>,
+    /// The lock in which the effect passes sound on unprocessed, the frames it had seen when that
+    /// was first noticed, and when that was.
+    held: Option<(u32, u64, Instant)>,
 }
 
 impl CaptureMetersView {
@@ -229,6 +236,22 @@ impl CaptureMetersView {
     fn believes_the_effect_old(&self, now: Instant) -> bool {
         self.old_effect
             .is_some_and(|since| now.saturating_duration_since(since) < OLD_EFFECT_FOR)
+    }
+
+    /// Whether a program records through a lock from before the processing was switched on: `beat` is
+    /// the effect's word of now, `None` unless it says that it passes the sound on as it is.
+    fn note_held(&mut self, beat: Option<&ApoCaptureHeartbeat>, now: Instant) -> bool {
+        let Some(beat) = beat else {
+            self.held = None;
+            return false;
+        };
+        let first = (beat.lock_serial, beat.frames_total, now);
+        let (_, frames, since) = *self.held.insert(
+            self.held
+                .filter(|(lock, ..)| *lock == beat.lock_serial)
+                .unwrap_or(first),
+        );
+        beat.frames_total > frames && now.saturating_duration_since(since) >= HELD_FOR
     }
 
     /// What is to be done with no meters to show, at `now`: the state to report, and whether the
@@ -357,6 +380,23 @@ impl<S: System> Engine<S> {
         if fresh.peek().is_some() {
             let old = fresh.all(|beat| beat.applied_minor < APO_CAPTURE_BLOB_MINOR_METERS);
             self.capture_meters.old_effect = old.then_some(now);
+        }
+        let ordinary: Vec<_> = self
+            .capture_heartbeats
+            .fresh(now_ft)
+            .filter(|beat| beat.mode != APO_CAPTURE_MODE_RAW)
+            .collect();
+        let passed_on = ordinary
+            .iter()
+            .all(|beat| beat.state == ApoAckState::Disengaged);
+        let beat = ordinary.first().filter(|_| passed_on);
+        if self.capture_meters.note_held(beat, now) && self.capture_meters.old_effect.is_none() {
+            // Opening the microphone here would only join the same lock, and hold it longer.
+            let view = &mut self.capture_meters;
+            view.close_listener("a program holds it from before the processing was switched on");
+            view.quiet_since = None;
+            view.state = CaptureMetersState::HeldBefore;
+            return;
         }
         // Only the page in sight is a reason to open the microphone, and its moment without
         // meters starts when it comes. Of the reasons there are none, a stream is told the one

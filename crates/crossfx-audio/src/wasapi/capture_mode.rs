@@ -195,28 +195,35 @@ impl<S: System> Engine<S> {
             && (probe.smart_app_control || !probe.com_ok || !probe.missing_context.is_empty())
             && !probe.restart_pending;
         let mut changed = probe != old || selected_changed;
-        // In a row: a reading before the computer slept and one after it are two moments.
-        let since = broken.then(|| match self.capture_broken {
-            Some((since, last))
-                if now.saturating_duration_since(last) <= capture_apo::CAPTURE_BROKEN_GAP =>
-            {
-                since
-            }
-            _ => now,
-        });
-        self.capture_broken = since.map(|since| (since, now));
-        let confirmed = since.is_some_and(|since| {
-            now.saturating_duration_since(since) >= capture_apo::CAPTURE_BROKEN_CONFIRM
+        // What is wrong with one microphone's own keys is not the others' fault.
+        let everywhere = !probe.com_ok || probe.smart_app_control;
+        let mut ids = if everywhere {
+            probe.listed.clone()
+        } else {
+            probe.missing_context.clone()
+        };
+        // In a row: a reading before the computer slept and one after it are two moments, and
+        // another fault has a time and an attempt of its own.
+        let before = self.capture_broken.take();
+        let same = before.filter(|before| before.everywhere == everywhere && before.ids == ids);
+        if broken && same.is_none() {
+            self.capture_broken_removal_attempted = false;
+        }
+        let since = same
+            .filter(|before| {
+                now.saturating_duration_since(before.last) <= capture_apo::CAPTURE_BROKEN_GAP
+            })
+            .map_or(now, |before| before.since);
+        let confirmed =
+            broken && now.saturating_duration_since(since) >= capture_apo::CAPTURE_BROKEN_CONFIRM;
+        self.capture_broken = broken.then(|| capture_apo::BrokenRegistration {
+            everywhere,
+            ids: ids.clone(),
+            since,
+            last: now,
         });
         if confirmed && !self.capture_broken_removal_attempted && self.console {
             self.capture_broken_removal_attempted = true;
-            // What is wrong with one microphone's own keys is not the others' fault.
-            let everywhere = !probe.com_ok || probe.smart_app_control;
-            let mut ids = if everywhere {
-                probe.listed.clone()
-            } else {
-                probe.missing_context.clone()
-            };
             if everywhere
                 && let Some(active) = self.capture_session.active_endpoint.clone()
                 && !ids.iter().any(|id| id == &active)
@@ -236,6 +243,9 @@ impl<S: System> Engine<S> {
             self.run_capture_path_u(&ids, "broken capture registration");
             let selected_id = self.capture_selected_microphone_id();
             self.capture_probe = self.read_capture_probe(selected_id.as_deref());
+            if self.capture_restart_verified {
+                self.capture_probe.restart_pending = false;
+            }
             changed = true;
         } else if !broken && !probe.listed.is_empty() && probe.com_ok {
             // Healthy registration: a later break is a new episode with its own attempt.

@@ -120,12 +120,21 @@ impl EffectsSource for WindowsEffects {
 
     fn levels_volume(&self, id: &str, product: &str) -> Option<bool> {
         // Windows' own effect is no product, so it is asked about along with every one.
-        if loudness_switch(id, &[WINDOWS_LOUDNESS]) == Some(true) {
-            return Some(true);
+        let windows = loudness_switches(id, WINDOWS_LOUDNESS);
+        if windows.iter().any(|on| *on != Some(false)) {
+            return windows.contains(&Some(true)).then_some(true);
         }
         match product {
             "Dolby" => dolby_levels_volume(id),
-            "Realtek" => loudness_switch(id, &[REALTEK_LOUDNESS, WINDOWS_LOUDNESS]),
+            "Realtek" => {
+                let realtek = loudness_switches(id, REALTEK_LOUDNESS);
+                match (realtek.contains(&Some(true)), realtek.contains(&None)) {
+                    (true, _) => Some(true),
+                    (_, true) => None,
+                    // Off where a driver keeps the switch, and not known where none does.
+                    _ => (!realtek.is_empty() || !windows.is_empty()).then_some(false),
+                }
+            }
             _ => None,
         }
     }
@@ -222,29 +231,23 @@ fn settings_text(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Whether loudness equalization is on at the output `id` by its `switches`: known only where a
-/// driver keeps one, and off only where no place an effect's settings may be in has it on.
-fn loudness_switch(id: &str, switches: &[&str]) -> Option<bool> {
-    let fx = fx_properties(id)?;
+/// The loudness equalization switch `name` of the output `id` in every place that an effect's
+/// settings may be in and that has it: on or off, or `None` for one that does not read as either.
+fn loudness_switches(id: &str, name: &str) -> Vec<Option<bool>> {
+    let Some(fx) = fx_properties(id) else {
+        return Vec::new();
+    };
     let mut places = vec![fx.clone()];
     for context in subkeys(&fx) {
         let context = format!(r"{fx}\{context}");
         places.extend(["Default", "User", "Volatile"].map(|kept| format!(r"{context}\{kept}")));
         places.push(context);
     }
-    let mut known = None;
-    for place in &places {
-        for name in switches {
-            let Some((kind, bytes)) = raw(place, name) else {
-                continue;
-            };
-            if switch(kind, &bytes)? {
-                return Some(true);
-            }
-            known = Some(false);
-        }
-    }
-    known
+    places
+        .iter()
+        .filter_map(|place| raw(place, name))
+        .map(|(kind, bytes)| switch(kind, &bytes))
+        .collect()
 }
 
 /// A switch as a driver keeps it: a number, or a `VT_BOOL` as Windows writes a property's bytes.

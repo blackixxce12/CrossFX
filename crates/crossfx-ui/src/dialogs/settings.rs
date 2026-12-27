@@ -4442,6 +4442,10 @@ pub const MIC_METERS_LISTENING_MAIN_WINDOW: &str =
     "Windows shows the microphone icon while the main window shows the microphone";
 /// No live meters: Windows still runs the effect of an earlier version.
 pub const MIC_METERS_OLD_EFFECT: &str = "The live meter starts after Windows restarts";
+/// No live meters, and no processing: a program had the microphone open before CrossFX was
+/// switched on, and the effect starts with the next opening.
+pub const MIC_METERS_HELD_BEFORE: &str =
+    "Unprocessed until the program using the microphone reopens it";
 /// No live meters: Windows' microphone privacy setting is off for programs.
 pub const MIC_METERS_DENIED: &str =
     "Windows' privacy settings do not let CrossFX use the microphone";
@@ -4462,6 +4466,7 @@ pub fn capture_meters_note(meters: crossfx_core::apo::CaptureMetersState) -> Opt
         Meters::Off | Meters::Waiting | Meters::Live => None,
         Meters::Listening => Some(tr(MIC_METERS_LISTENING)),
         Meters::OldEffect => Some(tr(MIC_METERS_OLD_EFFECT)),
+        Meters::HeldBefore => Some(tr(MIC_METERS_HELD_BEFORE)),
         Meters::Denied => Some(tr(MIC_METERS_DENIED)),
         Meters::InUse => Some(tr(MIC_METERS_IN_USE)),
         Meters::NoMicrophone => Some(tr(MIC_METERS_NO_MICROPHONE)),
@@ -11217,6 +11222,8 @@ mod tests {
         );
         let old = hover("apo", CaptureMetersState::OldEffect, None);
         assert_eq!(old.as_deref(), Some(MIC_METERS_OLD_EFFECT));
+        let held = hover("apo", CaptureMetersState::HeldBefore, None);
+        assert_eq!(held.as_deref(), Some(MIC_METERS_HELD_BEFORE));
         assert_eq!(hover("cable", CaptureMetersState::Listening, None), None);
     }
 

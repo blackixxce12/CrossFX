@@ -946,6 +946,7 @@ countries: cz
 "The list could not be saved. It is here only until this window closes." = "Seznam se nepodařilo uložit. Vydrží jen do zavření okna."
 "The list is full: only the first %s rules work." = "Seznam je plný: funguje jen prvních %s pravidel."
 "The live meter starts after Windows restarts" = "Ukazatel úrovně naběhne po restartu Windows"
+"Unprocessed until the program using the microphone reopens it" = "Bez zpracování, dokud program znovu neotevře mikrofon"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Spustí se i efekty výrobce, pokud je zařízení má. Odebráním efektu CrossFX se vylepšení zase vypnou."
 "The maker's own effects" = "Efekty výrobce"
 "The measured places differ too much in part of the range, so that part is left alone." = "Měřená místa se v části rozsahu příliš liší, proto tato část zůstává beze změny."

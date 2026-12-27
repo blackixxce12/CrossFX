@@ -1909,9 +1909,9 @@ Since 1.3.0 it also has
 sight or a
 .B \-\-watch \-\-meters
 stream:
-.BR off ", " waiting ", " live " (another program records), " listening " (CrossFX keeps the microphone open for them), " old_effect ", " denied ", " in_use ", " no_microphone " or " no_answer ;
+.BR off ", " waiting ", " live " (another program records), " listening " (CrossFX keeps the microphone open for them), " old_effect ", " held_before " (a program had it open before the processing was switched on, and hears it unprocessed until it opens it again), " denied ", " in_use ", " no_microphone " or " no_answer ;
 a stream is told only the first three and
-.BR old_effect ;
+.BR old_effect " and " held_before ;
 .B null
 outside
 .BR "path = \(dqapo\(dq" )

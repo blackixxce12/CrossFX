@@ -722,6 +722,35 @@ fn a_verdict_on_one_microphone_is_not_the_next_ones() {
     assert_eq!(h.fake().capture_removed_clsid.len(), 1);
 }
 
+/// A long fault of one microphone's keys does not lend its time to a moment without the DLL, nor its
+/// attempt to a lasting one.
+#[test]
+fn each_fault_of_the_registration_has_its_own_time() {
+    let mut probe = two_microphones(&microphone().id);
+    probe.registered.pop();
+    probe.missing_context = vec![mic2().id];
+    let endpoints = vec![speakers(), microphone(), mic2()];
+    let mut h = capture_harness_with(endpoints, AudioMode::Apo, probe);
+    start_capture(&mut h);
+    for _ in 0..capture_apo::CAPTURE_BROKEN_CONFIRM.as_secs() - 2 {
+        h.tick(apo::APO_PROBE_PERIOD);
+    }
+    h.fake().capture_probe.com_ok = false;
+    for _ in 0..4 {
+        h.tick(apo::APO_PROBE_PERIOD);
+    }
+    h.fake().capture_probe.com_ok = true;
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    // The removal from the one fails, and then the DLL is gone for good.
+    outlast_the_confirmation(&mut h);
+    assert_eq!(h.fake().capture_removed_clsid, [mic2().id]);
+    h.fake().capture_probe.com_ok = false;
+    outlast_the_confirmation(&mut h);
+    let removed = h.fake().capture_removed_clsid.clone();
+    assert!(removed[1..].contains(&microphone().id), "{removed:?}");
+}
+
 #[test]
 fn broken_readings_hours_apart_are_not_in_a_row() {
     let mut h = capture_harness();
@@ -2512,6 +2541,49 @@ fn open_now(h: &Harness) -> u64 {
 
 fn meters_state(h: &Harness) -> CaptureMetersState {
     h.engine.capture_status_snapshot().meters
+}
+
+/// `beats` beats of the loop with the effect passing the sound of lock `lock` on as it is, as it
+/// does for a program that had the microphone open before the processing was switched on.
+fn passed_on(h: &mut Harness, beats: u64, lock: u32, runs: bool) {
+    for beat in 0..beats {
+        h.tick(BEAT);
+        let beat = ApoCaptureHeartbeat {
+            applied_minor: 1,
+            frames_total: if runs { 1_600 * beat } else { 48_000 },
+            ..heartbeat(ApoAckState::Disengaged, 1, lock, h.fake().filetime)
+        };
+        h.fake().capture_heartbeats.insert(microphone().id, beat);
+    }
+}
+
+/// The owner's `hex` held the microphone from before CrossFX was up: nothing was processed, and
+/// nothing said why (K-2).
+#[test]
+fn a_program_that_held_the_microphone_before_is_said() {
+    for page in [true, false] {
+        let mut h = page_open();
+        if !page {
+            h.send(UiToAudio::KeepInputAwake(false));
+            h.send(UiToAudio::WatchInputMeters(true));
+        }
+        passed_on(&mut h, 60, 7, true);
+        assert_ne!(meters_state(&h), CaptureMetersState::HeldBefore, "too soon");
+        passed_on(&mut h, 60, 7, true);
+        assert_eq!(meters_state(&h), CaptureMetersState::HeldBefore);
+        assert_eq!(open_now(&h), 0, "CrossFX does not hold it as well");
+        // The program opens the microphone again.
+        beats(&mut h, 20, 1, somebody);
+        assert_eq!(meters_state(&h), CaptureMetersState::Live);
+    }
+    // Locks that come and go, or a closed microphone's last word, are none.
+    let mut h = page_open();
+    for lock in 1..10 {
+        passed_on(&mut h, 30, lock, true);
+        assert_ne!(meters_state(&h), CaptureMetersState::HeldBefore);
+    }
+    passed_on(&mut h, 200, 20, false);
+    assert_ne!(meters_state(&h), CaptureMetersState::HeldBefore);
 }
 
 /// The microphone's page in sight, with the effect engaged.

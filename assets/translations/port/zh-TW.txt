@@ -947,6 +947,7 @@ countries: Taiwan
 "The list could not be saved. It is here only until this window closes." = "無法儲存清單。它只會保留到關閉此視窗為止。"
 "The list is full: only the first %s rules work." = "清單已滿：僅前 %s 條規則有效。"
 "The live meter starts after Windows restarts" = "即時音量表將在 Windows 重新啟動後啟動"
+"Unprocessed until the program using the microphone reopens it" = "程式重新開啟麥克風前不經處理"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "如果裝置帶有廠商效果，它們也會啟動。移除 CrossFX 的效果後，增強功能會重新關閉。"
 "The maker's own effects" = "廠商內建效果"
 "The measured places differ too much in part of the range, so that part is left alone." = "部分頻段中各量測位置差異過大，因此該部分維持不變。"

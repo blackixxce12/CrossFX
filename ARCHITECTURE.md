@@ -471,7 +471,7 @@ under schema 1:
   code or `engaged`/`disengaged`/`not_set_up`/`not_registered`/`not_loaded`/`restart_pending`/
   `enhancements_off`/`effect_pack`/`device_format`/`unsupported_format`/`out_of_memory`/
   `reference_format`; since 1.3.0 it also has `meters` (`off`, `waiting`, `live`, `listening`,
-  `old_effect`, `denied`, `in_use`, `no_microphone`, `no_answer`, `null` outside `apo`) and
+  `old_effect`, `held_before`, `denied`, `in_use`, `no_microphone`, `no_answer`, `null` outside `apo`) and
   `alignment` (how the echo reference meets the microphone, `null` without live meters); the capture heartbeat has the 620-byte `CFXJ` fields 1:1 (`pid`,
   `lock_serial`, `mode`, `applied_generation`, `applied_major`, `applied_minor`, `state`,
   `sample_rate`, `channels`, `echo_cancel`, `reference_id`, `echo_verdict`, `cap_held`,
@@ -757,7 +757,7 @@ narrow (since 1.3.1):
   the APO set-up target (`not_set_up`, `restart_pending`, `not_loaded` with explicit `apo`, or
   `auto` with an APO output) or an input set-up is in progress. It says where the next set-up
   registers the effect; other microphones keep theirs.
-- `""`: due on no microphone and nothing registered. It removes nothing.
+- `""`: due on no microphone, with nothing registered or after a `cable`. It removes nothing.
 - unknown (`None`): the stored record stays. So it is before the first capture snapshot and first
   input resolution, while a helper runs or its completion awaits the new resolution, in a copy no
   installer made, and whenever the effect is registered but out of use: processing off, no or a

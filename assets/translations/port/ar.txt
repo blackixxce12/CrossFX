@@ -948,6 +948,7 @@ countries: EG sa
 "The list could not be saved. It is here only until this window closes." = "تعذّر حفظ القائمة. ستبقى حتى تُغلق هذه النافذة فقط."
 "The list is full: only the first %s rules work." = "القائمة ممتلئة: تعمل أول %s قواعد فقط."
 "The live meter starts after Windows restarts" = "يبدأ المقياس المباشر بعد إعادة تشغيل Windows"
+"Unprocessed until the program using the microphone reopens it" = "بلا معالجة حتى يعيد البرنامج فتح الميكروفون"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "تبدأ تأثيرات الشركة المصنّعة أيضًا إن وجدت. وإزالة تأثير CrossFX توقف التحسينات من جديد."
 "The maker's own effects" = "تأثيرات الشركة المصنّعة"
 "The measured places differ too much in part of the range, so that part is left alone." = "تختلف مواضع القياس كثيرًا في جزء من النطاق، فتُرك ذلك الجزء كما هو."

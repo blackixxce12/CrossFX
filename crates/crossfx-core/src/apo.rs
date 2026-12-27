@@ -1108,6 +1108,9 @@ pub enum CaptureMetersState {
     Listening,
     /// The effect that Windows has loaded is of a version that writes none.
     OldEffect,
+    /// A program had the microphone open before CrossFX's processing was switched on. The effect
+    /// passes its sound on as it is until every program has closed the microphone.
+    HeldBefore,
     /// Nobody records, and Windows' privacy setting keeps CrossFX from the microphone.
     Denied,
     /// Another program holds the microphone in exclusive mode, which leaves the effect out.
@@ -1128,6 +1131,7 @@ impl CaptureMetersState {
             Self::Live => "live",
             Self::Listening => "listening",
             Self::OldEffect => "old_effect",
+            Self::HeldBefore => "held_before",
             Self::Denied => "denied",
             Self::InUse => "in_use",
             Self::NoMicrophone => "no_microphone",

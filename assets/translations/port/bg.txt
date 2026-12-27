@@ -946,6 +946,7 @@ countries: bg
 "The list could not be saved. It is here only until this window closes." = "Списъкът не можа да се запази. Тук е само докато затворите прозореца."
 "The list is full: only the first %s rules work." = "Списъкът е пълен: работят само първите %s правила."
 "The live meter starts after Windows restarts" = "Индикаторът на нивото тръгва след рестарт на Windows"
+"Unprocessed until the program using the microphone reopens it" = "Без обработка, докато програмата не отвори микрофона отново"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Тръгват и ефектите на производителя, ако устройството има такива. Премахването на ефекта на CrossFX пак изключва подобренията."
 "The maker's own effects" = "Ефектите на производителя"
 "The measured places differ too much in part of the range, so that part is left alone." = "Измерените места се различават твърде много в част от диапазона, затова тя остава непроменена."

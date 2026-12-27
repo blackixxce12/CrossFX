@@ -946,6 +946,7 @@ countries: fi
 "The list could not be saved. It is here only until this window closes." = "Listaa ei voitu tallentaa. Se säilyy vain, kunnes tämä ikkuna suljetaan."
 "The list is full: only the first %s rules work." = "Lista on täynnä: vain ensimmäiset %s sääntöä toimivat."
 "The live meter starts after Windows restarts" = "Live-mittari alkaa Windowsin uudelleenkäynnistyttyä"
+"Unprocessed until the program using the microphone reopens it" = "Ilman käsittelyä, kunnes ohjelma avaa mikrofonin uudelleen"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Myös valmistajan tehosteet käynnistyvät, jos laitteessa on niitä. CrossFX-tehosteen poisto kytkee parannukset taas pois."
 "The maker's own effects" = "Valmistajan omat tehosteet"
 "The measured places differ too much in part of the range, so that part is left alone." = "Mittauspaikat eroavat osassa aluetta liikaa, joten se osa jätetään ennalleen."

@@ -2455,8 +2455,8 @@ pub(crate) struct Engine<S: System> {
     /// By microphone: what fails on one of them says nothing of the others.
     capture_load_failed: std::collections::BTreeSet<String>,
     capture_broken_removal_attempted: bool,
-    /// Since when every reading of the capture registration has found it broken, and the last one.
-    capture_broken: Option<(Instant, Instant)>,
+    /// The fault that every reading of the capture registration has found lately.
+    capture_broken: Option<capture_apo::BrokenRegistration>,
     /// A fresh heartbeat of any state has been seen since this capture registration/target was
     /// armed: proves the capture effect loaded (§4.4), so the watchdog gives no negative verdict.
     capture_load_evidence: bool,

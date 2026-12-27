@@ -1833,9 +1833,10 @@ pub struct ApoMicrophoneStatus {
     /// Whether the heartbeat is fresh.
     pub fresh: bool,
     /// Where the live meters come from while they are read, by the microphone's page in sight or a
-    /// `--watch --meters` stream (which knows the first three and `old_effect`): `off`, `waiting`,
+    /// `--watch --meters` stream (which knows `off`, `waiting`, `live`, `old_effect` and `held_before`): `off`, `waiting`,
     /// `live` (another program records), `listening` (CrossFX keeps the microphone open for them),
-    /// `old_effect`, `denied`, `in_use`, `no_microphone` or `no_answer`; `null` outside
+    /// `old_effect`, `held_before` (a program had it open before the processing was switched on),
+    /// `denied`, `in_use`, `no_microphone` or `no_answer`; `null` outside
     /// `path = "apo"`.
     pub meters: Option<&'static str>,
     /// How the echo reference meets the microphone, or `null` without live meters.

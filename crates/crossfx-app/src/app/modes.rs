@@ -460,9 +460,9 @@ impl App {
             return None;
         }
         // While an APO helper runs or waits for its resolution, the engine can briefly lose
-        // the audio service, microphone or eligibility; do not clear the stored due then,
-        // since waking task C on that transient would remove the registration the helper just
-        // made. An explicit cable still clears it.
+        // the audio service, microphone or eligibility; do not clear the stored due then:
+        // the helper would not find the microphone it is to set up. An explicit cable still
+        // clears it.
         let preserve_during_run = (self.apo_busy
             || self.apo_input_setup
             || self.apo_completion_pending
@@ -624,7 +624,7 @@ impl App {
     /// that pending hold only once the new state actually confirms: a non-APO effective
     /// resolution ends it, while an APO-effective resolution must wait until the capture
     /// snapshot has moved off the stale pre-setup `lane_mode` (otherwise `mic_apo_due` would
-    /// momentarily become empty and wake task C to remove the fresh registration).
+    /// momentarily become empty, and the next repair would not find the microphone).
     pub(super) fn clear_apo_completion_when_resolved(&mut self) {
         if !self.apo_completion_pending {
             return;

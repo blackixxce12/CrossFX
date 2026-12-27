@@ -948,6 +948,7 @@ countries: ir
 "The list could not be saved. It is here only until this window closes." = "فهرست ذخیره نشد. فقط تا بسته شدن این پنجره اینجاست."
 "The list is full: only the first %s rules work." = "فهرست پر است: فقط %s قاعده اول کار می‌کنند."
 "The live meter starts after Windows restarts" = "سنجه زنده پس از راه‌اندازی مجدد Windows آغاز می‌شود"
+"Unprocessed until the program using the microphone reopens it" = "بدون پردازش تا برنامه میکروفون را دوباره باز کند"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "جلوه‌های سازنده هم، اگر دستگاه داشته باشد، آغاز می‌شوند. حذف جلوه CrossFX بهبودها را دوباره خاموش می‌کند."
 "The maker's own effects" = "جلوه‌های خود سازنده"
 "The measured places differ too much in part of the range, so that part is left alone." = "نقاط اندازه‌گیری در بخشی از بازه بیش از حد فرق دارند، پس آن بخش دست‌نخورده می‌ماند."

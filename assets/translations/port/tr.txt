@@ -947,6 +947,7 @@ countries: tr
 "The list could not be saved. It is here only until this window closes." = "Liste kaydedilemedi. Yalnızca bu pencere kapanana kadar burada."
 "The list is full: only the first %s rules work." = "Liste dolu: yalnızca ilk %s kural çalışır."
 "The live meter starts after Windows restarts" = "Canlı gösterge Windows yeniden başlayınca çalışır"
+"Unprocessed until the program using the microphone reopens it" = "Program mikrofonu yeniden açana kadar işlenmez"
 "The maker's effects start too, if the device has any. Removing CrossFX's effect turns the enhancements off again." = "Aygıtta varsa üretici efektleri de başlar. CrossFX efektini kaldırmak geliştirmeleri yeniden kapatır."
 "The maker's own effects" = "Üreticinin kendi efektleri"
 "The measured places differ too much in part of the range, so that part is left alone." = "Ölçülen yerler aralığın bir kısmında fazla farklı; o kısma dokunulmadı."
