@@ -595,6 +595,9 @@ impl System for Win32 {
 }
 
 #[cfg(test)]
+mod dialogs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Confirm, Runtime, test_windows::Windows};
@@ -605,7 +608,7 @@ mod tests {
     const ROOT: ViewportId = ViewportId::ROOT;
 
     /// A shell whose dialogs have windows of `windows`.
-    fn shell<'a>(rt: &'a mut Runtime, windows: &Windows) -> Shell<'a> {
+    pub(super) fn shell<'a>(rt: &'a mut Runtime, windows: &Windows) -> Shell<'a> {
         let palette = Palette::new(ThemeMode::Dark);
         theme::apply(&windows.ctx, palette);
         let mut shell = Shell::new(rt, palette);
@@ -638,7 +641,7 @@ mod tests {
         id
     }
 
-    fn key(key: Key) -> Event {
+    pub(super) fn key(key: Key) -> Event {
         Event::Key {
             key,
             physical_key: None,
@@ -649,7 +652,7 @@ mod tests {
     }
 
     /// The wheel, turned so that what is under the pointer goes up by `points`.
-    fn wheel(points: f32) -> Event {
+    pub(super) fn wheel(points: f32) -> Event {
         Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0.0, -points),
@@ -1025,7 +1028,7 @@ mod tests {
     }
 
     /// Have egui draw every frame twice: the dialogs' alone, or the main window's too.
-    fn draw_twice(windows: &Windows, main_too: bool) {
+    pub(super) fn draw_twice(windows: &Windows, main_too: bool) {
         let again = move |ui: &mut egui::Ui| {
             if main_too || ui.ctx().viewport_id() != ROOT {
                 ui.ctx().request_discard("a test");

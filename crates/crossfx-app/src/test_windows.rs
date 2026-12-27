@@ -29,7 +29,10 @@ use eframe::egui::{
     ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, epaint,
 };
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// One window, as the last frame left it.
 #[derive(Clone)]
@@ -61,6 +64,22 @@ pub struct Window {
     info: ViewportInfo,
     /// The input of its next frame.
     events: Vec<Event>,
+    /// The files dropped on it before that.
+    dropped: Vec<egui::DroppedFileHandle>,
+}
+
+/// A file that was dropped on a window.
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|err| err.to_string())
+    }
 }
 
 impl Window {
@@ -81,6 +100,7 @@ impl Window {
             frames: 0,
             info: ViewportInfo::default(),
             events: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 }
@@ -94,6 +114,8 @@ struct Desk {
     closed: bool,
     /// The scale of the display new windows open on, if not their parent's.
     new_scale: Option<f32>,
+    /// How long the last frame leaves until the next, if nothing happens before.
+    next_frame: Duration,
 }
 
 /// CrossFX's own part of Windows, on a [`Desk`].
@@ -178,6 +200,7 @@ impl Windows {
             time: 0.0,
             closed: false,
             new_scale: None,
+            next_frame: Duration::ZERO,
         }));
         let shown = Rc::clone(&desk);
         Context::set_immediate_viewport_renderer(move |ctx, viewport| {
@@ -263,6 +286,18 @@ impl Windows {
     /// Give `id` alone `events`, for its next frame.
     pub fn give(&self, id: ViewportId, events: impl IntoIterator<Item = Event>) {
         self.desk.borrow_mut().window(id).events.extend(events);
+    }
+
+    /// Drop the file `path` on `id`, for its next frame.
+    pub fn drop_file(&self, id: ViewportId, path: &Path) {
+        let file = Arc::new(Dropped(path.to_owned()));
+        self.desk.borrow_mut().window(id).dropped.push(file);
+    }
+
+    /// How long the last frame leaves until the next, if nothing happens before: what any window
+    /// has asked for.
+    pub fn next_frame(&self) -> Duration {
+        self.desk.borrow().next_frame
     }
 
     /// Move to `at` in `id`, press and let go, a frame of `app` for each; `at` is in that window's
@@ -413,6 +448,7 @@ impl Desk {
             time: Some(time),
             focused: window.focused,
             events: std::mem::take(&mut window.events),
+            dropped_files: std::mem::take(&mut window.dropped),
             ..RawInput::default()
         };
         RawInput {
@@ -431,6 +467,10 @@ impl Desk {
         window.frames += 1;
         window.shapes = std::mem::take(&mut output.shapes);
         let left = std::mem::take(&mut output.viewport_output);
+        if id == ViewportId::ROOT {
+            let delays = left.values().map(|viewport| viewport.repaint_delay);
+            self.next_frame = delays.min().unwrap_or(Duration::MAX);
+        }
         output.drop_without_applying_deltas();
         self.windows.retain(|window| left.contains_key(&window.id));
         for window in &self.windows {

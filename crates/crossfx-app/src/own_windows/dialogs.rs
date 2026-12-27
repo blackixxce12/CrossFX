@@ -1,0 +1,1000 @@
+//! Settings, the list of changes and both calibrations in windows of their own (design of 1.3.1,
+//! Ч2): who is over whom, what closes them and what that stops, and what the main window is
+//! meanwhile. What is the same for every window is in [`super::tests`].
+
+use super::tests::{draw_twice, key, shell, wheel};
+use super::*;
+use crate::test_windows::Windows;
+use crate::{Confirm, Runtime};
+use crossfx_app::audio_link::FakeEngine;
+use crossfx_core::calibration::{Layout, Playing, Position};
+use crossfx_core::messages::{AudioToUi, Meters, UiToAudio};
+use crossfx_core::{AudioStatus, DeviceDirection, ViewMode};
+use crossfx_ui::dialogs::output_calibration::{Listener, OcAction, OcPage};
+use crossfx_ui::dialogs::{
+    CalibrationPhase, CalibrationView, SettingsTab, changelog, output_calibration, settings,
+};
+use egui::{Event, Key, Pos2, Vec2, pos2, vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const ROOT: ViewportId = ViewportId::ROOT;
+const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
+const PROFILE: &str = "Preamp: -4.2 dB\nFilter 1: ON PK Fc 300 Hz Gain -2.0 dB Q 0.90\n";
+
+/// Run `test` on a shell with a microphone and an output that can be calibrated.
+fn with_devices(test: impl FnOnce(&mut Shell<'_>, &Windows, &FakeEngine)) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (mut rt, engine) = runtime(dir.path());
+    let windows = Windows::new(crossfx_ui::window_size(rt.app.state.view));
+    let mut shell = shell(&mut rt, &windows);
+    windows.frame(&mut shell);
+    test(&mut shell, &windows, &engine);
+}
+
+fn runtime(dir: &std::path::Path) -> (Runtime, FakeEngine) {
+    let (rt, engine) = crate::calibration_tests::runtime_and_engine(dir, true);
+    let stereo = [Some(Position::FrontLeft), Some(Position::FrontRight)];
+    let calibration = Playing {
+        layout: Layout::new(&stereo),
+        ..AudioStatus::default().calibration
+    };
+    engine.feed(AudioToUi::Status {
+        direction: DeviceDirection::Output,
+        status: AudioStatus {
+            calibration,
+            processing: true,
+            ..AudioStatus::default()
+        },
+    });
+    engine.feed(AudioToUi::CalibrationPlace(Some((
+        DEVICE.to_owned(),
+        String::new(),
+    ))));
+    (rt, engine)
+}
+
+/// Open `pane` as what opens it does.
+fn open(shell: &mut Shell<'_>, pane: Pane) {
+    match pane {
+        Pane::Under => unreachable!("the other tests' own"),
+        Pane::Settings => shell.open_settings(),
+        Pane::Changelog => shell.changelog = true,
+        Pane::Calibration => shell.open_calibration(),
+        Pane::OutputCalibration => shell.open_output_calibration(),
+        Pane::Question => shell.confirm = Some(Confirm::ResetPresets),
+    }
+    assert!(shell.is_open(pane), "{pane:?}");
+}
+
+/// Open `pane` and have its window come up with the focus, as Windows gives it.
+fn bring_up(shell: &mut Shell<'_>, windows: &Windows, pane: Pane) -> ViewportId {
+    open(shell, pane);
+    windows.frame(shell);
+    let id = own(shell, pane);
+    windows.focus(Some(id));
+    windows.frame(shell);
+    id
+}
+
+fn own(shell: &Shell<'_>, pane: Pane) -> ViewportId {
+    let window = shell.windows.window(pane);
+    window.unwrap_or_else(|| panic!("{pane:?} has a window"))
+}
+
+fn button(at: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Move to `at` in `id` and press, a frame for each; the button stays down.
+fn press(shell: &mut Shell<'_>, windows: &Windows, id: ViewportId, at: Pos2) {
+    for event in [
+        Event::PointerMoved(at),
+        Event::PointerMoved(at),
+        button(at, true),
+    ] {
+        windows.give(id, [event]);
+        windows.frame(shell);
+    }
+}
+
+/// The texts `id` painted last, and where.
+fn texts(windows: &Windows, id: ViewportId) -> Vec<(String, egui::Rect)> {
+    let shapes = windows.window(id).expect("there").shapes;
+    let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(text) => Some((
+            text.galley.text().to_owned(),
+            text.galley.rect.translate(text.pos.to_vec2()),
+        )),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The middle of `text` in `id`.
+fn text(windows: &Windows, id: ViewportId, text: &str) -> Pos2 {
+    let mut texts = texts(windows, id).into_iter();
+    let found = texts.find(|(shown, _)| shown == text);
+    found
+        .unwrap_or_else(|| panic!("{text:?} is shown"))
+        .1
+        .center()
+}
+
+/// The middle of the ✕ of a dialog of `size`.
+fn cross(size: Vec2) -> Pos2 {
+    let outer = egui::Rect::from_min_size(Pos2::ZERO, size);
+    crossfx_ui::dialogs::close_button_rect(crossfx_ui::dialogs::title_bar_rect(outer)).center()
+}
+
+fn size(windows: &Windows, id: ViewportId) -> Vec2 {
+    windows.window(id).expect("there").pixels
+}
+
+/// Whether the engine was told of `wanted` since it was last asked.
+fn told(engine: &FakeEngine, wanted: impl Fn(&UiToAudio) -> bool) -> bool {
+    engine.take_sent().iter().any(wanted)
+}
+
+const FOUR: [Pane; 4] = [
+    Pane::Settings,
+    Pane::Changelog,
+    Pane::Calibration,
+    Pane::OutputCalibration,
+];
+
+#[test]
+fn each_dialog_has_a_window_of_its_size_and_the_main_one_neither_grows_nor_darkens() {
+    for pane in FOUR {
+        with_devices(|shell, windows, _| {
+            shell.rt.app.state.view = ViewMode::Lite;
+            for _ in 0..3 {
+                windows.frame(shell);
+            }
+            let main = crossfx_ui::window_size(ViewMode::Lite);
+            assert_eq!(size(windows, ROOT), main);
+            let painted = || windows.window(ROOT).expect("there").shapes.len();
+            let before = painted();
+            windows.take_commands(ROOT);
+            let id = bring_up(shell, windows, pane);
+            windows.frame(shell);
+            let wanted = match pane {
+                Pane::Settings => settings::WINDOW_SIZE,
+                Pane::Changelog => changelog::WINDOW_SIZE,
+                Pane::Calibration => vec2(410.0, 277.0),
+                _ => output_calibration::layout::WINDOW_SIZE,
+            };
+            assert_eq!(size(windows, id), wanted, "{pane:?}");
+            assert_eq!(size(windows, ROOT), main, "{pane:?}");
+            assert_eq!(painted(), before, "{pane:?}: no backdrop, no dialog");
+            let resized = |command: &ViewportCommand| {
+                matches!(
+                    command,
+                    ViewportCommand::InnerSize(_)
+                        | ViewportCommand::MinInnerSize(_)
+                        | ViewportCommand::MaxInnerSize(_)
+                )
+            };
+            assert!(!windows.take_commands(ROOT).iter().any(resized), "{pane:?}");
+            let files = windows.window(id).expect("there").builder.drag_and_drop;
+            assert_eq!(files, Some(pane == Pane::OutputCalibration));
+            assert_eq!(windows.created(), [id]);
+        });
+    }
+}
+
+#[test]
+fn what_settings_open_stands_over_them_and_its_escape_leaves_them_open() {
+    for twice in [false, true] {
+        for pane in [
+            Pane::Changelog,
+            Pane::Calibration,
+            Pane::OutputCalibration,
+            Pane::Question,
+        ] {
+            with_devices(|shell, windows, _| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                let settings = bring_up(shell, windows, Pane::Settings);
+                for from in 0..3 {
+                    let over = bring_up(shell, windows, pane);
+                    let owner = |id| windows.window(id).expect("there").owner;
+                    assert_eq!(owner(over), Some(settings), "{pane:?}");
+                    assert_eq!(owner(settings), Some(ROOT), "{pane:?}");
+                    // Under it Settings answer nothing: neither the ✕ nor Alt+F4.
+                    windows.click(shell, settings, cross(settings::WINDOW_SIZE));
+                    windows.close(settings);
+                    windows.frame(shell);
+                    assert!(shell.settings.is_some() && shell.is_open(pane), "{pane:?}");
+                    windows.give([over, settings, ROOT][from], [key(Key::Escape)]);
+                    // One pressed in a window under it may take a frame to come to it.
+                    windows.frame(shell);
+                    windows.frame(shell);
+                    assert!(!shell.is_open(pane), "{pane:?}, {from}");
+                    assert!(shell.settings.is_some(), "{pane:?}, {from}");
+                    windows.frame(shell);
+                    assert_eq!(windows.children(), [settings], "{pane:?}");
+                }
+                windows.give(settings, [key(Key::Escape)]);
+                windows.frame(shell);
+                assert!(shell.settings.is_none(), "their own again");
+                windows.frame(shell);
+                assert!(windows.children().is_empty());
+            });
+        }
+    }
+}
+
+/// Over the wizard: an effect's or the driver's question that comes by itself.
+#[test]
+fn a_question_over_a_wizard_over_settings_is_answered_alone() {
+    for wizard in [Pane::Calibration, Pane::OutputCalibration] {
+        with_devices(|shell, windows, _| {
+            let settings = bring_up(shell, windows, Pane::Settings);
+            let under = bring_up(shell, windows, wizard);
+            let over = bring_up(shell, windows, Pane::Question);
+            let owner = |id| windows.window(id).expect("there").owner;
+            assert_eq!(owner(over), Some(under));
+            assert_eq!(owner(under), Some(settings));
+            assert_eq!(shell.windows.top(), Some(over));
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(shell.confirm.is_none());
+            assert!(shell.is_open(wizard) && shell.settings.is_some());
+            windows.frame(shell);
+            assert_eq!(windows.children(), [settings, under]);
+        });
+    }
+}
+
+/// The tray's Settings while a question is asked.
+#[test]
+fn settings_that_come_later_stand_under_the_question_that_is_there() {
+    with_devices(|shell, windows, _| {
+        let over = bring_up(shell, windows, Pane::Question);
+        open(shell, Pane::Settings);
+        windows.frame(shell);
+        let settings = own(shell, Pane::Settings);
+        let window = |id| windows.window(id).expect("there");
+        assert_eq!(window(over).owner, Some(settings));
+        assert_eq!(window(settings).owner, Some(ROOT));
+        assert_eq!(shell.windows.top(), Some(over));
+        assert_eq!(
+            window(settings).builder.active,
+            Some(false),
+            "the focus stays"
+        );
+        assert!(window(settings).visible && window(over).focused);
+        // A click on them brings the keys back to the question.
+        windows.focus(Some(settings));
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(window(over).focused);
+        windows.give(over, [key(Key::Escape)]);
+        windows.frame(shell);
+        assert!(shell.confirm.is_none() && shell.settings.is_some());
+        windows.frame(shell);
+        assert_eq!(windows.children(), [settings]);
+    });
+}
+
+type Out<'a> = &'a dyn Fn(&mut Shell<'_>, &Windows, ViewportId);
+
+/// Every way out of a wizard's window, by which nothing it plays or listens to goes on.
+const OUT: [(&str, Out<'static>); 5] = [
+    ("✕", &|shell, windows, id| {
+        windows.click(shell, id, cross(size(windows, id)));
+    }),
+    ("Escape", &|_, windows, id| {
+        windows.give(id, [key(Key::Escape)]);
+    }),
+    ("Escape in Settings", &|shell, windows, _| {
+        windows.give(own(shell, Pane::Settings), [key(Key::Escape)]);
+    }),
+    ("Escape in the main window", &|_, windows, _| {
+        windows.give(ROOT, [key(Key::Escape)]);
+    }),
+    ("Alt+F4", &|_, windows, id| windows.close(id)),
+];
+
+#[test]
+fn each_way_out_of_the_microphones_calibration_lets_the_microphone_go() {
+    for twice in [false, true] {
+        for (way, out) in OUT {
+            with_devices(|shell, windows, _| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                bring_up(shell, windows, Pane::Settings);
+                let id = bring_up(shell, windows, Pane::Calibration);
+                windows.click(shell, id, text(windows, id, "Start"));
+                assert!(shell.rt.app.calibration_is_live(), "{way}");
+                windows.frame(shell);
+                out(shell, windows, id);
+                windows.frame(shell);
+                windows.frame(shell);
+                assert!(!shell.rt.app.calibration_open(), "{way}");
+                assert!(shell.calibration.is_none() && shell.settings.is_some());
+                windows.frame(shell);
+                assert!(windows.window(id).is_none(), "{way}");
+            });
+        }
+    }
+}
+
+/// Take the output's calibration to its first test sound.
+fn play(shell: &mut Shell<'_>, windows: &Windows, engine: &FakeEngine) {
+    let app = &mut shell.rt.app;
+    app.handle_output_calibration(OcAction::Begin);
+    app.handle_output_calibration(OcAction::Listen(Listener::Headphones));
+    app.handle_output_calibration(OcAction::Play(0));
+    assert!(app.output_calibration_is_live());
+    windows.frame(shell);
+    assert!(told(engine, |sent| matches!(sent, UiToAudio::PlayProbe(_))));
+}
+
+#[test]
+fn each_way_out_of_the_outputs_calibration_stops_its_sound() {
+    let stop = |sent: &UiToAudio| matches!(sent, UiToAudio::StopProbe);
+    for twice in [false, true] {
+        for (way, out) in OUT {
+            with_devices(|shell, windows, engine| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                bring_up(shell, windows, Pane::Settings);
+                let id = bring_up(shell, windows, Pane::OutputCalibration);
+                play(shell, windows, engine);
+                out(shell, windows, id);
+                windows.frame(shell);
+                windows.frame(shell);
+                assert!(told(engine, stop), "{way}");
+                assert!(!shell.rt.app.output_calibration_is_live(), "{way}");
+                if way.starts_with("Escape") {
+                    // The first is for the sound alone.
+                    assert!(shell.rt.app.output_calibration_open(), "{way}");
+                    out(shell, windows, id);
+                    windows.frame(shell);
+                    windows.frame(shell);
+                }
+                assert!(!shell.rt.app.output_calibration_open(), "{way}");
+                assert!(shell.output_calibration.is_none() && shell.settings.is_some());
+                windows.frame(shell);
+                assert!(windows.window(id).is_none(), "{way}");
+            });
+        }
+    }
+}
+
+#[test]
+fn the_main_window_going_ends_both_calibrations() {
+    use crate::WindowExit;
+    for (exit, fails) in [
+        (WindowExit::Hidden, false),
+        (WindowExit::Quit, false),
+        (WindowExit::Hidden, true),
+    ] {
+        for wizard in [Pane::Calibration, Pane::OutputCalibration] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut rt, engine) = runtime(dir.path());
+            let windows = Windows::new(crossfx_ui::window_size(rt.app.state.view));
+            let mut shell = shell(&mut rt, &windows);
+            windows.frame(&mut shell);
+            bring_up(&mut shell, &windows, Pane::Settings);
+            bring_up(&mut shell, &windows, wizard);
+            if wizard == Pane::Calibration {
+                let app = &mut shell.rt.app;
+                app.handle_calibration(crossfx_ui::dialogs::CalibrationAction::Start);
+                assert!(app.calibration_is_live());
+            } else {
+                play(&mut shell, &windows, &engine);
+            }
+            windows.close(ROOT);
+            windows.frame(&mut shell);
+            assert!(windows.closed());
+            drop(shell);
+            if fails {
+                assert!(rt.window_failed(&"no window", true));
+            } else {
+                rt.exit = exit;
+                rt.window_closed(true);
+            }
+            assert!(!rt.app.calibration_open() && !rt.app.output_calibration_open());
+            if wizard == Pane::OutputCalibration {
+                assert!(told(&engine, |sent| matches!(sent, UiToAudio::StopProbe)));
+            }
+            assert!(
+                rt.panes.settings.is_some(),
+                "they are there again next time"
+            );
+        }
+    }
+}
+
+/// Hidden with the main window, neither goes on by itself.
+#[cfg(windows)]
+#[test]
+fn a_minimised_main_window_stops_a_wizards_sound_and_keeps_its_window() {
+    with_devices(|shell, windows, engine| {
+        bring_up(shell, windows, Pane::Settings);
+        let id = bring_up(shell, windows, Pane::OutputCalibration);
+        play(shell, windows, engine);
+        windows.minimise(ROOT, true);
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(told(engine, |sent| matches!(sent, UiToAudio::StopProbe)));
+        assert!(!shell.rt.app.output_calibration_is_live());
+        windows.minimise(ROOT, false);
+        windows.frame(shell);
+        windows.frame(shell);
+        assert!(shell.rt.app.output_calibration_open());
+        assert_eq!(own(shell, Pane::OutputCalibration), id);
+    });
+}
+
+/// Take the output's calibration to the page of a profile that can be compared.
+fn on_a_profile(shell: &mut Shell<'_>, windows: &Windows) {
+    let app = &mut shell.rt.app;
+    app.handle_output_calibration(OcAction::OpenProfile);
+    app.import_headphone_profile(Some("one.txt"), Some(PROFILE.as_bytes()));
+    windows.frame(shell);
+    windows.frame(shell);
+    assert_eq!(comparing(shell), Some(false));
+}
+
+/// Whether the profile rests for the comparison, on its page.
+fn comparing(shell: &Shell<'_>) -> Option<bool> {
+    let view = shell.rt.app.output_calibration_view()?;
+    view.profile_page.map(|page| page.comparing)
+}
+
+#[test]
+fn hold_to_compare_is_let_go_as_its_window_loses_the_focus_or_gets_a_question_over_it() {
+    for twice in [false, true] {
+        for question in [false, true] {
+            with_devices(|shell, windows, _| {
+                if twice {
+                    draw_twice(windows, true);
+                }
+                bring_up(shell, windows, Pane::Settings);
+                let id = bring_up(shell, windows, Pane::OutputCalibration);
+                on_a_profile(shell, windows);
+                let hold = text(windows, id, output_calibration::HOLD_TO_COMPARE);
+                press(shell, windows, id, hold);
+                for _ in 0..3 {
+                    windows.frame(shell);
+                    assert_eq!(comparing(shell), Some(true), "held");
+                }
+                if question {
+                    open(shell, Pane::Question);
+                } else {
+                    windows.focus(None);
+                }
+                // The button is still down, and nobody will say that it came up.
+                for _ in 0..4 {
+                    windows.frame(shell);
+                    assert_eq!(comparing(shell), Some(false), "question: {question}");
+                }
+                assert!(shell.rt.app.output_calibration_open());
+                shell.confirm = None;
+                windows.focus(Some(id));
+                for _ in 0..3 {
+                    windows.frame(shell);
+                    assert_eq!(comparing(shell), Some(false), "not by itself");
+                }
+                press(shell, windows, id, hold);
+                windows.frame(shell);
+                assert_eq!(comparing(shell), Some(true), "it can be held again");
+            });
+        }
+    }
+}
+
+/// Where the slider of the visualizer's strength is in Settings ▸ Appearance, scrolled to.
+fn intensity(shell: &mut Shell<'_>, windows: &Windows, id: ViewportId) -> Pos2 {
+    let middle = (settings::WINDOW_SIZE / 2.0).to_pos2() + vec2(60.0, 0.0);
+    for _ in 0..40 {
+        let caption = texts(windows, id)
+            .into_iter()
+            .find(|(text, _)| text == "Visualizer intensity");
+        if let Some((_, at)) = caption
+            && at.bottom() < settings::WINDOW_SIZE.y - 80.0
+        {
+            return pos2(middle.x, at.bottom() + 16.0);
+        }
+        windows.give(id, [Event::PointerMoved(middle), wheel(60.0)]);
+        for _ in 0..15 {
+            windows.frame(shell);
+        }
+    }
+    panic!("there is no such slider");
+}
+
+/// The automatic preset switches wait for the hand in Settings as for one in the main window, and
+/// go on as the button is let go of elsewhere.
+#[test]
+fn a_slider_in_settings_is_the_hands_until_their_window_loses_the_focus() {
+    with_devices(|shell, windows, _| {
+        let id = bring_up(shell, windows, Pane::Settings);
+        shell.settings.as_mut().expect("open").tab = SettingsTab::Appearance;
+        windows.frame(shell);
+        windows.frame(shell);
+        let at = intensity(shell, windows, id);
+        let now = |shell: &Shell<'_>| shell.rt.app.settings_state().settings.visualizer_intensity;
+        let before = now(shell);
+        press(shell, windows, id, at);
+        windows.give(id, [Event::PointerMoved(at + vec2(40.0, 0.0))]);
+        windows.frame(shell);
+        let moved = now(shell);
+        assert_ne!(moved, before);
+        assert!(
+            shell.hand.held && shell.hand.input,
+            "noted for the main window"
+        );
+        windows.focus(None);
+        windows.frame(shell);
+        assert!(!shell.hand.held);
+        for by in [80.0, -80.0] {
+            windows.give(id, [Event::PointerMoved(at + vec2(by, 0.0))]);
+            windows.frame(shell);
+        }
+        assert_eq!(now(shell), moved, "it is held no more");
+    });
+}
+
+/// On Linux no row records.
+#[cfg(windows)]
+#[test]
+fn a_row_records_keys_only_while_settings_have_the_focus_and_nothing_over_them() {
+    with_devices(|shell, windows, _| {
+        shell.rt.app.serve_no_hotkeys_for_tests();
+        let id = bring_up(shell, windows, Pane::Settings);
+        shell.settings.as_mut().expect("open").tab = SettingsTab::General;
+        type Loss<'a> = &'a dyn Fn(&mut Shell<'_>, &Windows);
+        let losses: [(&str, Loss<'_>); 5] = [
+            ("another program", &|_, windows| windows.focus(None)),
+            ("the main window", &|_, windows| windows.focus(Some(ROOT))),
+            ("a question", &|shell, _| {
+                shell.confirm = Some(Confirm::ResetPresets);
+            }),
+            ("another tab", &|shell, _| {
+                shell.settings.as_mut().expect("open").tab = SettingsTab::Audio;
+            }),
+            ("closed", &|_, windows| windows.close(id)),
+        ];
+        for (loss, lose) in losses {
+            shell.rt.app.record_hotkey(crossfx_core::hotkeys::HotkeyCommand::ALL[0]);
+            for _ in 0..3 {
+                windows.frame(shell);
+                assert!(shell.rt.app.recording_hotkey().is_some(), "{loss}");
+            }
+            lose(shell, windows);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(shell.rt.app.recording_hotkey().is_none(), "{loss}");
+            shell.confirm = None;
+            if let Some(settings) = &mut shell.settings {
+                settings.tab = SettingsTab::General;
+                windows.focus(Some(id));
+            }
+            windows.frame(shell);
+            windows.frame(shell);
+        }
+        assert!(shell.settings.is_none());
+    });
+}
+
+#[test]
+fn device_effects_are_read_whenever_settings_get_the_focus_and_no_more() {
+    let read = |engine: &FakeEngine| {
+        let sent = engine.take_sent();
+        let reads = sent.iter();
+        reads
+            .filter(|sent| matches!(sent, UiToAudio::ReadDeviceEffects(_)))
+            .count()
+    };
+    with_devices(|shell, windows, engine| {
+        shell.open_device_effects();
+        windows.frame(shell);
+        let id = own(shell, Pane::Settings);
+        windows.focus(Some(id));
+        read(engine);
+        windows.focus(None);
+        windows.frame(shell);
+        assert_eq!(read(engine), 0);
+        for _ in 0..2 {
+            windows.focus(Some(id));
+            for _ in 0..3 {
+                windows.frame(shell);
+            }
+            assert_eq!(read(engine), 1);
+            windows.focus(None);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert_eq!(read(engine), 0);
+        }
+    });
+}
+
+#[test]
+fn a_dialog_inside_settings_has_their_escape_first_and_its_bar_moves_their_window() {
+    with_devices(|shell, windows, _| {
+        shell.open_device_effects();
+        windows.frame(shell);
+        let id = own(shell, Pane::Settings);
+        windows.focus(Some(id));
+        windows.frame(shell);
+        assert_eq!(windows.children(), [id], "it is drawn in theirs");
+        windows.take_commands(id);
+        let at = text(windows, id, "Device effects");
+        press(shell, windows, id, at);
+        windows.give(id, [Event::PointerMoved(at + vec2(12.0, 0.0))]);
+        windows.frame(shell);
+        assert_eq!(windows.take_commands(id), [ViewportCommand::StartDrag]);
+        windows.give(id, [button(at, false)]);
+        windows.frame(shell);
+
+        windows.give(id, [key(Key::Escape)]);
+        windows.frame(shell);
+        let open = |shell: &Shell<'_>| shell.settings.as_ref().map(|it| it.device_effects_open);
+        assert_eq!(open(shell), Some(false));
+        windows.frame(shell);
+        let bar = pos2(settings::WINDOW_SIZE.x / 2.0, 20.0);
+        press(shell, windows, id, bar);
+        windows.give(id, [Event::PointerMoved(bar + vec2(12.0, 0.0))]);
+        windows.frame(shell);
+        assert_eq!(windows.take_commands(id), [ViewportCommand::StartDrag]);
+        windows.give(id, [button(bar, false)]);
+        windows.frame(shell);
+        windows.give(ROOT, [key(Key::Escape)]);
+        windows.frame(shell);
+        assert!(shell.settings.is_none(), "pressed in the main window");
+    });
+}
+
+#[test]
+fn the_keyboard_goes_round_in_the_window_that_has_it() {
+    with_devices(|shell, windows, _| {
+        let id = bring_up(shell, windows, Pane::Settings);
+        // The widget with the keyboard, which egui keeps for each window apart.
+        let seen = Arc::new(Mutex::new(HashMap::new()));
+        let noted = Arc::clone(&seen);
+        let note = move |ui: &mut egui::Ui| {
+            let ctx = ui.ctx();
+            let focused = ctx.memory(|memory| memory.focused());
+            (noted.lock().expect("no panic")).insert(ctx.viewport_id(), focused);
+        };
+        windows.ctx.on_end_pass("the keyboard", Arc::new(note));
+        let focused = |of| seen.lock().expect("no panic").get(&of).copied().flatten();
+        windows.give(ROOT, [key(Key::Tab)]);
+        windows.frame(shell);
+        windows.frame(shell);
+        assert_eq!((focused(ROOT), focused(id)), (None, None));
+        let mut had = Vec::new();
+        for _ in 0..3 {
+            windows.give(id, [key(Key::Tab)]);
+            windows.frame(shell);
+            windows.frame(shell);
+            let now = focused(id).expect("something in Settings");
+            assert!(!had.contains(&now), "it goes on");
+            had.push(now);
+        }
+        assert_eq!(focused(ROOT), None);
+    });
+}
+
+#[test]
+fn a_list_of_settings_hangs_inside_their_window() {
+    with_devices(|shell, windows, _| {
+        let id = bring_up(shell, windows, Pane::Settings);
+        shell.settings.as_mut().expect("open").tab = SettingsTab::General;
+        windows.frame(shell);
+        windows.frame(shell);
+        let mut shown = texts(windows, id).into_iter();
+        let language = shown.find(|(text, _)| text.starts_with("System language"));
+        windows.click(shell, id, language.expect("the languages").1.center());
+        windows.frame(shell);
+        assert!(egui::Popup::is_any_open(&windows.ctx) || shell.hand.list);
+        let bounds = egui::Rect::from_min_size(Pos2::ZERO, settings::WINDOW_SIZE);
+        let shown = windows.window(id).expect("there").shapes;
+        for clipped in &shown {
+            let seen = clipped
+                .clip_rect
+                .intersect(clipped.shape.visual_bounding_rect());
+            assert!(!seen.is_positive() || bounds.expand(0.5).contains_rect(seen));
+        }
+        let listed = texts(windows, id);
+        assert!(
+            listed.iter().any(|(text, _)| text == "Deutsch"),
+            "it is open: {listed:?}"
+        );
+    });
+}
+
+#[test]
+fn what_is_dropped_on_or_pasted_into_the_outputs_calibration_is_its_windows_alone() {
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, true);
+            }
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("one.txt");
+            std::fs::write(&file, PROFILE).expect("written");
+            let settings = bring_up(shell, windows, Pane::Settings);
+            let id = bring_up(shell, windows, Pane::OutputCalibration);
+            let paste = || Event::Paste(PROFILE.to_owned());
+            let has_profile = |shell: &Shell<'_>| {
+                let view = shell.rt.app.output_calibration_view().expect("open");
+                view.profile_page
+                    .is_some_and(|page| !page.name.is_empty() || page.changed)
+            };
+            windows.give(id, [paste()]);
+            windows.frame(shell);
+            assert!(!has_profile(shell), "not on this page");
+            shell
+                .rt
+                .app
+                .handle_output_calibration(OcAction::OpenProfile);
+            windows.frame(shell);
+            for other in [ROOT, settings] {
+                windows.give(other, [paste()]);
+                windows.drop_file(other, &file);
+                windows.frame(shell);
+                assert!(shell.profile_reader.is_none() && !has_profile(shell));
+            }
+            windows.give(id, [paste()]);
+            windows.frame(shell);
+            assert!(has_profile(shell));
+            let app = &mut shell.rt.app;
+            app.handle_output_calibration(OcAction::RemoveProfile);
+            app.handle_output_calibration(OcAction::OpenProfile);
+            windows.frame(shell);
+            assert!(!has_profile(shell));
+            windows.drop_file(id, &file);
+            windows.frame(shell);
+            for _ in 0..500 {
+                if has_profile(shell) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                windows.frame(shell);
+            }
+            assert!(has_profile(shell), "read from the file");
+            // And not while a question is over it.
+            app_without_profile(shell);
+            windows.frame(shell);
+            bring_up(shell, windows, Pane::Question);
+            windows.give(id, [paste()]);
+            windows.drop_file(id, &file);
+            windows.frame(shell);
+            assert!(shell.profile_reader.is_none() && !has_profile(shell));
+        });
+    }
+}
+
+fn app_without_profile(shell: &mut Shell<'_>) {
+    let app = &mut shell.rt.app;
+    app.handle_output_calibration(OcAction::RemoveProfile);
+    app.handle_output_calibration(OcAction::OpenProfile);
+    let view = app.output_calibration_view().expect("open");
+    assert_eq!(view.page, OcPage::Profile);
+}
+
+#[test]
+fn a_window_is_of_its_pages_size_and_of_the_main_windows_zoom() {
+    with_devices(|shell, windows, _| {
+        let id = bring_up(shell, windows, Pane::Calibration);
+        let small = size(windows, id);
+        let shown = shell.calibration.clone().expect("open");
+        let result = CalibrationView {
+            phase: CalibrationPhase::Result,
+            ..shown.clone()
+        };
+        let large = result.window_size();
+        assert!(large.y > small.y);
+        windows.frame(&mut Showing(shell, result));
+        assert_eq!(size(windows, id), large, "taller for the result");
+        windows.frame(shell);
+        assert_eq!(size(windows, id), small, "and back");
+        windows.ctx.set_zoom_factor(1.5);
+        // The shell itself would set the zoom back: nothing has made its window larger.
+        for _ in 0..3 {
+            windows.frame(&mut Showing(shell, shown.clone()));
+        }
+        assert_eq!(size(windows, id), (small * 1.5).round());
+        assert_eq!(windows.created(), [id]);
+        windows.take_commands(id);
+        windows.frame(&mut Showing(shell, shown));
+        assert_eq!(windows.take_commands(id), [], "asked for once");
+    });
+}
+
+/// The shell with nothing but the microphone's calibration, which has come to this.
+struct Showing<'s, 'a>(&'s mut Shell<'a>, CalibrationView);
+
+impl eframe::App for Showing<'_, '_> {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let palette = self.0.applied_palette;
+        self.0.begin_windows(&ctx);
+        self.0.calibration = Some(self.1.clone());
+        self.0.show_calibration(&ctx, ui, palette);
+        self.0.settle_windows(ui);
+    }
+}
+
+#[test]
+fn where_no_window_can_be_had_each_dialog_is_drawn_inside_the_main_one_and_closes_there() {
+    for refuses_to in ["open", "be taken in"] {
+        for pane in FOUR {
+            with_devices(|shell, windows, _| {
+                shell.rt.app.state.view = ViewMode::Lite;
+                windows.frame(shell);
+                windows.frame(shell);
+                let lite = size(windows, ROOT);
+                if refuses_to == "open" {
+                    windows.opens.set(false);
+                } else {
+                    windows.adopts.set(false);
+                }
+                if pane == Pane::Changelog {
+                    // It is only ever opened from there, and the window has grown by then.
+                    open(shell, Pane::Settings);
+                }
+                open(shell, pane);
+                for _ in 0..4 {
+                    windows.frame(shell);
+                }
+                assert!(windows.children().is_empty() && shell.is_open(pane));
+                assert!(size(windows, ROOT).y > lite.y, "{pane:?}: it grows for it");
+                windows.give(ROOT, [key(Key::Escape)]);
+                windows.frame(shell);
+                assert!(!shell.is_open(pane), "{pane:?}");
+                shell.settings = None;
+                for _ in 0..3 {
+                    windows.frame(shell);
+                }
+                assert_eq!(size(windows, ROOT), lite, "{pane:?}");
+                assert!(!shell.rt.app.calibration_open());
+                assert!(!shell.rt.app.output_calibration_open());
+            });
+        }
+    }
+}
+
+/// A question's window refused with a wizard's sound playing under it: all of it goes on inside,
+/// with nothing held, and closing it there stops it.
+#[test]
+fn a_window_refused_over_a_wizard_brings_it_back_inside_and_leaves_nothing_held() {
+    with_devices(|shell, windows, _| {
+        bring_up(shell, windows, Pane::Settings);
+        let id = bring_up(shell, windows, Pane::OutputCalibration);
+        on_a_profile(shell, windows);
+        let hold = text(windows, id, output_calibration::HOLD_TO_COMPARE);
+        press(shell, windows, id, hold);
+        windows.frame(shell);
+        assert_eq!(comparing(shell), Some(true));
+        windows.opens.set(false);
+        open(shell, Pane::Question);
+        for _ in 0..3 {
+            windows.frame(shell);
+        }
+        assert!(windows.children().is_empty());
+        assert_eq!(comparing(shell), Some(false));
+        for left in [Pane::OutputCalibration, Pane::Settings] {
+            assert!(shell.is_open(left));
+            windows.give(ROOT, [key(Key::Escape)]);
+            windows.frame(shell);
+            windows.frame(shell);
+        }
+        assert!(shell.confirm.is_none() && !shell.rt.app.output_calibration_open());
+    });
+}
+
+/// Settings from the tray or `--show`, whatever the main window is then.
+#[cfg(windows)]
+#[test]
+fn settings_asked_for_while_the_main_window_is_minimised_come_up_with_it_and_stay_as_they_were() {
+    with_devices(|shell, windows, _| {
+        windows.minimise(ROOT, true);
+        windows.frame(shell);
+        open(shell, Pane::Settings);
+        windows.frame(shell);
+        assert!(windows.children().is_empty() && shell.settings.is_some());
+        windows.minimise(ROOT, false);
+        windows.frame(shell);
+        windows.frame(shell);
+        let id = own(shell, Pane::Settings);
+        assert!(windows.window(id).expect("there").visible);
+        shell.settings.as_mut().expect("open").tab = SettingsTab::Appearance;
+        windows.minimise(ROOT, true);
+        for _ in 0..3 {
+            windows.frame(shell);
+        }
+        windows.minimise(ROOT, false);
+        for _ in 0..2 {
+            windows.frame(shell);
+        }
+        let tab = shell.settings.as_ref().map(|it| it.tab);
+        assert_eq!(tab, Some(SettingsTab::Appearance));
+        assert_eq!(windows.created(), [id]);
+    });
+}
+
+#[test]
+fn nothing_asks_for_frames_while_the_dialogs_only_stand_there() {
+    let still = |shell: &mut Shell<'_>, windows: &Windows, which: &str| {
+        for _ in 0..30 {
+            windows.frame(shell);
+        }
+        for _ in 0..3 {
+            windows.frame(shell);
+            let next = windows.next_frame();
+            assert!(next >= Duration::from_millis(400), "{which}: in {next:?}");
+        }
+    };
+    with_devices(|shell, windows, _| {
+        still(shell, windows, "the main window");
+        for pane in FOUR {
+            bring_up(shell, windows, pane);
+            still(shell, windows, &format!("{pane:?}"));
+        }
+        on_a_profile(shell, windows);
+        bring_up(shell, windows, Pane::Question);
+        still(shell, windows, "a question");
+        windows.focus(None);
+        still(shell, windows, "another program in front");
+    });
+}
+
+#[test]
+fn the_visualizer_moves_and_a_theme_is_tried_on_in_the_main_window_under_settings() {
+    with_devices(|shell, windows, engine| {
+        let id = bring_up(shell, windows, Pane::Settings);
+        for _ in 0..5 {
+            windows.frame(shell);
+        }
+        let main = || format!("{:?}", windows.window(ROOT).expect("there").shapes);
+        let still = main();
+        let meters = Meters {
+            spectrum: [0.8; crossfx_core::NUM_SPECTRUM_BARS],
+            active: true,
+            processed_samples: 48_000,
+            ..Meters::default()
+        };
+        engine.set_meters(DeviceDirection::Output, meters);
+        shell.rt.app.state.power = true;
+        let mut moved = false;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            windows.frame(shell);
+            moved |= main() != still;
+        }
+        assert!(moved);
+
+        let settings = shell.settings.as_mut().expect("open");
+        settings.tab = SettingsTab::Appearance;
+        windows.frame(shell);
+        let fill = || windows.ctx.style_of(egui::Theme::Dark).visuals.panel_fill;
+        let (dark, passes) = (fill(), windows.ctx.cumulative_pass_nr());
+        let was = shell.applied_palette;
+        shell.rt.app.handle(&[crossfx_ui::UiAction::ToggleTheme]);
+        windows.frame(shell);
+        assert!(shell.applied_palette != was, "{dark:?}");
+        assert_eq!(
+            windows.ctx.cumulative_pass_nr() - passes,
+            2,
+            "what was laid out with the fonts that go is drawn again"
+        );
+        assert!(shell.settings.is_some() && windows.window(id).is_some());
+    });
+}
