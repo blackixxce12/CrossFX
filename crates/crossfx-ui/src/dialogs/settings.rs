@@ -2142,7 +2142,7 @@ impl<'a> SettingsDialog<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&tr("Settings")).show(
             ui,
             outer,
@@ -2150,6 +2150,7 @@ impl<'a> SettingsDialog<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, SettingsAction::Close);
         // A Details dialog open over the pane (item 3.5) has the Escape: it takes it when it is
         // drawn, below, and closes alone.
@@ -2186,6 +2187,7 @@ impl<'a> SettingsDialog<'a> {
         if effects {
             let shown = super::device_effects::DeviceEffectsDialog::new(&self.state.device_effects)
                 .show(ui, outer, palette, assets, id.with("device-effects"));
+            response.drag_started |= shown.drag_started;
             for action in shown.actions {
                 response.push(action);
             }
@@ -2197,6 +2199,7 @@ impl<'a> SettingsDialog<'a> {
                 assets,
                 id.with("cable-names"),
             );
+            response.drag_started |= shown.drag_started;
             for action in shown.actions {
                 response.push(action);
             }
@@ -2210,6 +2213,7 @@ impl<'a> SettingsDialog<'a> {
                 assets,
                 id.with("effect-setup"),
             );
+            response.drag_started |= shown.drag_started;
             for action in shown.actions {
                 response.push(match (action, setup.side) {
                     // With the question every removal asks first.
@@ -2228,6 +2232,7 @@ impl<'a> SettingsDialog<'a> {
                 assets,
                 id.with("mode-details"),
             );
+            response.drag_started |= shown.drag_started;
             for action in shown.actions {
                 response.push(match action {
                     super::mode_details::ModeDetailsAction::Close => {
@@ -2252,6 +2257,7 @@ impl<'a> SettingsDialog<'a> {
                 assets,
                 id.with("input-mode-details"),
             );
+            response.drag_started |= shown.drag_started;
             for action in shown.actions {
                 response.push(match action {
                     super::mode_details::ModeDetailsAction::Close => {

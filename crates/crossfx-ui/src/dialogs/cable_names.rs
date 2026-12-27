@@ -156,7 +156,7 @@ impl<'a> CableNamesDialog<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&tr(CABLE_NAMES_TITLE)).show(
             ui,
             outer,
@@ -164,6 +164,7 @@ impl<'a> CableNamesDialog<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, SettingsAction::CloseCableNames);
         // Taken, so that neither Settings nor the window acts on it too.
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));

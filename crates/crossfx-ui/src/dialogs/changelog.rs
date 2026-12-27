@@ -143,7 +143,7 @@ impl<'a> ChangelogPane<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&tr("Changelog")).show(
             ui,
             outer,
@@ -151,6 +151,7 @@ impl<'a> ChangelogPane<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, ChangelogAction::Close);
         response.push_if(
             ui.input(|i| i.key_pressed(Key::Escape)),

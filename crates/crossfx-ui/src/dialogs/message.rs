@@ -17,8 +17,8 @@
 //! The original blocks: `FxConfirmationMessage::showMessage(text, style) -> bool` runs a nested
 //! modal loop and hands the answer straight back to its caller — which is how
 //! `FxController::exportPresets()` can ask about a colliding file from inside a `for` loop
-//! (`FxController.cpp:1403`). Nothing in egui can do that. [`MessageBox::show`] therefore returns
-//! `Option<ConfirmChoice>`: `None` on every frame the user has not answered, `Some(..)` on the one
+//! (`FxController.cpp:1403`). Nothing in egui can do that. [`MessageBox::show`] therefore reports
+//! an `Option<ConfirmChoice>`: `None` on every frame the user has not answered, `Some(..)` on the one
 //! frame they do. The caller keeps the question in its own state and acts on the answer next
 //! frame, which is the inversion `docs/spec/06-dialogs.md` Open question 3 asks for.
 //!
@@ -32,9 +32,12 @@
 //! longer translation, a long preset name — takes the font down, to no less than 0.7 of it,
 //! because egui cannot squeeze a glyph sideways. Only a message too long even for that is elided.
 
-use super::{ChromeResponse, DialogChrome, NORMAL_FONT, TextButton};
+use super::{
+    ChromeResponse, DialogChrome, NORMAL_FONT, TextButton, close_button_rect, title_bar_rect,
+};
 use crate::assets::AssetCache;
 use crate::theme::{self, FxColor, Palette};
+use crate::widgets::icon_button::{MIN_HIT_SIZE, hit_rect};
 use crossfx_core::i18n::tr;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -225,10 +228,21 @@ pub fn ok_rect(content: Rect) -> Rect {
     Align2::CENTER_TOP.align_size_within_rect(BUTTON_SIZE, working)
 }
 
+/// What [`MessageBox::show`] returns after one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MessageResponse {
+    /// The answer, on the frame the user gives one.
+    pub choice: Option<ConfirmChoice>,
+    /// A drag of the title bar began ([`ChromeResponse::drag_started`]). Never in
+    /// [`MessageBox::show_modal`], which has no window to move.
+    pub drag_started: bool,
+}
+
 /// The modal message box.
 pub struct MessageBox<'a> {
     text: &'a str,
     style: ConfirmStyle,
+    draggable: bool,
 }
 
 impl<'a> MessageBox<'a> {
@@ -238,6 +252,7 @@ impl<'a> MessageBox<'a> {
         Self {
             text,
             style: ConfirmStyle::YesNo,
+            draggable: true,
         }
     }
 
@@ -248,6 +263,7 @@ impl<'a> MessageBox<'a> {
         Self {
             text,
             style: ConfirmStyle::Ok,
+            draggable: true,
         }
     }
 
@@ -259,8 +275,8 @@ impl<'a> MessageBox<'a> {
 
     /// Draw the whole window — chrome and buttons — into `outer`, which should be [`WINDOW_SIZE`].
     ///
-    /// Returns the answer on the frame the user gives one. The window has no name, so its title
-    /// bar shows the wordmark and no title text (`FxMessage.h:77`).
+    /// The window has no name, so its title bar shows the wordmark and no title text
+    /// (`FxMessage.h:77`).
     pub fn show(
         self,
         ui: &mut Ui,
@@ -268,8 +284,12 @@ impl<'a> MessageBox<'a> {
         palette: Palette,
         assets: &mut AssetCache,
         id_salt: impl std::hash::Hash + std::fmt::Debug,
-    ) -> Option<ConfirmChoice> {
-        let Self { text, style } = self;
+    ) -> MessageResponse {
+        let Self {
+            text,
+            style,
+            draggable,
+        } = self;
         let id = Id::unique("fx_message_box").with(id_salt);
 
         let ChromeResponse {
@@ -283,6 +303,14 @@ impl<'a> MessageBox<'a> {
             assets,
             id.with("chrome"),
         );
+        let drag_started = draggable && {
+            // Short of all the ✕ takes clicks in, not only of what it draws: egui gives a press
+            // where the two overlap to the bar alone. Not a stop for Tab either.
+            let bar = title_bar_rect(outer);
+            let close = hit_rect(close_button_rect(bar), MIN_HIT_SIZE);
+            ui.interact(bar.with_max_x(close.left()), id.with("drag"), Sense::DRAG)
+                .drag_started()
+        };
 
         let colour = palette.color(FxColor::DefaultText);
         let area = message_rect(content);
@@ -316,7 +344,10 @@ impl<'a> MessageBox<'a> {
                 }
             }
         }
-        choice
+        MessageResponse {
+            choice,
+            drag_started,
+        }
     }
 
     /// The same box as an [`egui::Modal`] in the current viewport.
@@ -326,18 +357,19 @@ impl<'a> MessageBox<'a> {
     /// toplevel can be made to do. Escape and a backdrop click both report
     /// [`ConfirmChoice::Dismissed`].
     pub fn show_modal(
-        self,
+        mut self,
         ctx: &Context,
         palette: Palette,
         assets: &mut AssetCache,
         id_salt: impl std::hash::Hash + std::fmt::Debug + Clone,
     ) -> Option<ConfirmChoice> {
+        self.draggable = false;
         let id = Id::unique("fx_message_modal").with(id_salt.clone());
         let response = egui::Modal::new(id)
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(WINDOW_SIZE, Sense::hover());
-                self.show(ui, rect, palette, assets, id_salt)
+                self.show(ui, rect, palette, assets, id_salt).choice
             });
         if response.inner.is_some() {
             return response.inner;
@@ -348,7 +380,7 @@ impl<'a> MessageBox<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{every_translation, frame, test_context};
+    use super::super::tests::{every_translation, frame, presses, test_context};
     use super::*;
     use crossfx_core::ThemeMode;
 
@@ -404,7 +436,10 @@ mod tests {
         frame(&ctx, |ui| {
             let answer = MessageBox::new("Preset file Rock already exists in the export path, do you want to overwrite the preset file?")
                 .show(ui, outer, Palette::new(ThemeMode::Dark), &mut assets, "overwrite");
-            assert_eq!(answer, None, "nothing was clicked, so nothing was answered");
+            assert_eq!(
+                answer.choice, None,
+                "nothing was clicked, so nothing was answered"
+            );
         });
     }
 
@@ -422,7 +457,7 @@ mod tests {
                     &mut assets,
                     ("not-found", mode as u8),
                 );
-                assert_eq!(answer, None);
+                assert_eq!(answer.choice, None);
             });
         }
     }
@@ -440,6 +475,44 @@ mod tests {
             );
             assert_eq!(answer, None);
         });
+    }
+
+    #[test]
+    fn a_draggable_title_bar_takes_no_click_from_the_close_button() {
+        // Every point the question's ✕ answers at today, as a modal, it answers at in a window
+        // of its own too; and the modal's bar drags nothing.
+        let bar = title_bar_rect(Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE));
+        let points: Vec<Pos2> = (0..34)
+            .flat_map(|x| {
+                (-3_i8..=3).map(move |y| {
+                    bar.right_center() + vec2(8.1 - x as f32 * 1.25, f32::from(y) * 4.0)
+                })
+            })
+            .collect();
+        let palette = Palette::new(ThemeMode::Dark);
+        let mut modal = |ui: &mut Ui, _: Rect, assets: &mut AssetCache| {
+            let question = MessageBox::new("Delete it?");
+            let choice = question.show_modal(ui.ctx(), palette, assets, "t");
+            (false, usize::from(choice.is_some()))
+        };
+        let modal = presses(WINDOW_SIZE, &points, Vec2::ZERO, &mut modal);
+        let mut window = |ui: &mut Ui, outer: Rect, assets: &mut AssetCache| {
+            let shown = MessageBox::new("Delete it?").show(ui, outer, palette, assets, "t");
+            (shown.drag_started, usize::from(shown.choice.is_some()))
+        };
+        let window = presses(WINDOW_SIZE, &points, Vec2::ZERO, &mut window);
+        let answers = |said: &[(bool, usize)]| said.iter().map(|(_, n)| n).sum::<usize>();
+        let mut clicked = 0;
+        for ((at, modal), window) in points.iter().zip(&modal).zip(&window) {
+            let drags = window.iter().any(|(drag, _)| *drag);
+            if answers(modal) > 0 {
+                clicked += 1;
+                assert_eq!((drags, answers(window)), (false, 1), "{at:?}");
+            } else if bar.contains(*at) {
+                assert_eq!((drags, answers(window)), (true, 0), "{at:?}");
+            }
+        }
+        assert!(clicked > 50, "{clicked} of the points are the ✕'s");
     }
 
     // ---- the message ------------------------------------------------------------------------

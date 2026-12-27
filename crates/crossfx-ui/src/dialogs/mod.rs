@@ -48,7 +48,7 @@ pub mod settings;
 pub use calibration::{
     CalibrationAction, CalibrationDialog, CalibrationPhase, CalibrationResultView, CalibrationView,
 };
-pub use message::{ConfirmChoice, ConfirmStyle, MessageBox};
+pub use message::{ConfirmChoice, ConfirmStyle, MessageBox, MessageResponse};
 pub use presets::{
     ExportDialog, ExportState, ImportDialog, ImportState, ImportSummary, OverwriteChoice,
     PresetsAction,
@@ -244,12 +244,16 @@ pub fn title_text_rect(title_bar: Rect) -> Rect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogResponse<A> {
     pub actions: Vec<A>,
+    /// A drag of the title bar began: [`ChromeResponse::drag_started`], for a dialog in a window
+    /// of its own. Not an action: [`DialogResponse::is_empty`] and the like leave it out.
+    pub drag_started: bool,
 }
 
 impl<A> Default for DialogResponse<A> {
     fn default() -> Self {
         Self {
             actions: Vec::new(),
+            drag_started: false,
         }
     }
 }
@@ -864,6 +868,7 @@ pub(crate) fn iso_date(unix_time: u64) -> String {
 mod tests {
     use super::*;
     use crossfx_core::ThemeMode;
+    use egui::{Event, Pos2};
 
     /// Drive one frame so the painting path really runs.
     pub(super) fn frame(ctx: &egui::Context, add_contents: impl FnMut(&mut Ui)) {
@@ -1085,6 +1090,213 @@ mod tests {
                     "a non-draggable bar reported a drag"
                 );
             });
+        }
+    }
+
+    /// What a dialog said in one frame: whether a drag of its title bar began, and how much else.
+    pub(super) type Said = (bool, usize);
+
+    /// Every dialog that goes into a window of its own, and those that open inside Settings and
+    /// cover its title bar with theirs, each with the size of its window.
+    #[allow(clippy::type_complexity)]
+    fn every_dialog() -> Vec<(
+        &'static str,
+        Vec2,
+        Box<dyn FnMut(&mut Ui, Rect, &mut AssetCache) -> Said>,
+    )> {
+        use crossfx_core::apo_offers::{Consent, PlanReading, Side};
+        use crossfx_core::audio_mode::{Entry, InputEntry};
+        fn said<A>(response: &DialogResponse<A>) -> Said {
+            (response.drag_started, response.len())
+        }
+        let palette = Palette::new(ThemeMode::Dark);
+        let mut all: Vec<(_, _, Box<dyn FnMut(&mut Ui, Rect, &mut AssetCache) -> Said>)> = vec![
+            (
+                "question",
+                message::WINDOW_SIZE,
+                Box::new(move |ui, outer, assets| {
+                    let shown = MessageBox::new("Delete it?").show(ui, outer, palette, assets, "t");
+                    (shown.drag_started, usize::from(shown.choice.is_some()))
+                }),
+            ),
+            (
+                "changelog",
+                changelog::WINDOW_SIZE,
+                Box::new(move |ui, outer, assets| {
+                    said(&changelog::ChangelogPane::new("# 1.3.1").show(ui, outer, palette, assets))
+                }),
+            ),
+            (
+                "microphone",
+                CalibrationView::default().window_size(),
+                Box::new(move |ui, outer, assets| {
+                    let view = CalibrationView::default();
+                    said(&CalibrationDialog::new(&view).show(ui, outer, palette, assets, "t"))
+                }),
+            ),
+            (
+                "export",
+                presets::export::WINDOW_SIZE,
+                Box::new(move |ui, outer, assets| {
+                    let state = ExportState::default();
+                    said(&ExportDialog::new(&state).show(ui, outer, palette, assets, "t"))
+                }),
+            ),
+        ];
+        let output = output_calibration::tests::sample(output_calibration::OcPage::Start);
+        all.push((
+            "speakers",
+            output.window_size(),
+            Box::new(move |ui, outer, assets| {
+                let dialog = output_calibration::OutputCalibrationDialog::new(&output);
+                said(&dialog.show(ui, outer, palette, assets, "t"))
+            }),
+        ));
+        let summary = ImportState {
+            summary: Some(ImportSummary::default()),
+            ..ImportState::default()
+        };
+        for (name, state) in [
+            ("import", ImportState::default()),
+            ("import summary", summary),
+        ] {
+            all.push((
+                name,
+                ImportDialog::new(&state).window_size(),
+                Box::new(move |ui, outer, assets| {
+                    said(&ImportDialog::new(&state).show(ui, outer, palette, assets, "t"))
+                }),
+            ));
+        }
+        let setup = effect_setup::EffectSetupView {
+            side: Side::Microphone,
+            name: "Microphone".to_owned(),
+            reading: PlanReading::Reading,
+            ticked: Consent::default(),
+            note: None,
+        };
+        type Open = Box<dyn Fn(&mut SettingsState)>;
+        let inside: [(_, Open); 6] = [
+            ("settings", Box::new(|_| {})),
+            (
+                "device effects",
+                Box::new(|state| state.device_effects_open = true),
+            ),
+            (
+                "cable names",
+                Box::new(|state| state.cable_names_open = true),
+            ),
+            (
+                "effect setup",
+                Box::new(move |state| state.effect_setup = Some(setup.clone())),
+            ),
+            (
+                "output details",
+                Box::new(|state| state.mode_details = Some(Entry::Apo)),
+            ),
+            (
+                "input details",
+                Box::new(|state| state.input_mode_details = Some(InputEntry::Apo)),
+            ),
+        ];
+        for (name, open) in inside {
+            let mut state = SettingsState::default();
+            open(&mut state);
+            let mut icons = NavIcons::new();
+            all.push((
+                name,
+                settings::WINDOW_SIZE,
+                Box::new(move |ui, outer, assets| {
+                    said(&SettingsDialog::new(&state).show(ui, outer, palette, assets, &mut icons))
+                }),
+            ));
+        }
+        all
+    }
+
+    /// Press and let go at each of `points` in turn, moving by `by` between the two: what every
+    /// frame of `draw` said.
+    pub(super) fn presses(
+        size: Vec2,
+        points: &[Pos2],
+        by: Vec2,
+        draw: &mut dyn FnMut(&mut Ui, Rect, &mut AssetCache) -> Said,
+    ) -> Vec<Vec<Said>> {
+        let ctx = test_context();
+        let mut assets = AssetCache::new();
+        let outer = Rect::from_min_size(Pos2::ZERO, size);
+        let mut frame = |events: Vec<Event>| {
+            let mut said = Said::default();
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(outer),
+                    events,
+                    ..Default::default()
+                },
+                |ui| said = draw(ui, outer, &mut assets),
+            )
+            .drop_without_applying_deltas();
+            said
+        };
+        frame(Vec::new());
+        points
+            .iter()
+            .map(|at| {
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                };
+                let to = *at + by;
+                [
+                    vec![Event::PointerMoved(*at)],
+                    vec![Event::PointerMoved(*at)],
+                    vec![button(*at, true)],
+                    vec![Event::PointerMoved(to)],
+                    vec![Event::PointerMoved(to)],
+                    vec![button(to, false)],
+                    Vec::new(),
+                ]
+                .map(&mut frame)
+                .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_press_on_the_title_bar_of_every_dialog_reports_one_drag_and_nothing_else() {
+        for (name, size, mut draw) in every_dialog() {
+            let bar = title_bar_rect(Rect::from_min_size(Pos2::ZERO, size));
+            let points = [
+                bar.left_center() + vec2(3.0, 0.0),
+                bar.center(),
+                pos2(bar.right() - 40.0, bar.top() + 2.0),
+            ];
+            for said in presses(size, &points, vec2(9.0, 4.0), &mut draw) {
+                let drags = said.iter().filter(|(drag, _)| *drag).count();
+                let actions: usize = said.iter().map(|(_, actions)| actions).sum();
+                assert_eq!((drags, actions), (1, 0), "{name}: {said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_close_button_of_every_dialog_closes_it_and_drags_nothing() {
+        for (name, size, mut draw) in every_dialog() {
+            let bar = title_bar_rect(Rect::from_min_size(Pos2::ZERO, size));
+            let close = close_button_rect(bar).shrink(0.5);
+            let points = [
+                close.center(),
+                close.left_top(),
+                close.left_bottom(),
+                close.right_top(),
+            ];
+            for said in presses(size, &points, Vec2::ZERO, &mut draw) {
+                assert!(said.iter().all(|(drag, _)| !drag), "{name}: {said:?}");
+                let actions: usize = said.iter().map(|(_, actions)| actions).sum();
+                assert_eq!(actions, 1, "{name}: {said:?}");
+            }
         }
     }
 

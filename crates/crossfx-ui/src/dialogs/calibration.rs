@@ -618,6 +618,7 @@ impl<'a> CalibrationDialog<'a> {
         } else {
             CalibrationAction::Close
         };
+        response.drag_started = chrome.drag_started;
         response.push_if(chrome.close_clicked, dismiss);
         response.push_if(ui.input(|i| i.key_pressed(Key::Escape)), dismiss);
 

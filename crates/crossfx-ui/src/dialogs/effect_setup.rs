@@ -398,7 +398,7 @@ impl<'a> EffectSetupDialog<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&title(self.view.side)).show(
             ui,
             outer,
@@ -406,6 +406,7 @@ impl<'a> EffectSetupDialog<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, EffectSetupAction::Close);
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         response.push_if(escape, EffectSetupAction::Close);

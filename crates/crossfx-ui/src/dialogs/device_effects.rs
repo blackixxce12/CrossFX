@@ -313,7 +313,7 @@ impl<'a> DeviceEffectsDialog<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&tr(DEVICE_EFFECTS_TITLE)).show(
             ui,
             outer,
@@ -321,6 +321,7 @@ impl<'a> DeviceEffectsDialog<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, SettingsAction::CloseDeviceEffects);
         // Taken, so that neither Settings nor the window acts on it too.
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));

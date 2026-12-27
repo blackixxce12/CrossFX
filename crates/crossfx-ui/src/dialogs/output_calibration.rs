@@ -697,6 +697,7 @@ impl<'a> OutputCalibrationDialog<'a> {
         let mut response = DialogResponse::default();
         let chrome =
             DialogChrome::titled(&tr(TITLE)).show(ui, outer, palette, assets, id.with("chrome"));
+        response.drag_started = chrome.drag_started;
         response.push_if(chrome.close_clicked, OcAction::Close);
         // Escape in a delay being typed or in the open microphone list is that control's: it
         // gives the value or the list up, and the window with its unsaved work stays. The list is
@@ -2105,7 +2106,7 @@ pub fn channel_label(key: Option<&str>, index: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2130,7 +2131,7 @@ mod tests {
         assert_eq!(channel_label(Some("FL"), 0), "Front left");
     }
 
-    pub(super) fn sample(page: OcPage) -> OutputCalibrationView {
+    pub(in crate::dialogs) fn sample(page: OcPage) -> OutputCalibrationView {
         let names = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
         OutputCalibrationView {
             device: "Speakers (Realtek(R) Audio)".to_owned(),

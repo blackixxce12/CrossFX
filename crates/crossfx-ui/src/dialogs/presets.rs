@@ -248,6 +248,7 @@ impl<'a> ImportDialog<'a> {
             // `FxImportCompleteMessage` is constructed with an empty name, so its title bar shows
             // the wordmark and no title (`FxPresetImportDialog.cpp:24`).
             let chrome = DialogChrome::new().show(ui, outer, palette, assets, id.with("summary"));
+            response.drag_started = chrome.drag_started;
             response.push_if(chrome.close_clicked, PresetsAction::CloseImport);
             self.summary_content(ui, chrome.content, summary, palette, id, &mut response);
         } else {
@@ -258,6 +259,7 @@ impl<'a> ImportDialog<'a> {
                 assets,
                 id.with("chrome"),
             );
+            response.drag_started = chrome.drag_started;
             response.push_if(chrome.close_clicked, PresetsAction::CloseImport);
             self.chooser_content(ui, chrome.content, palette, id, &mut response);
         }
@@ -644,6 +646,7 @@ impl<'a> ExportDialog<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = chrome.drag_started;
         response.push_if(chrome.close_clicked, PresetsAction::CloseExport);
         let content = chrome.content;
 

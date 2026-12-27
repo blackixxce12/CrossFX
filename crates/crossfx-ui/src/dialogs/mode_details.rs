@@ -110,7 +110,7 @@ impl<'a> ModeDetailsPane<'a> {
         let ChromeResponse {
             content,
             close_clicked,
-            ..
+            drag_started,
         } = DialogChrome::titled(&self.details.title).show(
             ui,
             outer,
@@ -118,6 +118,7 @@ impl<'a> ModeDetailsPane<'a> {
             assets,
             id.with("chrome"),
         );
+        response.drag_started = drag_started;
         response.push_if(close_clicked, ModeDetailsAction::Close);
         // Escape is the dialog's while it is open: taken, so that nothing else — Settings' own
         // Escape, the window's — acts on it too.
