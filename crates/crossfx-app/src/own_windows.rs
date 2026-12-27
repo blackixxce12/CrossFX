@@ -942,6 +942,7 @@ mod tests {
                 windows.frame(shell);
                 assert!(windows.children().is_empty() && shell.confirm.is_some());
                 assert_eq!(windows.created().len(), 1);
+                assert_eq!(windows.asked_to_adopt.get(), 1, "twice: {twice}");
                 windows.give(ROOT, [key(Key::Escape)]);
                 windows.frame(shell);
                 assert!(shell.confirm.is_none());

@@ -306,6 +306,44 @@ const OUT: [(&str, Out<'static>); 5] = [
 ];
 
 #[test]
+fn each_way_out_of_settings_and_of_the_list_of_changes_closes_that_one_alone() {
+    for twice in [false, true] {
+        for pane in [Pane::Changelog, Pane::Settings] {
+            for (way, out) in OUT {
+                with_devices(|shell, windows, _| {
+                    if twice {
+                        draw_twice(windows, true);
+                    }
+                    let mut id = bring_up(shell, windows, Pane::Settings);
+                    if pane == Pane::Changelog {
+                        id = bring_up(shell, windows, pane);
+                    }
+                    // What brings the frames of a window that has just come up is over.
+                    for _ in 0..5 {
+                        windows.frame(shell);
+                    }
+                    out(shell, windows, id);
+                    if shell.is_open(pane) {
+                        windows.frame(shell);
+                    }
+                    if shell.is_open(pane) {
+                        windows.frame(shell);
+                    }
+                    assert!(!shell.is_open(pane), "{pane:?}: {way}");
+                    let settings = pane == Pane::Changelog;
+                    assert_eq!(shell.settings.is_some(), settings, "{pane:?}: {way}");
+                    if windows.window(id).is_some() {
+                        assert_eq!(windows.next_frame(), Duration::ZERO, "{pane:?}: {way}");
+                        windows.frame(shell);
+                    }
+                    assert!(windows.window(id).is_none(), "{pane:?}: {way}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn each_way_out_of_the_microphones_calibration_lets_the_microphone_go() {
     for twice in [false, true] {
         for (way, out) in OUT {
@@ -518,6 +556,50 @@ fn intensity(shell: &mut Shell<'_>, windows: &Windows, id: ViewportId) -> Pos2 {
     panic!("there is no such slider");
 }
 
+/// That slider chooses only as it is let go of, and the focus going elsewhere is no choice.
+#[test]
+fn a_slider_that_chooses_when_let_go_of_chooses_nothing_as_the_window_loses_the_focus() {
+    use crossfx_core::parity::WindowsParity;
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, true);
+            }
+            let id = bring_up(shell, windows, Pane::Settings);
+            shell.settings.as_mut().expect("open").tab = SettingsTab::Experimental;
+            windows.frame(shell);
+            windows.frame(shell);
+            let any = egui::Rect::from_min_size(Pos2::ZERO, settings::WINDOW_SIZE);
+            let up = settings::parity_label_rect(any, 0).center().y
+                - settings::parity_slider_rect(any).center().y;
+            let [off, interface] = [WindowsParity::Off, WindowsParity::Interface]
+                .map(|level| text(windows, id, level.label()) - vec2(0.0, up));
+            let drag = |shell: &mut Shell<'_>| {
+                press(shell, windows, id, off);
+                windows.give(id, [Event::PointerMoved(interface)]);
+                windows.frame(shell);
+                windows.frame(shell);
+            };
+            let chosen = |shell: &Shell<'_>| shell.rt.app.settings_state().settings.windows_parity;
+            drag(shell);
+            windows.focus(None);
+            for _ in 0..4 {
+                windows.frame(shell);
+                assert_eq!(chosen(shell), WindowsParity::Off, "twice: {twice}");
+            }
+            windows.focus(Some(id));
+            windows.give(id, [button(interface, false)]);
+            windows.frame(shell);
+            assert_eq!(chosen(shell), WindowsParity::Off, "twice: {twice}");
+            drag(shell);
+            windows.give(id, [button(interface, false)]);
+            windows.frame(shell);
+            windows.frame(shell);
+            assert_eq!(chosen(shell), WindowsParity::Interface, "it does choose");
+        });
+    }
+}
+
 /// The automatic preset switches wait for the hand in Settings as for one in the main window, and
 /// go on as the button is let go of elsewhere.
 #[test]
@@ -571,7 +653,10 @@ fn a_row_records_keys_only_while_settings_have_the_focus_and_nothing_over_them()
             ("closed", &|_, windows| windows.close(id)),
         ];
         for (loss, lose) in losses {
-            shell.rt.app.record_hotkey(crossfx_core::hotkeys::HotkeyCommand::ALL[0]);
+            shell
+                .rt
+                .app
+                .record_hotkey(crossfx_core::hotkeys::HotkeyCommand::ALL[0]);
             for _ in 0..3 {
                 windows.frame(shell);
                 assert!(shell.rt.app.recording_hotkey().is_some(), "{loss}");

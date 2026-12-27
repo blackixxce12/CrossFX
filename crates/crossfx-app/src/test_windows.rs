@@ -123,6 +123,7 @@ struct FakeSystem {
     desk: Rc<RefCell<Desk>>,
     opens: Rc<Cell<bool>>,
     adopts: Rc<Cell<bool>>,
+    asked_to_adopt: Rc<Cell<usize>>,
 }
 
 impl System for FakeSystem {
@@ -131,6 +132,7 @@ impl System for FakeSystem {
     }
 
     fn adopt(&mut self, id: ViewportId, title: &str) -> bool {
+        self.asked_to_adopt.set(self.asked_to_adopt.get() + 1);
         if !self.adopts.get() {
             return false;
         }
@@ -175,6 +177,8 @@ pub struct Windows {
     pub opens: Rc<Cell<bool>>,
     /// Whether one that was made is found.
     pub adopts: Rc<Cell<bool>>,
+    /// How often CrossFX has looked for one.
+    pub asked_to_adopt: Rc<Cell<usize>>,
     desk: Rc<RefCell<Desk>>,
 }
 
@@ -210,6 +214,7 @@ impl Windows {
             ctx,
             opens: Rc::new(Cell::new(true)),
             adopts: Rc::new(Cell::new(true)),
+            asked_to_adopt: Rc::default(),
             desk,
         }
     }
@@ -220,6 +225,7 @@ impl Windows {
             desk: Rc::clone(&self.desk),
             opens: Rc::clone(&self.opens),
             adopts: Rc::clone(&self.adopts),
+            asked_to_adopt: Rc::clone(&self.asked_to_adopt),
         })
     }
 
