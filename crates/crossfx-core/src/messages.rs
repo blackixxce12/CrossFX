@@ -1324,6 +1324,9 @@ pub enum AudioToUi {
     DesktopPick {
         direction: DeviceDirection,
         node_name: String,
+        /// Made in APO mode, or the mode began with it. A ranking decides nothing there, so the pick
+        /// is kept with one too. By now it may have ended that mode. Always `false` on Linux.
+        in_apo_mode: bool,
     },
     /// Whether echo cancellation is running — the module loaded and its source present — and,
     /// when it is not, why: the load error verbatim, so a missing `libspa-aec-webrtc` reads as

@@ -2800,6 +2800,7 @@ fn a_device_the_desktop_picks_is_the_users_pick_and_the_default_is_taken_back() 
         [&AudioToUi::DesktopPick {
             direction: OUT,
             node_name: headphones().id,
+            in_apo_mode: false,
         }]
     );
     let did = h.did();
@@ -2950,6 +2951,7 @@ fn a_device_plugged_in_and_made_the_default_in_one_burst_is_followed_as_when_the
     assert!(messages.contains(&AudioToUi::DesktopPick {
         direction: OUT,
         node_name: usb_headset().id,
+        in_apo_mode: false,
     }));
     assert_eq!(
         defaults,
@@ -2985,6 +2987,7 @@ fn a_default_on_an_endpoint_not_readable_yet_waits_for_it_and_is_never_left_with
     assert!(h.messages().contains(&AudioToUi::DesktopPick {
         direction: OUT,
         node_name: usb_headset().id,
+        in_apo_mode: false,
     }));
     assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
 
@@ -4118,6 +4121,7 @@ fn a_cable_s_default_is_the_user_s_once_it_moves_there_after_the_cable_has_arriv
             messages.contains(&AudioToUi::DesktopPick {
                 direction: OUT,
                 node_name: cable_in.id.clone(),
+                in_apo_mode: false,
             }),
             picked,
             "{after:?}: {messages:?}"
@@ -4241,6 +4245,7 @@ fn a_device_picked_on_the_desktop_with_the_power_off_is_where_the_lane_plays_onc
     assert!(h.messages().contains(&AudioToUi::DesktopPick {
         direction: OUT,
         node_name: headphones().id,
+        in_apo_mode: false,
     }));
     assert_eq!(h.did(), [], "nothing written with the power off");
     h.send(UiToAudio::SetAsDefault {

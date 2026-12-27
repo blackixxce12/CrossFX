@@ -1562,12 +1562,19 @@ impl App {
             // lane's device from now on, as a pick in CrossFX would be, so the next start begins
             // there (0.4.0 began on the device last picked in CrossFX). Nothing goes back to the
             // engine, which has moved the lane already; and with the priority list in force
-            // meanwhile, a pick on its way is the list's to decide, and not kept.
+            // meanwhile, a pick on its way is the list's to decide, and not kept. In APO mode the
+            // list decides nothing, and the pick is kept with one too: but for a cable, where the
+            // next start would leave the sound unheard.
             AudioToUi::DesktopPick {
                 direction,
                 node_name,
+                in_apo_mode,
             } => {
-                if self.settings.follow_system_default
+                let cable = || {
+                    let mut devices = self.state.devices.iter();
+                    devices.any(|device| device.name == node_name && device.is_virtual)
+                };
+                if (self.settings.follow_system_default || (in_apo_mode && !cable()))
                     && self.settings.device_name(direction) != node_name
                 {
                     log::info!(
@@ -1577,6 +1584,11 @@ impl App {
                     );
                     self.settings.set_device_name(direction, &node_name);
                     self.settings_dirty = true;
+                    if !self.settings.follow_system_default {
+                        // Announced with the next device list, it would be a fresh pick to the
+                        // engine, and take the lane from what the list has chosen since.
+                        self.announced_device[lane_index(direction)] = Some(node_name);
+                    }
                 }
             }
             // The volume of CrossFX's own node while attached to one device (U10), so the next
@@ -13263,6 +13275,7 @@ mod tests {
         engine.feed(AudioToUi::DesktopPick {
             direction: OUT,
             node_name: SPEAKERS.to_owned(),
+            in_apo_mode: false,
         });
         engine.feed(attached(OUT, Some(SPEAKERS)));
         app.poll_audio();
@@ -13291,9 +13304,48 @@ mod tests {
         engine.feed(AudioToUi::DesktopPick {
             direction: OUT,
             node_name: SPEAKERS.to_owned(),
+            in_apo_mode: false,
         });
         app.poll_audio();
         assert_eq!(app.settings.device_name(OUT), HEADPHONES);
+    }
+
+    /// In APO mode the list decides nothing: not kept, the pick was undone at the next start, where
+    /// the saved device is announced and takes the sound.
+    #[test]
+    fn an_output_the_desktop_picks_in_apo_mode_is_kept_with_a_priority_list_too() {
+        let (mut app, engine, _dir) = on_the_headphones_in_apo_mode(false);
+        engine.feed(AudioToUi::DesktopPick {
+            direction: OUT,
+            node_name: SPEAKERS.to_owned(),
+            in_apo_mode: true,
+        });
+        engine.feed(attached(OUT, Some(SPEAKERS)));
+        app.poll_audio();
+        assert_eq!(app.settings.device_name(OUT), SPEAKERS);
+
+        // It is there already: announced with the next list, it would be a fresh pick, and take
+        // the lane from whatever the list has chosen since.
+        engine.feed(AudioToUi::Devices(two_lane_devices()));
+        app.poll_audio();
+        assert_eq!(select_devices(&engine.take_sent()), [] as [&UiToAudio; 0]);
+
+        let (mut next, engine, _dir) = started_with(app.settings.clone());
+        engine.feed(AudioToUi::Devices(two_lane_devices()));
+        next.poll_audio();
+        assert!(select_devices(&engine.take_sent()).contains(&&select(SPEAKERS, OUT)));
+
+        // Nothing is heard on a cable.
+        for device in &mut next.state.devices {
+            device.is_virtual = device.name == HEADPHONES;
+        }
+        engine.feed(AudioToUi::DesktopPick {
+            direction: OUT,
+            node_name: HEADPHONES.to_owned(),
+            in_apo_mode: true,
+        });
+        next.poll_audio();
+        assert_eq!(next.settings.device_name(OUT), SPEAKERS);
     }
 
     #[test]

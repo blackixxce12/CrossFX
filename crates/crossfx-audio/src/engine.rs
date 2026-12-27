@@ -5492,6 +5492,7 @@ fn desktop_pick(shared: &mut Shared, direction: DeviceDirection) {
         shared.notify(AudioToUi::DesktopPick {
             direction,
             node_name: picked,
+            in_apo_mode: false,
         });
     }
     shared.mark_lane_for_rules(direction);
@@ -8917,6 +8918,7 @@ mod tests {
             [AudioToUi::DesktopPick {
                 direction: DeviceDirection::Output,
                 node_name: PICKED.to_owned(),
+                in_apo_mode: false,
             }]
         );
         // The same device reported again is no news.

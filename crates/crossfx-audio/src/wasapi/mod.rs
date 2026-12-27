@@ -5911,6 +5911,7 @@ impl<S: System> Engine<S> {
             self.notify(AudioToUi::DesktopPick {
                 direction,
                 node_name: picked.to_owned(),
+                in_apo_mode: apo || in_apo,
             });
         }
         let preference = self.preference.get_mut(direction);

@@ -610,6 +610,13 @@ fn an_output_the_effect_failed_on_can_be_picked_again() {
                     }),
                     "{case}: {told:?}"
                 );
+                // Kept for the next start though there is a ranking, and the mode has ended.
+                let kept = AudioToUi::DesktopPick {
+                    direction: OUT,
+                    node_name: s.id.clone(),
+                    in_apo_mode: true,
+                };
+                assert_eq!(told.contains(&kept), in_windows, "{case}: {told:?}");
                 let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
                 assert_eq!(outputs, [s.id.as_str()], "{case}");
                 let left = if with_cable { CABLE } else { None };
@@ -619,6 +626,25 @@ fn an_output_the_effect_failed_on_can_be_picked_again() {
             }
         }
     }
+}
+
+/// With no cable the sound stays unprocessed on the speakers the effect failed on. The headphones
+/// picked in Windows' settings begin APO mode again, and are kept for the next start.
+#[test]
+fn a_pick_in_windows_that_begins_the_mode_is_kept() {
+    let (s, x) = (&speakers(), &headphones());
+    let mut h = machine(&[s, x], Vec::new(), &[s, x], &[s, x]);
+    h.start();
+    pick(&mut h, s);
+    assert_eq!(listen(&mut h, 20, &[x]).1, [APO, None]);
+    h.forget();
+    default_to(&mut h, x);
+    assert!(h.messages().contains(&AudioToUi::DesktopPick {
+        direction: OUT,
+        node_name: x.id.clone(),
+        in_apo_mode: true,
+    }));
+    assert_eq!(listen(&mut h, 20, &[x]), (vec![x.id.clone()], vec![APO]));
 }
 
 /// Without a ranking the user's pick is the stronger word: the speakers, picked before they went,

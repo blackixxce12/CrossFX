@@ -1617,7 +1617,8 @@ value:            {"name":"fxsound_sink"}
    Nothing is sent back to the engine, which has moved the lane already. It is sent for a pick
    only: the engine's own fallback, when the lane's device goes and it moves to another, is the
    rules' doing and leaves the saved device as it is; and with a priority list in force the app
-   keeps nothing.
+   keeps nothing. *1.3.1, Windows:* but for a pick made in APO mode (`in_apo_mode`), where the list
+   decides nothing.
 4b. **Moves without a click (0.5.0).** WirePlumber moves a stream by unlinking it and linking it
    to the new target in the middle of its wave, and each move of the power button — the claim
    (step 3) and the hand-back (step 5 at the power off, U12) — moved every stream that follows the

@@ -354,7 +354,7 @@ fn a_desktop_pick_with_the_power_off_moves_the_stream_without_crossfx() {
     );
     assert!(
         said.heard_since(&handle, from, "the desktop's pick told to the app", |message| {
-            matches!(message, AudioToUi::DesktopPick { direction: DeviceDirection::Output, node_name }
+            matches!(message, AudioToUi::DesktopPick { direction: DeviceDirection::Output, node_name, .. }
                 if node_name == "t_other")
         }),
         "the app was not told of the desktop's pick"

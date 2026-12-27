@@ -679,8 +679,10 @@ effect ran on as the device the lane is on, whatever is ranked above it
 (`Engine::leave_the_lane_where_the_effect_ran`). Three things still move the sound: a device that
 went, whose place the rules fill; without a ranking, the user's pick that is back; and the user. A
 pick of an output the effect failed on or has gone from, or after either of one it was never set up
-on, in CrossFX or in Windows' settings, ends the mode and the lane goes there, with a ranking too. At
-a start the lane chooses by the ranking or the saved device, as in every other mode.
+on, in CrossFX or in Windows' settings, ends the mode and the lane goes there, with a ranking too. A
+pick made in Windows' settings in APO mode is saved, with a ranking too
+(`AudioToUi::DesktopPick::in_apo_mode`). At a start the lane chooses by the ranking or the saved
+device, as in every other mode.
 
 **The capture effect (the microphone's APO).** The capture object is a second COM class in
 `crossfx-apo` (`capture.rs`, `capture_shell.rs`), with non-delegating inner/outer `IUnknown`,

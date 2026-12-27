@@ -52,6 +52,8 @@ whose entries keep the names of their time. The format follows
 - **The end of APO mode no longer moves the sound to another device (Windows).** When CrossFX went
   over to a virtual cable or the FxSound driver, by itself or by your choice, the sound could go to
   another device that stood higher in your order of devices. It now stays on the one you listen to.
+- **A playback device chosen in Windows' settings in APO mode is kept (Windows).** At its next start,
+  CrossFX moved the sound back to the device last chosen in CrossFX.
 - **Without APO mode for want of its effect, CrossFX says how to get it back (Windows).** When
   Windows did not load the effect or it is not set up, and there is no cable or driver to use
   instead, the window advised installing VB-CABLE. It now names **Restore** or **Set up…**.
