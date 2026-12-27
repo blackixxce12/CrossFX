@@ -62,9 +62,9 @@ whose entries keep the names of their time. The format follows
 - **Echo comes back far less often with the first beats after a pause (Windows, echo
   cancellation).** While a held or fading chord played, CrossFX could lose track of how late the
   echo arrives, and the next beats after a pause then passed from the speakers into the microphone.
-  In 41 recordings from one computer, run through the echo cancellation again, the beat after such a
-  pause kept its echo in 59 % of the runs before the change and in under 1 % after it. The first
-  second or two of loud music can still pass. `--status --json` now has `delay_ms` in
+  In recordings from one computer, a beat after such a pause now loses most of its echo; a few
+  hundredths of a second at its start can still pass, and so can the first second or two of loud
+  music. `--status --json` now has `delay_ms` in
   `apo.microphone.alignment`.
 - **No more advice to install VB-CABLE while the APO is only being started (Windows).** Setting the
   effect up restarts the audio service, and for a moment the window said that there was no virtual
