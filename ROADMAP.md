@@ -232,6 +232,19 @@ a wait of 1 s in place of 0.4 s left echo in 9 % of the first 1.5 s in place of 
 2 to 3 dB more off a voice that speaks over the music in the first 3 s. Whether that is worth it is
 open; this is not a promise. With headphones there is next to no echo to remove.
 
+### A clearer original pitch in the speed modes
+
+**Keep the original pitch** leaves the stretching to the browser. In Chromium browsers music then
+trembles a little, already at 0.85×, the default of Slowed: in a recording from one PC with Brave,
+YouTube's own player at the same speed trembled as much. With the setting off the pitch moves along
+with the speed and nothing is stretched.
+
+The plan is a stretching of CrossFX's own inside the page script, better suited to music than the
+browser's. To find out first: how much clearer it sounds, what it costs the processor, whether the
+sound stays with the picture, and on which sites the page lets a script work on its sound (where it
+does not, the browser's stretching stays). Some traces will remain at strong slowing: no method is
+free of them.
+
 ### A microphone without VB-CABLE: the virtual USB microphone (Windows)
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
