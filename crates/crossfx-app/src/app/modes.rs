@@ -66,8 +66,9 @@ pub const INPUT_APO_NEEDS_SETUP_NOTE: &str = "Audio input APO is saved. Set it u
                                                then the microphone is not processed by the APO.";
 
 /// How long the window waits for the APO to come back before it says that nothing can play: longer
-/// than the audio service takes to start again.
-pub(super) const NO_MODE_WAIT: Duration = Duration::from_secs(5);
+/// than the audio service takes to start again, and than the engine's first five tries to read the
+/// devices of one that has not.
+pub(super) const NO_MODE_WAIT: Duration = Duration::from_secs(8);
 
 /// What N7 says for `resolution`: the explicit choice that cannot run and the entry CrossFX runs
 /// instead, or `None` — for `auto`, for a choice that runs, and where nothing runs at all, which is
@@ -968,14 +969,21 @@ impl App {
         hold
     }
 
+    /// Begin the wait of [`Self::hold_no_mode`] again at `now`, where there is one.
+    pub(super) fn wait_for_the_mode_anew(&mut self, now: Instant) {
+        if self.no_mode_due.is_some() {
+            self.no_mode_due = Some(now + NO_MODE_WAIT);
+        }
+    }
+
     /// Say at `now` what [`Self::hold_no_mode`] held, if it is still so. A set-up that runs has its
-    /// own end to tell of.
+    /// own end to tell of, and nothing comes back while the system sleeps.
     pub(super) fn tend_no_mode(&mut self, now: Instant) {
         if self.no_mode_due.is_none_or(|due| now < due) {
             return;
         }
-        if self.apo_busy {
-            self.no_mode_due = Some(now + NO_MODE_WAIT);
+        if self.apo_busy || self.sleeping {
+            self.wait_for_the_mode_anew(now);
             return;
         }
         self.no_mode_due = None;

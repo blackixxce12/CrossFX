@@ -1241,9 +1241,14 @@ impl App {
         self.tend_driver_notices(now);
         self.tend_effect_notice(now);
         self.tend_alerts(now);
-        self.tend_no_mode(now);
         // A finished elevated helper run, with or without an engine (rev 4 R4-D42).
+        let ran = self.apo_busy;
         self.poll_apo_helper();
+        if ran && !self.apo_busy {
+            // The engine has yet to read what the run left.
+            self.wait_for_the_mode_anew(now);
+        }
+        self.tend_no_mode(now);
         self.poll_effect_setup();
         self.poll_driver_setup(now);
         self.poll_cable_helper();
@@ -4519,9 +4524,13 @@ impl App {
             }
         );
         self.send(UiToAudio::SystemSleeping(sleeping));
-        if !sleeping && let Some(engine) = &self.engine {
-            for direction in DeviceDirection::ALL {
-                engine.send_event(direction, DspEvent::ResetFilterState);
+        if !sleeping {
+            // The time asleep is no time the engine had to find the APO in.
+            self.wait_for_the_mode_anew(Instant::now());
+            if let Some(engine) = &self.engine {
+                for direction in DeviceDirection::ALL {
+                    engine.send_event(direction, DspEvent::ResetFilterState);
+                }
             }
         }
     }

@@ -740,11 +740,47 @@ fn an_apo_that_only_waits_for_the_audio_service_sends_nobody_to_a_cable() {
         Some(crossfx_ui::modes::APO_REMEDY_RESTART_PENDING)
     );
     assert_eq!(a.state.notice_link, None);
+    // Taken down once the APO is there. A10 would put its own words in its place: said already.
+    a.apo_calls_notified = true;
+    tell(&mut a, running.clone());
+    assert_eq!(a.state.notification, None);
+    // The helper ends just before the wait does: the wait begins anew, for the engine has yet to
+    // see what the run left.
+    let mut a = gone(&nothing_there);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    a.apo_busy = true;
+    a.apo_helper = Some(rx);
+    let started = Instant::now();
+    tx.send(crate::app::apo::ApoRunResult {
+        run: crate::app::apo::ApoRun {
+            microphone: None,
+            command: crate::app::apo::ApoCommand::Repair,
+            select_on_success: false,
+            select_input_on_success: false,
+            restore_engine_mode: false,
+            input: false,
+        },
+        result: crate::app::apo::ApoHelperResult::Failed(1),
+    })
+    .unwrap();
+    a.poll_audio_at(started + NO_MODE_WAIT * 3 / 4);
+    assert!(!a.apo_busy());
+    a.poll_audio_at(started + NO_MODE_WAIT * 3 / 2);
+    assert!(no_cable(&mut a), "the end of the helper's run");
+    a.poll_audio_at(started + NO_MODE_WAIT * 4);
+    assert!(!no_cable(&mut a), "still nothing there");
+    // The system slept through the wait.
+    let mut a = gone(&nothing_there);
+    a.system_sleeping(true);
+    later(&mut a);
+    assert!(no_cable(&mut a), "asleep");
+    a.no_mode_due = Some(Instant::now());
+    a.system_sleeping(false);
+    a.poll_audio_at(Instant::now() + NO_MODE_WAIT / 2);
+    assert!(no_cable(&mut a), "just awake");
     tell(&mut a, running);
-    assert_ne!(
-        a.state.notification.as_deref(),
-        Some(crossfx_ui::modes::APO_REMEDY_RESTART_PENDING)
-    );
+    later(&mut a);
+    assert!(no_cable(&mut a), "awake, and the APO is back");
 }
 
 #[test]
