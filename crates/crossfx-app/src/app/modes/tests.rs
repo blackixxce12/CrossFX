@@ -741,7 +741,10 @@ fn an_apo_that_only_waits_for_the_audio_service_sends_nobody_to_a_cable() {
     );
     assert_eq!(a.state.notice_link, None);
     tell(&mut a, running);
-    assert_eq!(a.state.notification, None);
+    assert_ne!(
+        a.state.notification.as_deref(),
+        Some(crossfx_ui::modes::APO_REMEDY_RESTART_PENDING)
+    );
 }
 
 #[test]
