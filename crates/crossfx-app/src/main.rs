@@ -955,6 +955,9 @@ impl Runtime {
         self.waker.detach();
         #[cfg(windows)]
         crossfx_app::win::drag::window(None);
+        // eframe has let go of the windows, but only one of them is off the screen yet.
+        #[cfg(windows)]
+        crossfx_app::win::dispatch_posted_messages();
         // The meters went with the window, and let go of the microphone they held.
         self.app.set_window_shown(false);
         run?;

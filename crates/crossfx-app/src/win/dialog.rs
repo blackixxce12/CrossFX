@@ -402,15 +402,18 @@ pub(super) mod tests {
         wglCreateContext, wglDeleteContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, MSG,
-        PEEK_MESSAGE_REMOVE_TYPE, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW, SW_HIDE,
-        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow,
+        GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        ShowWindow,
     };
     use winit::event_loop::ActiveEventLoop;
     use winit::platform::windows::WindowAttributesExtWindows as _;
 
     /// A window made as egui-winit makes a dialog's, and never shown.
-    fn made(events: &ActiveEventLoop, title: &str, size: (f64, f64)) -> winit::window::Window {
+    pub(in super::super) fn made(
+        events: &ActiveEventLoop,
+        title: &str,
+        size: (f64, f64),
+    ) -> winit::window::Window {
         let attributes = winit::window::Window::default_attributes()
             .with_title(title)
             .with_visible(false)
@@ -424,18 +427,9 @@ pub(super) mod tests {
         events.create_window(attributes).expect("a window")
     }
 
-    /// Let the windows that were dropped go: winit posts itself a message for it. Only what is
-    /// posted: a shown window of winit's asks to be painted for as long as no event loop runs.
+    /// Let the windows that were dropped go: winit posts itself a message for it.
     fn dispatch() {
-        const POSTED: PEEK_MESSAGE_REMOVE_TYPE =
-            PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_POSTMESSAGE.0);
-        let mut message = MSG::default();
-        // SAFETY: this thread's own messages, into a local.
-        unsafe {
-            while PeekMessageW(&raw mut message, None, 0, 0, POSTED).as_bool() {
-                DispatchMessageW(&raw const message);
-            }
-        }
+        crate::win::dispatch_posted_messages();
     }
 
     fn rect(window: Window) -> RECT {
@@ -445,7 +439,7 @@ pub(super) mod tests {
         rect
     }
 
-    fn there(window: Window) -> bool {
+    pub(in super::super) fn there(window: Window) -> bool {
         // SAFETY: a plain query, of a window that may have gone.
         unsafe { IsWindow(Some(window.raw())) }.as_bool()
     }

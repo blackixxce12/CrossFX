@@ -71,7 +71,8 @@ use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetSystemMetrics, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, QS_ALLINPUT, SM_CXICON, TranslateMessage, WM_QUIT,
+    PEEK_MESSAGE_REMOVE_TYPE, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SM_CXICON,
+    TranslateMessage, WM_QUIT,
 };
 
 /// `s` as a NUL-terminated UTF-16 string, for a `PCWSTR`.
@@ -246,6 +247,28 @@ fn dispatch_pending_messages() {
                 break;
             }
             let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+/// Dispatch what has been posted to this thread's windows, and nothing else: called once the main
+/// window's event loop has returned.
+///
+/// winit destroys a window it has let go of on a message it posts to it, and eframe lets go of all
+/// of them at once and ends the loop with the first event after that, the first window's own end.
+/// The others, the main one the last, would stand on the screen and answer nothing for as long as
+/// CrossFX takes to quit, or until it next waits in the tray.
+///
+/// Input and painting are left out. A window that did stay has nobody to paint it now, and winit
+/// asks for it to be painted again each time: this would never return.
+pub fn dispatch_posted_messages() {
+    const POSTED: PEEK_MESSAGE_REMOVE_TYPE =
+        PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_POSTMESSAGE.0);
+    let mut msg = MSG::default();
+    // SAFETY: `msg` outlives each call; messages are dispatched on the thread they were taken on.
+    unsafe {
+        while PeekMessageW(&raw mut msg, None, 0, 0, POSTED).as_bool() {
             DispatchMessageW(&raw const msg);
         }
     }

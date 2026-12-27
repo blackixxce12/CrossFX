@@ -85,6 +85,22 @@ fn windows_draws_no_edges_of_its_own_round_the_window() {
     assert!(text.contains("system.adopt(id,") && text.contains("win::dialog::adopt("));
 }
 
+/// With a dialog open, eframe's loop ends with the main window and most of the dialogs still on the
+/// screen (`win::dispatch_posted_messages`, tried on real windows in `win/frame.rs`). They go before
+/// anything that takes time, and before a failed run returns.
+#[test]
+fn the_windows_go_as_soon_as_eframe_returns() {
+    let main = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+    let text = std::fs::read_to_string(main).expect("a source file");
+    let after = text.split_once("eframe::run_native(").expect("its call").1;
+    let at = |call| {
+        let found = after.find(call);
+        found.unwrap_or_else(|| panic!("no {call} after eframe's window"))
+    };
+    let gone = at("crossfx_app::win::dispatch_posted_messages();");
+    assert!(gone < at("self.app.set_window_shown(false);") && gone < at("run?;"));
+}
+
 /// Where the main window opens is the system's to choose, each time: CrossFX keeps no place of it
 /// and puts it nowhere. A dialog's is put over it once, as it opens (`win::dialog::adopt`), and is
 /// the user's to move from there, but for one that grows off its display (`keep_in_sight`). The band

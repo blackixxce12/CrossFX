@@ -118,6 +118,39 @@ mod tests {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
     }
 
+    /// Ends as eframe does: lets go of a dialog's window, the main one's and another's together,
+    /// and ends the loop with the first event after that.
+    #[derive(Default)]
+    struct Ended {
+        windows: Vec<super::super::dialog::Window>,
+        let_go: bool,
+    }
+
+    impl ApplicationHandler for Ended {
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            use super::super::dialog::{Window, adopt, set_owner, tests::made};
+            let main = made(events, "crossfx test main", (800.0, 500.0));
+            let main_own = Window::of(&main).expect("its handle");
+            let [lower, upper] = ["crossfx test lower", "crossfx test upper"].map(|title| {
+                let window = made(events, title, (100.0, 100.0));
+                (window, adopt(title, main_own).expect("taken in"))
+            });
+            set_owner(lower.1, main_own);
+            set_owner(upper.1, lower.1);
+            self.windows = vec![upper.1, lower.1, main_own];
+            self.let_go = true;
+            drop(upper);
+            drop(lower);
+            drop(main);
+        }
+
+        fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, _: WindowEvent) {
+            if self.let_go {
+                events.exit();
+            }
+        }
+    }
+
     #[test]
     fn the_shadow_goes_and_stays_away() {
         // The one event loop of this test binary: winit makes no second one in a process.
@@ -128,5 +161,17 @@ mod tests {
         let mut checked = Checked::default();
         events.run_app_on_demand(&mut checked).expect("a run");
         assert!(checked.0, "the window was never made");
+
+        // The loop's end leaves windows behind, and what the program does next takes them away.
+        let mut ended = Ended::default();
+        events.run_app_on_demand(&mut ended).expect("another run");
+        let there = || {
+            let there = |window: &&_| super::super::dialog::tests::there(**window);
+            ended.windows.iter().filter(there).count()
+        };
+        assert_eq!(ended.windows.len(), 3);
+        assert_ne!(there(), 0, "nothing was left to take away");
+        super::super::dispatch_posted_messages();
+        assert_eq!(there(), 0);
     }
 }
