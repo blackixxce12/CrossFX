@@ -15,8 +15,8 @@
 //!   eframe does not expect of its windows: one that stays is given another owner before the one
 //!   under it goes ([`Shell::settle_windows`]).
 //! - **Only the top one answers**, as the original's modal ones do. The others, and the main window
-//!   but for what moves, minimises and hides it, get no clicks and no keys; an Escape pressed there
-//!   is the top one's, and so is the focus once it comes there.
+//!   but for what moves, minimises and hides it, get no clicks, no wheel and no keys; an Escape
+//!   pressed there is the top one's, and so is the focus once it comes there.
 //! - **The root draws them.** eframe calls a child's ui within the main window's, and only it asks
 //!   for the next frame: `request_repaint_of(ViewportId::ROOT)`.
 
@@ -143,8 +143,9 @@ impl OwnWindows {
             .map(|system| system.is_program_active())
     }
 
-    /// Take the keys from the main window's coming frame while there is a dialog over it. Escape is
-    /// the top dialog's.
+    /// Take the keys and the wheel from the main window's coming frame while there is a dialog over
+    /// it. Escape is the top dialog's. What keeps the clicks away would not keep the wheel: a list
+    /// scrolls under whatever lies over it in its own layer.
     ///
     /// A frame that runs the logic alone hands its input on to the next, which has none left here.
     pub fn take_keys(&mut self, input: &mut egui::RawInput) {
@@ -152,7 +153,8 @@ impl OwnWindows {
             return;
         }
         self.escape |= input.events.iter().any(is_escape);
-        input.events.retain(|event| !is_typed(event));
+        (input.events)
+            .retain(|event| !is_typed(event) && !matches!(event, egui::Event::MouseWheel { .. }));
     }
 
     /// Ask once whether a window for one more dialog can be had. If not, every dialog is drawn
@@ -308,6 +310,8 @@ impl Shell<'_> {
                 let escaped = input.events.iter().any(is_escape);
                 if !on_top {
                     input.events.retain(|event| !is_typed(event));
+                    // The wheel, which egui has made this of before the frame began.
+                    input.smooth_scroll_delta = egui::Vec2::ZERO;
                 }
                 (escaped, input.viewport().close_requested())
             });
@@ -515,6 +519,17 @@ mod tests {
             physical_key: None,
             pressed: true,
             repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The wheel, turned so that what is under the pointer goes up by `points`.
+    fn wheel(points: f32) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -points),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         }
     }
@@ -789,6 +804,46 @@ mod tests {
         });
     }
 
+    /// What keeps the clicks from Settings lies in their own layer, and egui gives a list the wheel
+    /// through that.
+    #[test]
+    fn under_a_question_the_wheel_does_not_scroll_settings() {
+        with_shell(|shell, windows| {
+            shell.open_settings();
+            let settings = shell.settings.as_mut().expect("open");
+            settings.tab = crossfx_ui::dialogs::SettingsTab::Appearance;
+            for _ in 0..3 {
+                windows.frame(shell);
+            }
+            let texts = || {
+                let shapes = windows.window(ROOT).expect("there").shapes;
+                let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                    _ => None,
+                });
+                texts.collect::<Vec<_>>()
+            };
+            let turn = |shell: &mut Shell<'_>| {
+                let middle = windows.window(ROOT).expect("there").pixels / 2.0;
+                windows.give(ROOT, [Event::PointerMoved(middle.to_pos2())]);
+                windows.frame(shell);
+                let before = texts();
+                windows.give(ROOT, [wheel(60.0)]);
+                for _ in 0..20 {
+                    windows.frame(shell);
+                }
+                (before, texts())
+            };
+            let id = ask(shell, windows);
+            let (before, after) = turn(shell);
+            assert_eq!(before, after);
+            windows.click(shell, id, NO);
+            windows.frame(shell);
+            let (before, after) = turn(shell);
+            assert_ne!(before, after, "there is more of it than the window shows");
+        });
+    }
+
     #[test]
     fn an_escape_that_only_the_logic_has_seen_is_not_lost() {
         with_shell(|shell, windows| {
@@ -929,6 +984,8 @@ mod tests {
         /// What each was told and had clicked last.
         told: Vec<(Pane, Within)>,
         clicked: Vec<Pane>,
+        /// Those the wheel was turned for in the last frame.
+        wheeled: Vec<Pane>,
         /// Those with a list open in the last frame.
         open: Vec<Pane>,
     }
@@ -943,6 +1000,7 @@ mod tests {
                 lists: false,
                 told: Vec::new(),
                 clicked: Vec::new(),
+                wheeled: Vec::new(),
                 open: Vec::new(),
             }
         }
@@ -958,6 +1016,7 @@ mod tests {
             self.shell.begin_windows(&ctx);
             self.told.clear();
             self.clicked.clear();
+            self.wheeled.clear();
             self.open.clear();
             for (pane, there) in [(Pane::Under, self.under), (Pane::Question, self.over)] {
                 if !there {
@@ -965,7 +1024,7 @@ mod tests {
                 }
                 let size = Vec2::splat(if pane == Pane::Under { 300.0 } else { 100.0 });
                 let (told, clicked) = (&mut self.told, &mut self.clicked);
-                let (lists, open) = (self.lists, &mut self.open);
+                let (wheeled, lists, open) = (&mut self.wheeled, self.lists, &mut self.open);
                 self.shell
                     .show_window(&ctx, pane, "a dialog", size, &mut |_, ui, within| {
                         told.push((pane, *within));
@@ -973,6 +1032,9 @@ mod tests {
                         let button = ui.interact(within.outer, id, egui::Sense::click());
                         if button.clicked() {
                             clicked.push(pane);
+                        }
+                        if ui.input(|input| input.smooth_scroll_delta() != Vec2::ZERO) {
+                            wheeled.push(pane);
                         }
                         if lists {
                             egui::Popup::menu(&button).show(|ui| ui.label("a list"));
@@ -1044,6 +1106,14 @@ mod tests {
                 assert_eq!(told(stack), [(false, false), (true, false)]);
                 windows.frame(stack);
                 assert_eq!(told(stack), [(false, false), (false, false)]);
+            }
+            for (id, turned) in [(under, &[][..]), (over, &[Pane::Question])] {
+                windows.give(id, [Event::PointerMoved(at), wheel(60.0)]);
+                // egui has it go on for some frames.
+                for _ in 0..3 {
+                    windows.frame(stack);
+                    assert_eq!(stack.wheeled, turned);
+                }
             }
             windows.close(under);
             windows.frame(stack);
