@@ -806,8 +806,9 @@ Some(false)`), a fresh graph observed inactive→active, no fresh heartbeat of a
 (any fresh heartbeat — pass-through/disengaged/terminal — proves load), the shared-mode
 Initialize-only probe confirms `Shared` (exclusive `AUDCLNT_E_DEVICE_IN_USE` or unavailable never
 counts), two such negative transitions under one registration; it removes only the capture CLSID,
-sets the negative load verdict (`not_loaded`) of those microphones, re-probes and disengages; the attempt flag resets on
-a healthy probe or `RefreshApo`. No context-key removal marker is written (documented decision, same
+sets the negative load verdict (`not_loaded`) of those microphones, re-probes and disengages; the attempt flag
+resets on a healthy probe, `RefreshApo` or another fault (a fault being its kind and its
+microphones), which also has 30 s of its own. No context-key removal marker is written (documented decision, same
 as render: task C never re-adds, path E is explicit and U's removal is the durable state). The
 calibration wizard in the capture path asks for its temporary capture-only measurement stream with
 `UiToAudio::CaptureMeasurement(true)` (separate from `KeepInputAwake`, so viewing the microphone

@@ -25,6 +25,13 @@
 //! the effect of CrossFX 1.2, which has no meters to give, is closed as soon as its heartbeat says
 //! so.
 //!
+//! # The microphone held from before
+//!
+//! The effect passes a recording that began before the processing was switched on through as it is,
+//! to its end. After [`HELD_FOR`] of that the page says so, and CrossFX does not open the microphone
+//! itself, which would only keep that recording's graph alive. RAW streams are not judged: with the
+//! meters of a RAW stream, or a RAW stream alone held from before, nothing is said.
+//!
 //! [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
 //! [`UiToAudio::WatchInputMeters`]: crossfx_core::messages::UiToAudio::WatchInputMeters
 
@@ -238,8 +245,9 @@ impl CaptureMetersView {
             .is_some_and(|since| now.saturating_duration_since(since) < OLD_EFFECT_FOR)
     }
 
-    /// Whether a program records through a lock from before the processing was switched on: `beat` is
-    /// the effect's word of now, `None` unless it says that it passes the sound on as it is.
+    /// Whether a program has recorded for [`HELD_FOR`] through a lock from before the processing was
+    /// switched on: `beat` is the effect's word of now, `None` unless it says that it passes the
+    /// sound on as it is and has processed none in this lock.
     fn note_held(&mut self, beat: Option<&ApoCaptureHeartbeat>, now: Instant) -> bool {
         let Some(beat) = beat else {
             self.held = None;
@@ -351,6 +359,7 @@ impl<S: System> Engine<S> {
             let view = &mut self.capture_meters;
             view.latest = Some(meters);
             view.quiet_since = None;
+            view.held = None;
             view.refused = None;
             view.old_effect = None;
             view.no_answer = false;
@@ -388,14 +397,21 @@ impl<S: System> Engine<S> {
             .collect();
         let passed_on = ordinary
             .iter()
-            .all(|beat| beat.state == ApoAckState::Disengaged);
-        let beat = ordinary.first().filter(|_| passed_on);
-        if self.capture_meters.note_held(beat, now) && self.capture_meters.old_effect.is_none() {
+            .all(|beat| beat.state == ApoAckState::Disengaged && beat.processed_frames == 0);
+        let beat = ordinary
+            .first()
+            .filter(|_| passed_on && self.capture_meters.old_effect.is_none());
+        let held = self.capture_meters.note_held(beat, now);
+        if beat.is_some() {
             // Opening the microphone here would only join the same lock, and hold it longer.
             let view = &mut self.capture_meters;
             view.close_listener("a program holds it from before the processing was switched on");
             view.quiet_since = None;
-            view.state = CaptureMetersState::HeldBefore;
+            view.state = if held {
+                CaptureMetersState::HeldBefore
+            } else {
+                CaptureMetersState::Waiting
+            };
             return;
         }
         // Only the page in sight is a reason to open the microphone, and its moment without

@@ -2546,11 +2546,17 @@ fn meters_state(h: &Harness) -> CaptureMetersState {
 /// `beats` beats of the loop with the effect passing the sound of lock `lock` on as it is, as it
 /// does for a program that had the microphone open before the processing was switched on.
 fn passed_on(h: &mut Harness, beats: u64, lock: u32, runs: bool) {
+    passed_on_after(h, beats, lock, runs, 0);
+}
+
+/// [`passed_on`], when the effect has processed `processed` frames of the lock before.
+fn passed_on_after(h: &mut Harness, beats: u64, lock: u32, runs: bool, processed: u64) {
     for beat in 0..beats {
         h.tick(BEAT);
         let beat = ApoCaptureHeartbeat {
             applied_minor: 1,
             frames_total: if runs { 1_600 * beat } else { 48_000 },
+            processed_frames: processed,
             ..heartbeat(ApoAckState::Disengaged, 1, lock, h.fake().filetime)
         };
         h.fake().capture_heartbeats.insert(microphone().id, beat);
@@ -2571,11 +2577,23 @@ fn a_program_that_held_the_microphone_before_is_said() {
         assert_ne!(meters_state(&h), CaptureMetersState::HeldBefore, "too soon");
         passed_on(&mut h, 60, 7, true);
         assert_eq!(meters_state(&h), CaptureMetersState::HeldBefore);
-        assert_eq!(open_now(&h), 0, "CrossFX does not hold it as well");
+        assert!(
+            h.fake().capture_listened.is_empty(),
+            "CrossFX does not hold it as well"
+        );
         // The program opens the microphone again.
         beats(&mut h, 20, 1, somebody);
         assert_eq!(meters_state(&h), CaptureMetersState::Live);
+        // The program is gone: the page has the microphone opened again, a stream does not.
+        h.fake().capture_heartbeats.clear();
+        h.fake().capture_meters = None;
+        beats(&mut h, 300, 1, nobody);
+        assert_eq!(!h.fake().capture_listened.is_empty(), page);
     }
+    // One whose processing broke off, CrossFX's word having run out, is no such lock.
+    let mut h = page_open();
+    passed_on_after(&mut h, 200, 7, true, 24_000);
+    assert_ne!(meters_state(&h), CaptureMetersState::HeldBefore);
     // Locks that come and go, or a closed microphone's last word, are none.
     let mut h = page_open();
     for lock in 1..10 {

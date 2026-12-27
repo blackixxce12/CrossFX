@@ -3121,6 +3121,7 @@ mod tests {
         };
         for meters in [
             Meters::OldEffect,
+            Meters::HeldBefore,
             Meters::Denied,
             Meters::InUse,
             Meters::NoMicrophone,

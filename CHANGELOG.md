@@ -32,9 +32,9 @@ whose entries keep the names of their time. The format follows
   use. It goes when you click **Remove APO…**, uninstall CrossFX, choose **Virtual cable** and the
   cable does carry the microphone, or when Windows cannot load it.
 - **CrossFX says when the microphone is not processed yet (APO mode).** A program that had the
-  microphone open before the processing was switched on goes on hearing it unprocessed until it
-  opens it again. The Microphone page now says so, and `--status --json` has `held_before` in
-  `apo.microphone.meters`.
+  microphone open before the processing was switched on goes on hearing it unprocessed until every
+  program using the microphone has closed it. The Microphone page now says so, and `--status --json`
+  has `held_before` in `apo.microphone.meters`.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
