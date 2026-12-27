@@ -58,6 +58,7 @@ mod returns;
 
 // The Windows 11 APO mode (rev 4): engagement, lease renewal, heartbeat, watchdog, handover and
 // the real target endpoint.
+mod apo_beside_lane;
 mod apo_mode;
 
 // The Windows 11 capture APO ("CrossFX microphone"): path selection, blob writer, heartbeat,
@@ -1053,6 +1054,12 @@ impl System for Fake {
         self.apo_removed_clsid.push(endpoint_id.to_owned());
         if !self.apo_remove_succeeds {
             return false;
+        }
+        let probe = &mut self.apo_probe;
+        let is = |id: &String| id == endpoint_id;
+        if probe.listed.iter().any(is) && !probe.missing_context.iter().any(is) {
+            // Its context key stays, as the probe then finds.
+            probe.dropped.push(endpoint_id.to_owned());
         }
         self.apo_probe.listed.retain(|id| id != endpoint_id);
         self.apo_probe.registered.retain(|id| id != endpoint_id);

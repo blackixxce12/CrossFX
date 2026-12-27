@@ -473,6 +473,9 @@ struct PendingDefault {
     /// It was heard while the original FxSound ran — a playback role, which the original moves as
     /// it starts and as it quits: decided on for where Windows put it, never as a pick.
     original: bool,
+    /// It was heard in APO mode, or before the lane that follows it had a claim: the mode may have
+    /// ended because of this very change by the time it is decided on.
+    in_apo: bool,
 }
 
 /// The GUI's end of the control channel.
@@ -1957,6 +1960,9 @@ struct Lane {
     /// The desktop picked a device the lane follows: the roles it moved are taken back at the
     /// next run of the rules, whether the lane moves or already plays there.
     reclaim: bool,
+    /// Where the lane's default goes as APO mode takes its place, before what the rules remember
+    /// ([`Engine::apply_apo_output_rules`]).
+    give_back_to: Option<String>,
     /// The device the lane is on was the rules' last resort — nothing remembered, and the default
     /// on a virtual device, as a killed run leaves it, or on a cable Windows gave it by itself
     /// (module docs, "Whose default it is") — so the default the settings remember
@@ -2046,6 +2052,7 @@ impl Lane {
             volume: None,
             claim: None,
             reclaim: false,
+            give_back_to: None,
             blind: false,
             attached: None,
             last_status: AudioStatus::default(),
@@ -2372,8 +2379,10 @@ pub(crate) struct Engine<S: System> {
     /// Eligible render endpoints listing our CLSID (whether or not the context key exists), sorted.
     apo_listed: Vec<String>,
     /// The outputs Windows did not load the effect on in this run (path U ran on them; cleared by
-    /// `RefreshApo` or a fresh Processing heartbeat): what fails on one says nothing of the others.
+    /// `RefreshApo` alone): what fails on one says nothing of the others.
     apo_load_failed: std::collections::BTreeSet<String>,
+    /// The outputs the effect has gone from ([`apo::ApoProbe::dropped`]), as last probed.
+    apo_dropped: Vec<String>,
     /// Whether path U was already attempted on the current fault of the registration (or since
     /// `RefreshApo`): at most one removal attempt per fault, failed removal included, so the
     /// 1 s probe does not retry path U every second.
@@ -2640,6 +2649,7 @@ impl<S: System> Engine<S> {
             apo_registered: Vec::new(),
             apo_listed: Vec::new(),
             apo_load_failed: std::collections::BTreeSet::new(),
+            apo_dropped: Vec::new(),
             apo_broken_removal_attempted: false,
             apo_broken: None,
             apo_session: apo::ApoSession::default(),
@@ -3623,6 +3633,14 @@ impl<S: System> Engine<S> {
             )
     }
 
+    /// Whether APO mode would end, were the output `id` the one the user hears: the effect failed
+    /// there or has gone from it, and the mode runs on another.
+    fn apo_ends_on(&self, id: &str) -> bool {
+        self.apo_effective()
+            && (self.apo_load_failed.contains(id)
+                || self.apo_dropped.iter().any(|dropped| dropped == id))
+    }
+
     /// Whether a fault of the registration read in `probe`, which may be a moment's, is left without
     /// a word: APO mode goes on as before while the effect is heard to work or nothing plays that
     /// would go past it. Otherwise the mode is left at once, and comes back with the registration.
@@ -3701,6 +3719,7 @@ impl<S: System> Engine<S> {
             });
         let changed = lists_changed || facts != self.apo_facts;
         self.apo_facts = facts;
+        self.apo_dropped = probe.dropped;
         let listed = &self.apo_listed;
         self.apo_load_evidence
             .retain(|(id, _)| listed.iter().any(|listed| listed == id));
@@ -3872,6 +3891,7 @@ impl<S: System> Engine<S> {
                 // processing effect. The microphone's capture path is independent (1.2.1): its
                 // path resolution below decides whether it stays on the capture APO or moves to
                 // the cable; leaving the output APO never disengages the capture effect by itself.
+                self.leave_the_lane_where_the_effect_ran();
                 self.leave_apo(after.is_some(), self.last_now);
             }
             if after == Some(audio_mode::Entry::Apo) {
@@ -4023,9 +4043,16 @@ impl<S: System> Engine<S> {
     /// The output lane's rules in APO mode: no virtual lane and no error. The lane stops and
     /// hands its default back; its target is the real endpoint the effect runs on, so the far
     /// end's rules (the input lane's echo canceller) see the device the user hears (TECH-10).
+    ///
+    /// The default goes to the output the lane was heard on, which the mode was judged by
+    /// ([`Self::heard_output`]): on another, such as a pick from before on which the effect failed,
+    /// the mode would end again at once, and begin again with the lane. Where the output heard has
+    /// no effect and the pick has, [`Self::apo_pick_target`] moves the default on.
     fn apply_apo_output_rules(&mut self, now: Instant) {
         self.last_now = now;
+        self.lanes.output.give_back_to = self.heard_output().map(str::to_owned);
         self.stop_lane(DeviceDirection::Output, Stop::HandBack);
+        self.lanes.output.give_back_to = None;
         let asleep = self.asleep_since.is_some();
         {
             let lane = &mut self.lanes.output;
@@ -4053,6 +4080,27 @@ impl<S: System> Engine<S> {
             self.far.last_output = Some(target);
         }
         self.publish_attachment(DeviceDirection::Output);
+    }
+
+    /// APO mode ends: to the lane's rules, the output the effect ran on, or the one the user has
+    /// moved the sound to since, is the device the lane is on, and whatever was plugged in meanwhile
+    /// has had its chance. Not where Windows has moved the sound, the effect's output having gone:
+    /// that is no choice of the user's, and the rules decide.
+    fn leave_the_lane_where_the_effect_ran(&mut self) {
+        let direction = DeviceDirection::Output;
+        let Some(heard) = self.heard_output().map(str::to_owned) else {
+            return;
+        };
+        let memory = self.memory.get_mut(direction);
+        if self.lanes.output.target.as_ref() != Some(&heard) && memory.user_selected != heard {
+            return;
+        }
+        memory.most_recent_playback = heard;
+        self.lanes.output.previous_names.clear();
+        let preference = self.preference.get_mut(direction);
+        preference.start_over = false;
+        let here = |id: &str| self.endpoints.iter().any(|endpoint| endpoint.id == id);
+        preference.away.retain(|away| !here(&away.name));
     }
 
     /// Read the output lane's DSP snapshot without running it, draining its queued events into
@@ -4892,7 +4940,10 @@ impl<S: System> Engine<S> {
     /// engine's `select_device`): the pick is recorded rather than forced onto the system's
     /// default, as `docs/spec/12-audio-io.md` open question 8 asks.
     fn select_device(&mut self, direction: DeviceDirection, node_name: String, now: Instant) {
-        if direction == DeviceDirection::Output && self.apo_waits_for(&node_name) {
+        if direction == DeviceDirection::Output
+            && (self.apo_waits_for(&node_name) || self.apo_ends_on(&node_name))
+        {
+            // The mode goes by the output that is heard: that one is, from here on.
             for role in [Role::Console, Role::Multimedia] {
                 self.write_default(DeviceDirection::Output, &node_name, role);
             }
@@ -4904,6 +4955,7 @@ impl<S: System> Engine<S> {
             // Windows Console/Multimedia default; a virtual or non-eligible device is ignored.
             if self.apo_registered.iter().any(|id| id == &node_name) {
                 self.memory.get_mut(DeviceDirection::Output).user_selected = node_name.clone();
+                self.preference.output.picked(&node_name);
                 for role in [Role::Console, Role::Multimedia] {
                     let current = self.defaults.get(DeviceDirection::Output).get(role);
                     if current != Some(node_name.as_str()) {
@@ -5400,6 +5452,8 @@ impl<S: System> Engine<S> {
             // changes is worth its one attempt (`Self::stays_latched`).
             latch.default_moved = true;
         }
+        let in_apo = direction == DeviceDirection::Output
+            && (self.apo_effective() || self.apo_disengage_pending.is_some());
         let pending = self.pending.get_mut(direction);
         // A role moved twice before the decision was moved from where it was before the first.
         let (before, original) = match pending.iter().position(|(pending, _)| *pending == role) {
@@ -5416,6 +5470,7 @@ impl<S: System> Engine<S> {
                 before,
                 since: now,
                 original,
+                in_apo,
             },
         ));
         self.devices_dirty = true;
@@ -5627,7 +5682,8 @@ impl<S: System> Engine<S> {
         // undoes the claim — one move of a fight (§4.7, `coexist`).
         let replayed = direction == DeviceDirection::Output
             && self.lanes.get(direction).target.as_deref() == Some(id.as_str());
-        let followed = role.is_pick() && self.follow_desktop_pick(direction, Some(&id));
+        let followed =
+            role.is_pick() && self.follow_desktop_pick(direction, Some(&id), change.in_apo);
         if followed && replayed && self.lanes.get(direction).claim.is_some() {
             self.count_fight(now);
         }
@@ -5771,7 +5827,8 @@ impl<S: System> Engine<S> {
     /// follows the system's default device, with no ranking (`docs/spec/12-audio-io.md` §21, 4a).
     /// In APO mode a ranking says nothing: the effect runs where the sound goes, there is no claim
     /// to leave a role with the user on, and a pick not taken here would be undone by
-    /// [`Self::apo_pick_target`] on the next beat.
+    /// [`Self::apo_pick_target`] on the next beat. So it is with a pick made in the mode (`in_apo`)
+    /// that has ended it, being of an output without a working effect: the lane goes there.
     ///
     /// The power may be off, and the lane hold no claim: a pick made then is the device the lane
     /// plays to once it is on, as on Linux. Never the recording side of a cable, for the input
@@ -5779,7 +5836,12 @@ impl<S: System> Engine<S> {
     /// would send that on into the lane's own cable — a user who records from a cable makes it
     /// their default for their recorders, which is theirs, and left to them ([`Claim::yield_role`]).
     /// Nor is a move Windows made by itself ever asked about here ([`Self::decide_default`]).
-    fn follow_desktop_pick(&mut self, direction: DeviceDirection, picked: Option<&str>) -> bool {
+    fn follow_desktop_pick(
+        &mut self,
+        direction: DeviceDirection,
+        picked: Option<&str>,
+        in_apo: bool,
+    ) -> bool {
         let Some(picked) = picked else {
             return false;
         };
@@ -5790,8 +5852,8 @@ impl<S: System> Engine<S> {
             return false;
         }
         let lane = self.lanes.get(direction);
-        let ranked = !self.preference.get(direction).ranking.is_empty()
-            && !(direction == DeviceDirection::Output && self.apo_effective());
+        let apo = direction == DeviceDirection::Output && self.apo_effective();
+        let ranked = !self.preference.get(direction).ranking.is_empty() && !apo && !in_apo;
         if !lane.enabled || ranked {
             return false;
         }
@@ -5807,7 +5869,9 @@ impl<S: System> Engine<S> {
                 node_name: picked.to_owned(),
             });
         }
-        self.preference.get_mut(direction).picked(picked);
+        let preference = self.preference.get_mut(direction);
+        preference.picked(picked);
+        preference.fresh_pick |= in_apo && !apo;
         self.end_wait(direction);
         let lane = self.lanes.get_mut(direction);
         lane.blind = false;
@@ -7836,6 +7900,11 @@ impl<S: System> Engine<S> {
     /// default or not.
     fn give_back_device(&self, direction: DeviceDirection, leaving: &[String]) -> Option<String> {
         let elsewhere = |id: &str| !leaving.iter().any(|side| side == id);
+        if let Some(heard) = &self.lanes.get(direction).give_back_to
+            && self.is_listed(direction, heard)
+        {
+            return Some(heard.clone());
+        }
         let infos: Vec<DeviceInfo> = self
             .device_infos()
             .into_iter()

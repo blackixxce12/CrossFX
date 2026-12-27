@@ -42,7 +42,7 @@ pub(super) fn usable_probe(registered: &[&str]) -> apo::ApoProbe {
 
 /// An engine on the machine `endpoints` with `mode` chosen, the APO registered on `registered`,
 /// output defaults `output_defaults` and microphone defaults.
-fn apo_harness(
+pub(super) fn apo_harness(
     endpoints: Vec<Endpoint>,
     output_defaults: Defaults,
     input_defaults: Defaults,
@@ -76,7 +76,7 @@ fn take_writes(h: &mut Harness) -> Vec<(String, ApoControlBlob)> {
     std::mem::take(&mut h.fake().apo_writes)
 }
 
-fn heartbeat(state: ApoAckState, generation: u32, written_at: u64) -> ApoHeartbeat {
+pub(super) fn heartbeat(state: ApoAckState, generation: u32, written_at: u64) -> ApoHeartbeat {
     ApoHeartbeat {
         pid: 1234,
         lock_serial: 1,
@@ -3023,7 +3023,7 @@ fn leaving_apo_mode_and_coming_back_moves_the_watch() {
 // ---- a registration that reads as broken --------------------------------------------------------
 
 /// The DLL cannot be read: the helper is putting a new one there, or an antivirus looks at it.
-fn dll_gone(h: &mut Harness, gone: bool) {
+pub(super) fn dll_gone(h: &mut Harness, gone: bool) {
     let probe = &mut h.fake().apo_probe;
     probe.com_ok = !gone;
     probe.facts.registered = !gone && !probe.registered.is_empty();
@@ -3054,7 +3054,7 @@ fn readings(h: &mut Harness, seconds: u64, heard: bool) {
     }
 }
 
-fn mode_and_reason(h: &Harness) -> (Option<Entry>, Option<Reason>) {
+pub(super) fn mode_and_reason(h: &Harness) -> (Option<Entry>, Option<Reason>) {
     let mode = h.engine.mode.as_ref().expect("resolved");
     (mode.effective, mode.status(Entry::Apo).reason)
 }
@@ -3153,6 +3153,7 @@ fn a_moment_without_the_dll_at_the_start_or_after_a_set_up_changes_nothing() {
     h.fake().playing.clear();
     let set_up = std::mem::replace(&mut h.fake().apo_probe, usable_probe(&[]));
     h.fake().apo_probe.facts.eligible_endpoints = 2;
+    h.fake().apo_probe.com_ok = false;
     h.start();
     assert_eq!(
         mode_and_reason(&h),
@@ -3360,6 +3361,18 @@ fn a_verdict_on_one_output_is_not_the_next_ones() {
         );
         assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
         assert!(!h.engine.apo_session.engaged);
+
+        // The verdict cleared: what path U took off is still off, and no other output's effect
+        // makes up for it.
+        h.send(UiToAudio::RefreshApo);
+        readings(&mut h, 10, false);
+        let now = if removable {
+            (Some(Entry::Cable), Some(Reason::ApoNotSetUp))
+        } else {
+            (Some(Entry::Apo), None)
+        };
+        assert_eq!(mode_and_reason(&h), now);
+        assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
     }
 }
 
