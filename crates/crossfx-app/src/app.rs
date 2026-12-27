@@ -839,6 +839,9 @@ pub struct App {
     /// resolution or capture snapshot arrives, so the stale pre-setup resolution cannot clear
     /// the registration the helper just wrote.
     apo_completion_pending: bool,
+    /// When the window says that nothing can play through CrossFX, if that is still so then: the
+    /// APO comes back within moments of the audio service ([`App::hold_no_mode`]).
+    no_mode_due: Option<Instant>,
     /// The microphone endpoint the user's own word is on in this run: the one they picked last, or
     /// the one selected as they started a set-up, repair or removal of its effect. Only that word
     /// moves or clears `mic_apo_due` over a microphone; one Windows made the default does not.
@@ -1042,6 +1045,7 @@ impl App {
             audio_input: None,
             apo_input_setup: false,
             apo_input_completion: false,
+            no_mode_due: None,
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(persist),
             apo_status: None,
@@ -1192,6 +1196,7 @@ impl App {
             .chain(self.driver_deadline())
             .chain(self.effect_notice_deadline())
             .chain(self.alert_deadline())
+            .chain(self.no_mode_due)
             .chain(self.rule_deadline(Instant::now()))
             .min()
     }
@@ -1236,6 +1241,7 @@ impl App {
         self.tend_driver_notices(now);
         self.tend_effect_notice(now);
         self.tend_alerts(now);
+        self.tend_no_mode(now);
         // A finished elevated helper run, with or without an engine (rev 4 R4-D42).
         self.poll_apo_helper();
         self.poll_effect_setup();
@@ -1494,46 +1500,10 @@ impl App {
                 if self.lane_trouble_heard(direction, &message) {
                     return;
                 }
-                // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
-                // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
-                if let Some(link) = self.e3_driver_link(&message) {
-                    let text = Words::new(|| tr(E3_DRIVER));
-                    self.alert(&text, alerts::Cause::NoMode);
-                    self.raise_notice(text);
-                    self.state.notice_link = Some(link);
+                if self.hold_no_mode(&message, now) {
                     return;
                 }
-                // Looked at now, not at start: the user may have installed a cable since.
-                let needs_cable = needs_a_virtual_cable(&message);
-                if needs_cable {
-                    self.read_cables();
-                }
-                let no_input = crossfx_audio::AudioError::NoVirtualInputDevice.to_string();
-                let supported = self.capture_apo_supported();
-                let text = if self.cable_missing && message == no_input {
-                    Words::new(move || {
-                        crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
-                    })
-                } else {
-                    let message = message.clone();
-                    Words::new(move || engine_error_notice(&message))
-                };
-                if message == crossfx_audio::AudioError::NoVirtualDevice.to_string() {
-                    self.alert(&text, alerts::Cause::NoMode);
-                } else if message == no_input {
-                    self.alert(&text, alerts::Cause::NoMicrophoneCable);
-                }
-                self.raise_notice(text);
-                // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
-                // page when the capture APO wording wasn't used; otherwise it opens the Audio
-                // input tab where both paths are chosen (1.2.1).
-                if needs_cable && self.cable_missing {
-                    self.state.notice_link = Some(if supported {
-                        NoticeLink::AudioInput
-                    } else {
-                        NoticeLink::VbCable
-                    });
-                }
+                self.say_engine_error(&message);
             }
             // Something that works but that the user should know — one Bluetooth headset on both
             // lanes, which drops its music to call quality (U9). Already translated.
@@ -1879,6 +1849,50 @@ impl App {
                 .then(|| self.unlisted_device(direction))
                 .flatten();
             self.state.set_unlisted(direction, unlisted);
+        }
+    }
+
+    /// Say the engine's error `message` in the window: what is missing, and the way to it.
+    pub(super) fn say_engine_error(&mut self, message: &str) {
+        // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
+        // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
+        if let Some(link) = self.e3_driver_link(message) {
+            let text = Words::new(|| tr(E3_DRIVER));
+            self.alert(&text, alerts::Cause::NoMode);
+            self.raise_notice(text);
+            self.state.notice_link = Some(link);
+            return;
+        }
+        // Looked at now, not at start: the user may have installed a cable since.
+        let needs_cable = needs_a_virtual_cable(message);
+        if needs_cable {
+            self.read_cables();
+        }
+        let no_input = crossfx_audio::AudioError::NoVirtualInputDevice.to_string();
+        let supported = self.capture_apo_supported();
+        let text = if self.cable_missing && message == no_input {
+            Words::new(move || {
+                crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
+            })
+        } else {
+            let message = message.to_owned();
+            Words::new(move || engine_error_notice(&message))
+        };
+        if message == crossfx_audio::AudioError::NoVirtualDevice.to_string() {
+            self.alert(&text, alerts::Cause::NoMode);
+        } else if message == no_input {
+            self.alert(&text, alerts::Cause::NoMicrophoneCable);
+        }
+        self.raise_notice(text);
+        // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
+        // page when the capture APO wording wasn't used; otherwise it opens the Audio
+        // input tab where both paths are chosen (1.2.1).
+        if needs_cable && self.cable_missing {
+            self.state.notice_link = Some(if supported {
+                NoticeLink::AudioInput
+            } else {
+                NoticeLink::VbCable
+            });
         }
     }
 
@@ -4435,6 +4449,7 @@ impl App {
             audio_input: None,
             apo_input_setup: false,
             apo_input_completion: false,
+            no_mode_due: None,
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(false),
             apo_status: None,

@@ -671,6 +671,79 @@ fn e3_offers_the_driver_where_crossfxs_setup_can_install_it_and_vb_cable_elsewhe
     }
 }
 
+/// The owner, 2026-12-27: a set-up of the APO restarted the audio service, and the window told them
+/// to install VB-CABLE.
+#[cfg(windows)]
+#[test]
+fn an_apo_that_only_waits_for_the_audio_service_sends_nobody_to_a_cable() {
+    let apo = |change: fn(&mut ApoFacts)| {
+        let mut facts = ApoFacts {
+            registration_present: true,
+            ..apo_not_set_up()
+        };
+        change(&mut facts);
+        resolved(
+            &AudioMode::Apo,
+            ModeFacts {
+                apo: facts,
+                ..ModeFacts::default()
+            },
+        )
+    };
+    use crate::app::modes::NO_MODE_WAIT;
+    use std::time::Instant;
+    let running = apo(|facts| facts.registered = true);
+    assert_eq!(running.effective, Some(Entry::Apo));
+    let error = || AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::NoVirtualDevice.to_string(),
+    };
+    let gone = |resolution: &Resolution| {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.read_cable_missing = || true;
+        tell(&mut a, resolution.clone());
+        a.drain_events();
+        a.receive(error());
+        assert_eq!(a.state.notification, None);
+        assert!(a.next_deadline().is_some(), "looked at again");
+        a
+    };
+    let later = |a: &mut App| a.poll_audio_at(Instant::now() + NO_MODE_WAIT * 2);
+    // Another notice may follow the APO's coming back; none of a cable.
+    let no_cable = |a: &mut App| {
+        let said = notices(&a.drain_events());
+        !said.iter().any(|said| said.contains("VB-CABLE"))
+    };
+    // The service went with every device, and is back.
+    let nothing_there = apo(|facts| facts.eligible_endpoints = 0);
+    let mut a = gone(&nothing_there);
+    tell(&mut a, running.clone());
+    later(&mut a);
+    assert!(no_cable(&mut a));
+    // Not back while the helper runs: its end is told of, not a cable.
+    let mut a = gone(&nothing_there);
+    a.apo_busy = true;
+    later(&mut a);
+    assert!(no_cable(&mut a));
+    // Not back at all.
+    a.apo_busy = false;
+    a.poll_audio_at(Instant::now() + NO_MODE_WAIT * 4);
+    assert_eq!(
+        a.state.notification.as_deref(),
+        Some("No virtual playback device: install VB-CABLE")
+    );
+    // A restart is what it waits for, said until the restart.
+    let mut a = gone(&apo(|facts| facts.restart_pending = true));
+    later(&mut a);
+    assert_eq!(
+        a.state.notification.as_deref(),
+        Some(crossfx_ui::modes::APO_REMEDY_RESTART_PENDING)
+    );
+    assert_eq!(a.state.notice_link, None);
+    tell(&mut a, running);
+    assert_eq!(a.state.notification, None);
+}
+
 #[test]
 fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
     // The selector design §7.9: both of E3's variants fit the Lite window's one-line strip, the

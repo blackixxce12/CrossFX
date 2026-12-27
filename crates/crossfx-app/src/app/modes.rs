@@ -26,6 +26,8 @@
 //! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
 //! and `--audio-mode` only saves the choice.
 
+use std::time::{Duration, Instant};
+
 use crossfx_core::apo::MIC_ON_CABLE;
 use crossfx_core::audio_mode::{
     A9, Entry, InputEntry, InputPath, InputReason, InputResolution, Reason, Resolution,
@@ -61,6 +63,10 @@ pub const INPUT_APO_NEEDS_SETUP_NOTE: &str = "Audio input APO is saved. Set it u
                                                Experimental > Audio input, where CrossFX asks for \
                                                confirmation and administrator permission; until \
                                                then the microphone is not processed by the APO.";
+
+/// How long the window waits for the APO to come back before it says that nothing can play: longer
+/// than the audio service takes to start again.
+pub(super) const NO_MODE_WAIT: Duration = Duration::from_secs(5);
 
 /// What N7 says for `resolution`: the explicit choice that cannot run and the entry CrossFX runs
 /// instead, or `None` — for `auto`, for a choice that runs, and where nothing runs at all, which is
@@ -839,6 +845,10 @@ impl App {
         let n7_before = self.audio_mode.as_ref().and_then(n7_of);
         let n7_now = n7_of(&resolution);
         let before = self.audio_mode.replace(resolution.clone());
+        if resolution.effective.is_some() {
+            self.no_mode_due = None;
+            self.take_down_the_notice(&Words::new(|| tr(modes::APO_REMEDY_RESTART_PENDING)));
+        }
         self.note_driver_offer_state(&resolution, latch_before);
         self.clear_apo_completion_when_resolved();
         if first {
@@ -939,6 +949,51 @@ impl App {
         (message == crossfx_audio::AudioError::NoVirtualDevice.to_string()
             && modes::e3_offers_the_driver(&resolution.facts, self.driver_original_running()))
         .then(|| self.driver_install_link(resolution.facts.crossfx_driver.edition))
+    }
+
+    /// Whether the engine's error `message` waits [`NO_MODE_WAIT`] before the window says it: no
+    /// device to play through, on a copy that can have the APO. The APO goes with the audio service
+    /// and is back moments after it, as at the end of a set-up, and a cable is no remedy then.
+    pub(super) fn hold_no_mode(&mut self, message: &str, now: Instant) -> bool {
+        let hold = message == crossfx_audio::AudioError::NoVirtualDevice.to_string()
+            && (self.apo_busy
+                || self
+                    .audio_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.facts.apo.installed));
+        if hold {
+            self.no_mode_due = Some(now + NO_MODE_WAIT);
+        }
+        hold
+    }
+
+    /// Say at `now` what [`Self::hold_no_mode`] held, if it is still so. A set-up that runs has its
+    /// own end to tell of.
+    pub(super) fn tend_no_mode(&mut self, now: Instant) {
+        if self.no_mode_due.is_none_or(|due| now < due) {
+            return;
+        }
+        if self.apo_busy {
+            self.no_mode_due = Some(now + NO_MODE_WAIT);
+            return;
+        }
+        self.no_mode_due = None;
+        let mode = self.audio_mode.as_ref();
+        if mode.is_some_and(|mode| mode.effective.is_some())
+            || !self
+                .settings
+                .lane_enabled(crossfx_core::DeviceDirection::Output)
+        {
+            return;
+        }
+        if mode.and_then(|mode| mode.facts.apo.reason()) == Some(Reason::RestartPending) {
+            // Set up already: a restart is all it wants.
+            let text = Words::new(|| tr(modes::APO_REMEDY_RESTART_PENDING));
+            self.alert(&text, super::alerts::Cause::NoMode);
+            self.raise_notice(text);
+            return;
+        }
+        self.say_engine_error(&crossfx_audio::AudioError::NoVirtualDevice.to_string());
     }
 
     /// Tell the stream the sound mode, if it changed since it last did.

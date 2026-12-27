@@ -31,6 +31,9 @@ whose entries keep the names of their time. The format follows
   prompt brought it back. It now stays and passes the voice through unchanged while it is not in
   use. It goes when you click **Remove APO…**, uninstall CrossFX, choose **Virtual cable** and the
   cable does carry the microphone, or when Windows cannot load it.
+- **No more advice to install VB-CABLE while the APO is only being started (Windows).** Setting the
+  effect up restarts the audio service, and for a moment the window said that there was no virtual
+  playback device. It now waits for the APO, and says so when all it needs is a restart.
 - **CrossFX says when the microphone is not processed yet (APO mode).** A program that had the
   microphone open before the processing was switched on goes on hearing it unprocessed until every
   program using the microphone has closed it. The Microphone page now says so, and `--status --json`

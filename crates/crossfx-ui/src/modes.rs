@@ -427,7 +427,7 @@ const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effe
                                      administrator permission and may restart the audio service.";
 const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
                                      Windows if it still does not load.";
-const APO_REMEDY_RESTART_PENDING: &str = "Restart Windows to finish setting up the effect, or \
+pub const APO_REMEDY_RESTART_PENDING: &str = "Restart Windows to finish setting up the effect, or \
                                           choose “Start now…” to restart the audio service now.";
 
 // The buttons of entry 1 and their tooltips (rev 4 R4-D42).
