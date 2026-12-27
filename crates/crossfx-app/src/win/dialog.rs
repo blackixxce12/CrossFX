@@ -11,7 +11,7 @@
 //! passed as [`Window`], a number that says nothing of whether it is still there: every call here
 //! fails on one that is not, and none reads through it.
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
@@ -121,7 +121,9 @@ fn can_draw_in(window: HWND, main: HWND) -> windows::core::Result<()> {
         let format = GetPixelFormat(on_main);
         ReleaseDC(Some(main), on_main);
         if format == 0 {
-            return Ok(());
+            // The context was made for the main window, so it has a format: asking for it failed.
+            let err = "the main window's pixel format is not to be had";
+            return Err(windows::core::Error::new(E_FAIL, err));
         }
         let on_window = GetDC(Some(window));
         let mut described = PIXELFORMATDESCRIPTOR::default();
@@ -494,6 +496,13 @@ pub(super) mod tests {
             wglMakeCurrent(on_main, context).expect("current");
 
             assert!(can_open(main));
+            assert_eq!(
+                (wglGetCurrentContext(), wglGetCurrentDC()),
+                (context, on_main)
+            );
+
+            // No format to give the new window: eframe would have none either.
+            assert!(can_draw_in(main.raw(), other_own.raw()).is_err());
             assert_eq!(
                 (wglGetCurrentContext(), wglGetCurrentDC()),
                 (context, on_main)
