@@ -51,6 +51,8 @@ pub struct Window {
     pub focused: bool,
     /// The window it is kept over, once CrossFX has said.
     pub owner: Option<ViewportId>,
+    /// The heights it had, in pixels, as it was to be kept in sight.
+    pub kept_in_sight: Vec<f32>,
     /// Every command it was sent and every change of its builder, oldest first, until
     /// [`Windows::take_commands`].
     pub commands: Vec<ViewportCommand>,
@@ -94,6 +96,7 @@ impl Window {
             minimised: false,
             focused: false,
             owner: None,
+            kept_in_sight: Vec::new(),
             commands: Vec::new(),
             deferred: Vec::new(),
             shapes: Vec::new(),
@@ -151,6 +154,12 @@ impl System for FakeSystem {
 
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
         self.desk.borrow_mut().window(id).owner = Some(owner);
+    }
+
+    fn keep_in_sight(&mut self, id: ViewportId) {
+        let mut desk = self.desk.borrow_mut();
+        let window = desk.window(id);
+        window.kept_in_sight.push(window.pixels.y);
     }
 
     fn focus(&mut self, id: ViewportId) {

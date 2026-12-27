@@ -77,6 +77,9 @@ pub trait System {
     fn adopt(&mut self, id: ViewportId, title: &str) -> bool;
     /// Keep `id` over `owner` from now on.
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId);
+    /// `id` has just grown, downwards as windows do: move it up by what of it is past the bottom of
+    /// its display.
+    fn keep_in_sight(&mut self, id: ViewportId);
     /// Turn the keyboard to `id`.
     fn focus(&mut self, id: ViewportId);
     /// The window `id` is about to go.
@@ -100,6 +103,8 @@ struct OwnWindow {
     /// The pixels to a point its size was last asked for at: the display's, and the main window's
     /// zoom.
     scale: Option<f32>,
+    /// The height it had when last seen, in points.
+    height: f32,
     /// The window it is over.
     owner: Option<ViewportId>,
 }
@@ -344,7 +349,7 @@ impl Shell<'_> {
                 // One pressed before the user has seen it is no answer to it.
                 self.windows.escape = false;
             }
-            self.windows.new_window(pane, covered)
+            self.windows.new_window(pane, size.y, covered)
         };
 
         let builder = ViewportBuilder::default()
@@ -459,6 +464,14 @@ impl Shell<'_> {
             return Drawn::Inside;
         }
         combo::set_popup_bounds(ctx, self.lists_hang_in);
+        // It has the size of its builder by now. One that grew while it was minimised is seen to
+        // here once it is back.
+        if size.y > window.height
+            && let Some(system) = &mut self.windows.system
+        {
+            system.keep_in_sight(id);
+        }
+        window.height = size.y;
         self.windows.drawn.push(window);
         Drawn::InWindow
     }
@@ -513,7 +526,7 @@ impl Shell<'_> {
 
 impl OwnWindows {
     /// A window for `pane`, which does not take the focus when another is to stand over it.
-    fn new_window(&mut self, pane: Pane, covered: bool) -> OwnWindow {
+    fn new_window(&mut self, pane: Pane, height: f32, covered: bool) -> OwnWindow {
         self.made += 1;
         let made_as = format!("{} {}-{}", identity::PRODUCT, std::process::id(), self.made);
         OwnWindow {
@@ -524,6 +537,7 @@ impl OwnWindows {
             adopted: None,
             shown: None,
             scale: None,
+            height,
             owner: None,
         }
     }
@@ -576,6 +590,12 @@ impl System for Win32 {
     fn set_owner(&mut self, id: ViewportId, owner: ViewportId) {
         if let (Some(window), Some(owner)) = (self.window(id), self.window(owner)) {
             crossfx_app::win::dialog::set_owner(window, owner);
+        }
+    }
+
+    fn keep_in_sight(&mut self, id: ViewportId) {
+        if let Some(window) = self.window(id) {
+            crossfx_app::win::dialog::keep_in_sight(window);
         }
     }
 

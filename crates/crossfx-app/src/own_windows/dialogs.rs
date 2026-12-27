@@ -890,6 +890,8 @@ fn a_window_is_of_its_pages_size_and_of_the_main_windows_zoom() {
         assert_eq!(size(windows, id), large, "taller for the result");
         windows.frame(shell);
         assert_eq!(size(windows, id), small, "and back");
+        let kept = || windows.window(id).expect("there").kept_in_sight;
+        assert_eq!(kept(), [large.y], "once, with the size it grew to");
         windows.ctx.set_zoom_factor(1.5);
         // The shell itself would set the zoom back: nothing has made its window larger.
         for _ in 0..3 {
@@ -901,6 +903,39 @@ fn a_window_is_of_its_pages_size_and_of_the_main_windows_zoom() {
         windows.frame(&mut Showing(shell, shown));
         assert_eq!(windows.take_commands(id), [], "asked for once");
     });
+}
+
+/// Its buttons are along the bottom, and it grows downwards, off the display if it was low on it.
+#[test]
+fn a_window_that_grew_is_kept_in_sight_and_one_that_did_so_minimised_once_it_is_back() {
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, true);
+            }
+            let id = bring_up(shell, windows, Pane::Calibration);
+            let kept = || windows.window(id).expect("there").kept_in_sight;
+            assert!(kept().is_empty(), "put in its place as it was made");
+            let shown = shell.calibration.clone().expect("open");
+            let result = CalibrationView {
+                phase: CalibrationPhase::Result,
+                ..shown.clone()
+            };
+            let large = result.window_size().y;
+            shell.minimised = true;
+            windows.frame(&mut Showing(shell, result.clone()));
+            windows.frame(&mut Showing(shell, result.clone()));
+            assert!(kept().is_empty(), "it is nowhere");
+            shell.minimised = false;
+            for _ in 0..3 {
+                windows.frame(&mut Showing(shell, result.clone()));
+            }
+            assert_eq!(kept(), [large]);
+            windows.frame(&mut Showing(shell, shown));
+            windows.frame(&mut Showing(shell, result));
+            assert_eq!(kept(), [large, large], "each time it grows");
+        });
+    }
 }
 
 /// The shell with nothing but the microphone's calibration, which has come to this.

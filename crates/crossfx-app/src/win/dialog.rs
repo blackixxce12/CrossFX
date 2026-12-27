@@ -149,7 +149,7 @@ fn can_draw_in(window: HWND, main: HWND) -> windows::core::Result<()> {
 /// no frame of Windows', and in the middle of `main`, whole on its display. `None` when there is no
 /// such window.
 ///
-/// Its place is set here and never again.
+/// Its place is set here, and changed afterwards only by [`keep_in_sight`].
 #[must_use]
 pub fn adopt(title: &str, main: Window) -> Option<Window> {
     let title = wide(title);
@@ -207,15 +207,11 @@ fn place(window: HWND, main: HWND) {
             // It has no place to be in the middle of.
             return;
         }
-        let mut display = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..MONITORINFO::default()
-        };
-        let monitor = MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST);
         let mut over = RECT::default();
-        if !GetMonitorInfoW(monitor, &raw mut display).as_bool()
-            || GetWindowRect(main, &raw mut over).is_err()
-        {
+        let Some(work) = work_area(main) else {
+            return;
+        };
+        if GetWindowRect(main, &raw mut over).is_err() {
             return;
         }
         // Twice: on a display of another scale the window takes another size as it arrives.
@@ -228,7 +224,7 @@ fn place(window: HWND, main: HWND) {
                 cx: own.right - own.left,
                 cy: own.bottom - own.top,
             };
-            let at = middle(&over, size, &display.rcWork);
+            let at = middle(&over, size, &work);
             let _ = SetWindowPos(
                 window,
                 None,
@@ -240,6 +236,50 @@ fn place(window: HWND, main: HWND) {
             );
         }
     }
+}
+
+/// What the taskbar leaves of the display `window` is on, or most of it.
+fn work_area(window: HWND) -> Option<RECT> {
+    let mut display = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: plain queries, the second into a local that says how large it is.
+    let told = unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &raw mut display).as_bool()
+    };
+    told.then_some(display.rcWork)
+}
+
+/// Move `window`, which has just grown downwards, up until its bottom is inside the display it is
+/// on, or its title bar at the top of it: the buttons of a dialog are along its bottom. One that is
+/// inside already stays where the user has it.
+pub fn keep_in_sight(window: Window) {
+    let window = window.raw();
+    let Some(work) = work_area(window) else {
+        return;
+    };
+    let mut own = RECT::default();
+    // SAFETY: a plain query into a local, and a move of a window of this thread's.
+    unsafe {
+        if GetWindowRect(window, &raw mut own).is_err() {
+            return;
+        }
+        let top = raised(&own, &work);
+        if top < own.top {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            let _ = SetWindowPos(window, None, own.left, top, 0, 0, flags);
+        }
+    }
+}
+
+/// Where the top of a window at `own` has to be for its bottom to be inside `work`, or for its title
+/// bar to be if it is taller than that.
+fn raised(own: &RECT, work: &RECT) -> i32 {
+    own.top
+        .min(work.bottom - (own.bottom - own.top))
+        .max(work.top)
 }
 
 /// Where a window of `size` goes to be in the middle of `over` and inside `work`; one larger than
@@ -427,16 +467,7 @@ pub(super) mod tests {
         };
         plain();
         assert_eq!(window.inner_size(), winit::dpi::PhysicalSize::new(460, 229));
-        // SAFETY: plain queries into a local.
-        let work = unsafe {
-            let mut display = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..MONITORINFO::default()
-            };
-            let monitor = MonitorFromWindow(main.raw(), MONITOR_DEFAULTTONEAREST);
-            assert!(GetMonitorInfoW(monitor, &raw mut display).as_bool());
-            display.rcWork
-        };
+        let work = work_area(main.raw()).expect("its display");
         let at = rect(own);
         let middle = middle(&rect(main), SIZE { cx: 460, cy: 229 }, &work);
         assert_eq!((at.left, at.top), (middle.x, middle.y));
@@ -449,6 +480,21 @@ pub(super) mod tests {
         plain();
         assert_eq!(window.inner_size(), winit::dpi::PhysicalSize::new(500, 300));
         assert!(!is_program_active(), "nothing here is shown");
+
+        // It grows at the bottom of the display, and in the middle of it.
+        for (top, wanted) in [
+            (work.bottom - 300, work.bottom - 400),
+            (work.top + 20, work.top + 20),
+        ] {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(work.left + 30, top));
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(500, 400));
+            assert_eq!(rect(own).bottom, top + 400, "downwards");
+            keep_in_sight(own);
+            let now = rect(own);
+            assert_eq!((now.left, now.top), (work.left + 30, wanted));
+            assert_eq!((now.right - now.left, now.bottom - now.top), (500, 400));
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(500, 300));
+        }
         drop(window);
         dispatch();
         assert!(!there(own));
@@ -605,5 +651,28 @@ pub(super) mod tests {
         assert_eq!(at(of(1800, 900, 2800, 1500), size), (1520, 840));
         // Larger than the display: its top left corner is in sight.
         assert_eq!(at(work, SIZE { cx: 3000, cy: 2000 }), (0, 0));
+    }
+
+    #[test]
+    fn a_window_that_grew_goes_up_by_what_is_out_of_sight_and_never_down() {
+        let work = RECT {
+            left: 0,
+            top: 30,
+            right: 1920,
+            bottom: 1040,
+        };
+        let raised = |top, bottom| {
+            let own = RECT {
+                left: 10,
+                top,
+                right: 400,
+                bottom,
+            };
+            raised(&own, &work)
+        };
+        assert_eq!(raised(700, 1110), 630);
+        assert_eq!(raised(630, 1040), 630, "all of it is inside");
+        assert_eq!(raised(100, 500), 100);
+        assert_eq!(raised(100, 1500), 30, "taller than the display");
     }
 }
