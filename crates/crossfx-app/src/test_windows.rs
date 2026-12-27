@@ -1,0 +1,573 @@
+//! Windows for the tests of what CrossFX shows in windows of its own (design of 1.3.1, «Тесты»).
+//!
+//! egui hands a child window to its integration through
+//! [`Context::set_immediate_viewport_renderer`]. [`Windows`] is that integration without a screen:
+//! it keeps a [`Window`] for each, gives every one its own input, and carries out the commands sent
+//! to them in the order eframe's glow integration does (0.38: `run_ui_and_paint`,
+//! `render_immediate_viewport`, `handle_viewport_output`). What eframe does late is late here too:
+//!
+//! - a child's [`ViewportInfo`], its focus among the rest, is read anew only as that child is
+//!   drawn, so the root sees it as the frame before left it;
+//! - commands are carried out once the root's pass is over, the ones to a child as well;
+//! - with the root minimised and no other window up, only [`eframe::App::logic`] runs, and the
+//!   root's input waits.
+//!
+//! What a window manager adds is the test's to say: showing a window gives it no focus here, and a
+//! window that goes takes none of those over it along. egui's own way of doing without child
+//! windows (`embed_viewports`) would not do: it adds a frame of its own, and the input stays the
+//! root's.
+
+use eframe::egui::{
+    self, Context, Event, FullOutput, ImmediateViewport, Pos2, RawInput, Rect, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, epaint,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// One window, as the last frame left it.
+#[derive(Clone)]
+pub struct Window {
+    pub id: ViewportId,
+    /// The window it was shown from; the root is its own.
+    pub parent: ViewportId,
+    /// What it was last asked to be.
+    pub builder: ViewportBuilder,
+    /// The inner size in the display's pixels.
+    pub pixels: Vec2,
+    /// The scale of the display it is on.
+    pub scale: f32,
+    pub visible: bool,
+    pub minimised: bool,
+    pub focused: bool,
+    /// Every command it was sent and every change of its builder, oldest first, until
+    /// [`Windows::take_commands`].
+    pub commands: Vec<ViewportCommand>,
+    /// What its last frame painted.
+    pub shapes: Vec<epaint::ClippedShape>,
+    /// How many frames it has drawn.
+    pub frames: usize,
+    /// What egui was last told of it.
+    info: ViewportInfo,
+    /// The input of its next frame.
+    events: Vec<Event>,
+}
+
+impl Window {
+    fn new(id: ViewportId, parent: ViewportId, builder: ViewportBuilder, scale: f32) -> Self {
+        Self {
+            id,
+            parent,
+            pixels: Vec2::ZERO,
+            scale,
+            visible: builder.visible.unwrap_or(true),
+            builder,
+            minimised: false,
+            focused: false,
+            commands: Vec::new(),
+            shapes: Vec::new(),
+            frames: 0,
+            info: ViewportInfo::default(),
+            events: Vec::new(),
+        }
+    }
+}
+
+/// The windows there are, the root first and then in the order they were created.
+struct Desk {
+    windows: Vec<Window>,
+    created: Vec<ViewportId>,
+    time: f64,
+}
+
+/// The integration: see the module docs.
+pub struct Windows {
+    pub ctx: Context,
+    desk: Rc<RefCell<Desk>>,
+}
+
+impl Windows {
+    /// A root window of `size`, in points, on a display of scale 1, with the focus. It serves this
+    /// thread's contexts from now on, in place of any made before.
+    pub fn new(size: Vec2) -> Self {
+        let ctx = Context::default();
+        ctx.set_fonts(crossfx_ui::theme::font_definitions());
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx.set_embed_viewports(false);
+        let mut root = Window::new(
+            ViewportId::ROOT,
+            ViewportId::ROOT,
+            ViewportBuilder::default(),
+            1.0,
+        );
+        root.pixels = size;
+        root.focused = true;
+        let desk = Rc::new(RefCell::new(Desk {
+            windows: vec![root],
+            created: Vec::new(),
+            time: 0.0,
+        }));
+        let shown = Rc::clone(&desk);
+        Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            show_child(ctx, &shown, viewport);
+        });
+        Self { ctx, desk }
+    }
+
+    /// One frame of the program: `app`'s logic and the root's ui, and in it every child it shows.
+    pub fn frame(&self, app: &mut dyn eframe::App) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut input, shows) = {
+            let mut desk = self.desk.borrow_mut();
+            desk.time += 1.0 / 60.0;
+            let input = desk.input(&self.ctx, ViewportId::ROOT);
+            let up = |window: &Window| window.info.minimized != Some(true);
+            (input, desk.windows.iter().any(up))
+        };
+        app.raw_input_hook(&self.ctx, &mut input);
+        if shows {
+            let output = self.ctx.run_ui(input, |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            });
+            self.desk
+                .borrow_mut()
+                .finish(&self.ctx, ViewportId::ROOT, output);
+        } else {
+            let output = self.ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+            let mut desk = self.desk.borrow_mut();
+            let root = desk.window(ViewportId::ROOT);
+            root.events = input.events;
+            root.info.events.clear();
+            for (id, commands) in output.viewport_commands {
+                desk.carry_out(&self.ctx, id, commands);
+            }
+        }
+    }
+
+    /// Give `id` alone `events`, for its next frame.
+    pub fn give(&self, id: ViewportId, events: impl IntoIterator<Item = Event>) {
+        self.desk.borrow_mut().window(id).events.extend(events);
+    }
+
+    /// Move to `at` in `id`, press and let go, a frame of `app` for each; `at` is in that window's
+    /// own points.
+    pub fn click(&self, app: &mut dyn eframe::App, id: ViewportId, at: Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(at),
+            Event::PointerMoved(at),
+            button(true),
+            button(false),
+        ] {
+            // The click may have closed the window it is in.
+            if self.window(id).is_some() {
+                self.give(id, [event]);
+            }
+            self.frame(app);
+        }
+    }
+
+    /// The user turns to `id`, or with `None` to another program.
+    pub fn focus(&self, id: Option<ViewportId>) {
+        self.desk.borrow_mut().focus(id);
+    }
+
+    /// The system asks `id` to close: Alt+F4, the taskbar.
+    pub fn close(&self, id: ViewportId) {
+        let mut desk = self.desk.borrow_mut();
+        desk.window(id).info.events.push(ViewportEvent::Close);
+    }
+
+    /// The user minimises `id`, or brings it back.
+    pub fn minimise(&self, id: ViewportId, minimised: bool) {
+        self.desk.borrow_mut().window(id).minimised = minimised;
+    }
+
+    /// `id` goes to a display of scale `scale`; Windows scales the window with it.
+    pub fn set_scale(&self, id: ViewportId, scale: f32) {
+        let mut desk = self.desk.borrow_mut();
+        let window = desk.window(id);
+        window.pixels = (window.pixels * scale / window.scale).round();
+        window.scale = scale;
+    }
+
+    /// The child windows there are, in the order they were created.
+    pub fn children(&self) -> Vec<ViewportId> {
+        let desk = self.desk.borrow();
+        desk.windows[1..].iter().map(|window| window.id).collect()
+    }
+
+    /// Every creation of a child window so far; one created anew is there twice.
+    pub fn created(&self) -> Vec<ViewportId> {
+        self.desk.borrow().created.clone()
+    }
+
+    /// `id` as it is now, if there is such a window.
+    pub fn window(&self, id: ViewportId) -> Option<Window> {
+        let desk = self.desk.borrow();
+        desk.windows.iter().find(|window| window.id == id).cloned()
+    }
+
+    /// The commands `id` was sent since this was last asked.
+    pub fn take_commands(&self, id: ViewportId) -> Vec<ViewportCommand> {
+        std::mem::take(&mut self.desk.borrow_mut().window(id).commands)
+    }
+}
+
+/// `render_immediate_viewport`. The desk is not borrowed while the ui runs: it may show another.
+fn show_child(ctx: &Context, desk: &RefCell<Desk>, viewport: ImmediateViewport<'_>) {
+    let ImmediateViewport {
+        ids,
+        builder,
+        mut viewport_ui_cb,
+    } = viewport;
+    let input = {
+        let mut desk = desk.borrow_mut();
+        desk.create_or_change(ctx, ids.this, ids.parent, builder);
+        desk.input(ctx, ids.this)
+    };
+    let output = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+    desk.borrow_mut().finish(ctx, ids.this, output);
+}
+
+impl Desk {
+    fn window(&mut self, id: ViewportId) -> &mut Window {
+        self.windows
+            .iter_mut()
+            .find(|window| window.id == id)
+            .unwrap_or_else(|| panic!("there is no window {id:?}"))
+    }
+
+    fn create_or_change(
+        &mut self,
+        ctx: &Context,
+        id: ViewportId,
+        parent: ViewportId,
+        builder: ViewportBuilder,
+    ) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+            window.parent = parent;
+            let (changes, anew) = window.builder.patch(builder.clone());
+            if !anew {
+                return self.carry_out(ctx, id, changes);
+            }
+            self.windows.retain(|window| window.id != id);
+        }
+        let scale = self.window(parent).scale;
+        let mut window = Window::new(id, parent, builder, scale);
+        let size = window.builder.inner_size.unwrap_or(Vec2::splat(800.0));
+        window.pixels = (size * ctx.zoom_factor() * scale).round();
+        self.windows.push(window);
+        self.created.push(id);
+    }
+
+    /// `update_viewport_info` and `take_egui_input`.
+    fn input(&mut self, ctx: &Context, id: ViewportId) -> RawInput {
+        let time = self.time;
+        let window = self.window(id);
+        // A minimised window has no size on Windows.
+        let rect = (!window.minimised).then(|| {
+            let points = window.pixels / (window.scale * ctx.zoom_factor());
+            Rect::from_min_size(Pos2::ZERO, points)
+        });
+        let info = &mut window.info;
+        info.parent = Some(window.parent);
+        info.title = window.builder.title.clone();
+        info.native_pixels_per_point = Some(window.scale);
+        info.inner_rect = rect;
+        info.outer_rect = rect;
+        info.minimized = Some(window.minimised);
+        info.focused = Some(window.focused);
+        let input = RawInput {
+            viewport_id: id,
+            screen_rect: rect,
+            time: Some(time),
+            focused: window.focused,
+            events: std::mem::take(&mut window.events),
+            ..RawInput::default()
+        };
+        RawInput {
+            viewports: self
+                .windows
+                .iter()
+                .map(|window| (window.id, window.info.clone()))
+                .collect(),
+            ..input
+        }
+    }
+
+    fn finish(&mut self, ctx: &Context, id: ViewportId, mut output: FullOutput) {
+        let window = self.window(id);
+        window.info.events.clear();
+        window.frames += 1;
+        window.shapes = std::mem::take(&mut output.shapes);
+        let left = std::mem::take(&mut output.viewport_output);
+        output.drop_without_applying_deltas();
+        self.windows.retain(|window| left.contains_key(&window.id));
+        for (id, viewport) in left {
+            self.carry_out(ctx, id, viewport.commands);
+        }
+    }
+
+    /// `process_viewport_commands`: those that change what is kept here; the rest is only noted.
+    fn carry_out(&mut self, ctx: &Context, id: ViewportId, commands: Vec<ViewportCommand>) {
+        for command in commands {
+            if command == ViewportCommand::Focus {
+                self.focus(Some(id));
+            }
+            let window = self.window(id);
+            match &command {
+                ViewportCommand::Visible(visible) => window.visible = *visible,
+                ViewportCommand::Minimized(minimised) => {
+                    window.minimised = *minimised;
+                    window.info.minimized = Some(*minimised);
+                }
+                ViewportCommand::InnerSize(size) => {
+                    window.pixels = (*size * ctx.zoom_factor() * window.scale).round();
+                }
+                ViewportCommand::Close => window.info.events.push(ViewportEvent::Close),
+                _ => {}
+            }
+            window.commands.push(command);
+        }
+    }
+
+    fn focus(&mut self, id: Option<ViewportId>) {
+        for window in &mut self.windows {
+            let focused = Some(window.id) == id;
+            if focused != window.focused {
+                window.focused = focused;
+                window.events.push(Event::WindowFocused(focused));
+            }
+        }
+    }
+}
+
+mod tests {
+    use super::*;
+    use egui::{Key, Ui, ViewportClass, vec2};
+
+    /// A program that draws with a closure.
+    struct Drawn<F>(F);
+
+    impl<F: FnMut(&mut Ui)> eframe::App for Drawn<F> {
+        fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+            (self.0)(ui);
+        }
+    }
+
+    const ROOT: ViewportId = ViewportId::ROOT;
+    const SIZE: Vec2 = vec2(400.0, 300.0);
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn child(name: &str) -> (ViewportId, ViewportBuilder) {
+        let builder = ViewportBuilder::default().with_title(name);
+        (ViewportId::from_hash_of(name), builder)
+    }
+
+    #[test]
+    fn each_window_has_the_input_it_was_given_and_no_other() {
+        let windows = Windows::new(SIZE);
+        let (first, first_builder) = child("first");
+        let (second, second_builder) = child("second");
+        let mut seen: Vec<(ViewportId, Key)> = Vec::new();
+        let mut clicked = [0; 3];
+        let mut app = Drawn(|ui: &mut Ui| {
+            let mut draw = |ui: &mut Ui, n: usize| {
+                let id = ui.ctx().viewport_id();
+                seen.extend(ui.input(|input| {
+                    input.events.iter().find_map(|event| match event {
+                        Event::Key { key, .. } => Some((id, *key)),
+                        _ => None,
+                    })
+                }));
+                let button = Rect::from_min_size(Pos2::ZERO, vec2(50.0, 50.0));
+                let button = ui.interact(button, egui::Id::unique("button"), egui::Sense::click());
+                clicked[n] += usize::from(button.clicked());
+            };
+            draw(ui, 0);
+            let ctx = ui.ctx().clone();
+            for (n, id, builder) in [(1, first, &first_builder), (2, second, &second_builder)] {
+                ctx.show_viewport_immediate(id, builder.clone(), |ui, class| {
+                    assert!(class == ViewportClass::Immediate, "not embedded");
+                    draw(ui, n);
+                });
+            }
+        });
+        windows.frame(&mut app);
+        windows.give(second, [key(Key::Escape)]);
+        windows.give(ROOT, [key(Key::Space)]);
+        windows.frame(&mut app);
+        windows.frame(&mut app);
+        windows.click(&mut app, first, Pos2::new(10.0, 10.0));
+        assert_eq!(seen, [(ROOT, Key::Space), (second, Key::Escape)]);
+        assert_eq!(clicked, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_window_is_what_its_builder_and_its_commands_make_it_until_it_is_shown_no_more() {
+        let windows = Windows::new(SIZE);
+        let (id, builder) = child("dialog");
+        let (inner, inner_builder) = child("over it");
+        let open = std::cell::Cell::new(true);
+        let size = std::cell::Cell::new(vec2(100.0, 50.0));
+        let sent = RefCell::new(vec![ViewportCommand::Visible(true)]);
+        let mut app = Drawn(|ui: &mut Ui| {
+            if !open.get() {
+                return;
+            }
+            let builder = builder
+                .clone()
+                .with_visible(false)
+                .with_inner_size(size.get());
+            ui.ctx().show_viewport_immediate(id, builder, |ui, _| {
+                for command in sent.take() {
+                    ui.ctx().send_viewport_cmd(command);
+                }
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0.0, egui::Color32::RED);
+                ui.ctx()
+                    .show_viewport_immediate(inner, inner_builder.clone(), |_, _| {});
+            });
+        });
+        windows.set_scale(ROOT, 1.5);
+        windows.frame(&mut app);
+        assert_eq!(windows.children(), [id, inner]);
+        let window = windows.window(id).expect("shown");
+        assert_eq!((window.parent, window.frames), (ROOT, 1));
+        assert_eq!(window.builder.title.as_deref(), Some("dialog"));
+        assert_eq!(window.pixels, vec2(150.0, 75.0));
+        assert!(window.visible, "by the command, not by the builder");
+        assert_eq!(window.shapes.len(), 1);
+        assert_eq!(windows.window(inner).expect("shown").parent, id);
+        let theme = ViewportCommand::SetTheme(egui::SystemTheme::SystemDefault);
+        assert_eq!(
+            windows.take_commands(id),
+            [ViewportCommand::Visible(true), theme],
+            "egui tells every new window its theme"
+        );
+
+        // A new size in the builder is a command, and no new window.
+        size.set(vec2(200.0, 50.0));
+        windows.frame(&mut app);
+        assert_eq!(windows.window(id).expect("shown").pixels.x, 300.0);
+        assert_eq!(
+            windows.take_commands(id),
+            [ViewportCommand::InnerSize(size.get())]
+        );
+        windows.set_scale(id, 1.0);
+        assert_eq!(windows.window(id).expect("shown").pixels.x, 200.0);
+        assert_eq!(windows.created(), [id, inner]);
+
+        // egui itself keeps a window shown from another one a frame longer than that one.
+        open.set(false);
+        windows.frame(&mut app);
+        assert_eq!(windows.children(), [inner]);
+        windows.frame(&mut app);
+        assert!(windows.children().is_empty());
+        open.set(true);
+        windows.frame(&mut app);
+        assert_eq!(windows.created(), [id, inner, id, inner]);
+    }
+
+    #[test]
+    fn the_root_hears_of_a_childs_focus_a_frame_late_and_a_close_is_asked_once() {
+        let windows = Windows::new(SIZE);
+        let (id, builder) = child("dialog");
+        let mut root_saw = Vec::new();
+        let mut asked_to_close = Vec::new();
+        let mut app = Drawn(|ui: &mut Ui| {
+            let ctx = ui.ctx().clone();
+            let focused = |id| ctx.input(|input| input.raw.viewports[&id].focused);
+            if ctx.input(|input| input.raw.viewports.contains_key(&id)) {
+                root_saw.push((focused(ROOT), focused(id)));
+            }
+            ctx.show_viewport_immediate(id, builder.clone(), |ui, _| {
+                asked_to_close.push(ui.input(|input| input.viewport().close_requested()));
+            });
+        });
+        windows.frame(&mut app);
+        windows.focus(Some(id));
+        windows.frame(&mut app);
+        windows.close(id);
+        windows.frame(&mut app);
+        windows.focus(None);
+        windows.frame(&mut app);
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(root_saw, [(no, no), (no, yes), (no, yes)]);
+        assert_eq!(asked_to_close, [false, false, true, false]);
+    }
+
+    #[test]
+    fn a_minimised_root_runs_its_logic_alone_unless_a_child_is_up() {
+        #[derive(Default)]
+        struct Counted {
+            logic: usize,
+            ui: usize,
+            keys: usize,
+            child: bool,
+        }
+        impl eframe::App for Counted {
+            fn logic(&mut self, _: &Context, _: &mut eframe::Frame) {
+                self.logic += 1;
+            }
+            fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+                self.ui += 1;
+                self.keys += ui.input(|input| input.events.len());
+                if self.child {
+                    let (id, builder) = child("dialog");
+                    (ui.ctx()).show_viewport_immediate(id, builder, |_, _| {});
+                }
+            }
+        }
+        let windows = Windows::new(SIZE);
+        let mut app = Counted::default();
+        windows.frame(&mut app);
+        windows.minimise(ROOT, true);
+        windows.give(ROOT, [key(Key::Space)]);
+        windows.frame(&mut app);
+        assert_eq!((app.logic, app.ui, app.keys), (2, 1, 0));
+        windows.minimise(ROOT, false);
+        app.child = true;
+        windows.frame(&mut app);
+        assert_eq!((app.logic, app.ui, app.keys), (3, 2, 1), "the key waited");
+        windows.minimise(ROOT, true);
+        windows.frame(&mut app);
+        assert_eq!((app.logic, app.ui), (4, 3));
+    }
+
+    #[test]
+    fn the_shell_runs_whole_frames_here_and_keeps_its_panes_in_the_one_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = crate::calibration_tests::runtime(dir.path(), false);
+        let palette = crossfx_ui::Palette::new(crossfx_core::ThemeMode::Dark);
+        let mut shell = crate::Shell::new(&mut rt, palette);
+        let windows = Windows::new(SIZE);
+        shell.open_settings();
+        shell.confirm = Some(crate::Confirm::ResetPresets);
+        for _ in 0..3 {
+            windows.frame(&mut shell);
+        }
+        assert!(windows.children().is_empty());
+        let size = shell.surface_size(1.0);
+        assert_eq!(windows.window(ROOT).expect("the root").pixels, size.round());
+        // A key goes the whole way: the question on top has it.
+        windows.give(ROOT, [key(Key::Escape)]);
+        windows.frame(&mut shell);
+        assert!(shell.confirm.is_none() && shell.settings.is_some());
+    }
+}

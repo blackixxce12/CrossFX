@@ -156,6 +156,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod test_windows;
+
 /// What ends CrossFX from outside, as the tray's Exit: the signal thread's handle on Linux, the
 /// console and session watcher on Windows. Closed last on the way out ([`Runtime::shutdown`]).
 #[cfg(target_os = "linux")]
