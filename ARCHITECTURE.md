@@ -665,7 +665,10 @@ when the output the user hears is one of them (the main default, or the output l
 that default is virtual), or when none is left that did not fail; another output that is set up is
 processed again once it is chosen, and the sound is never moved to it. For the same reason an output
 that has our context key and no longer lists our CLSID, which is how path U leaves one, reads
-`not_set_up` while it is the one heard, at a later start too, even if others are set up.
+`not_set_up` while it is the one heard, at a later start too, even if others are set up. While there
+is such a failure or such an output, so does an output that the effect was never set up on, unless
+the user's pick has the effect: a lane processes its sound, which APO mode would pass by without a
+word. With no failure, APO mode does pass it by.
 
 **Between APO mode and a lane the sound stays on its output.** The mode is judged by the output that
 is heard, so if the change of mode moved the sound, it could undo itself, and so on every few
@@ -673,10 +676,11 @@ seconds. Entering APO mode, the lane therefore gives the default back to the out
 not to the user's last pick (`Lane::give_back_to`); only where that output has no effect and the
 pick has one does the default go on to the pick. Leaving it, the lane's rules find the output the
 effect ran on as the device the lane is on, whatever is ranked above it
-(`Engine::leave_the_lane_where_the_effect_ran`). Two things still move the sound: a device that went,
-whose place the rules fill, and the user. A pick of an output the effect failed on or has gone from,
-in CrossFX or in Windows' settings, ends the mode and the lane goes there, with a ranking too. At a
-start the lane chooses by the ranking or the saved device, as in every other mode.
+(`Engine::leave_the_lane_where_the_effect_ran`). Three things still move the sound: a device that
+went, whose place the rules fill; without a ranking, the user's pick that is back; and the user. A
+pick of an output the effect failed on or has gone from, or after either of one it was never set up
+on, in CrossFX or in Windows' settings, ends the mode and the lane goes there, with a ranking too. At
+a start the lane chooses by the ranking or the saved device, as in every other mode.
 
 **The capture effect (the microphone's APO).** The capture object is a second COM class in
 `crossfx-apo` (`capture.rs`, `capture_shell.rs`), with non-delegating inner/outer `IUnknown`,

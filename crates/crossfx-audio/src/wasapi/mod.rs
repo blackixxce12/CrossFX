@@ -3638,12 +3638,23 @@ impl<S: System> Engine<S> {
             )
     }
 
-    /// Whether APO mode would end, were the output `id` the one the user hears: the effect failed
-    /// there or has gone from it, and the mode runs on another.
+    /// Whether APO mode would end, were the output `id` the user's pick and the one they hear: the
+    /// mode runs on another, and the effect failed on `id`, has gone from it, or was never set up
+    /// there and has failed on some output or gone from one ([`Self::apply_apo_probe`]).
     fn apo_ends_on(&self, id: &str) -> bool {
         self.apo_effective()
-            && (self.apo_load_failed.contains(id)
-                || self.apo_dropped.iter().any(|dropped| dropped == id))
+            && !(self.apo_load_failed.is_empty() && self.apo_dropped.is_empty())
+            && self.is_without_the_effect(id)
+    }
+
+    /// Whether the effect is set up on the output `id`, and has not failed there.
+    fn is_set_up(&self, id: &str) -> bool {
+        self.apo_registered.iter().any(|set_up| set_up == id)
+    }
+
+    /// Whether `id` is a real output, there to play to, that the effect does not work on.
+    fn is_without_the_effect(&self, id: &str) -> bool {
+        !self.is_set_up(id) && !self.is_cable(id) && self.is_listed(DeviceDirection::Output, id)
     }
 
     /// Whether a fault of the registration read in `probe`, which may be a moment's, is left without
@@ -3724,6 +3735,17 @@ impl<S: System> Engine<S> {
         facts.registered = (facts.registered || outlasted)
             && !self.apo_registered.is_empty()
             && !heard(&probe.dropped);
+        // Once the effect has failed on an output or gone from one, an output it was never set up
+        // on is a lane's too: APO mode would leave its sound unprocessed, and nothing would say so.
+        // Unless the user's pick has the effect: the mode takes the sound there.
+        if !(self.apo_load_failed.is_empty() && probe.dropped.is_empty())
+            && self
+                .heard_output()
+                .is_some_and(|heard| self.is_without_the_effect(heard))
+            && !self.is_set_up(&self.memory.get(DeviceDirection::Output).user_selected)
+        {
+            facts.registered = false;
+        }
         // A fault in the keys of an output that is not heard says nothing of the one that is.
         facts.load_failed = self.apo_load_failed()
             || fault.is_some_and(|(everywhere, ids)| {
@@ -4106,7 +4128,13 @@ impl<S: System> Engine<S> {
             return;
         };
         let memory = self.memory.get_mut(direction);
-        if self.lanes.output.target.as_ref() != Some(&heard) && memory.user_selected != heard {
+        let gone = self
+            .lanes
+            .output
+            .target
+            .as_ref()
+            .is_none_or(|target| !self.endpoints.iter().any(|endpoint| endpoint.id == *target));
+        if gone && memory.user_selected != heard {
             return;
         }
         memory.most_recent_playback = heard;
@@ -4961,6 +4989,8 @@ impl<S: System> Engine<S> {
             for role in [Role::Console, Role::Multimedia] {
                 self.write_default(DeviceDirection::Output, &node_name, role);
             }
+            let memory = self.memory.get_mut(DeviceDirection::Output);
+            memory.user_selected.clone_from(&node_name);
             self.reprobe_apo_facts(now);
             self.resolve_mode();
         }

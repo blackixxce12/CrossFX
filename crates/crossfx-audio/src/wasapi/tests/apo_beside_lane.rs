@@ -354,23 +354,129 @@ fn an_output_without_the_effect_ranked_first_does_not_go_back_and_forth_with_a_f
     plug_in(&mut h, m, false);
     let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
     assert_eq!(outputs, [m.id.as_str()]);
-    assert!(modes.len() <= 2, "{modes:?}");
+    assert_eq!(modes, [CABLE]);
+    assert!(is_processed(&mut h));
 }
 
 /// APO mode chosen while the lane plays to an output without the effect: the user's pick, which has
-/// it, is what the mode was chosen for.
+/// it, is what the mode was chosen for. Also with the effect gone from a third.
 #[test]
 fn entering_the_mode_goes_to_the_picked_output_where_only_that_has_the_effect() {
-    let (s, m) = (&speakers(), &monitor());
-    let mut h = machine(&[s], cable().to_vec(), &[s], &[m, s]);
-    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
-    h.start();
-    pick(&mut h, s);
-    plug_in(&mut h, m, false);
-    assert_eq!(listen(&mut h, 5, &[]).0, [m.id.as_str()]);
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    for gone in [false, true] {
+        let mut h = machine(&[s, x], cable().to_vec(), &[s], &[m, s, x]);
+        if gone {
+            h.fake().apo_probe.dropped = vec![x.id.clone()];
+        }
+        h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+        h.start();
+        pick(&mut h, s);
+        plug_in(&mut h, m, false);
+        assert_eq!(listen(&mut h, 5, &[]).0, [m.id.as_str()]);
+        h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
+        let (outputs, modes) = listen(&mut h, 60, &[s]);
+        assert_eq!((outputs, modes), (vec![s.id.clone()], vec![APO]), "{gone}");
+        assert!(is_processed(&mut h), "{gone}");
+    }
+}
+
+/// After a verdict on the speakers, the user picks an output on which the effect was never set up,
+/// the headphones having one that works: the lane goes there and stays, for APO mode would leave the
+/// sound there unprocessed. From the lane on the speakers and from APO mode on the headphones; in
+/// CrossFX's list, and in Windows' settings where Windows' word counts.
+#[test]
+fn an_output_without_the_effect_picked_after_a_verdict_is_processed() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    for ranked in [&[][..], &[x, s, m]] {
+        for (from_apo, in_windows) in [(false, false), (true, false), (true, true)] {
+            let case = format!("{ranked:?}, from APO {from_apo}, Windows {in_windows}");
+            let mut h = machine(&[s, x, m], cable().to_vec(), &[s, x], ranked);
+            h.start();
+            pick(&mut h, s);
+            assert_eq!(listen(&mut h, 20, &[x]).1, [APO, CABLE], "{case}");
+            if from_apo {
+                pick(&mut h, x);
+                assert_eq!(listen(&mut h, 20, &[x]).1.last(), Some(&APO), "{case}");
+            }
+            if in_windows {
+                default_to(&mut h, m);
+            } else {
+                pick(&mut h, m);
+            }
+            let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
+            assert_eq!(outputs, [m.id.as_str()], "{case}");
+            assert_eq!(modes, [CABLE], "{case}");
+            assert!(is_processed(&mut h), "{case}");
+            // The headphones have the effect, and are what the mode is for.
+            pick(&mut h, x);
+            listen(&mut h, 5, &[x]);
+            let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
+            assert_eq!((outputs, modes), (vec![x.id.clone()], vec![APO]), "{case}");
+        }
+    }
+}
+
+/// The start after that, with the output saved: the same, however late the app names it.
+#[test]
+fn an_output_without_the_effect_is_processed_at_a_start_after_a_verdict() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    for ranked in [&[][..], &[x, s, m]] {
+        for seconds in [0, 5] {
+            let case = format!("{ranked:?}, named after {seconds} s");
+            let mut h = machine(&[m, s, x], cable().to_vec(), &[x], ranked);
+            h.fake().apo_probe.dropped = vec![s.id.clone()];
+            h.start();
+            listen(&mut h, seconds, &[x]);
+            pick(&mut h, m);
+            let (outputs, modes) = listen(&mut h, MINUTES, &[x]);
+            assert_eq!(outputs, [m.id.as_str()], "{case}");
+            assert_eq!(modes, [CABLE], "{case}");
+            assert!(is_processed(&mut h), "{case}");
+        }
+    }
+}
+
+/// A cable is no output to hear anything on, and nor is FxSound's driver or an output that has just
+/// gone: picked in APO mode after a verdict, they are not taken, and the mode goes on.
+#[test]
+fn what_is_no_output_to_hear_is_not_taken_in_the_mode_after_a_verdict() {
+    let (s, x) = (&speakers(), &headphones());
+    let mut virtuals = cable().to_vec();
+    virtuals.push(fxsound());
+    let mut h = machine(&[x, s], virtuals, &[x], &[x, s]);
+    h.fake().apo_probe.dropped = vec![s.id.clone()];
     h.send(UiToAudio::SetAudioMode(AudioMode::Apo));
-    assert_eq!(listen(&mut h, 60, &[s]), (vec![s.id.clone()], vec![APO]));
-    assert!(is_processed(&mut h));
+    h.start();
+    pick(&mut h, x);
+    assert_eq!(listen(&mut h, 20, &[x]).1, [APO]);
+    for other in [&cable()[0], &fxsound(), &monitor()] {
+        h.forget();
+        pick(&mut h, other);
+        let moved = |did: &Did| matches!(did, Did::SetDefault(..));
+        assert!(!h.did().iter().any(moved), "{other:?}");
+        assert_eq!(listen(&mut h, 60, &[x]), (vec![x.id.clone()], vec![APO]));
+        assert_eq!(h.engine.memory.get(OUT).user_selected, x.id);
+    }
+}
+
+/// CrossFX starts in APO mode with the default, and the saved device, on an output without the
+/// effect. The user leaves the mode for the cable: the sound stays there.
+#[test]
+fn a_mode_left_by_hand_leaves_the_sound_on_an_output_it_never_ran_on() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    for saved in [false, true] {
+        let mut h = machine(&[m, s, x], cable().to_vec(), &[s, x], &[x, s, m]);
+        h.start();
+        if saved {
+            pick(&mut h, m);
+        }
+        assert_eq!(listen(&mut h, 5, &[s, x]).0, [m.id.as_str()]);
+        assert_eq!(mode_and_reason(&h).0, APO);
+        h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+        let left = listen(&mut h, 60, &[]);
+        assert_eq!(left, (vec![m.id.clone()], vec![CABLE]), "{saved}");
+        assert!(is_processed(&mut h));
+    }
 }
 
 /// The picked speakers are pulled out while the effect runs on them, and Windows puts the sound on
@@ -512,6 +618,81 @@ fn an_output_the_effect_failed_on_can_be_picked_again() {
                 assert_eq!(is_processed(&mut h), with_cable, "{case}");
             }
         }
+    }
+}
+
+/// Without a ranking the user's pick is the stronger word: the speakers, picked before they went,
+/// are back when the effect fails on the headphones, and the sound goes to them, once.
+#[test]
+fn without_a_ranking_a_verdict_sends_the_sound_to_the_pick_that_is_back() {
+    let (s, x) = (&speakers(), &headphones());
+    for ranked in [&[][..], &[x, s]] {
+        let mut h = machine(&[s, x], cable().to_vec(), &[s, x], ranked);
+        h.start();
+        pick(&mut h, s);
+        listen(&mut h, 5, &[s]);
+        unplug(&mut h, s, x);
+        plug_in(&mut h, s, true);
+        let (outputs, _) = listen(&mut h, MINUTES, &[s]);
+        let to = if ranked.is_empty() {
+            vec![x.id.clone(), s.id.clone()]
+        } else {
+            vec![x.id.clone()]
+        };
+        assert_eq!(outputs, to);
+        assert!(is_processed(&mut h));
+    }
+}
+
+/// Calls are on an output of their own, and stay there through a verdict, both hand-overs and the
+/// lane's end.
+#[test]
+fn the_output_of_calls_stays_where_it_is_as_the_mode_and_the_lane_take_turns() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    let mut h = machine(&[s, x, m], cable().to_vec(), &[s, x], &[x, s, m]);
+    let calls = Role::Communications;
+    h.fake().defaults.output.set(calls, Some(m.id.clone()));
+    h.start();
+    for (to, mode) in [(s, CABLE), (x, APO), (s, CABLE)] {
+        pick(&mut h, to);
+        assert_eq!(listen(&mut h, 20, &[x]).1.last(), Some(&mode));
+        assert_eq!(heard(&mut h), to.id);
+        assert_eq!(h.defaults(OUT).get(calls), Some(m.id.as_str()));
+    }
+    h.send(UiToAudio::DetachLane(OUT));
+    assert_eq!(h.defaults(OUT), playback_on(&s.id, &m.id));
+    assert_eq!(h.fake().record.get(OUT), &None);
+}
+
+/// The lane is off: the mode follows the default device, and moves nothing.
+#[test]
+fn with_the_lane_off_the_mode_follows_the_default_and_moves_nothing() {
+    let (s, x, m) = (&speakers(), &headphones(), &monitor());
+    let mut h = machine(&[s, x, m], cable().to_vec(), &[x], &[x, s, m]);
+    h.fake().apo_probe.dropped = vec![s.id.clone()];
+    h.start();
+    h.send(UiToAudio::DetachLane(OUT));
+    for (to, mode) in [(s, CABLE), (x, APO), (m, CABLE), (x, APO), (s, CABLE)] {
+        default_to(&mut h, to);
+        listen(&mut h, 2, &[x]);
+        let told = listen(&mut h, 60, &[x]);
+        assert_eq!(told, (vec![to.id.clone()], vec![mode]));
+    }
+}
+
+/// CrossFX starts with the default on the headphones, where the effect works, and the settings name
+/// the speakers it has gone from: the saved device is the user's word, with a cable or without.
+#[test]
+fn a_saved_output_the_effect_has_gone_from_takes_the_sound_at_the_start_once() {
+    let (s, x) = (&speakers(), &headphones());
+    for (virtuals, mode) in [(cable().to_vec(), CABLE), (Vec::new(), None)] {
+        let mut h = machine(&[x, s], virtuals, &[x], &[x, s]);
+        h.fake().apo_probe.dropped = vec![s.id.clone()];
+        h.start();
+        assert_eq!(listen(&mut h, 2, &[x]), (vec![x.id.clone()], vec![APO]));
+        pick(&mut h, s);
+        let told = listen(&mut h, MINUTES, &[x]);
+        assert_eq!(told, (vec![s.id.clone()], vec![mode]));
     }
 }
 

@@ -47,7 +47,8 @@ whose entries keep the names of their time. The format follows
   or when Windows does not load the effect while sound plays, and then only from the devices that
   have the fault. If sound goes unprocessed meanwhile, CrossFX leaves APO mode; Settings >
   Experimental shows why. If the effect is gone from the device you listen to, APO mode is not set
-  up for it, even if other devices have the effect.
+  up for it, even if other devices have the effect. After such a fault, a device that never had the
+  effect is processed through the cable or the driver, if there is one.
 - **The end of APO mode no longer moves the sound to another device (Windows).** When CrossFX went
   over to a virtual cable or the FxSound driver, by itself or by your choice, the sound could go to
   another device that stood higher in your order of devices. It now stays on the one you listen to.
