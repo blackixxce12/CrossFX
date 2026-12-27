@@ -3048,7 +3048,9 @@ impl<'a> Shell<'a> {
                 response.drag_started
             },
         );
-        if drawn == Drawn::Inside {
+        // A file may also be dropped on the main window, which shows round this one. Nothing else
+        // comes of its input here: the keys are taken from it, and a pasted text with them.
+        if drawn == Drawn::Inside || !self.is_covered(Pane::OutputCalibration) {
             given.look_in(ctx);
         }
         if self.rt.app.output_calibration_takes_profile() {

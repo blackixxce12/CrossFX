@@ -821,7 +821,7 @@ fn a_list_of_settings_hangs_inside_their_window() {
 }
 
 #[test]
-fn what_is_dropped_on_or_pasted_into_the_outputs_calibration_is_its_windows_alone() {
+fn the_outputs_calibration_takes_what_is_pasted_into_it_and_files_from_the_main_window_too() {
     for twice in [false, true] {
         with_devices(|shell, windows, _| {
             if twice {
@@ -848,36 +848,40 @@ fn what_is_dropped_on_or_pasted_into_the_outputs_calibration_is_its_windows_alon
             windows.frame(shell);
             for other in [ROOT, settings] {
                 windows.give(other, [paste()]);
-                windows.drop_file(other, &file);
                 windows.frame(shell);
-                assert!(shell.profile_reader.is_none() && !has_profile(shell));
+                assert!(!has_profile(shell));
             }
+            windows.drop_file(settings, &file);
+            windows.frame(shell);
+            assert!(shell.profile_reader.is_none() && !has_profile(shell));
             windows.give(id, [paste()]);
             windows.frame(shell);
             assert!(has_profile(shell));
-            let app = &mut shell.rt.app;
-            app.handle_output_calibration(OcAction::RemoveProfile);
-            app.handle_output_calibration(OcAction::OpenProfile);
-            windows.frame(shell);
-            assert!(!has_profile(shell));
-            windows.drop_file(id, &file);
-            windows.frame(shell);
-            for _ in 0..500 {
-                if has_profile(shell) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            for on in [id, ROOT] {
+                app_without_profile(shell);
                 windows.frame(shell);
+                assert!(!has_profile(shell));
+                windows.drop_file(on, &file);
+                windows.frame(shell);
+                for _ in 0..500 {
+                    if has_profile(shell) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    windows.frame(shell);
+                }
+                assert!(has_profile(shell), "read from the file");
             }
-            assert!(has_profile(shell), "read from the file");
             // And not while a question is over it.
             app_without_profile(shell);
             windows.frame(shell);
             bring_up(shell, windows, Pane::Question);
             windows.give(id, [paste()]);
-            windows.drop_file(id, &file);
-            windows.frame(shell);
-            assert!(shell.profile_reader.is_none() && !has_profile(shell));
+            for on in [id, ROOT] {
+                windows.drop_file(on, &file);
+                windows.frame(shell);
+                assert!(shell.profile_reader.is_none() && !has_profile(shell));
+            }
         });
     }
 }
