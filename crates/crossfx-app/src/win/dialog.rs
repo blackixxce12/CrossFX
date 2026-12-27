@@ -70,6 +70,14 @@ const SUBCLASS: usize = 1;
 /// steps are taken here first — a window, the main one's pixel format, the context on it — where a
 /// failure is only an answer. The context goes back to the window it was on. Should it not, because
 /// that window has gone, eframe finds it on none and moves it itself (`change_gl_context`).
+///
+/// It is an answer for this moment and no longer. While a dialog's window is up eframe moves the
+/// context to it and back in every frame, and a display driver that refuses then, having been reset
+/// or updated, ends the program: a panic, which aborts. So does one that refuses here after the
+/// loss, since a context it would not move is on no window any more. The crash guard then gives the
+/// default devices back and starts CrossFX in the tray, on its terms ([`crate::guard`]: not in the
+/// first minute, not twice in ten). With the main window alone the context stays where it is, and
+/// the sound may outlast such a loss. No driver has been seen at it yet.
 #[must_use]
 pub fn can_open(main: Window) -> bool {
     // SAFETY: a system class, no parent, no parameter; the window is this thread's own.

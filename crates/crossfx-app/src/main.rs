@@ -1336,8 +1336,8 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
 #[cfg(not(windows))]
 const X11_ICON_SIZE: u32 = 64;
 
-/// CrossFX's icon on the main window, for its taskbar button and Alt+Tab. A dialog's window has none:
-/// it is on neither ([`own_windows`]).
+/// CrossFX's icon on the main window, for its taskbar button and Alt+Tab. A dialog's window has no
+/// button of its own ([`own_windows`]) and is given no icon here: eframe gives it the main window's.
 ///
 /// On Linux a desktop finds the icon through the app id above. An X11 panel or window manager that
 /// knows nothing of desktop files takes it from the window (`_NET_WM_ICON`), which had none before
