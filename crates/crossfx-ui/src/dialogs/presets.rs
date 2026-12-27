@@ -214,7 +214,8 @@ impl ImportState {
     #[must_use]
     pub fn in_front(&self) -> Option<String> {
         // The app files the notice under its English key.
-        self.notice.as_deref().map(tr)
+        let notice = self.notice.as_deref()?;
+        Some(tr(notice))
     }
 }
 
