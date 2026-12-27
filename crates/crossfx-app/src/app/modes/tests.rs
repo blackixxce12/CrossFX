@@ -744,6 +744,32 @@ fn an_apo_that_only_waits_for_the_audio_service_sends_nobody_to_a_cable() {
     a.apo_calls_notified = true;
     tell(&mut a, running.clone());
     assert_eq!(a.state.notification, None);
+    // The effect is there and did not load, or is not set up: what brings it back, and no cable.
+    let not_loaded = |facts: &mut ApoFacts| {
+        facts.registered = true;
+        facts.load_failed = true;
+    };
+    for (resolution, remedy) in [
+        (apo(not_loaded), crossfx_ui::modes::APO_REMEDY_NOT_LOADED),
+        (apo(|_| {}), crossfx_ui::modes::APO_REMEDY_NOT_SET_UP),
+    ] {
+        for chosen in [AudioMode::Auto, AudioMode::Apo] {
+            let mut a = gone(&resolved(&chosen, resolution.facts));
+            later(&mut a);
+            assert_eq!(a.state.notification.as_deref(), Some(remedy), "{chosen}");
+            assert_eq!(a.state.notice_link, None);
+            a.apo_calls_notified = true;
+            tell(&mut a, running.clone());
+            assert_eq!(a.state.notification, None);
+        }
+        // Whoever chose a cable, or removed the APO, is told of the cable.
+        let mut a = gone(&resolved(&AudioMode::Cable, resolution.facts));
+        later(&mut a);
+        assert!(!no_cable(&mut a), "{remedy}");
+    }
+    let mut a = gone(&apo(|facts| facts.removed_by_user = true));
+    later(&mut a);
+    assert!(!no_cable(&mut a));
     // The helper ends just before the wait does: the wait begins anew, for the engine has yet to
     // see what the run left.
     let mut a = gone(&nothing_there);

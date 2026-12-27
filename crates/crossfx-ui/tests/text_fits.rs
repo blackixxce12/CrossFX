@@ -2072,6 +2072,8 @@ fn every_language_fits_every_driver_action_notice() {
             (i18n::tr(modes::DRIVER_TIMEOUT_NOTICE), None),
             (i18n::tr(modes::DRIVER_HELPER_MISSING_NOTICE), None),
             (i18n::tr(modes::APO_REMEDY_RESTART_PENDING), None),
+            (i18n::tr(modes::APO_REMEDY_NOT_LOADED), None),
+            (i18n::tr(modes::APO_REMEDY_NOT_SET_UP), None),
             (
                 modes::n7_with(
                     Unavailable {

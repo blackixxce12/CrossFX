@@ -10,7 +10,8 @@
 //!   change of that pair: not again for a resolution that only moved another entry's reason.
 //! - **E3** is the notice of no mode at all, raised on the engine's "no virtual device" error:
 //!   1.0's text with VB-CABLE's link, or, where the FxSound driver CrossFX's setup installs can be
-//!   offered, the driver variant with CrossFX's releases ([`crossfx_ui::modes`]).
+//!   offered, the driver variant with CrossFX's releases ([`crossfx_ui::modes`]); where the APO
+//!   could run again, what brings it back ([`apo_remedy`]).
 //! - **N4, N5** (the driver design's, `super::driver`) follow from the same resolutions: the
 //!   driver the effective entry ran on lost, or R11's install that did not start after its
 //!   restart. Where one is raised, N7 for the same change is not.
@@ -38,8 +39,8 @@ use crossfx_core::messages::UiToAudio;
 use crossfx_core::microphone_fit::MicrophoneFit;
 use crossfx_core::{AudioInputMode, AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
-use crossfx_ui::modes::APO_REMEDY_RESTART_PENDING;
 use crossfx_ui::modes::{self, APO_CALLS_NOTICE, Halt, ModesPane};
+use crossfx_ui::modes::{APO_REMEDY_NOT_LOADED, APO_REMEDY_NOT_SET_UP, APO_REMEDY_RESTART_PENDING};
 use crossfx_ui::state::NoticeLink;
 
 use super::App;
@@ -75,6 +76,22 @@ pub(super) const NO_MODE_WAIT: Duration = Duration::from_secs(8);
 /// E3's to say.
 fn n7_of(resolution: &Resolution) -> Option<(Unavailable, Entry)> {
     Some((resolution.unavailable?, resolution.effective?))
+}
+
+/// What brings the APO back where nothing runs for want of it, said instead of the advice to
+/// install a cable: a restart it waits for, or, unless a cable or a driver is what was chosen, the
+/// buttons in the settings. `None` where the APO cannot be the remedy, or was turned down.
+fn apo_remedy(resolution: &Resolution) -> Option<Words> {
+    let apo = &resolution.facts.apo;
+    let wanted = matches!(resolution.chosen.chosen(), AudioMode::Auto | AudioMode::Apo);
+    match apo.reason()? {
+        Reason::RestartPending => Some(Words::new(|| tr(APO_REMEDY_RESTART_PENDING))),
+        Reason::ApoNotLoaded if wanted => Some(Words::new(|| tr(APO_REMEDY_NOT_LOADED))),
+        Reason::ApoNotSetUp if wanted && !apo.removed_by_user => {
+            Some(Words::new(|| tr(APO_REMEDY_NOT_SET_UP)))
+        }
+        _ => None,
+    }
 }
 
 impl App {
@@ -849,7 +866,13 @@ impl App {
         let before = self.audio_mode.replace(resolution.clone());
         if resolution.effective.is_some() {
             self.no_mode_due = None;
-            self.take_down_the_notice(&Words::new(|| tr(APO_REMEDY_RESTART_PENDING)));
+            for remedy in [
+                Words::new(|| tr(APO_REMEDY_RESTART_PENDING)),
+                Words::new(|| tr(APO_REMEDY_NOT_LOADED)),
+                Words::new(|| tr(APO_REMEDY_NOT_SET_UP)),
+            ] {
+                self.take_down_the_notice(&remedy);
+            }
         }
         self.note_driver_offer_state(&resolution, latch_before);
         self.clear_apo_completion_when_resolved();
@@ -995,9 +1018,7 @@ impl App {
         {
             return;
         }
-        if mode.and_then(|mode| mode.facts.apo.reason()) == Some(Reason::RestartPending) {
-            // Set up already: a restart is all it wants.
-            let text = Words::new(|| tr(APO_REMEDY_RESTART_PENDING));
+        if let Some(text) = mode.and_then(apo_remedy) {
             self.alert(&text, super::alerts::Cause::NoMode);
             self.raise_notice(text);
             return;
