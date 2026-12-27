@@ -87,9 +87,10 @@ fn windows_draws_no_edges_of_its_own_round_the_window() {
 
 /// Where the main window opens is the system's to choose, each time: CrossFX keeps no place of it
 /// and puts it nowhere. A dialog's is put over it once, as it opens (`win::dialog::adopt`), and is
-/// the user's to move from there. The band of its shadow made it larger than what shows of it (I-11); a place
-/// kept or set would have to be that of the visible part, or the window would creep by the band's
-/// width at each start.
+/// the user's to move from there, but for one that grows off its display (`keep_in_sight`). The band
+/// of the main window's shadow made it larger than what shows of it (I-11); a place kept or set
+/// would have to be that of the visible part, or the window would creep by the band's width at each
+/// start.
 #[test]
 fn crossfx_neither_keeps_nor_sets_the_place_of_its_main_window() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

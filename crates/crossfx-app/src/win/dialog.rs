@@ -512,7 +512,9 @@ pub(super) mod tests {
             (work.bottom - 300, work.bottom - 400),
             (work.top + 20, work.top + 20),
         ] {
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(work.left + 30, top));
+            let (left, as_it_is) = (work.left + 30, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // SAFETY: a window of this thread's.
+            unsafe { SetWindowPos(own.raw(), None, left, top, 0, 0, as_it_is) }.expect("moved");
             let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(500, 400));
             assert_eq!(rect(own).bottom, top + 400, "downwards");
             keep_in_sight(own);
