@@ -6,7 +6,7 @@
 //!
 //! Ported from `modules/audio_processing/aec3/matched_filter.h/cc`.
 
-use crate::common::BLOCK_SIZE;
+use crate::common::{BLOCK_SIZE, NUM_BLOCKS_PER_SECOND}; // crossfx: the second one
 use crate::downsampled_render_buffer::DownsampledRenderBuffer;
 use sonora_simd::SimdBackend;
 
@@ -25,6 +25,23 @@ const SMOOTH_CONSTANT_INCREASES: f32 = 0.015;
 
 /// Pre-echo detection threshold.
 const PRE_ECHO_THRESHOLD: f32 = 0.5;
+
+// crossfx: the constants below, which `MatchedFilter::contradicts` and `is_sharp` use.
+/// How much larger than the best filter's error another filter's has to be for the best one's lag
+/// to count: under this ratio both explain the capture signal, and neither lag is evidence.
+const AMBIGUOUS_ERROR_RATIO: f32 = 2.0;
+
+/// How far apart two lags have to be to contradict each other, in downsampled samples (16 ms at
+/// the default down-sampling): well inside what the adaptive filter spans.
+const AMBIGUOUS_LAG_DISTANCE: usize = 64;
+
+/// How much of a filter's energy its largest tap has to hold for the filter to be sharp. A filter
+/// that found a copy of a broadband sound has a peak there; one that predicts a tone is spread out.
+const SHARP_PEAK_SHARE: f32 = 1.0 / 16.0;
+
+/// For how many blocks on end sharp filters have to contradict each other (2 s) for the sound to
+/// be one that repeats itself, of which any copy will do.
+const REPETITION_BLOCKS: usize = 2 * NUM_BLOCKS_PER_SECOND;
 
 /// Lag estimate from the matched filter.
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +386,11 @@ pub(crate) struct MatchedFilter {
     matching_filter_threshold: f32,
     detect_pre_echo: bool,
     number_pre_echo_updates: i32,
+    /// crossfx: each filter's lag and error in the current update.
+    candidates: Vec<(usize, f32)>,
+    /// crossfx: blocks on end, those without a best lag aside, in which only sharp filters
+    /// contradicted each other.
+    repetition_blocks: usize,
 }
 
 impl MatchedFilter {
@@ -426,6 +448,8 @@ impl MatchedFilter {
             matching_filter_threshold,
             detect_pre_echo,
             number_pre_echo_updates: 0,
+            candidates: vec![(0, 0.0); num_matched_filters],
+            repetition_blocks: 0,
         }
     }
 
@@ -441,6 +465,7 @@ impl MatchedFilter {
                 e.fill(1.0);
             }
             self.number_pre_echo_updates = 0;
+            self.repetition_blocks = 0;
         }
     }
 
@@ -505,6 +530,7 @@ impl MatchedFilter {
                 && error_sum < self.matching_filter_threshold * error_sum_anchor;
 
             let lag = lag_estimate + alignment_shift;
+            self.candidates[n] = (lag, error_sum);
             if filters_updated && reliable && error_sum < winner_error_sum {
                 winner_error_sum = error_sum;
                 winner_index = n as i32;
@@ -519,6 +545,16 @@ impl MatchedFilter {
             }
             previous_lag_estimate = Some(lag);
             alignment_shift += self.filter_intra_lag_shift;
+        }
+
+        // crossfx: a lag that another filter contradicts is not reported, unless the sound has
+        // been repeating itself for a while.
+        if let Some(lag) = self.winner_lag {
+            let contradicted = self.count_repetition(winner_index as usize, lag, winner_error_sum);
+            if contradicted && self.repetition_blocks < REPETITION_BLOCKS {
+                self.winner_lag = None;
+                winner_index = -1;
+            }
         }
 
         if winner_index != -1 {
@@ -552,6 +588,48 @@ impl MatchedFilter {
             }
             self.last_detected_best_lag_filter = winner_index;
         }
+    }
+
+    /// crossfx: whether another filter contradicts the best one, `winner`, at `lag` with `error`.
+    /// Counts in `repetition_blocks` for how long only sharp filters have.
+    ///
+    /// An echo of a broadband sound matches at its own lag only. A held or decaying tone matches at
+    /// any lag a period apart, so that every filter predicts it, and which one is best in a given
+    /// block is chance; the delay would then wander off the right one while a note dies away, and
+    /// stay there through the silence that follows. That lasts as long as the tone does. A
+    /// broadband sound that repeats itself exactly, such as a drum loop, matches at several lags
+    /// too, but at each of them sharply, and every one of them removes the echo: the delay in use
+    /// may be none of them, so that one has to be taken in the end.
+    fn count_repetition(&mut self, winner: usize, lag: usize, error: f32) -> bool {
+        let (mut contradicted, mut sharp) = (false, self.is_sharp(winner));
+        for n in 0..self.candidates.len() {
+            if self.contradicts(n, lag, error) {
+                contradicted = true;
+                sharp = sharp && self.is_sharp(n);
+            }
+        }
+        if contradicted && sharp {
+            self.repetition_blocks = self.repetition_blocks.saturating_add(1);
+        } else {
+            self.repetition_blocks = 0;
+        }
+        contradicted
+    }
+
+    /// crossfx: whether filter `n` has another lag than `lag` and explains the capture signal
+    /// about as well as the best filter, whose error is `error`. All filters count here, those too
+    /// whose peak lies at the edge of the filter and which could not win themselves.
+    fn contradicts(&self, n: usize, lag: usize, error: f32) -> bool {
+        let (other, other_error) = self.candidates[n];
+        other.abs_diff(lag) > AMBIGUOUS_LAG_DISTANCE && other_error < AMBIGUOUS_ERROR_RATIO * error
+    }
+
+    /// crossfx: whether the largest tap of filter `n` stands out ([`SHARP_PEAK_SHARE`]).
+    fn is_sharp(&self, n: usize) -> bool {
+        let filter = &self.filters[n];
+        let peak = filter[self.candidates[n].0 - n * self.filter_intra_lag_shift];
+        let energy: f32 = filter.iter().map(|&h| h * h).sum();
+        peak * peak > SHARP_PEAK_SHARE * energy
     }
 
     /// Returns the current lag estimate.
