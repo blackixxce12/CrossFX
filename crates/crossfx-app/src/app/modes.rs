@@ -38,6 +38,7 @@ use crossfx_core::messages::UiToAudio;
 use crossfx_core::microphone_fit::MicrophoneFit;
 use crossfx_core::{AudioInputMode, AudioMode, PLATFORM};
 use crossfx_ui::dialogs::settings::SettingsState;
+use crossfx_ui::modes::APO_REMEDY_RESTART_PENDING;
 use crossfx_ui::modes::{self, APO_CALLS_NOTICE, Halt, ModesPane};
 use crossfx_ui::state::NoticeLink;
 
@@ -847,7 +848,7 @@ impl App {
         let before = self.audio_mode.replace(resolution.clone());
         if resolution.effective.is_some() {
             self.no_mode_due = None;
-            self.take_down_the_notice(&Words::new(|| tr(modes::APO_REMEDY_RESTART_PENDING)));
+            self.take_down_the_notice(&Words::new(|| tr(APO_REMEDY_RESTART_PENDING)));
         }
         self.note_driver_offer_state(&resolution, latch_before);
         self.clear_apo_completion_when_resolved();
@@ -988,7 +989,7 @@ impl App {
         }
         if mode.and_then(|mode| mode.facts.apo.reason()) == Some(Reason::RestartPending) {
             // Set up already: a restart is all it wants.
-            let text = Words::new(|| tr(modes::APO_REMEDY_RESTART_PENDING));
+            let text = Words::new(|| tr(APO_REMEDY_RESTART_PENDING));
             self.alert(&text, super::alerts::Cause::NoMode);
             self.raise_notice(text);
             return;
