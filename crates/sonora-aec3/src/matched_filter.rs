@@ -39,9 +39,10 @@ const AMBIGUOUS_LAG_DISTANCE: usize = 64;
 /// that found a copy of a broadband sound has a peak there; one that predicts a tone is spread out.
 const SHARP_PEAK_SHARE: f32 = 1.0 / 16.0;
 
-/// For how many blocks on end sharp filters have to contradict each other (2 s) for the sound to
-/// be one that repeats itself, of which any copy will do.
-const REPETITION_BLOCKS: usize = 2 * NUM_BLOCKS_PER_SECOND;
+/// For how many blocks on end sharp filters have to contradict each other (5 s) for the sound to
+/// be one that repeats itself, of which any copy will do. Music does so for up to 2 s: with a
+/// wait of 1.5 s the delay went wrong again in recordings of it.
+const REPETITION_BLOCKS: usize = 5 * NUM_BLOCKS_PER_SECOND;
 
 /// Lag estimate from the matched filter.
 #[derive(Debug, Clone, Copy)]

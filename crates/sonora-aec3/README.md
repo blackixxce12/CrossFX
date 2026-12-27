@@ -24,17 +24,20 @@ from the best one's has an error under twice the best one's. The delay found bef
 it is. All filters are compared, those too whose peak lies at the edge and which may not win
 themselves: with an echo a millisecond or two behind the far end, the right filter is one of those.
 
-A broadband sound that repeats itself exactly every 100 to 160 ms or so (a drum loop, a metronome)
-also matches at several lags, and without more its echo would never be found, or not found again
+A broadband sound that repeats itself exactly every 80 to 300 ms (a drum loop, an alarm) also
+matches at several lags, and without more its echo would never be found, or not found again
 after the delay has changed. The filters differ, though: at a copy of a broadband sound the filter
 has a sharp peak, while one that predicts a tone is spread out. So when the best filter and all
-that contradict it have been sharp for 2 s on end (the largest tap holds over 1/16 of the energy),
-the best one's lag is reported after all, as the registry's crate does at once. A plain time limit
-does not do: with one of 5 s, a tone or a chord held longer than that moved the delay again.
+that contradict it have been sharp for 5 s on end (the largest tap holds over 1/16 of the energy),
+the best one's lag is reported after all, as the registry's crate does at once.
+
+Neither half does alone. With a plain limit of 5 s, a tone or a chord held longer than that moved
+the delay again. With sharp filters but 1.5 s, or a count that a block without a contradiction
+lowers in place of ending it, the delay went wrong again in recordings of ordinary music.
 
 What it costs: the first delay, and a new one after the delay has changed, may be found later than
-on the registry's crate, by those 2 s and more in a loop. Loops of tones (beeps) and of about
-140 ms and more, which two filters contradict only now and then, are in part found later still.
+on the registry's crate, by those 5 s and more in a loop. Where the delay changes while a loop of
+some 140 to 300 ms or one of beeps plays, more echo can stay than there until the loop ends.
 
 `crates/crossfx-aec/tests/held_tones.rs` holds both sides: its chords fail on the registry's crate
 and with a plain time limit, and its loops fail without the way out.

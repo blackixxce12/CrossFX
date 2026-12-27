@@ -43,12 +43,12 @@ fn beats_and_a_chord(root: f32, decay: f32, held: usize, noise: &mut Noise) -> V
         .collect()
 }
 
-/// The same burst of noise every 125 ms, for 12 s.
-fn a_loop(noise: &mut Noise) -> Vec<f32> {
-    let burst: Vec<f32> = (0..RATE / 8)
+/// The same burst of noise every `period_ms`, for 16 s.
+fn a_loop(period_ms: usize, noise: &mut Noise) -> Vec<f32> {
+    let burst: Vec<f32> = (0..period_ms * RATE / 1000)
         .map(|i| 0.3 * noise.next() * (-(i as f32 / RATE as f32) / 0.03).exp())
         .collect();
-    (0..12 * RATE).map(|i| burst[i % burst.len()]).collect()
+    (0..16 * RATE).map(|i| burst[i % burst.len()]).collect()
 }
 
 /// The delay AEC3 aligns to at `from`, in s, and how far the half second after it is taken down,
@@ -124,29 +124,30 @@ fn a_chord_held_for_long_leaves_the_delay_where_it_was() {
     holds_the_delay(&chords, &[2, 30, 215]);
 }
 
+/// Asks that the echo of a loop is gone in the half second from `from` s on.
+fn cancels_a_loop(delay_ms: impl Fn(f32) -> usize, hint_ms: Option<u32>, from: usize) {
+    let mut wrong = Vec::new();
+    for period_ms in [100, 125] {
+        for seed in 1..=3 {
+            let mut noise = Noise(seed);
+            let far = a_loop(period_ms, &mut noise);
+            let (found, removed) = cancel(&far, &delay_ms, hint_ms, from, &mut noise);
+            if removed < 20.0 {
+                wrong.push(format!(
+                    "every {period_ms} ms, {seed}: aligned to {found} ms, {removed:.1} dB down"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_echo_of_a_loop_is_found() {
-    for seed in 1..=3 {
-        let mut noise = Noise(seed);
-        let far = a_loop(&mut noise);
-        let (found, removed) = cancel(&far, |_| 215, None, 8, &mut noise);
-        assert!(
-            removed > 20.0,
-            "{seed}: aligned to {found} ms, {removed:.1} dB down"
-        );
-    }
+    cancels_a_loop(|_| 215, None, 10);
 }
 
 #[test]
 fn the_echo_of_a_loop_is_found_again_after_its_delay_has_changed() {
-    for seed in 1..=3 {
-        let mut noise = Noise(seed);
-        let far = a_loop(&mut noise);
-        let delay_ms = |t: f32| if t < 4.0 { 45 } else { 150 };
-        let (found, removed) = cancel(&far, delay_ms, Some(45), 10, &mut noise);
-        assert!(
-            removed > 20.0,
-            "{seed}: aligned to {found} ms, {removed:.1} dB down"
-        );
-    }
+    cancels_a_loop(|t| if t < 4.0 { 45 } else { 150 }, Some(45), 14);
 }
