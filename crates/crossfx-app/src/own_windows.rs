@@ -243,7 +243,8 @@ impl Shell<'_> {
                 ctx.request_repaint();
                 return Drawn::Inside;
             }
-            // The lists of the window under it close, as they would for a click elsewhere.
+            // The lists of the windows under it close, as they would for a click elsewhere. Only
+            // now: egui closes those of every window at once, and later the new one has its own.
             egui::Popup::close_all(ctx);
             self.windows.new_window(pane)
         };
@@ -310,9 +311,6 @@ impl Shell<'_> {
                 }
                 (escaped, input.viewport().close_requested())
             });
-            if !on_top {
-                egui::Popup::close_all(&ctx);
-            }
             let outer = egui::Rect::from_min_size(ui.max_rect().min, size);
             let within = Within {
                 outer,
@@ -926,9 +924,28 @@ mod tests {
         shell: &'a mut Shell<'b>,
         under: bool,
         over: bool,
+        /// A click on either opens a list in it.
+        lists: bool,
         /// What each was told and had clicked last.
         told: Vec<(Pane, Within)>,
         clicked: Vec<Pane>,
+        /// Those with a list open in the last frame.
+        open: Vec<Pane>,
+    }
+
+    impl<'a, 'b> Stack<'a, 'b> {
+        /// The lower one alone, so far.
+        fn new(shell: &'a mut Shell<'b>) -> Self {
+            Self {
+                shell,
+                under: true,
+                over: false,
+                lists: false,
+                told: Vec::new(),
+                clicked: Vec::new(),
+                open: Vec::new(),
+            }
+        }
     }
 
     impl eframe::App for Stack<'_, '_> {
@@ -941,21 +958,27 @@ mod tests {
             self.shell.begin_windows(&ctx);
             self.told.clear();
             self.clicked.clear();
+            self.open.clear();
             for (pane, there) in [(Pane::Under, self.under), (Pane::Question, self.over)] {
                 if !there {
                     continue;
                 }
                 let size = Vec2::splat(if pane == Pane::Under { 300.0 } else { 100.0 });
                 let (told, clicked) = (&mut self.told, &mut self.clicked);
+                let (lists, open) = (self.lists, &mut self.open);
                 self.shell
                     .show_window(&ctx, pane, "a dialog", size, &mut |_, ui, within| {
                         told.push((pane, *within));
                         let id = egui::Id::unique("button");
-                        if ui
-                            .interact(within.outer, id, egui::Sense::click())
-                            .clicked()
-                        {
+                        let button = ui.interact(within.outer, id, egui::Sense::click());
+                        if button.clicked() {
                             clicked.push(pane);
+                        }
+                        if lists {
+                            egui::Popup::menu(&button).show(|ui| ui.label("a list"));
+                            if egui::Popup::is_any_open(ui.ctx()) {
+                                open.push(pane);
+                            }
                         }
                         false
                     });
@@ -966,13 +989,7 @@ mod tests {
 
     fn with_stack(test: impl FnOnce(&mut Stack<'_, '_>, &Windows, ViewportId, ViewportId)) {
         with_shell(|shell, windows| {
-            let mut stack = Stack {
-                shell,
-                under: true,
-                over: false,
-                told: Vec::new(),
-                clicked: Vec::new(),
-            };
+            let mut stack = Stack::new(shell);
             windows.frame(&mut stack);
             stack.over = true;
             windows.frame(&mut stack);
@@ -1047,15 +1064,32 @@ mod tests {
     }
 
     #[test]
+    fn a_list_closes_for_a_dialog_that_comes_over_it_and_the_top_ones_stays_open() {
+        with_stack(|stack, windows, under, _| {
+            let at = pos2(50.0, 50.0);
+            stack.over = false;
+            stack.lists = true;
+            windows.frame(stack);
+            windows.click(stack, under, at);
+            windows.frame(stack);
+            assert_eq!(stack.open, [Pane::Under]);
+            stack.over = true;
+            windows.frame(stack);
+            windows.frame(stack);
+            assert_eq!(stack.open, []);
+            let over = windows.children()[1];
+            windows.click(stack, over, at);
+            for _ in 0..3 {
+                windows.frame(stack);
+                assert_eq!(stack.open, [Pane::Question]);
+            }
+        });
+    }
+
+    #[test]
     fn a_window_that_cannot_be_had_brings_the_others_back_into_the_main_one() {
         with_shell(|shell, windows| {
-            let mut stack = Stack {
-                shell,
-                under: true,
-                over: false,
-                told: Vec::new(),
-                clicked: Vec::new(),
-            };
+            let mut stack = Stack::new(shell);
             windows.frame(&mut stack);
             assert_eq!(windows.children().len(), 1);
             windows.opens.set(false);
