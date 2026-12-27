@@ -37,19 +37,30 @@ whose entries keep the names of their time. The format follows
   mode that cannot run for now each took it off, and only another set-up with an administrator
   prompt brought it back. It now stays and passes the voice through unchanged while it is not in
   use. It goes when you click **Remove APO…**, uninstall CrossFX, choose **Virtual cable** and the
-  cable does carry the microphone, or when Windows cannot load it.
+  cable does carry the microphone, or when Windows cannot load it. An effect that an earlier version
+  has already taken off the microphone does not come back with the update: set it up once more with
+  **Set up…** in Settings > Experimental > Audio input.
 - **CrossFX no longer takes the effect off the speakers because of a moment's fault (APO mode).**
   When the effect's file could not be read for a moment, for example while an antivirus looked at
   it, the effect went from every playback device for good and the sound moved to another audio mode.
   CrossFX now goes on as before, and takes the effect off only when the fault has lasted 30 seconds,
   or when Windows does not load the effect while sound plays, and then only from the devices that
-  have the fault. If sound goes unprocessed meanwhile, CrossFX leaves APO mode and says why.
-- **Echo no longer comes back with the first beats after a pause (Windows, echo cancellation).** While
-  a held or fading chord played, CrossFX could lose track of how late the echo arrives, and the next
-  beats after a pause then passed from the speakers into the microphone. In 41 recordings from one
-  computer, run through the echo cancellation again, the beat after such a pause kept its echo in
-  59 % of the runs before the change and in under 1 % after it. The first second or two of loud
-  music can still pass. `--status --json` now has `delay_ms` in `apo.microphone.alignment`.
+  have the fault. If sound goes unprocessed meanwhile, CrossFX leaves APO mode; Settings >
+  Experimental shows why. If the effect is gone from the device you listen to, APO mode is not set
+  up for it, even if other devices have the effect.
+- **The end of APO mode no longer moves the sound to another device (Windows).** When CrossFX went
+  over to a virtual cable or the FxSound driver, by itself or by your choice, the sound could go to
+  another device that stood higher in your order of devices. It now stays on the one you listen to.
+- **Without APO mode for want of its effect, CrossFX says how to get it back (Windows).** When
+  Windows did not load the effect or it is not set up, and there is no cable or driver to use
+  instead, the window advised installing VB-CABLE. It now names **Restore** or **Set up…**.
+- **Echo comes back far less often with the first beats after a pause (Windows, echo
+  cancellation).** While a held or fading chord played, CrossFX could lose track of how late the
+  echo arrives, and the next beats after a pause then passed from the speakers into the microphone.
+  In 41 recordings from one computer, run through the echo cancellation again, the beat after such a
+  pause kept its echo in 59 % of the runs before the change and in under 1 % after it. The first
+  second or two of loud music can still pass. `--status --json` now has `delay_ms` in
+  `apo.microphone.alignment`.
 - **No more advice to install VB-CABLE while the APO is only being started (Windows).** Setting the
   effect up restarts the audio service, and for a moment the window said that there was no virtual
   playback device. It now waits for the APO, and says so when all it needs is a restart.
@@ -61,6 +72,8 @@ whose entries keep the names of their time. The format follows
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
 - **The whole of a dialog's close button answers a click.** A click on a strip along its left edge
   did nothing.
+- **Only the left mouse button drags the main window.** The right or the middle button, held on the
+  title bar, no longer starts moving it.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
   Dolby's effect declares its leveler to Windows even at a strength of 0, as in the "Game" profile
   of many laptops. CrossFX now checks Dolby's and Realtek's own settings.

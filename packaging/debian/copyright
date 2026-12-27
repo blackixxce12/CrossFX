@@ -8,9 +8,10 @@ Comment:
  not AGPL: the RNNoise code under crates/crossfx-rnnoise and the echo canceller
  under crates/sonora-aec3 (each under a BSD-3-Clause licence of its own), and
  the Noto and the Manrope faces under assets/fonts (SIL OFL 1.1, each with its
- own notice). All four are compiled into the binary, and the stanzas below
- reproduce their notices and licences, which is what these licences make the
- condition of shipping it. Three faces of egui's, which are not in the tree,
+ own notice). All but the echo canceller, which only the Windows build uses,
+ are compiled into the binary, and the stanzas below reproduce the notices and
+ licences of all four, which is what these licences make the condition of
+ shipping them. Three faces of egui's, which are not in the tree,
  are compiled in too, as the paragraph on egui below says.
  .
  Gilroy, the face of the original FxSound, is not in the tree and the binary
