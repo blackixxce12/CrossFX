@@ -422,7 +422,7 @@ pub(super) mod tests {
         wglCreateContext, wglDeleteContext,
     };
     use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
+        CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, SW_HIDE, SW_SHOW, SW_SHOWMINNOACTIVE,
@@ -742,7 +742,7 @@ pub(super) mod tests {
         // A thread keeps its desktop for as long as it has windows.
         let test = std::thread::spawn(|| {
             // SAFETY: a name that outlives the call; the desktop is this thread's, which ends with
-            // it, and is closed after its windows are gone.
+            // it. It goes with the process: a thread cannot close the desktop it is on.
             unsafe {
                 let name = wide(format!("crossfx-test-{}", std::process::id()));
                 let name = PCWSTR(name.as_ptr());
@@ -751,7 +751,6 @@ pub(super) mod tests {
                     .expect("a desktop");
                 SetThreadDesktop(desktop).expect("this thread's");
                 the_activation_goes_to_the_window_under();
-                let _ = CloseDesktop(desktop);
             }
         });
         test.join().expect("the test's thread");

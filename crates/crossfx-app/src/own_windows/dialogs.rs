@@ -658,19 +658,49 @@ fn the_focus_goes_to_the_window_under_each_that_closes() {
                         "Escape" => windows.give(id, [key(Key::Escape)]),
                         _ => windows.close(id),
                     }
+                    let case = format!("{stack:?}, {pane:?}, {way}, twice: {twice}");
+                    // In the very frame it goes, not only once the focus has been put right.
+                    let mut frames = 0;
+                    while windows.window(id).is_some() {
+                        assert!(frames < 5, "{case}");
+                        windows.frame(shell);
+                        frames += 1;
+                    }
                     // The export goes with the box over it, one frame later.
                     for _ in 0..5 {
+                        up.retain(|&(pane, _)| shell.windows.window(pane).is_some());
+                        let under = up.last().map_or(ROOT, |&(_, id)| id);
+                        assert!(windows.window(under).expect("there").focused, "{case}");
                         windows.frame(shell);
                     }
-                    let case = format!("{stack:?}, {pane:?}, {way}, twice: {twice}");
-                    assert!(windows.window(id).is_none(), "{case}");
-                    up.retain(|&(pane, _)| shell.is_open(pane));
-                    let under = up.last().map_or(ROOT, |&(_, id)| id);
-                    assert!(windows.window(under).expect("there").focused, "{case}");
                 }
                 assert!(!windows.closed());
             });
         }
+    }
+}
+
+/// The new one is not shown before the frame is over, and takes the focus by itself then.
+#[test]
+fn a_dialog_that_comes_as_another_goes_is_not_given_the_focus_unseen() {
+    for twice in [false, true] {
+        with_devices(|shell, windows, _| {
+            if twice {
+                draw_twice(windows, true);
+            }
+            let settings = bring_up(shell, windows, Pane::Settings);
+            let changes = bring_up(shell, windows, Pane::Changelog);
+            shell.changelog = false;
+            open(shell, Pane::Question);
+            windows.frame(shell);
+            assert!(windows.window(changes).is_none());
+            let question = own(shell, Pane::Question);
+            assert!(windows.window(question).expect("there").visible, "by now");
+            assert!(windows.window(settings).expect("there").focused, "{twice}");
+            windows.frame(shell);
+            windows.frame(shell);
+            assert!(windows.window(question).expect("there").focused, "{twice}");
+        });
     }
 }
 

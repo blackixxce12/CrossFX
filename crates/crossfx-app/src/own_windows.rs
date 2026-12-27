@@ -534,9 +534,11 @@ impl Shell<'_> {
             under = window.id;
         }
         if !gone.is_empty() {
-            // To the top one of those the user sees, or to the main window.
+            // To the top one of those the user sees, or to the main window. One shown in this frame
+            // is not seen before the frame is over.
+            let frame = ui.ctx().cumulative_frame_nr();
             let mut seen = windows.standing.iter().rev();
-            let next = (seen.find(|window| window.shown.is_some()))
+            let next = (seen.find(|window| window.shown.is_some_and(|shown| shown < frame)))
                 .map_or(ViewportId::ROOT, |window| window.id);
             let gone: Vec<_> = gone.iter().map(|window| window.id).collect();
             system.hand_on(&gone, next);
