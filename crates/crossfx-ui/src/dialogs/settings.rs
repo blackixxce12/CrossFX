@@ -2114,6 +2114,11 @@ pub enum FontAction {
 // The window
 // =============================================================================================
 
+/// What everything in the window is named after.
+fn dialog_id() -> Id {
+    Id::unique("fx_settings_dialog")
+}
+
 /// The Settings window.
 pub struct SettingsDialog<'a> {
     state: &'a SettingsState,
@@ -2125,6 +2130,12 @@ impl<'a> SettingsDialog<'a> {
         Self { state }
     }
 
+    /// Forget a drag that chooses nothing until it is let go: its window is closing, or has lost
+    /// the focus and will not hear of the button that comes up.
+    pub fn forget_drag(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(dialog_id())));
+    }
+
     /// Draw the whole window into `outer`, which should be [`WINDOW_SIZE`].
     pub fn show(
         self,
@@ -2134,7 +2145,7 @@ impl<'a> SettingsDialog<'a> {
         assets: &mut AssetCache,
         icons: &mut NavIcons,
     ) -> DialogResponse<SettingsAction> {
-        let id = Id::unique("fx_settings_dialog");
+        let id = dialog_id();
         let mut response = DialogResponse::default();
         // The face chosen in the General pane, or the Gilroy just added there, at once.
         crate::typeface::sync(ui.ctx(), palette.is_windows());
@@ -2182,7 +2193,7 @@ impl<'a> SettingsDialog<'a> {
         // A drag cut short by closing the pane chose nothing: its preview goes with the pane,
         // so the next time the pane is drawn it is not taken for a drag let go.
         if response.actions.contains(&SettingsAction::Close) {
-            ui.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(id)));
+            Self::forget_drag(ui.ctx());
         }
         if effects {
             let shown = super::device_effects::DeviceEffectsDialog::new(&self.state.device_effects)

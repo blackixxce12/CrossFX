@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crossfx_core::calibration::TimingResult;
-use crossfx_ui::dialogs::output_calibration::{SWAP_SIDES, USE_CORRECTION};
+use crossfx_ui::dialogs::output_calibration::{LET_GO, SWAP_SIDES, USE_CORRECTION};
 
 pub(super) const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
 
@@ -1053,6 +1053,16 @@ fn hold_to_compare_is_let_go_when_the_window_is_hidden_or_the_power_changes() {
     assert_eq!(wizard.interrupt(), [Command::Preview(Some(entry))]);
     assert!(!wizard.view().profile_page.unwrap().comparing);
     assert_eq!(wizard.interrupt(), []);
+    // And when its window has lost the focus.
+    wizard.act(OcAction::Compare(true), now);
+    let commands = LET_GO.map(|action| wizard.act(action, now)).concat();
+    assert!(matches!(commands[..], [Command::Preview(Some(_))]));
+    assert!(!wizard.view().profile_page.unwrap().comparing);
+    assert!(
+        LET_GO
+            .iter()
+            .all(|&action| wizard.act(action, now).is_empty())
+    );
 }
 
 #[test]

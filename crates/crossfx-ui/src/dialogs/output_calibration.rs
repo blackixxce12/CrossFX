@@ -644,6 +644,13 @@ pub enum OcAction {
     Subwoofer(SubwooferAction),
 }
 
+/// What lets go of the buttons "Hold to compare", on whichever page there is one, for a window that
+/// will not hear of the pointer or the key coming up. Nothing where none is held.
+pub const LET_GO: [OcAction; 2] = [
+    OcAction::Compare(false),
+    OcAction::Hearing(HearingAction::Compare(false)),
+];
+
 /// Where things are, in points.
 pub mod layout {
     use egui::{Vec2, vec2};

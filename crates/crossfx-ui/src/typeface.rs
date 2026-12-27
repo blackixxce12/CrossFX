@@ -816,10 +816,10 @@ pub fn install(ctx: &egui::Context, original_look: bool) {
 /// whose fonts were set another way.
 ///
 /// Cheap enough for every frame: a read of the registry and, while Gilroy is shown or wanted, of
-/// the language's code.
-pub fn sync(ctx: &egui::Context, original_look: bool) {
+/// the language's code. Returns whether it was installed; it is in use from the next pass.
+pub fn sync(ctx: &egui::Context, original_look: bool) -> bool {
     let Some(installed) = ctx.data(|data| data.get_temp::<Installed>(installed_id())) else {
-        return;
+        return false;
     };
     let (face, generation, _) = resolve(original_look);
     let wanted = Installed {
@@ -827,10 +827,12 @@ pub fn sync(ctx: &egui::Context, original_look: bool) {
         original_look,
         generation,
     };
-    if wanted != installed {
+    let moved = wanted != installed;
+    if moved {
         install(ctx, original_look);
         ctx.request_repaint();
     }
+    moved
 }
 
 #[cfg(test)]

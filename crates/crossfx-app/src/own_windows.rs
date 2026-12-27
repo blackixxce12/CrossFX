@@ -17,6 +17,8 @@
 //! - **Only the top one answers**, as the original's modal ones do. The others, and the main window
 //!   but for what moves, minimises and hides it, get no clicks, no wheel and no keys; an Escape
 //!   pressed there is the top one's, and so is the focus once it comes there.
+//! - **A window that loses the focus lets go** of whatever is held in it: Windows sends the button's
+//!   release to nobody then, and "Hold to compare" would hold for ever.
 //! - **The root draws them.** eframe calls a child's ui within the main window's, and only it asks
 //!   for the next frame: `request_repaint_of(ViewportId::ROOT)`.
 
@@ -28,14 +30,40 @@ use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 /// Whether dialogs get windows of their own here.
 pub const OWN_WINDOWS: bool = cfg!(windows);
 
-/// A dialog with a window of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A dialog with a window of its own, the lowest first: they stand one over another in this order,
+/// in which `Shell::draw` shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pane {
-    /// The question in `Shell::confirm`.
-    Question,
-    /// One for the question to stand over.
+    /// One for the others to stand over.
     #[cfg(test)]
     Under,
+    /// Settings, with the dialogs of its own that are drawn inside it.
+    Settings,
+    /// The list of changes, from Settings.
+    Changelog,
+    /// The microphone's calibration, from Settings.
+    Calibration,
+    /// The calibration of speakers and headphones, from Settings.
+    OutputCalibration,
+    /// The question in `Shell::confirm`.
+    Question,
+}
+
+impl Pane {
+    /// Every one of them.
+    const ALL: [Self; 5] = [
+        Self::Settings,
+        Self::Changelog,
+        Self::Calibration,
+        Self::OutputCalibration,
+        Self::Question,
+    ];
+
+    /// Whether files may be dropped on its window. One answer for as long as the window is there:
+    /// eframe would make it anew for another.
+    fn takes_files(self) -> bool {
+        self == Self::OutputCalibration
+    }
 }
 
 /// What the windows need of the system past what eframe does. A window is named by the id egui has
@@ -69,7 +97,8 @@ struct OwnWindow {
     adopted: Option<u64>,
     /// The one it was told to show itself in, which it does at the end of it.
     shown: Option<u64>,
-    /// The scale its size was last asked for at.
+    /// The pixels to a point its size was last asked for at: the display's, and the main window's
+    /// zoom.
     scale: Option<f32>,
     /// The window it is over.
     owner: Option<ViewportId>,
@@ -102,12 +131,17 @@ pub struct OwnWindows {
 pub struct Within {
     /// The dialog's rectangle, its shadow included.
     pub outer: egui::Rect,
-    /// Escape was pressed for it.
+    /// Escape was pressed for it. It is among the window's own input too, wherever it was pressed.
     pub escaped: bool,
     /// The system asks for it to close: Alt+F4.
     pub closes: bool,
-    /// No other dialog is over it. What one that is not on top reports does not count.
+    /// No other dialog is over it, or about to come up there. What one that is not on top reports
+    /// does not count.
     pub on_top: bool,
+    /// Its window has the focus.
+    pub focused: bool,
+    /// Its window has just lost the focus, and nothing in it is held any more.
+    pub let_go: bool,
 }
 
 /// Where [`Shell::show_window`] has drawn a dialog.
@@ -174,12 +208,33 @@ impl OwnWindows {
         self.refused = true;
     }
 
+    /// Whether there are windows of dialogs.
+    pub fn stand(&self) -> bool {
+        !self.standing.is_empty() || !self.drawn.is_empty()
+    }
+
+    /// The window `pane` had at the end of the last frame.
+    #[cfg(test)]
+    pub fn window(&self, pane: Pane) -> Option<ViewportId> {
+        let mut standing = self.standing.iter();
+        standing.find(|window| window.pane == pane).map(|it| it.id)
+    }
+
     /// The top one of the windows there were at the end of the last frame.
     #[cfg(test)]
     pub fn top(&self) -> Option<ViewportId> {
         self.standing.last().map(|window| window.id)
     }
 }
+
+/// Escape, for a dialog that has it from another window.
+const ESCAPE: egui::Event = egui::Event::Key {
+    key: egui::Key::Escape,
+    physical_key: None,
+    pressed: true,
+    repeat: false,
+    modifiers: egui::Modifiers::NONE,
+};
 
 fn is_escape(event: &egui::Event) -> bool {
     matches!(
@@ -209,7 +264,38 @@ fn is_typed(event: &egui::Event) -> bool {
     )
 }
 
+/// Let go of whatever the pointer holds in the window drawn now, as if the button had come up. A
+/// widget held by a press alone is so until the next pass: what must stop now is told so.
+fn let_go(ctx: &egui::Context) {
+    ctx.stop_dragging();
+    ctx.input_mut(|input| input.pointer = egui::PointerState::default());
+}
+
 impl Shell<'_> {
+    /// Whether `pane` is open, wherever it is drawn.
+    fn is_open(&self, pane: Pane) -> bool {
+        match pane {
+            #[cfg(test)]
+            Pane::Under => false,
+            Pane::Settings => self.settings.is_some(),
+            Pane::Changelog => self.changelog,
+            Pane::Calibration => self.calibration.is_some(),
+            Pane::OutputCalibration => self.output_calibration.is_some(),
+            Pane::Question => self.confirm.is_some(),
+        }
+    }
+
+    /// Whether any of the dialogs that have windows of their own on Windows is open.
+    pub fn is_any_open(&self) -> bool {
+        Pane::ALL.into_iter().any(|pane| self.is_open(pane))
+    }
+
+    /// Whether a dialog that stands over `pane` is open: `pane` answers nothing then.
+    pub fn is_covered(&self, pane: Pane) -> bool {
+        let mut over = Pane::ALL.into_iter().filter(|over| *over > pane);
+        over.any(|over| self.is_open(over))
+    }
+
     /// The main window is about to be drawn, and the dialogs' in it.
     pub fn begin_windows(&mut self, ctx: &egui::Context) {
         let frame = ctx.cumulative_frame_nr();
@@ -235,6 +321,7 @@ impl Shell<'_> {
         }
         // Not of the pass: egui may draw the main window more than once for a frame too.
         let frame = ctx.cumulative_frame_nr();
+        let covered = self.is_covered(pane);
         let there = (self.windows.standing.iter()).position(|window| window.pane == pane);
         let mut window = if let Some(at) = there {
             self.windows.standing.remove(at)
@@ -253,7 +340,11 @@ impl Shell<'_> {
             // The lists of the windows under it close, as they would for a click elsewhere. Only
             // now: egui closes those of every window at once, and later the new one has its own.
             egui::Popup::close_all(ctx);
-            self.windows.new_window(pane)
+            if !covered {
+                // One pressed before the user has seen it is no answer to it.
+                self.windows.escape = false;
+            }
+            self.windows.new_window(pane, covered)
         };
 
         let builder = ViewportBuilder::default()
@@ -273,31 +364,33 @@ impl Shell<'_> {
             .with_minimize_button(false)
             .with_maximize_button(false)
             .with_taskbar(false)
-            .with_drag_and_drop(false);
+            .with_drag_and_drop(pane.takes_files());
         let id = window.id;
         if self.minimised {
             // It is hidden with the main window, and would be closed if it were left out.
-            ctx.show_viewport_immediate(id, builder, |_, _| {});
+            ctx.show_viewport_immediate(id, builder, |ui, _| let_go(ui.ctx()));
             self.windows.drawn.push(window);
             return Drawn::Later;
         }
 
-        let on_top = self.windows.standing.is_empty();
-        let escape = on_top && std::mem::take(&mut self.windows.escape);
+        let on_top = self.windows.standing.is_empty() && !covered;
+        // Pressed elsewhere. To be given once, for this may be drawn twice.
+        let mut escape = on_top && std::mem::take(&mut self.windows.escape);
         let main_scale = ctx.native_pixels_per_point();
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
-            let scale = ctx.native_pixels_per_point();
+            let scale = Some(ctx.pixels_per_point());
             // Made on a display of another scale than the main window's, it is moved there now, and
             // its next frame is the first of the right size.
             let adopted = window.adopted.is_some_and(|adopted| adopted < frame);
-            let settled = adopted || scale == main_scale;
+            let settled = adopted || ctx.native_pixels_per_point() == main_scale;
             if window.scale.is_some() && window.scale != scale {
-                // On a display of another scale: the size goes out again.
+                // On a display of another scale, or zoomed: the size goes out again.
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }
             window.scale = scale;
             if window.adopted.is_none()
+                && !self.windows.refused
                 && let Some(system) = &mut self.windows.system
             {
                 if system.adopt(id, &window.made_as) {
@@ -318,21 +411,34 @@ impl Shell<'_> {
                 window.shown = Some(frame);
             }
 
-            let (escaped, closes) = ctx.input_mut(|input| {
+            let lost =
+                ctx.input(|input| (input.events).contains(&egui::Event::WindowFocused(false)));
+            if lost {
+                let_go(&ctx);
+            }
+            let given = std::mem::take(&mut escape);
+            let (escaped, closes, focused) = ctx.input_mut(|input| {
                 let escaped = input.events.iter().any(is_escape);
+                if given && !escaped {
+                    input.events.push(ESCAPE);
+                }
                 if !on_top {
                     input.events.retain(|event| !is_typed(event));
                     // The wheel, which egui has made this of before the frame began.
                     input.smooth_scroll_delta = egui::Vec2::ZERO;
                 }
-                (escaped, input.viewport().close_requested())
+                let window = input.viewport();
+                let focused = window.focused == Some(true);
+                (escaped, window.close_requested(), focused)
             });
             let outer = egui::Rect::from_min_size(ui.max_rect().min, size);
             let within = Within {
                 outer,
-                escaped: on_top && (escape || escaped),
+                escaped: on_top && (given || escaped),
                 closes: on_top && closes,
                 on_top,
+                focused,
+                let_go: lost,
             };
             // A list hangs inside the window it is of, and inside the window's shadow.
             combo::set_popup_bounds(&ctx, outer.shrink(SHADOW_WIDTH));
@@ -406,14 +512,15 @@ impl Shell<'_> {
 }
 
 impl OwnWindows {
-    fn new_window(&mut self, pane: Pane) -> OwnWindow {
+    /// A window for `pane`, which does not take the focus when another is to stand over it.
+    fn new_window(&mut self, pane: Pane, covered: bool) -> OwnWindow {
         self.made += 1;
         let made_as = format!("{} {}-{}", identity::PRODUCT, std::process::id(), self.made);
         OwnWindow {
             pane,
             id: ViewportId::from_hash_of(&made_as),
             made_as,
-            active: self.is_program_active() != Some(false),
+            active: !covered && self.is_program_active() != Some(false),
             adopted: None,
             shown: None,
             scale: None,
@@ -525,9 +632,7 @@ mod tests {
     fn ask_this(shell: &mut Shell<'_>, windows: &Windows, question: Confirm) -> ViewportId {
         shell.confirm = Some(question);
         windows.frame(shell);
-        let [id] = windows.children()[..] else {
-            panic!("one window");
-        };
+        let id = shell.windows.window(Pane::Question).expect("its window");
         windows.focus(Some(id));
         windows.frame(shell);
         id
@@ -852,14 +957,15 @@ mod tests {
             assert!(shell.confirm.is_none() && shell.settings.is_some());
             windows.frame(shell);
             assert!(windows.window(id).is_none());
-            windows.give(ROOT, [key(Key::Escape)]);
+            let settings = shell.windows.window(Pane::Settings).expect("its window");
+            windows.give(settings, [key(Key::Escape)]);
             windows.frame(shell);
             assert!(shell.settings.is_none(), "the keys are its own again");
         });
     }
 
-    /// What keeps the clicks from Settings lies in their own layer, and egui gives a list the wheel
-    /// through that.
+    /// What keeps the clicks from what is under a dialog lies in that window's own layer, and egui
+    /// gives a list the wheel through it.
     #[test]
     fn under_a_question_the_wheel_does_not_scroll_settings() {
         with_shell(|shell, windows| {
@@ -869,8 +975,9 @@ mod tests {
             for _ in 0..3 {
                 windows.frame(shell);
             }
+            let own = shell.windows.window(Pane::Settings).expect("its window");
             let texts = || {
-                let shapes = windows.window(ROOT).expect("there").shapes;
+                let shapes = windows.window(own).expect("there").shapes;
                 let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
                     _ => None,
@@ -878,11 +985,11 @@ mod tests {
                 texts.collect::<Vec<_>>()
             };
             let turn = |shell: &mut Shell<'_>| {
-                let middle = windows.window(ROOT).expect("there").pixels / 2.0;
-                windows.give(ROOT, [Event::PointerMoved(middle.to_pos2())]);
+                let middle = windows.window(own).expect("there").pixels / 2.0;
+                windows.give(own, [Event::PointerMoved(middle.to_pos2())]);
                 windows.frame(shell);
                 let before = texts();
-                windows.give(ROOT, [wheel(60.0)]);
+                windows.give(own, [wheel(60.0)]);
                 for _ in 0..20 {
                     windows.frame(shell);
                 }

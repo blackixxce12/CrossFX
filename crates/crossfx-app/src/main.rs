@@ -135,8 +135,8 @@ use crossfx_core::{SpeedMode, ThemeMode, ViewMode, i18n::tr, identity};
 use crossfx_ui::{
     FrameStart, FxColor, Palette, UiAction, UiResponse,
     dialogs::{
-        self, CalibrationDialog, CalibrationView, ConfirmChoice, ExportDialog, ExportState,
-        ImportDialog, ImportState, MessageBox, PresetsAction,
+        self, CalibrationAction, CalibrationDialog, CalibrationView, ConfirmChoice, ExportDialog,
+        ExportState, ImportDialog, ImportState, MessageBox, PresetsAction,
         changelog::{ChangelogAction, ChangelogPane},
         settings::{NavIcons, SettingsAction, SettingsDialog, SettingsState},
     },
@@ -1414,7 +1414,7 @@ struct Shell<'a> {
     /// `Some` while the Settings pane is open.
     ///
     /// The C++ runs a modal loop here (`FxSettingsDialog.cpp`); see [`Shell::show_settings`] for
-    /// why it is a pane inside the main window and not a window of its own.
+    /// where it has a window of its own and where it is a pane inside the main one.
     settings: Option<SettingsState>,
     settings_icons: NavIcons,
     /// `Some` while the Import Presets pane is open.
@@ -1920,11 +1920,20 @@ impl<'a> Shell<'a> {
     /// the level decides the edges of every popup and tooltip too ([`Palette::windows`]).
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let palette = self.rt.app.palette();
-        if palette == self.applied_palette {
-            return;
+        let changed = palette != self.applied_palette;
+        if changed {
+            theme::apply(ctx, palette);
+            self.applied_palette = palette;
         }
-        theme::apply(ctx, palette);
-        self.applied_palette = palette;
+        // egui changes the fonts as the next pass of any window begins, which is a dialog's in the
+        // middle of this one: what this one has laid out by then would be painted from a texture
+        // that is gone. So all is drawn once more, with the new ones. The interface's face is seen
+        // to here for the same reason, before Settings does.
+        if self.windows.stand()
+            && (crossfx_ui::typeface::sync(ctx, palette.is_windows()) || changed)
+        {
+            ctx.request_discard("the fonts have changed under the dialogs' windows");
+        }
     }
 
     /// Where an open menu or drop-down may hang this frame, in `screen`'s points: under the title
@@ -1947,17 +1956,21 @@ impl<'a> Shell<'a> {
     }
 
     /// The window size the viewport should have right now: the view's own, grown to fit
-    /// whichever pane is open.
+    /// whichever pane is open inside it.
     fn window_size(&self) -> egui::Vec2 {
         let mut size = crossfx_ui::window_size(self.rt.app.state.view);
-        if self.settings.is_some() {
-            size = grown(size, dialogs::settings::WINDOW_SIZE);
-        }
         if let Some(import) = &self.import {
             size = grown(size, ImportDialog::new(import).window_size());
         }
         if self.export.is_some() {
             size = grown(size, dialogs::presets::export::WINDOW_SIZE);
+        }
+        if self.windows.are_used() {
+            // The others are in windows of their own.
+            return size;
+        }
+        if self.settings.is_some() {
+            size = grown(size, dialogs::settings::WINDOW_SIZE);
         }
         if let Some(calibration) = &self.calibration {
             size = grown(size, calibration.window_size());
@@ -1965,7 +1978,7 @@ impl<'a> Shell<'a> {
         if let Some(calibration) = &self.output_calibration {
             size = grown(size, calibration.window_size());
         }
-        if self.confirm.is_some() && !self.windows.are_used() {
+        if self.confirm.is_some() {
             size = grown(size, dialogs::message::WINDOW_SIZE);
         }
         size
@@ -2030,19 +2043,15 @@ impl<'a> Shell<'a> {
 
     /// `true` while a pane is drawn inside this window, over its view.
     fn pane_inside(&self) -> bool {
-        self.settings.is_some()
-            || self.import.is_some()
+        self.import.is_some()
             || self.export.is_some()
-            || self.changelog
-            || self.calibration.is_some()
-            || self.output_calibration.is_some()
-            || (self.confirm.is_some() && !self.windows.are_used())
+            || (self.is_any_open() && !self.windows.are_used())
     }
 
     /// `true` while a dialog in a window of its own is over this one, or about to be: of this one
     /// only what moves, minimises and hides it answers.
     fn under_a_window(&self) -> bool {
-        self.confirm.is_some() && self.windows.are_used()
+        self.is_any_open() && self.windows.are_used()
     }
 
     /// A pane owns the window: the Pro title bar's speed popup goes. The view under the panes is
@@ -2524,75 +2533,96 @@ impl<'a> Shell<'a> {
 
     /// Draw the Settings pane, if it is open.
     ///
-    /// The original gives Settings its own window, and so did CrossFX at first — but
-    /// eframe 0.36's glow multi-viewport path creates the child toplevel and its GL surface on
-    /// Wayland and then never composites anything into it (verified here on Hyprland 0.56 with
-    /// NVIDIA: the window appears in `hyprctl clients` at the right size, and even a solid fill
-    /// over its whole `max_rect` stays invisible). Rather than ship a Settings button that opens
-    /// an empty window, the pane is drawn inside the main window over a dimmed backdrop, which is
-    /// the alternative `docs/spec/00-architecture.md` §7.3 already lists.
+    /// The original gives Settings its own window, and so does CrossFX on Windows ([`own_windows`]).
+    /// On Linux it did at first too — but eframe 0.36's glow multi-viewport path creates the child
+    /// toplevel and its GL surface on Wayland and then never composites anything into it (verified
+    /// here on Hyprland 0.56 with NVIDIA: the window appears in `hyprctl clients` at the right
+    /// size, and even a solid fill over its whole `max_rect` stays invisible). Rather than ship a
+    /// Settings button that opens an empty window, the pane is drawn there inside the main window
+    /// over a dimmed backdrop, which is the alternative `docs/spec/00-architecture.md` §7.3 already
+    /// lists.
     ///
-    /// The main window grows to fit it while it is open, so nothing is clipped; closing it
+    /// The main window grows to fit it while it is open inside, so nothing is clipped; closing it
     /// restores the view's own size through [`Shell::sync_view_size`].
     fn show_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         let window = self.window_rect();
         let Some(mut state) = self.settings.take() else {
-            self.rt.app.poll_hotkeys(false);
-            self.rt.app.device_effects_in_front(false);
+            self.settings_out_of_front();
             return;
         };
-        let focused = ctx.input(|i| i.viewport().focused) != Some(false);
-        self.rt
-            .app
-            .device_effects_in_front(state.device_effects_open && focused);
-        // A row of Settings ▸ General that records has the keys only while it is in sight.
-        let in_sight = state.tab == dialogs::SettingsTab::General
-            && !self.changelog
-            && self.calibration.is_none()
-            && self.output_calibration.is_none()
-            && self.confirm.is_none()
-            && focused;
-        if self.rt.app.poll_hotkeys(in_sight) {
-            ctx.request_repaint_after(FRAME_INTERVAL);
-        }
-        dim_backdrop(ui, window, "settings");
-        let outer = egui::Rect::from_center_size(window.center(), dialogs::settings::WINDOW_SIZE);
-
-        // What the audio thread has said since the pane opened: the echo canceller's state and
-        // whether there is still a microphone to calibrate.
-        self.rt.app.look_for_former_port();
-        self.rt.app.refresh_settings_state(&mut state);
-        // The line under Settings ▸ Browser's buttons goes on time even with nothing else to draw.
-        if let Some(left) = state.browser_message_remaining(Instant::now()) {
-            ctx.request_repaint_after(left);
-        }
-        if let Some(left) = state.mcp_copied_remaining(Instant::now()) {
-            ctx.request_repaint_after(left);
-        }
-        let response = SettingsDialog::new(&state).show(
-            ui,
-            outer,
-            palette,
-            &mut self.rt.app.assets,
-            &mut self.settings_icons,
+        let mut actions = Vec::new();
+        let mut attended = false;
+        let title = tr("Settings");
+        let size = dialogs::settings::WINDOW_SIZE;
+        let drawn = self.show_window(
+            ctx,
+            Pane::Settings,
+            &title,
+            size,
+            &mut |shell, ui, within| {
+                if !std::mem::replace(&mut attended, true) {
+                    shell.attend_settings(ui.ctx(), &mut state, within.focused);
+                }
+                if within.let_go || within.closes {
+                    SettingsDialog::forget_drag(ui.ctx());
+                }
+                let response = SettingsDialog::new(&state).show(
+                    ui,
+                    within.outer,
+                    palette,
+                    &mut shell.rt.app.assets,
+                    &mut shell.settings_icons,
+                );
+                if within.on_top {
+                    actions.extend(response.actions);
+                    if within.closes {
+                        actions.push(SettingsAction::Close);
+                    }
+                }
+                response.drag_started
+            },
         );
+        let mut escaped = false;
+        match drawn {
+            Drawn::InWindow => {}
+            Drawn::Later => {
+                self.settings_out_of_front();
+                self.settings = Some(state);
+                return;
+            }
+            Drawn::Inside => {
+                let focused = ctx.input(|i| i.viewport().focused) != Some(false);
+                self.attend_settings(ctx, &mut state, focused);
+                dim_backdrop(ui, window, "settings");
+                let outer = egui::Rect::from_center_size(window.center(), size);
+                actions = SettingsDialog::new(&state)
+                    .show(
+                        ui,
+                        outer,
+                        palette,
+                        &mut self.rt.app.assets,
+                        &mut self.settings_icons,
+                    )
+                    .actions;
 
-        // A wizard, or a question (Reset presets, Restart WirePlumber), open on top owns the
-        // input: Settings is drawn under it and nothing it reports counts — its Escape and its
-        // clicks belong to the one on top, and an Escape that backs out of the question must
-        // not close Settings with it.
-        if self.calibration.is_some() || self.output_calibration.is_some() || self.confirm.is_some()
-        {
-            self.settings = Some(state);
-            return;
+                // A wizard, or a question (Reset presets, Restart WirePlumber), open on top owns
+                // the input: Settings is drawn under it and nothing it reports counts — its Escape
+                // and its clicks belong to the one on top, and an Escape that backs out of the
+                // question must not close Settings with it.
+                if self.is_covered(Pane::Changelog) {
+                    self.settings = Some(state);
+                    return;
+                }
+
+                // Escape closes it, as it does in the original (`FxSettingsDialog.cpp:78-88`) —
+                // unless the changelog is open on top, in which case Escape is its.
+                escaped = !self.changelog && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            }
         }
-
-        // Escape closes it, as it does in the original (`FxSettingsDialog.cpp:78-88`) — unless
-        // the changelog is open on top, in which case Escape is its.
-        let escaped = !self.changelog && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let closed = self.act_on_settings(&response.actions, &mut state);
-        if !response.actions.is_empty() {
-            // A row that has just begun to record shows it, and listens, from the next frame.
+        let closed = self.act_on_settings(&actions, &mut state);
+        if !actions.is_empty() {
+            // A row that has just begun to record shows it, and listens, from the next frame; and
+            // a window goes with the frame that does not draw it.
             ctx.request_repaint();
         }
         // Settings ▸ Browser ▸ «Скопировать ссылку»: the link the controller made, on the
@@ -2607,6 +2637,38 @@ impl<'a> Shell<'a> {
         if !(escaped || closed) {
             self.settings = Some(state);
         }
+    }
+
+    /// Settings is about to be drawn, in a window that has the focus or not (`focused`): take in
+    /// what its rows listen for, and what has changed since it was drawn last.
+    fn attend_settings(&mut self, ctx: &egui::Context, state: &mut SettingsState, focused: bool) {
+        self.rt
+            .app
+            .device_effects_in_front(state.device_effects_open && focused);
+        // A row of Settings ▸ General that records has the keys only while it is in sight.
+        let in_sight = state.tab == dialogs::SettingsTab::General
+            && !self.is_covered(Pane::Settings)
+            && focused;
+        if self.rt.app.poll_hotkeys(in_sight) {
+            ctx.request_repaint_after(FRAME_INTERVAL);
+        }
+        // What the audio thread has said since the pane opened: the echo canceller's state and
+        // whether there is still a microphone to calibrate.
+        self.rt.app.look_for_former_port();
+        self.rt.app.refresh_settings_state(state);
+        // The line under Settings ▸ Browser's buttons goes on time even with nothing else to draw.
+        if let Some(left) = state.browser_message_remaining(Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
+        if let Some(left) = state.mcp_copied_remaining(Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Settings is closed or not drawn: nothing in it listens.
+    fn settings_out_of_front(&mut self) {
+        self.rt.app.poll_hotkeys(false);
+        self.rt.app.device_effects_in_front(false);
     }
 
     /// Act on what the Settings pane reported this frame, on the pane's `state`; true if it asked
@@ -2851,84 +2913,177 @@ impl<'a> Shell<'a> {
     }
 
     /// Draw the changelog pane over Settings, if it is open.
-    fn show_changelog(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn show_changelog(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         if !self.changelog {
             return;
         }
         let window = self.window_rect();
-        dim_backdrop(ui, window, "changelog");
-        let outer = egui::Rect::from_center_size(window.center(), dialogs::changelog::WINDOW_SIZE);
-        let response =
-            ChangelogPane::new(CHANGELOG).show(ui, outer, palette, &mut self.rt.app.assets);
-        if response.contains(&ChangelogAction::Close) {
+        let size = dialogs::changelog::WINDOW_SIZE;
+        let mut closed = false;
+        let title = tr("Changelog");
+        let drawn = self.show_window(
+            ctx,
+            Pane::Changelog,
+            &title,
+            size,
+            &mut |shell, ui, within| {
+                let assets = &mut shell.rt.app.assets;
+                let response =
+                    ChangelogPane::new(CHANGELOG).show(ui, within.outer, palette, assets);
+                closed |=
+                    within.on_top && (within.closes || response.contains(&ChangelogAction::Close));
+                response.drag_started
+            },
+        );
+        if drawn == Drawn::Inside {
+            dim_backdrop(ui, window, "changelog");
+            let outer = egui::Rect::from_center_size(window.center(), size);
+            closed = ChangelogPane::new(CHANGELOG)
+                .show(ui, outer, palette, &mut self.rt.app.assets)
+                .contains(&ChangelogAction::Close);
+        }
+        if closed {
             self.changelog = false;
+            if drawn == Drawn::InWindow {
+                // The window goes with the frame that does not draw it.
+                ctx.request_repaint();
+            }
         }
     }
 
     /// Draw the calibration wizard over Settings, if it is open (0.4.0 design §8). What the user
     /// presses goes to the controller, which runs the wizard; the next frame draws what it made
     /// of it.
-    fn show_calibration(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn show_calibration(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         let window = self.window_rect();
         let Some(view) = self.calibration.take() else {
             return;
         };
-        dim_backdrop(ui, window, "calibration");
-        let outer = egui::Rect::from_center_size(window.center(), view.window_size());
-        let response =
-            CalibrationDialog::new(&view).show(ui, outer, palette, &mut self.rt.app.assets, "main");
-        for action in &response.actions {
+        let size = view.window_size();
+        let mut actions = Vec::new();
+        let title = tr("Calibrate microphone");
+        let drawn = self.show_window(
+            ctx,
+            Pane::Calibration,
+            &title,
+            size,
+            &mut |shell, ui, within| {
+                let assets = &mut shell.rt.app.assets;
+                let response =
+                    CalibrationDialog::new(&view).show(ui, within.outer, palette, assets, "main");
+                if within.on_top {
+                    actions.extend(response.actions);
+                    if within.closes {
+                        actions.push(CalibrationAction::Close);
+                    }
+                }
+                response.drag_started
+            },
+        );
+        if drawn == Drawn::Inside {
+            dim_backdrop(ui, window, "calibration");
+            let outer = egui::Rect::from_center_size(window.center(), size);
+            actions = CalibrationDialog::new(&view)
+                .show(ui, outer, palette, &mut self.rt.app.assets, "main")
+                .actions;
+        }
+        for action in &actions {
             self.rt.app.handle_calibration(*action);
+        }
+        if drawn == Drawn::InWindow && !actions.is_empty() {
+            ctx.request_repaint();
         }
         self.calibration = self.rt.app.calibration_view();
     }
 
     /// Draw the calibration of speakers and headphones over Settings, if it is open (AGENTS.md
     /// 3.13). What the user presses goes to the controller; the next frame draws what it made of it.
-    fn show_output_calibration(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn show_output_calibration(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: Palette,
+    ) {
+        use crossfx_ui::dialogs::output_calibration::{
+            LET_GO, OcAction, OcPage, OutputCalibrationDialog, TITLE,
+        };
         self.poll_profile_reader();
         let window = self.window_rect();
         let Some(view) = self.output_calibration.take() else {
             return;
         };
+        let size = view.window_size();
+        let mut actions = Vec::new();
+        let mut given = GivenProfile::default();
+        // Nothing in its window is held any more, whatever became of the button.
+        let mut let_go = false;
+        let title = tr(TITLE);
+        let drawn = self.show_window(
+            ctx,
+            Pane::OutputCalibration,
+            &title,
+            size,
+            &mut |shell, ui, within| {
+                let_go |= within.let_go || !within.on_top;
+                if within.on_top {
+                    given.look_in(ui.ctx());
+                }
+                let assets = &mut shell.rt.app.assets;
+                let response = OutputCalibrationDialog::new(&view).show(
+                    ui,
+                    within.outer,
+                    palette,
+                    assets,
+                    "main",
+                );
+                if within.on_top {
+                    actions.extend(response.actions);
+                    if within.closes {
+                        actions.push(OcAction::Close);
+                    }
+                }
+                response.drag_started
+            },
+        );
+        if drawn == Drawn::Inside {
+            given.look_in(ctx);
+        }
         if self.rt.app.output_calibration_takes_profile() {
             // A file dropped on the window, or text pasted into it, is the profile's (K2).
-            let (dropped, pasted) = ui.ctx().input(|i| {
-                (
-                    i.raw
-                        .dropped_files
-                        .first()
-                        .map(|file| file.path().to_path_buf()),
-                    i.events.iter().find_map(|event| match event {
-                        egui::Event::Paste(text) => Some(text.clone()),
-                        _ => None,
-                    }),
-                )
-            });
-            if let Some(path) = dropped {
+            if let Some(path) = given.dropped {
                 self.read_profile(move || Some(read_profile_file(&path)));
-            } else if let Some(text) = pasted {
+            } else if let Some(text) = given.pasted {
                 self.rt
                     .app
                     .import_headphone_profile(None, Some(text.as_bytes()));
             }
         }
-        dim_backdrop(ui, window, "output-calibration");
-        let outer = egui::Rect::from_center_size(window.center(), view.window_size());
-        let response = crossfx_ui::dialogs::output_calibration::OutputCalibrationDialog::new(&view)
-            .show(ui, outer, palette, &mut self.rt.app.assets, "main");
-        for action in &response.actions {
-            if *action == crossfx_ui::dialogs::output_calibration::OcAction::ChooseFile {
-                let page = crossfx_ui::dialogs::output_calibration::OcPage::MicFile;
-                self.choose_profile_file(view.page == page);
+        if drawn == Drawn::Inside {
+            dim_backdrop(ui, window, "output-calibration");
+            let outer = egui::Rect::from_center_size(window.center(), size);
+            actions = OutputCalibrationDialog::new(&view)
+                .show(ui, outer, palette, &mut self.rt.app.assets, "main")
+                .actions;
+        }
+        for action in &actions {
+            if *action == OcAction::ChooseFile {
+                self.choose_profile_file(view.page == OcPage::MicFile);
             } else {
                 self.rt.app.handle_output_calibration(*action);
             }
         }
-        if !response.actions.is_empty() {
-            ui.ctx().request_repaint();
+        let mut changed = !actions.is_empty();
+        if let_go {
+            for action in LET_GO {
+                self.rt.app.handle_output_calibration(action);
+            }
         }
         self.output_calibration = self.rt.app.output_calibration_view();
+        // Under a question it is let go of in every frame, and most have nothing to show for it.
+        changed |= let_go && self.output_calibration.as_ref() != Some(&view);
+        if changed {
+            ctx.request_repaint();
+        }
     }
 
     /// "Choose the file…" for the headphone profile, or for the microphone's file (`microphone`):
@@ -3316,9 +3471,9 @@ impl Shell<'_> {
         self.rt.app.handle(&response.actions);
 
         self.show_settings(&ctx, ui, palette);
-        self.show_changelog(ui, palette);
-        self.show_calibration(ui, palette);
-        self.show_output_calibration(ui, palette);
+        self.show_changelog(&ctx, ui, palette);
+        self.show_calibration(&ctx, ui, palette);
+        self.show_output_calibration(&ctx, ui, palette);
         self.show_import(ui, palette);
         self.show_export(ui, palette);
         if blocked {
@@ -3372,6 +3527,32 @@ impl Drop for Shell<'_> {
             changelog: self.changelog,
             pending_confirms,
         };
+    }
+}
+
+/// What the user gives the calibration window for a profile other than by its button.
+#[derive(Default)]
+struct GivenProfile {
+    dropped: Option<PathBuf>,
+    pasted: Option<String>,
+}
+
+impl GivenProfile {
+    /// Look for it in the input of the window `ctx` is drawing now. A window drawn twice has it
+    /// the first time alone.
+    fn look_in(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            if let Some(file) = i.raw.dropped_files.first() {
+                self.dropped = Some(file.path().to_path_buf());
+            }
+            for event in &i.events {
+                if let egui::Event::Paste(text) = event
+                    && self.pasted.is_none()
+                {
+                    self.pasted = Some(text.clone());
+                }
+            }
+        });
     }
 }
 
@@ -4787,8 +4968,8 @@ mod calibration_tests {
     use crossfx_core::messages::AudioToUi;
     use crossfx_core::{AudioDevice, AudioStatus, DeviceDirection, Settings};
     use crossfx_preset::{InputPresetStore, PresetStore};
+    use crossfx_ui::dialogs::CalibrationPhase;
     use crossfx_ui::dialogs::calibration::wizard;
-    use crossfx_ui::dialogs::{CalibrationAction, CalibrationPhase};
 
     const MIC: &str = "alsa_input.usb-fifine";
     const MIC_NAME: &str = "fifine Microphone Analogue Stereo";
@@ -4796,6 +4977,14 @@ mod calibration_tests {
     /// A runtime serving the socket in `dir`, around a controller started against a stand-in
     /// engine whose input lane is attached to the fifine when `with_microphone`.
     pub(super) fn runtime(dir: &std::path::Path, with_microphone: bool) -> Runtime {
+        runtime_and_engine(dir, with_microphone).0
+    }
+
+    /// [`runtime`], and the engine it was started against.
+    pub(super) fn runtime_and_engine(
+        dir: &std::path::Path,
+        with_microphone: bool,
+    ) -> (Runtime, FakeEngine) {
         let Instance::Primary(listener) = Instance::acquire_in(dir).expect("acquire") else {
             panic!("expected to be primary");
         };
@@ -4829,7 +5018,7 @@ mod calibration_tests {
         }
         app.poll_audio();
         let (_tray_tx, tray_rx) = crossbeam_channel::unbounded();
-        Runtime {
+        let runtime = Runtime {
             app,
             #[cfg(target_os = "linux")]
             dbus: None,
@@ -4850,7 +5039,8 @@ mod calibration_tests {
             start_minimised: false,
             reopening: false,
             only_raised_like_windows: false,
-        }
+        };
+        (runtime, engine)
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::super::tests::{DEVICE, context, ended, requests, saved_profile, stere
 use super::super::{Context, Layout};
 use super::*;
 use crossfx_core::calibration::{ProbeRefusal, ProbeRequest, TONE_SILENT};
-use crossfx_ui::dialogs::output_calibration::{Heard, MicFileAction, OcAction};
+use crossfx_ui::dialogs::output_calibration::{Heard, LET_GO, MicFileAction, OcAction};
 
 /// Somebody who hears a tone at each frequency from this many decibels under the loudest on.
 type Listens = [u8; HEARING_BANDS];
@@ -143,6 +143,11 @@ fn a_sloping_loss_is_found_drawn_compared_and_saved() {
         [Command::Preview(Some(entry.clone()))],
         "hidden, it is let go"
     );
+    act(&mut wizard, HearingAction::Compare(true), now);
+    assert!(page(&wizard).comparing);
+    let commands = LET_GO.map(|action| wizard.act(action, now)).concat();
+    assert_eq!(commands, [Command::Preview(Some(entry.clone()))]);
+    assert!(!page(&wizard).comparing, "its window has lost the focus");
     let commands = act(&mut wizard, HearingAction::Save, now);
     assert_eq!(saved(&commands), entry);
     assert_eq!(wizard.page(), OcPage::Start);

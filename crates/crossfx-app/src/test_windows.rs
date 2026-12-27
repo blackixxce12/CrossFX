@@ -15,7 +15,7 @@
 //!   ([`Windows::logic_only`]);
 //! - a frame in which the root is asked to close and does not refuse is the last.
 //!
-//! What a window manager adds is the test's to say: showing a window gives it no focus here, a
+//! What a window manager adds is the test's to say: showing a window gives it no focus here,
 //! and every window is at (0, 0). A new window starts on its parent's display unless the test says
 //! otherwise ([`Windows::open_at_scale`]), as in eframe it starts where Windows puts it. What
 //! CrossFX asks of Windows itself is [`Windows::system`]'s, and a window that goes before one it

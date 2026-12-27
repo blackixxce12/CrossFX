@@ -28,10 +28,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, STYLESTRUCT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -296,9 +296,26 @@ unsafe extern "system" fn dialog_window(
 ///
 /// Windows destroys a window together with its owner. The window must be given another before that
 /// one goes.
+///
+/// An owner still to be shown is put right under the window: Windows moves neither for the change
+/// itself, and one made later than the window it is to own is above it.
 pub fn set_owner(window: Window, owner: Window) {
-    // SAFETY: windows of this thread's. For a window that is no child, this is its owner.
-    unsafe { SetWindowLongPtrW(window.raw(), GWLP_HWNDPARENT, owner.0) };
+    // SAFETY: windows of this thread's. For a window that is no child, this is its owner. Then a
+    // plain query, and a change of nothing but the owner's place among the windows.
+    unsafe {
+        SetWindowLongPtrW(window.raw(), GWLP_HWNDPARENT, owner.0);
+        if !IsWindowVisible(owner.raw()).as_bool() {
+            let _ = SetWindowPos(
+                owner.raw(),
+                Some(window.raw()),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
 }
 
 /// Turn the keyboard to `window`. winit's own way would do more: it makes up a press of Alt, which
@@ -325,7 +342,7 @@ pub(super) mod tests {
         wglCreateContext, wglDeleteContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GW_OWNER, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+        DispatchMessageW, GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
     };
     use winit::event_loop::ActiveEventLoop;
     use winit::platform::windows::WindowAttributesExtWindows as _;
@@ -386,6 +403,7 @@ pub(super) mod tests {
         let main = Window::of(&main_window).expect("its handle");
         a_dialog_is_taken_in(events, main);
         owned_windows_go_in_any_order(events, main);
+        an_owner_made_later_goes_under_what_it_is_to_own(events, main);
         a_window_that_cannot_be_drawn_in_is_only_an_answer(events, main);
         assert!(there(main));
     }
@@ -479,6 +497,38 @@ pub(super) mod tests {
         drop(upper);
         dispatch();
         assert!(there(main));
+    }
+
+    fn an_owner_made_later_goes_under_what_it_is_to_own(events: &ActiveEventLoop, main: Window) {
+        // Whether `upper` is over `lower`, hidden as they are.
+        let over = |upper: Window, lower: Window| {
+            let mut next = upper.raw();
+            // SAFETY: plain queries.
+            while let Ok(below) = unsafe { GetWindow(next, GW_HWNDNEXT) } {
+                if below == lower.raw() {
+                    return true;
+                }
+                next = below;
+            }
+            false
+        };
+        let upper_window = made(events, "crossfx test upper", (100.0, 100.0));
+        let upper = adopt("crossfx test upper", main).expect("taken in");
+        set_owner(upper, main);
+        let lower_window = made(events, "crossfx test lower", (300.0, 300.0));
+        let lower = adopt("crossfx test lower", main).expect("taken in");
+        // Where a window made later mostly is.
+        // SAFETY: a change of nothing but the place of a hidden window of this thread's.
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(upper.raw(), Some(lower.raw()), 0, 0, 0, 0, flags).expect("moved");
+        }
+        assert!(over(lower, upper));
+        set_owner(upper, lower);
+        set_owner(lower, main);
+        assert!(over(upper, lower));
+        drop((upper_window, lower_window));
+        dispatch();
     }
 
     fn a_window_that_cannot_be_drawn_in_is_only_an_answer(events: &ActiveEventLoop, main: Window) {

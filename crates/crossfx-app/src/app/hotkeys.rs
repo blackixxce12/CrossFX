@@ -66,6 +66,21 @@ impl App {
         self.hotkeys.shortcuts = Some(Shortcuts::new(registrar, &self.settings.hotkeys));
     }
 
+    /// [`App::serve_hotkeys`] with nobody to register with and no key ever pressed: for the
+    /// window's tests, which are in another crate.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn serve_no_hotkeys_for_tests(&mut self) {
+        self.serve_hotkeys_with(Box::new(Nobody));
+    }
+
+    /// The row that records now: for the window's tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recording_hotkey(&self) -> Option<HotkeyCommand> {
+        self.hotkeys.shortcuts.as_ref()?.recording()
+    }
+
     /// Let go of every shortcut: the program is going.
     pub fn stop_hotkeys(&mut self) {
         self.hotkeys = HotkeyLink::default();
@@ -231,6 +246,37 @@ impl App {
             };
         }
         HotkeyPane::on(crossfx_core::PLATFORM)
+    }
+}
+
+/// See [`App::serve_no_hotkeys_for_tests`].
+#[cfg(windows)]
+struct Nobody;
+
+#[cfg(windows)]
+impl crate::hotkeys::Registrar for Nobody {
+    fn register(
+        &mut self,
+        _: HotkeyCommand,
+        _: crossfx_core::hotkeys::Chord,
+    ) -> Result<(), crate::hotkeys::RegisterError> {
+        Ok(())
+    }
+
+    fn unregister(&mut self, _: HotkeyCommand) {}
+
+    fn listen(&mut self, _: bool) {}
+
+    fn presses(&mut self) -> Vec<crate::hotkeys::Press> {
+        Vec::new()
+    }
+
+    fn name(&self, chord: crossfx_core::hotkeys::Chord) -> String {
+        chord.to_string()
+    }
+
+    fn types(&self, _: crossfx_core::hotkeys::Chord) -> Option<String> {
+        None
     }
 }
 
