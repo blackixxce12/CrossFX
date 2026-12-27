@@ -24,10 +24,13 @@ whose entries keep the names of their time. The format follows
 - **A microphone that comes up after CrossFX is processed.** A USB microphone that Windows or Linux
   brought up a moment after CrossFX had started, as can happen after a restart of the computer,
   stayed unprocessed until it was chosen again.
-- **Choosing a virtual cable that is not there, or switching on the computer's sound with the
-  microphone without one, no longer takes the microphone's effect off (APO mode).** It used to go at once, and choosing APO again did not bring it back without another
-  set-up. It now stays until a cable does carry the microphone, the microphone's processing is
-  switched off, or you remove it.
+- **CrossFX no longer takes the microphone's effect off without a reason (APO mode).** Switching
+  the microphone's processing off, choosing or setting up another microphone, choosing a virtual
+  cable that is missing or busy, the computer's sound with the microphone without a cable, and a
+  mode that cannot run for now each took it off, and only another set-up with an administrator
+  prompt brought it back. It now stays and passes the voice through unchanged while it is not in
+  use. It goes when you click **Remove APO…**, uninstall CrossFX, use a cable that does carry the
+  microphone, or when Windows cannot load it.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**

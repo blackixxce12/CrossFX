@@ -428,15 +428,17 @@ the `audio_input` status namespace (`not_set_up`, `restart_pending`, `not_loaded
 `audio_mode` in `settings.toml` is `auto` | `apo` | `cable` | `fxsound-crossfx` | `fxsound-other`,
 written only when it is not `auto`, and read leniently: a value this version does not know is kept
 as it was and run as `auto`, and written back verbatim, so a later version finds its own value again
-and nothing is moved aside to `.bad`. `audio_input_mode` is `auto` | `apo` | `cable`, written
-only when it is not `auto`, read the same lenient way, and absent in 1.2.0 and earlier files (read
-as `auto`, so 1.2.0 files behave as before). A saved explicit `apo` that cannot run now shows the
-reason and the usual N7 fallback and comes back when the APO is usable again; a 1.0 file has no
-such key and reads as `auto`. The application writes a paper record of the mode in `HKCU\Software\CrossFX\Mode` (`audio_mode`, `effective`, `effective_at`, `mic_apo_due`), on changes and at exit, which the helper's
-`register --from-installer` reads from the console user's hive for its due check and its capture
-path reads the bare braced endpoint GUID of the microphone the capture effect is due on (`""` when
-not due; absent/unreadable keeps registrations unchanged; before the engine's first capture
-snapshot the app treats the due as unknown and preserves the stored value). Linux has no
+and nothing is moved aside to `.bad`. `audio_input_mode` is `auto` | `apo` | `cable`, written only
+when it is not `auto`, read the same lenient way, and absent in 1.2.0 and earlier files (read as
+`auto`, so 1.2.0 files behave as before). A saved explicit `apo` that cannot run now shows the
+reason and the usual N7 fallback and comes back when the APO is usable again; a 1.0 file has no such
+key and reads as `auto`. The application writes a paper record of the mode in
+`HKCU\Software\CrossFX\Mode` (`audio_mode`, `effective`, `effective_at`, `mic_apo_due`), on changes
+and at exit, which the helper's `register --from-installer` reads from the console user's hive for
+its due check and its capture path reads: the bare braced endpoint GUID of the microphone the
+capture effect is due on, `""` when it is due on none, or `cable` when a virtual cable carries the
+microphone in its place, the only value that takes registrations off. Before the engine's first
+capture snapshot the app treats the due as unknown and preserves the stored value. Linux has no
 sound modes and ignores the key.
 
 On the command line, `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other` sets and saves
@@ -692,138 +694,145 @@ endpoint (fallback last, invalid id => pass-through with no watcher), and a disc
 never locks or watches.
 
 **Capture paths, registration and the engine.** System eligibility requires `MIC_APO != none`,
-Windows 11 x64, an installed setup/MSI edition and SAC not enforcing. Microphone eligibility is
-as in 1.2.0 (hardware PnP devnode working, not FxSound, not combined Bluetooth, `FxProperties`
-present, every capture CLSID list `{d04e05a6…}` 1,2,5..20 absent/empty, `,14` absent or exactly
-our CLSID alone (duplicates rejected), `Disable_SysFx` not 1, effect pack absent/inactive or the
-exact Windows default microphone pack allowlist (Voice Clarity; Enabled=1 without a name and any
-unknown active pack fail closed), device format of 1–8 channels and REG_BINARY WAVEFORMATEX ≥ 18
-bytes, mode list well-formed). Since 1.3.0 two of these are questions to the user instead of
-refusals: disabled enhancements and a maker's effects (**Consent**, below). The capture resolver is now `resolve_input` (1.2.1) and is
-independent of the output mode: explicit `apo` runs the capture effect even with an installed
-cable and whatever output mode; explicit `cable` requires a free cable and never falls back to the
-APO; `auto` keeps 1.2.0 (free cable first; capture APO only with an APO output and no free cable;
-potential capture APO unregistered -> `not_set_up` with `intended = apo`); `input_enabled = false`
-gives `none(input_off)`. `pc_sound_in_mic` is unavailable in the capture path and resolves to
-`none` with reason `pc_sound_in_mic`; the cable/lane path is required and its lane handles the
-mixing. `resolve_capture_path` computes the actual output plan and cable plan (one cable claimed
-by the output or its twin leaves none for the input; a second cable is free), publishes
-`AudioToUi::AudioInput`, and runs after the output rules whenever the output took or freed a
-cable, whatever the output mode. The helper registers the capture effect on path E (`repair`/
+Windows 11 x64, an installed setup/MSI edition and SAC not enforcing. Microphone eligibility is as
+in 1.2.0 (hardware PnP devnode working, not FxSound, not combined Bluetooth, `FxProperties` present,
+every capture CLSID list `{d04e05a6…}` 1,2,5..20 absent/empty, `,14` absent or exactly our CLSID
+alone (duplicates rejected), `Disable_SysFx` not 1, effect pack absent/inactive or the exact Windows
+default microphone pack allowlist (Voice Clarity; Enabled=1 without a name and any unknown active
+pack fail closed), device format of 1–8 channels and REG_BINARY WAVEFORMATEX ≥ 18 bytes, mode list
+well-formed). Since 1.3.0 two of these are questions to the user instead of refusals: disabled
+enhancements and a maker's effects (**Consent**, below). The capture resolver is now `resolve_input`
+(1.2.1) and is independent of the output mode: explicit `apo` runs the capture effect even with an
+installed cable and whatever output mode; explicit `cable` requires a free cable and never falls
+back to the APO; `auto` keeps 1.2.0 (free cable first; capture APO only with an APO output and no
+free cable; potential capture APO unregistered -> `not_set_up` with `intended = apo`);
+`input_enabled = false` gives `none(input_off)`. `pc_sound_in_mic` is unavailable in the capture
+path and resolves to `none` with reason `pc_sound_in_mic`; the cable/lane path is required and its
+lane handles the mixing. `resolve_capture_path` computes the actual output plan and cable plan (one
+cable claimed by the output or its twin leaves none for the input; a second cable is free),
+publishes `AudioToUi::AudioInput`, and runs after the output rules whenever the output took or freed
+a cable, whatever the output mode. The helper registers the capture effect on path E (`repair`/
 explicit `register`) and on the input tab's `register --capture-only` / `repair --capture-only`,
 only for the single console-due eligible microphone from `mic_apo_due` (full endpoint id or bare
-braced GUID normalized to the bare GUID), never from `register --from-installer` and never from
-task C: it writes capture COM class + `AudioEngine` entry, protected context keys/DACL, `,14 =
-[capture CLSID]`, mode list `{DEFAULT}` (or comms-only list exact), read-back and CAS, and
-removes any capture registration not named by the due record. Capture-only registration runs the
-same elevation, placement, host, console-SID, journal-integrity and `finalize_dll` checks as path
-E and touches only the capture side (render COM, lists and `EngineState.Registered` untouched);
-its Audiosrv restart rule looks only at capture endpoints and active recording sessions, never at
-the render fail-closed empty-list rule unless the shared APO DLL was replaced while a render
-registration is present: then it also records the render restart pending, checks active render
-sessions in the restart gate, and clears only the render pending it raised itself (an older render
-`restart_pending` is preserved). It clears capture pending fields only when the capture sync did
-not fail and no capture registration is present. Capture journal entries (`flow = "capture"`, fixed capture keys,
-`context_created`/`context_prior_existed`, strict validation) are written only when capture
-changed; failed registration rolls back lists, context key, COM and journal; a write-ahead
-`CaptureRestartPending` + `CaptureAudiosrvPid`/`CaptureBootId` in `EngineState` is written before
-the list change and restored on failure. Path E defers the render restart decision until after
-the capture sync and makes one combined `Audiosrv` restart decision covering render and capture
-changes (a capture write after a single render restart otherwise stayed unloaded until reboot);
-task C clears the capture pending flag when a new Audiosrv instance/boot or zero references ends
-it, and path U/path E/watchdog treat a pending add as not removable. The helper's `plan`/`status`
-JSON/text add `capture_endpoints` and `microphone` documents; `remove`/`unhook`/`finalize` scan
-both roots, use zero remaining references (not a removed flag) to decide cleanup, restore capture
-COM/task/context as appropriate, and roll back a run's created context/COM/task. `remove
---capture-only` removes only the capture registration (render COM, lists, journal entries and
-`EngineState.Registered` stay); `remove --render-only` removes only the render registration and
-keeps the capture registration, capture journal entries, capture COM and context keys; a
-render-only pending removal's finalizer and task C check whether a capture registration remains
-and preserve the capture side and its journal. The app derives `mic_apo_due` as `Option<String>`
-(bare GUID, `""` not due, unknown until both the first capture snapshot and first input resolution
-exist — never clearing the stored record then): `""` when the capture build has none or
-microphone processing is off; a GUID for the selected eligible microphone when the input runs in
-the capture APO (`path = apo`), is the APO set-up target (`not_set_up`, `restart_pending`,
-`not_loaded` with explicit `apo`, or `auto` with an APO output) or an input set-up is in progress
-(`setup_for_input` before `note_mode_record`); `""` for explicit `cable`, ineligible microphone,
-`pc_sound_in_mic` or unavailable APO. During the start-up `input_off` before the input lane is
-attached (settings lane on, engine facts `input_enabled = false`) the due stays unknown and the
-stored record is preserved; likewise, while an APO helper runs or its successful completion awaits
-the new resolution, a transient loss of the microphone or audio service leaves the stored due
-untouched (explicit `cable` still clears it) so task C is not woken with an empty due. After a
-failed/cancelled helper it is recomputed (cleared when no APO target remains; an explicit `apo`
-choice keeps the eligible microphone GUID as its set-up target), and cleared when the input
-switches to a cable or becomes ineligible; kept through a successful input set-up until both the
-new input resolution and capture snapshot confirm it, and wakes task C on change. A hidden SYSTEM
-task `CrossFX Engine
-Repair` (registered through Task Scheduler COM/XML with fixed action `<ProgramFiles>\CrossFX\
-crossfx-apo-setup.exe task-c`, SYSTEM principal, logon + one-minute repetition + on-demand,
-IgnoreNew, PT2M, SDDL granting the console user's SID Run only; app wake via COM
-`IRegisteredTask::Run`, failures logged, 2 s in-process cooldown; delete/query with System32
-schtasks) reads `mic_apo_due` once: absent/unreadable => no change; empty => remove all capture
-registrations; GUID X => remove all except X (never adds); `MIC_APO = None` => clear all
+braced GUID normalized to the bare GUID), never from `register --from-installer` and never from task
+C: it writes capture COM class + `AudioEngine` entry, protected context keys/DACL, `,14 = [capture
+CLSID]`, mode list `{DEFAULT}` (or comms-only list exact), read-back and CAS. Registrations on other
+microphones stay, and so does one on the due microphone when that is not eligible for now; only a
+due of `cable` removes them, and a failed set-up rolls back the due microphone alone. Capture-only
+registration runs the same elevation, placement, host, console-SID, journal-integrity and
+`finalize_dll` checks as path E and touches only the capture side (render COM, lists and
+`EngineState.Registered` untouched); its Audiosrv restart rule looks only at capture endpoints and
+active recording sessions, never at the render fail-closed empty-list rule unless the shared APO DLL
+was replaced while a render registration is present: then it also records the render restart
+pending, checks active render sessions in the restart gate, and clears only the render pending it
+raised itself (an older render `restart_pending` is preserved). It clears capture pending fields
+only when the capture sync did not fail and no capture registration is present. Capture journal
+entries (`flow = "capture"`, fixed capture keys, `context_created`/`context_prior_existed`, strict
+validation) are written only when capture changed; failed registration rolls back lists, context
+key, COM and journal; a write-ahead `CaptureRestartPending` + `CaptureAudiosrvPid`/`CaptureBootId`
+in `EngineState` is written before the list change and restored on failure. Path E defers the render
+restart decision until after the capture sync and makes one combined `Audiosrv` restart decision
+covering render and capture changes (a capture write after a single render restart otherwise stayed
+unloaded until reboot); task C clears the capture pending flag when a new Audiosrv instance/boot or
+zero references ends it, and path U/path E/watchdog treat a pending add as not removable. The
+helper's `plan`/`status` JSON/text add `capture_endpoints` and `microphone` documents;
+`remove`/`unhook`/`finalize` scan both roots, use zero remaining references (not a removed flag) to
+decide cleanup, restore capture COM/task/context as appropriate, and roll back a run's created
+context/COM/task. `remove --capture-only` removes only the capture registration (render COM, lists,
+journal entries and `EngineState.Registered` stay); `remove --render-only` removes only the render
+registration and keeps the capture registration, capture journal entries, capture COM and context
+keys; a render-only pending removal's finalizer and task C check whether a capture registration
+remains and preserve the capture side and its journal. The app derives `mic_apo_due` as
+`Option<String>`.
+
+**When CrossFX itself takes the microphone's effect off.** Bringing a registration back needs an
+administrator prompt, and one that is not in use passes the voice on as it is, so the rule is
+narrow (since 1.3.1):
+- `cable`, the one word that removes: the input's path is the cable, its lane has been heard
+  processing on that path, and neither the saved nor the running choice is `apo` (a cable that only
+  stands in for a chosen APO does not count).
+- a GUID: the selected eligible microphone when the input runs in the capture APO (`path = apo`), is
+  the APO set-up target (`not_set_up`, `restart_pending`, `not_loaded` with explicit `apo`, or
+  `auto` with an APO output) or an input set-up is in progress. It says where the next set-up
+  registers the effect; other microphones keep theirs.
+- `""`: due on no microphone and nothing registered. It removes nothing.
+- unknown (`None`): the stored record stays. So it is before the first capture snapshot and first
+  input resolution, while a helper runs or its completion awaits the new resolution, in a copy no
+  installer made, and whenever the effect is registered but out of use: processing off, no or a
+  busy cable, `pc_sound_in_mic`, an ineligible or missing microphone, an unavailable APO.
+
+An older version's `""` therefore removes nothing either. A failed or cancelled helper restores the
+record from before it. Only a change to `cable` wakes task C. Besides this, the effect goes by
+"Remove APO…", by uninstalling, by an installer under an enforcing Smart App Control, and by path U
+below when Windows cannot load it.
+
+A hidden SYSTEM task `CrossFX Engine Repair` (registered through Task Scheduler COM/XML with fixed
+action `<ProgramFiles>\CrossFX\ crossfx-apo-setup.exe task-c`, SYSTEM principal, logon + one-minute
+repetition + on-demand, IgnoreNew, PT2M, SDDL granting the console user's SID Run only; app wake via
+COM `IRegisteredTask::Run`, failures logged, 2 s in-process cooldown; delete/query with System32
+schtasks) reads `mic_apo_due` once: `cable` => remove all capture registrations; anything else,
+absent, empty, a GUID or unreadable => no change (it never adds); `MIC_APO = None` => clear all
 regardless of due. It removes only our compiled-in CLSID by CAS, restores the mode list only if it
 still equals ours, deletes context keys at zero references, clears the capture pending flag, and
 deletes the task/COM when zero capture references remain; it never restarts Audiosrv and never
 writes `Disable_SysFx` or vendor values. Console-user SID resolution fails closed on failure and
 never falls back to SYSTEM `S-1-5-18` (the SYSTEM hive is not the console user's); an absent or
-unreadable due record therefore leaves capture registrations untouched rather than reading
-SYSTEM's record.
+unreadable due record therefore leaves capture registrations untouched rather than reading SYSTEM's
+record.
 
-**Capture engine, watchdog, calibration and UI.** With the input using the capture rules
-(`path = apo`, or `apo` as set-up target) the input lane is off with no stream and no error, its
-target is the selected microphone; with `cable` the ordinary lane runs. `CaptureApoSession`
-engages only on the selected registered microphone when the capture path is `apo`, input enabled,
-awake, in the console session, original FxSound not running, not suspended/restart-pending/no hold,
-and disengages on power off/sleep/shutdown/exit/original/console loss/input switch to cable/
-cable arrival/DisengageApoInput (every registered/listed capture endpoint; failed disengage writes are retried
-at 200 ms). `resolve_mode` no longer disengages or stops the capture path when the output leaves
-APO: the input path is independent (1.2.1). `check_original` is armed on the frequent 2 s beat
-whenever the input uses the capture rules (including a non-APO output with an explicit APO input)
-and warns with the APO original wording; starting the original disengages the capture blob and
-quitting re-engages it. A switch from the capture path to cable stops any capture-only
+**Capture engine, watchdog, calibration and UI.** With the input using the capture rules (`path =
+apo`, or `apo` as set-up target) the input lane is off with no stream and no error, its target is
+the selected microphone; with `cable` the ordinary lane runs. `CaptureApoSession` engages only on
+the selected registered microphone when the capture path is `apo`, input enabled, awake, in the
+console session, original FxSound not running, not suspended/restart-pending/no hold, and disengages
+on power off/sleep/shutdown/exit/original/console loss/input switch to cable/ cable
+arrival/DisengageApoInput (every registered/listed capture endpoint; failed disengage writes are
+retried at 200 ms). `resolve_mode` no longer disengages or stops the capture path when the output
+leaves APO: the input path is independent (1.2.1). `check_original` is armed on the frequent 2 s
+beat whenever the input uses the capture rules (including a non-APO output with an explicit APO
+input) and warns with the APO original wording; starting the original disengages the capture blob
+and quitting re-engages it. A switch from the capture path to cable stops any capture-only
 measurement, disengages the blob and does not hold the lane start on a capture acknowledge (unlike
 render's bounded wait): the disengaged blob stops processing at the next lock and the lease is the
-backstop. Heartbeat poll is 200 ms; status snapshot publishes
-meaningful changes at once and coalesces frames/renewals to 1 s; `--status`/`--watch` expose the
-filtered `apo.microphone` object (only `path = "apo"` carries endpoint/state/reference/echo/
-heartbeat). Capture path U (console only, never while `restart_pending`) runs on a broken
-registration (SAC enforcing, COM/DLL/context missing) or on the load watchdog verdict: non-RAW
-(`raw_supported == Some(false)`), a fresh graph observed inactive→active, no fresh heartbeat of
-any state since arming (any fresh heartbeat — pass-through/disengaged/terminal — proves load),
-the shared-mode Initialize-only probe confirms `Shared` (exclusive `AUDCLNT_E_DEVICE_IN_USE` or
-unavailable never counts), two such negative transitions under one registration; it removes only
-the capture CLSID, sets the negative load verdict (`not_loaded`), re-probes and disengages; the
-attempt flag resets on a healthy probe or `RefreshApo`. No context-key removal marker is written
-(documented decision, same as render: task C never re-adds, path E is explicit and U's removal is
-the durable state). The calibration wizard in the capture path asks for its temporary
-capture-only measurement stream with `UiToAudio::CaptureMeasurement(true)` (separate from
-`KeepInputAwake`, so viewing the microphone meters opens no stream in this path; no render/cable
-stream, no device write, feeds `InputDsp`/meters only while measuring): RAW where
-`raw_supported=true` with the blob engaged, otherwise it holds the
-blob disengaged and starts a forced non-RAW stream only after a fresh acknowledge with the
-disengage generation applied and a new lock (modular wrap-safe check; 2 s bound; fresh
-old-lock Processing => `MicrophoneInUse`, otherwise `CouldNotConfirm` and endpoint/last ack
-logged); the stream closes on end/cancel/error/power/sleep/device/cable/path change and the blob
-re-engages exactly once on release; hold tokens are unique per wizard session, an active hold is
-not overwritten, and an external Released ends the wait. Status failure texts "Another program is
-using the microphone. Close it and try again." and "CrossFX could not confirm that the
-microphone's sound is unprocessed. Try again." are in all 29 tables. Settings > Microphone shows
-the capture layout whenever the input path is the capture APO or its set-up target, independent
-of the output mode: path line, honest reason, read-only "Chosen by Windows: %s" echo reference
-with role hover, RAW hint only when RAW is supported, and Set up/Restore/Start now for due
-states; the Audio input tab's Details carries the capture paragraphs (independent of output,
-Windows choosing the echo reference, possible virtual reference when output is on a driver or
-cable, RAW/Voice Clarity notes); the no-cable notice names both paths and links to Settings >
-Experimental > Audio input when the host and selected microphone support the capture APO,
-keeping the VB-CABLE wording and link otherwise. The live meters (1.3.0) come from the effect's
-heartbeat while some program records from the microphone; with the Microphone page in sight and
-nobody recording, CrossFX keeps a capture stream of its own open for them
-(`crossfx_core::apo::CaptureMetersState`: `live` or `listening`), neither reading nor storing the
-sound, and Windows shows its microphone icon. A `--watch --meters` stream asks the effect for its
-meters (`UiToAudio::WatchInputMeters`) but, unlike `KeepInputAwake`, never opens the microphone.
-Windows' Voice Clarity is likely off on that microphone while the effect is set up there and
-returns when removed; the crash guard disengages capture blobs on exit like render;
+backstop. Heartbeat poll is 200 ms; status snapshot publishes meaningful changes at once and
+coalesces frames/renewals to 1 s; `--status`/`--watch` expose the filtered `apo.microphone` object
+(only `path = "apo"` carries endpoint/state/reference/echo/ heartbeat). Capture path U (console
+only, never while `restart_pending`) runs on a registration that has read broken for 30 s in a row
+(SAC enforcing, COM/DLL/context missing; a file being replaced or held for a moment does not count)
+or, for the target microphone alone, on the load watchdog verdict: non-RAW (`raw_supported ==
+Some(false)`), a fresh graph observed inactive→active, no fresh heartbeat of any state since arming
+(any fresh heartbeat — pass-through/disengaged/terminal — proves load), the shared-mode
+Initialize-only probe confirms `Shared` (exclusive `AUDCLNT_E_DEVICE_IN_USE` or unavailable never
+counts), two such negative transitions under one registration; it removes only the capture CLSID,
+sets the negative load verdict (`not_loaded`), re-probes and disengages; the attempt flag resets on
+a healthy probe or `RefreshApo`. No context-key removal marker is written (documented decision, same
+as render: task C never re-adds, path E is explicit and U's removal is the durable state). The
+calibration wizard in the capture path asks for its temporary capture-only measurement stream with
+`UiToAudio::CaptureMeasurement(true)` (separate from `KeepInputAwake`, so viewing the microphone
+meters opens no stream in this path; no render/cable stream, no device write, feeds
+`InputDsp`/meters only while measuring): RAW where `raw_supported=true` with the blob engaged,
+otherwise it holds the blob disengaged and starts a forced non-RAW stream only after a fresh
+acknowledge with the disengage generation applied and a new lock (modular wrap-safe check; 2 s
+bound; fresh old-lock Processing => `MicrophoneInUse`, otherwise `CouldNotConfirm` and endpoint/last
+ack logged); the stream closes on end/cancel/error/power/sleep/device/cable/path change and the blob
+re-engages exactly once on release; hold tokens are unique per wizard session, an active hold is not
+overwritten, and an external Released ends the wait. Status failure texts "Another program is using
+the microphone. Close it and try again." and "CrossFX could not confirm that the microphone's sound
+is unprocessed. Try again." are in all 29 tables. Settings > Microphone shows the capture layout
+whenever the input path is the capture APO or its set-up target, independent of the output mode:
+path line, honest reason, read-only "Chosen by Windows: %s" echo reference with role hover, RAW hint
+only when RAW is supported, and Set up/Restore/Start now for due states; the Audio input tab's
+Details carries the capture paragraphs (independent of output, Windows choosing the echo reference,
+possible virtual reference when output is on a driver or cable, RAW/Voice Clarity notes); the
+no-cable notice names both paths and links to Settings > Experimental > Audio input when the host
+and selected microphone support the capture APO, keeping the VB-CABLE wording and link otherwise.
+The live meters (1.3.0) come from the effect's heartbeat while some program records from the
+microphone; with the Microphone page in sight and nobody recording, CrossFX keeps a capture stream
+of its own open for them (`crossfx_core::apo::CaptureMetersState`: `live` or `listening`), neither
+reading nor storing the sound, and Windows shows its microphone icon. A `--watch --meters` stream
+asks the effect for its meters (`UiToAudio::WatchInputMeters`) but, unlike `KeepInputAwake`, never
+opens the microphone. Windows' Voice Clarity is likely off on that microphone while the effect is
+set up there and returns when removed; the crash guard disengages capture blobs on exit like render;
 `disengage_apo_all_registered` covers capture endpoints too.
 
 **Consent (1.3.0).** The helper's `plan --json`, read without rights, says for one device what
@@ -938,15 +947,15 @@ until a second is installed. With the speakers' lane off, one cable can process 
 
 **The capture APO path (1.2; independent input choice from 1.2.1)** is the alternative: an
 independent input resolution decides whether the microphone runs through this ordinary lane
-(`cable`), through CrossFX's capture effect in Windows' audio engine (`apo`), or not at all with
-an honest reason ([the APO mode](#the-apo-mode-windows-11): the capture effect, eligibility,
-helper registration, task C and the calibration stream). In 1.2.1 explicit **CrossFX microphone
-(APO)** (named **APO** since 1.3.0) runs the capture effect whatever the output mode and even
-when a virtual cable is installed; explicit **Virtual cable** needs a free cable (a second one when the output claims the
-only one) and never falls back to the APO; `auto` keeps 1.2.0's rule (a free cable installed wins;
-otherwise the capture APO only with an APO output and no free cable; a non-APO output with no free
-cable leaves the microphone unprocessed with the cable reason). In the capture path the lane is
-off with no stream and no error, PC-sound-in-mic resolves to `none` with reason
+(`cable`), through CrossFX's capture effect in Windows' audio engine (`apo`), or not at all with an
+honest reason ([the APO mode](#the-apo-mode-windows-11): the capture effect, eligibility, helper
+registration, task C and the calibration stream). In 1.2.1 explicit **CrossFX microphone (APO)**
+(named **APO** since 1.3.0) runs the capture effect whatever the output mode and even when a virtual
+cable is installed; explicit **Virtual cable** needs a free cable (a second one when the output
+claims the only one) and never falls back to the APO; `auto` keeps 1.2.0's rule (a free cable
+installed wins; otherwise the capture APO only with an APO output and no free cable; a non-APO
+output with no free cable leaves the microphone unprocessed with the cable reason). In the capture
+path the lane is off with no stream and no error, PC-sound-in-mic resolves to `none` with reason
 `pc_sound_in_mic`, and the calibration wizard opens a temporary capture-only stream.
 
 **With no usable microphone path, no microphone can be picked (1.1.3; refined in 1.2.1).**
@@ -1361,10 +1370,10 @@ elevation: may this PC have the output's APO, for the installers' item) and
 |---|---|
 | `plan [--json]`, `status [--json]` | read only, no elevation, never writes and never reads the admin-only journal value; includes the render facts plus `capture_endpoints` and `microphone` (capture eligibility/listed/planned, due when readable), `EngineState` readable flags, DLL status, staged `.new`, journal presence only |
 | `register [--from-installer] [--driver-outcome=<code\|not_run>] [--record-id=<id>] [--restart-audio] [--no-restart] [--capture-only]` | explicit set-up (the app, without `--from-installer`), or the installers' due-table entry point; explicit register/repair includes the capture path E and one combined restart decision after both writes; `--capture-only` (not with `--from-installer`, `--driver-outcome` or `--run-start`) runs the same checks and touches only the capture path, with its capture-only restart rule |
-| `repair [--record-id=<id>] [--restart-audio] [--no-restart] [--capture-only]` | path E: re-points/re-registers an existing or missing render registration, renews the context DACL and fixes render lists, and syncs the due capture microphone (register or remove); "Start now" with `--restart-audio`; capture pending write-ahead state is keyed to the Audiosrv instance and boot; `--capture-only` repairs only the capture side |
+| `repair [--record-id=<id>] [--restart-audio] [--no-restart] [--capture-only]` | path E: re-points/re-registers an existing or missing render registration, renews the context DACL and fixes render lists, and syncs the due capture microphone (registers it; removes only on `cable`); "Start now" with `--restart-audio`; capture pending write-ahead state is keyed to the Audiosrv instance and boot; `--capture-only` repairs only the capture side |
 | `remove [--restart-audio] [--no-restart] [--capture-only \| --render-only]` | "Remove APO…": two-phase removal of render and capture registrations, records `RemovedByUser = 1`; capture cleanup is decided by zero remaining references; `--capture-only` removes only the capture registration; `--render-only` removes only the render registration and keeps the capture side |
 | `unhook [--record-id=<id>] [--restart-audio] [--no-restart]` | full uninstall removal (`unhook` without a record id; scans both Render and Capture roots and removes the capture repair task at zero references), or rollback of only one installer run's additions including its created capture context/COM/task (with a record id; no restart) |
-| `task-c` (hidden, no arguments) | the SYSTEM task `CrossFX Engine Repair` one pass: reads `mic_apo_due` once (absent/unreadable => no change; empty or `MIC_APO = None` => remove all capture registrations; GUID X => remove all except X, never add), CAS-removes only the capture CLSID, restores our mode list only if still ours, deletes context/COM/task at zero references, clears a stale/unreferenced capture pending flag, never restarts Audiosrv and never writes `Disable_SysFx`/vendor values; rate-limited by `IgnoreNew` and the app-side wake cooldown |
+| `task-c` (hidden, no arguments) | the SYSTEM task `CrossFX Engine Repair` one pass: reads `mic_apo_due` once (`cable` or `MIC_APO = None` => remove all capture registrations; anything else => no change, never add), CAS-removes only the capture CLSID, restores our mode list only if still ours, deletes context/COM/task at zero references, clears a stale/unreferenced capture pending flag, never restarts Audiosrv and never writes `Disable_SysFx`/vendor values; rate-limited by `IgnoreNew` and the app-side wake cooldown |
 
 **From-installer due table.** The installers always start `register --from-installer
 --driver-outcome=<run's driver outcome or not_run> --record-id=<run id>` after the driver step on
