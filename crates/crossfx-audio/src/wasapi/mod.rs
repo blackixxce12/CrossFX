@@ -2389,6 +2389,10 @@ pub(crate) struct Engine<S: System> {
     apo_broken_removal_attempted: bool,
     /// The fault that every reading of the registration has found lately.
     apo_broken: Option<apo::BrokenRegistration>,
+    /// Whether the COM class, the `AudioEngine` entry and the DLL were in order at the last reading.
+    /// A fault that has taken the effect off every output is not in [`Self::apo_broken`], and still
+    /// there for an output that comes later.
+    apo_com_ok: bool,
     /// The APO control blob writer's session state.
     apo_session: apo::ApoSession,
     /// How many distinct CAPX write failures were logged for the current error episode (test
@@ -2652,6 +2656,7 @@ impl<S: System> Engine<S> {
             apo_dropped: Vec::new(),
             apo_broken_removal_attempted: false,
             apo_broken: None,
+            apo_com_ok: true,
             apo_session: apo::ApoSession::default(),
             #[cfg(test)]
             apo_write_warn_count: 0,
@@ -3644,7 +3649,7 @@ impl<S: System> Engine<S> {
     /// Whether a fault of the registration read in `probe`, which may be a moment's, is left without
     /// a word: APO mode goes on as before while the effect is heard to work or nothing plays that
     /// would go past it. Otherwise the mode is left at once, and comes back with the registration.
-    /// `first`: the reading before found no fault, so there is nothing to come back from.
+    /// `first`: the readings before found no fault, so there is nothing to come back from.
     fn outlasts_the_fault(&mut self, probe: &mut apo::ApoProbe, first: bool) -> bool {
         if !(first || self.apo_effective()) {
             return false;
@@ -3665,7 +3670,14 @@ impl<S: System> Engine<S> {
         let engaged = self.apo_session.engaged;
         match self.apo_session.active_endpoint.clone() {
             Some(target) if engaged && !self.apo_heartbeat_fresh => {
-                !self.system.sessions(&target).iter().any(|&(_, on)| on)
+                if !self.system.sessions(&target).iter().any(|&(_, on)| on) {
+                    return true;
+                }
+                // Read after the sessions: the effect says that it runs before its stream plays,
+                // and the reading kept may be from before both.
+                let heartbeat = self.system.read_apo_heartbeat(&target);
+                let now = self.system.now_filetime();
+                heartbeat.is_some_and(|heartbeat| apo::heartbeat_fresh(&heartbeat, now))
             }
             _ => true,
         }
@@ -3777,6 +3789,7 @@ impl<S: System> Engine<S> {
     fn reprobe_apo_facts(&mut self, now: Instant) -> bool {
         let mut probe = self.read_apo_probe();
         let before = self.apo_broken.take();
+        let com_was_ok = std::mem::replace(&mut self.apo_com_ok, probe.com_ok);
         let mut outlasted = false;
         if let Some((everywhere, mut ids)) = Self::broken_registration(&probe) {
             let (fault, another) =
@@ -3800,7 +3813,7 @@ impl<S: System> Engine<S> {
                 self.run_path_u(&ids, "broken registration");
                 probe = self.read_apo_probe();
             } else if !confirmed {
-                outlasted = self.outlasts_the_fault(&mut probe, before.is_none());
+                outlasted = self.outlasts_the_fault(&mut probe, before.is_none() && com_was_ok);
             }
         } else if !probe.facts.smart_app_control && probe.facts.registered {
             // The registration works: a later break is a new episode with its own attempt.
@@ -3816,6 +3829,7 @@ impl<S: System> Engine<S> {
         self.apo_load_failed.clear();
         // What was just put in place has its own time to be read.
         self.apo_broken = None;
+        self.apo_com_ok = true;
         self.apo_broken_removal_attempted = false;
         self.apo_playing_without_hb_since = None;
         self.apo_watchdog_playing_at = None;

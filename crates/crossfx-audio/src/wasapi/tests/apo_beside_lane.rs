@@ -2,7 +2,7 @@
 //! that neither its coming nor its going may move the sound to another one by itself — the ranking
 //! in force, as it is in the settings by default.
 
-use super::apo_mode::{apo_harness, heartbeat, mode_and_reason};
+use super::apo_mode::{apo_harness, dll_gone, heartbeat, mode_and_reason};
 use super::*;
 use crossfx_core::apo::ApoAckState;
 
@@ -528,6 +528,61 @@ fn a_pick_in_windows_during_the_hand_over_is_followed() {
     assert!(h.engine.apo_disengage_pending.is_some());
     default_to(&mut h, m);
     assert_eq!(listen(&mut h, 20, &[]), (vec![m.id.clone()], vec![CABLE]));
+}
+
+/// The music starts at the very moment the DLL cannot be read: the effect has said that it runs,
+/// though the engine has yet to read it.
+#[test]
+fn music_that_starts_as_the_dll_cannot_be_read_does_not_end_the_mode() {
+    let s = &speakers();
+    let mut h = machine(&[s], cable().to_vec(), &[s], &[s]);
+    h.start();
+    listen(&mut h, 3, &[s]);
+    h.fake().playing.clear();
+    for _ in 0..20 {
+        h.tick(Duration::from_secs(1));
+    }
+    assert!(!h.engine.apo_heartbeat_fresh);
+    h.now += Duration::from_millis(900);
+    let ticks = Duration::from_millis(900).as_nanos() / 100;
+    let fake = h.fake();
+    fake.filetime += u64::try_from(ticks).expect("a moment");
+    fake.playing.insert(s.id.clone(), vec![42]);
+    let beat = heartbeat(ApoAckState::Processing, 1, fake.filetime);
+    fake.apo_heartbeats.insert(s.id.clone(), beat);
+    dll_gone(&mut h, true);
+    h.forget();
+    h.event(Event::Devices);
+    assert_eq!(mode_and_reason(&h).0, APO);
+    dll_gone(&mut h, false);
+    assert_eq!(listen(&mut h, 20, &[s]).1, [APO]);
+}
+
+/// The DLL is gone for good, and the headphones, set up long ago, are plugged in: that is no first
+/// moment's fault, and the mode is not tried on them.
+#[test]
+fn an_output_plugged_in_after_the_dll_went_for_good_does_not_start_the_mode() {
+    let (s, x) = (&speakers(), &headphones());
+    for restarted in [false, true] {
+        let mut h = machine(&[s], cable().to_vec(), &[s], &[s, x]);
+        if restarted {
+            h.fake().apo_probe = super::apo_mode::usable_probe(&[]);
+        }
+        dll_gone(&mut h, true);
+        h.start();
+        listen(&mut h, 40, &[]);
+        assert_eq!(mode_and_reason(&h).0, CABLE);
+        h.forget();
+        // Windows gives it the default at once.
+        for role in Role::PLAYBACK {
+            h.fake().defaults.output.set(role, Some(x.id.clone()));
+        }
+        plug_in(&mut h, x, true);
+        assert_eq!(listen(&mut h, 60, &[]).1, [CABLE], "{restarted}");
+        let tried =
+            |told: &AudioToUi| matches!(told, AudioToUi::AudioMode(mode) if mode.effective == APO);
+        assert!(!h.messages().iter().any(tried), "{restarted}");
+    }
 }
 
 fn removed(h: &mut Harness) -> Vec<String> {
