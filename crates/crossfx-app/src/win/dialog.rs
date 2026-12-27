@@ -29,9 +29,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SHOW_WINDOW_STATUS, STYLESTRUCT, SW_PARENTCLOSING, SW_PARENTOPENING, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowOwnedPopups, WM_NCCALCSIZE, WM_NCDESTROY, WM_SHOWWINDOW,
+    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -298,6 +299,8 @@ fn middle(over: &RECT, size: SIZE, work: &RECT) -> POINT {
 ///
 /// - all of it is content. winit keeps back a line at the top for Windows' shadow
 ///   ([`super::frame`]), and only a winit window, which eframe does not hand out, can ask it not to;
+/// - the windows over it are hidden and shown with it as the main window is minimised and brought
+///   back. Windows does that for the windows the minimised one owns, and not for what those own;
 /// - no button on the taskbar: winit writes the window's whole style anew when it shows it, with
 ///   the bit that asks for the button in it.
 unsafe extern "system" fn dialog_window(
@@ -319,6 +322,16 @@ unsafe extern "system" fn dialog_window(
                 let answer = DefSubclassProc(window, message, wparam, lparam);
                 if let Some(style) = (lparam.0 as *mut STYLESTRUCT).as_mut() {
                     style.styleNew &= !WS_EX_APPWINDOW.0;
+                }
+                answer
+            }
+            WM_SHOWWINDOW => {
+                let answer = DefSubclassProc(window, message, wparam, lparam);
+                // Tells each of those the same, and so on up.
+                match SHOW_WINDOW_STATUS(lparam.0 as u32) {
+                    SW_PARENTCLOSING => drop(ShowOwnedPopups(window, false)),
+                    SW_PARENTOPENING => drop(ShowOwnedPopups(window, true)),
+                    _ => {}
                 }
                 answer
             }
@@ -383,12 +396,15 @@ pub fn is_program_active() -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
     use windows::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
         wglCreateContext, wglDeleteContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+        DispatchMessageW, GW_HWNDNEXT, GW_OWNER, GetWindow, IsWindow, MSG,
+        PEEK_MESSAGE_REMOVE_TYPE, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW, SW_HIDE,
+        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow,
     };
     use winit::event_loop::ActiveEventLoop;
     use winit::platform::windows::WindowAttributesExtWindows as _;
@@ -408,12 +424,15 @@ pub(super) mod tests {
         events.create_window(attributes).expect("a window")
     }
 
-    /// Let the windows that were dropped go: winit posts itself a message for it.
+    /// Let the windows that were dropped go: winit posts itself a message for it. Only what is
+    /// posted: a shown window of winit's asks to be painted for as long as no event loop runs.
     fn dispatch() {
+        const POSTED: PEEK_MESSAGE_REMOVE_TYPE =
+            PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_POSTMESSAGE.0);
         let mut message = MSG::default();
         // SAFETY: this thread's own messages, into a local.
         unsafe {
-            while PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&raw mut message, None, 0, 0, POSTED).as_bool() {
                 DispatchMessageW(&raw const message);
             }
         }
@@ -450,6 +469,7 @@ pub(super) mod tests {
         a_dialog_is_taken_in(events, main);
         owned_windows_go_in_any_order(events, main);
         an_owner_made_later_goes_under_what_it_is_to_own(events, main);
+        a_minimised_window_takes_along_all_that_stand_over_it(events, main);
         a_window_that_cannot_be_drawn_in_is_only_an_answer(events, main);
         assert!(there(main));
     }
@@ -580,6 +600,64 @@ pub(super) mod tests {
         set_owner(lower, main);
         assert!(over(upper, lower));
         drop((upper_window, lower_window));
+        dispatch();
+    }
+
+    /// The only one here with windows Windows holds for shown: cloaked, so that nobody sees them, and
+    /// never given the focus.
+    fn a_minimised_window_takes_along_all_that_stand_over_it(
+        events: &ActiveEventLoop,
+        main: Window,
+    ) {
+        let cloaked = |window: Window| {
+            let on = 1_i32;
+            // SAFETY: the attribute is a `BOOL`, read from a local.
+            unsafe { DwmSetWindowAttribute(window.raw(), DWMWA_CLOAK, (&raw const on).cast(), 4) }
+                .is_ok()
+        };
+        let show = |window: Window, how| {
+            // SAFETY: a change of how a window of this thread's is shown.
+            let _ = unsafe { ShowWindow(window.raw(), how) };
+        };
+        // SAFETY: a plain query.
+        let visible = |window: Window| unsafe { IsWindowVisible(window.raw()) }.as_bool();
+        let titles = ["one", "two", "three"].map(|n| format!("crossfx test {n}"));
+        let made = titles
+            .each_ref()
+            .map(|title| made(events, title, (100.0, 100.0)));
+        let all = titles
+            .each_ref()
+            .map(|title| adopt(title, main).expect("taken in"));
+        if !(cloaked(main) && all.into_iter().all(cloaked)) {
+            // They would be seen.
+            return;
+        }
+        let [one, two, three] = all;
+        for (window, owner) in [(one, main), (two, one), (three, two)] {
+            set_owner(window, owner);
+        }
+        show(main, SW_SHOWNOACTIVATE);
+        for window in all {
+            show(window, SW_SHOWNOACTIVATE);
+        }
+        assert_eq!(all.map(visible), [true; 3]);
+        for _ in 0..2 {
+            show(main, SW_SHOWMINNOACTIVE);
+            assert_eq!(all.map(visible), [false; 3], "with the main window");
+            show(main, SW_SHOWNOACTIVATE);
+            assert_eq!(all.map(visible), [true; 3], "and back with it");
+        }
+        // One goes meanwhile, and the ones over it are given another owner before.
+        show(main, SW_SHOWMINNOACTIVE);
+        set_owner(two, main);
+        let [first, second, third] = made;
+        drop(first);
+        dispatch();
+        assert!(!there(one) && !visible(two) && !visible(three));
+        show(main, SW_SHOWNOACTIVATE);
+        assert_eq!([two, three].map(visible), [true; 2]);
+        show(main, SW_HIDE);
+        drop((second, third));
         dispatch();
     }
 
