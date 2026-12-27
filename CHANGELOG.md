@@ -15,6 +15,13 @@ whose entries keep the names of their time. The format follows
   type (Room, Hall, Plate, Ambient, Cathedral), and it opens for Normal too while the reverb is
   added to Normal in Settings > Browser. Click the chosen mode once more, or right-click any.
 
+### Changed
+- **Settings and the other dialogs open in windows of their own (Windows).** As in the original
+  FxSound, Settings, preset import and export and the questions CrossFX asks are separate windows,
+  and so are the calibration wizards and the list of changes. They stand over the main window, can
+  be dragged anywhere and have no buttons of their own on the taskbar, and the main window no longer
+  grows or darkens for them. On Linux they are still drawn inside the main window.
+
 ### Removed
 - **"Less motion" (Settings > Appearance).** It only held off what has switches of its own beside
   it: snow, the garland, the rainbow wordmark and the visualizer styles. Whoever had it on gets
@@ -40,6 +47,7 @@ whose entries keep the names of their time. The format follows
   has `held_before` in `apo.microphone.meters`.
 - **Snow, the garland, the wordmark and the visualizer no longer stutter while the window is dragged
   or its title bar is held (Windows).** They were drawn only a few times a second for as long.
+- **The whole of a dialog's ✕ answers a click.** A strip along its edge dragged the dialog instead.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
   Dolby's effect declares its leveler to Windows even at a strength of 0, as in the "Game" profile
   of many laptops. CrossFX now checks Dolby's and Realtek's own settings.

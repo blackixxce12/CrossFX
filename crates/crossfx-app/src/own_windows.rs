@@ -11,8 +11,8 @@
 //!
 //! - **They stand one over another**, in the order `Shell::draw` shows them. Each is owned by the
 //!   one under it and the first by the main window, so Windows keeps them so, off the taskbar, and
-//!   minimises and hides them together. Windows also destroys what a destroyed window owned, which
-//!   eframe does not expect of its windows: one that stays is given another owner before the one
+//!   minimises and hides them together (with some help: `dialog_window` in `win/dialog.rs`). Windows
+//!   also destroys what a destroyed window owned, which eframe does not expect of its windows: one that stays is given another owner before the one
 //!   under it goes ([`Shell::settle_windows`]).
 //! - **Only the top one answers**, as the original's modal ones do. The others, and the main window
 //!   but for what moves, minimises and hides it, get no clicks, no wheel and no keys; an Escape

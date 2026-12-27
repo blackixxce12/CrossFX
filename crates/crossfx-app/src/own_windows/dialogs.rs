@@ -1,6 +1,5 @@
-//! Settings, the list of changes and both calibrations in windows of their own (design of 1.3.1,
-//! Ч2): who is over whom, what closes them and what that stops, and what the main window is
-//! meanwhile. What is the same for every window is in [`super::tests`].
+//! The dialogs in windows of their own (design of 1.3.1, Ч2 to Ч4): who is over whom, what closes them and what that stops, and what the main window is
+//! meanwhile, and how they come back with it. What is the same for every window is in [`super::tests`].
 
 use super::tests::{draw_twice, key, shell, wheel};
 use super::*;

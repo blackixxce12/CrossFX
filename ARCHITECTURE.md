@@ -3663,13 +3663,34 @@ over its whole area stayed invisible. On Linux Settings and the other dialogs ar
 inside the main window over a dimmed backdrop, and the window grows to fit them. Worth re-testing
 against the wgpu backend and against a Mesa driver before calling it an upstream bug.
 
-On Windows a dialog has a window of its own, as in the original (`own_windows.rs` in the binary,
-`win/dialog.rs` in the library): owned by the main window or by the dialog under it, with no button
-on the taskbar, and the only one that answers while it is up. So far that is the question box alone;
-the other dialogs are still drawn inside the main window. Before each such window is asked for, one
-like it is made and drawn in out of sight: eframe panics over a window it cannot make, and a release
-build ends there, sound and all. If that trial fails, the dialogs are drawn inside the main window,
-as on Linux, until it is next opened.
+### Dialogs in windows of their own on Windows
+
+On Windows every dialog has a window of its own, as in the original: Settings, the list of changes,
+both calibrations, preset import and export, and the question and message boxes. `own_windows.rs` in
+the binary decides when, and `win/dialog.rs` in the library does what eframe has no call for. The
+small dialogs of Settings itself are still drawn inside Settings.
+
+- **One stack.** Each window is owned by the one under it, the first by the main window, in the fixed
+  order of `Pane`: Settings asked for in the tray while Import is open come up under Import. Only the
+  top one answers; the main window can still be moved, minimised and hidden. A new window comes up in
+  the middle of the one under it, whole on its display, and one that grows past the bottom of the
+  display is moved up. None has a button on the taskbar.
+- **Owners go last.** Windows destroys a window together with its owner, and eframe does not expect
+  that of its windows. A window that stays is therefore given another owner before the one under it
+  goes. Windows also hides only what a minimised window itself owns, so each dialog's window passes
+  that on to those over it.
+- **eframe draws them** within the main window's frame (`show_viewport_immediate`), so the main
+  window is drawn while a dialog is up, minimised or not. No dialog's window is made before the main
+  window's first frame, nor while that is minimised.
+- **The focus** goes to the top window, by `SetForegroundWindow`. eframe's own request makes up a
+  press of Alt, which a row that records a keyboard shortcut would take for the user's; it is left for
+  when Windows refuses the plain call, and by then no row records.
+- **Hiding to the tray** destroys them with the main window. Settings, the list of changes, import
+  and export come up again over the next one; a calibration ends.
+- **When there is no window to be had.** Before each one is asked for, one like it is made and drawn
+  in out of sight: eframe panics over a window it cannot make, and a release build ends there, sound
+  and all. If that trial fails, the dialogs are drawn inside the main window, as on Linux, until it
+  is next opened.
 
 ## Documentation
 

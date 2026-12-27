@@ -1379,9 +1379,10 @@ fn with_own_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
 ///
 /// Hiding to the tray destroys the window (see the module docs); the next window takes these
 /// back, so hiding and showing again looks the way it does in the original, whose window is only
-/// hidden. On Windows the dialogs' own windows go with it and come up anew over the next one. The hamburger menu is not kept — a popup closes with its window — and neither is the
-/// calibration wizard, whose run [`Runtime::run_window`] cancels rather than holding the
-/// microphone for a window that is not there.
+/// hidden. On Windows the dialogs' own windows go with it and come up anew over the next one. The
+/// hamburger menu is not kept — a popup closes with its window — and neither is the calibration
+/// wizard, whose run [`Runtime::run_window`] cancels rather than holding the microphone for a
+/// window that is not there.
 #[derive(Default)]
 struct Panes {
     scratch: ViewScratch,
