@@ -66,12 +66,10 @@ struct OwnWindow {
     made_as: String,
     /// Whether it takes the focus as it comes up: not from another program.
     active: bool,
-    /// [`System::adopt`] has had it.
-    adopted: bool,
-    /// It has been told to show itself.
-    shown: bool,
-    /// It was told to in an earlier frame, and has done so.
-    up: bool,
+    /// The main window's frame [`System::adopt`] had it in.
+    adopted: Option<u64>,
+    /// The one it was told to show itself in, which it does at the end of it.
+    shown: Option<u64>,
     /// The scale its size was last asked for at.
     scale: Option<f32>,
     /// The window it is over.
@@ -232,11 +230,13 @@ impl Shell<'_> {
         if !self.windows.are_used() {
             return Drawn::Inside;
         }
+        // Not of the pass: egui may draw the main window more than once for a frame too.
+        let frame = ctx.cumulative_frame_nr();
         let there = (self.windows.standing.iter()).position(|window| window.pane == pane);
         let mut window = if let Some(at) = there {
             self.windows.standing.remove(at)
         } else {
-            let first = self.windows.first_frame == Some(ctx.cumulative_frame_nr());
+            let first = self.windows.first_frame == Some(frame);
             if first || self.minimised {
                 if first {
                     ctx.request_repaint();
@@ -253,7 +253,11 @@ impl Shell<'_> {
         };
 
         let builder = ViewportBuilder::default()
-            .with_title(if window.shown { title } else { &window.made_as })
+            .with_title(if window.shown.is_some() {
+                title
+            } else {
+                &window.made_as
+            })
             .with_inner_size(size)
             // Shown by a command once it has been drawn and put in its place.
             .with_visible(false)
@@ -282,24 +286,25 @@ impl Shell<'_> {
             let scale = ctx.native_pixels_per_point();
             // Made on a display of another scale than the main window's, it is moved there now, and
             // its next frame is the first of the right size.
-            let settled = window.adopted || scale == main_scale;
+            let adopted = window.adopted.is_some_and(|adopted| adopted < frame);
+            let settled = adopted || scale == main_scale;
             if window.scale.is_some() && window.scale != scale {
                 // On a display of another scale: the size goes out again.
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }
             window.scale = scale;
-            if !window.adopted
+            if window.adopted.is_none()
                 && let Some(system) = &mut self.windows.system
             {
                 system.adopt(id, &window.made_as);
-                window.adopted = true;
+                window.adopted = Some(frame);
             }
             if !settled {
                 ctx.request_repaint_of(ViewportId::ROOT);
-            } else if !window.shown {
+            } else if window.shown.is_none() {
                 ctx.send_viewport_cmd(ViewportCommand::Title(title.to_owned()));
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                window.shown = true;
+                window.shown = Some(frame);
             }
 
             let (escaped, closes) = ctx.input_mut(|input| {
@@ -363,7 +368,7 @@ impl Shell<'_> {
             system.forget(window.id);
         }
 
-        let Some((top, lower)) = windows.standing.split_last_mut() else {
+        let Some((top, lower)) = windows.standing.split_last() else {
             windows.escape = false;
             windows.handed = false;
             // Once more after the last dialog has gone, and then as eframe made it.
@@ -386,12 +391,15 @@ impl Shell<'_> {
         });
         if !focused {
             windows.handed = false;
-        } else if !windows.handed && !pressed && !self.minimised && top.up {
+        } else if !windows.handed
+            && !pressed
+            && !self.minimised
+            // One that is only now being shown takes the focus by itself.
+            && top.shown.is_some_and(|shown| shown < ui.ctx().cumulative_frame_nr())
+        {
             windows.handed = true;
             system.focus(top.id);
         }
-        // One that is only now being shown takes the focus by itself.
-        top.up = top.shown;
     }
 }
 
@@ -404,9 +412,8 @@ impl OwnWindows {
             id: ViewportId::from_hash_of(&made_as),
             made_as,
             active: self.is_program_active() != Some(false),
-            adopted: false,
-            shown: false,
-            up: false,
+            adopted: None,
+            shown: None,
             scale: None,
             owner: None,
         }
@@ -596,7 +603,20 @@ mod tests {
 
     #[test]
     fn each_way_out_of_a_question_answers_it_once_and_takes_its_window_away() {
+        each_way_out(false);
+    }
+
+    /// egui runs a frame's ui again when something in it asks, without the input the second time.
+    #[test]
+    fn a_question_is_answered_in_a_frame_drawn_twice_too() {
+        each_way_out(true);
+    }
+
+    fn each_way_out(twice: bool) {
         with_shell(|shell, windows| {
+            if twice {
+                draw_twice(windows, true);
+            }
             type Out<'a> = &'a dyn Fn(&mut Shell<'_>, ViewportId);
             let ways: [(&str, Out<'_>); 6] = [
                 ("Yes", &|shell, id| windows.click(shell, id, YES)),
@@ -642,6 +662,10 @@ mod tests {
                     .into_iter()
                     .map(|button| button.rect().center())
                     .collect::<Vec<_>>();
+                use crossfx_ui::views::speed;
+                if let Some(selector) = speed::selector_rect(&shell.rt.app.state, Pos2::ZERO) {
+                    dead.extend(speed::segments(selector).map(|(_, rect)| rect.center()));
+                }
                 for x in 1..20 {
                     for y in [0.4, 0.55, 0.7, 0.9] {
                         dead.push(pos2(size.x * x as f32 / 20.0, size.y * y));
@@ -650,7 +674,17 @@ mod tests {
                 let before = format!("{:?}", shell.rt.app.state);
                 for at in dead {
                     windows.click(shell, ROOT, at);
+                    let wheel = Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0.0, 1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    windows.give(ROOT, [wheel]);
+                    windows.frame(shell);
                     assert!(!shell.menu.open, "{at:?}");
+                    assert!(!egui::Popup::is_any_open(&windows.ctx), "{at:?}");
                 }
                 windows.give(ROOT, [key(Key::Space), Event::Text(" ".to_owned())]);
                 windows.frame(shell);
@@ -770,7 +804,28 @@ mod tests {
 
     #[test]
     fn a_window_that_opens_on_another_display_is_seen_once_it_has_its_size() {
+        for twice in [false, true] {
+            on_another_display(twice);
+        }
+    }
+
+    /// Have egui draw every frame twice: the dialogs' alone, or the main window's too.
+    fn draw_twice(windows: &Windows, main_too: bool) {
+        let again = move |ui: &mut egui::Ui| {
+            if main_too || ui.ctx().viewport_id() != ROOT {
+                ui.ctx().request_discard("a test");
+            }
+        };
+        windows
+            .ctx
+            .on_begin_pass("twice", std::sync::Arc::new(again));
+    }
+
+    fn on_another_display(twice: bool) {
         with_shell(|shell, windows| {
+            if twice {
+                draw_twice(windows, false);
+            }
             windows.open_at_scale(1.5);
             shell.confirm = Some(Confirm::ResetPresets);
             windows.frame(shell);

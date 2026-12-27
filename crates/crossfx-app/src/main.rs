@@ -3260,7 +3260,7 @@ impl Shell<'_> {
 
         self.close_overlays_under_panes();
         let blocked = self.under_a_window();
-        let mut response = match self.rt.app.state.view {
+        let response = match self.rt.app.state.view {
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,
                 &self.rt.app.state,
@@ -3277,12 +3277,6 @@ impl Shell<'_> {
             ),
         };
 
-        if blocked {
-            response.actions.retain(|action| {
-                use UiAction::{Close, DragWindow, Minimise};
-                matches!(action, Close | DragWindow | Minimise)
-            });
-        }
         for action in &response.actions {
             match action {
                 // The original's close button hides to the tray rather than quitting
