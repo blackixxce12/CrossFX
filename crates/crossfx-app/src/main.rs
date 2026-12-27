@@ -1928,10 +1928,11 @@ impl<'a> Shell<'a> {
             theme::apply(ctx, palette);
             self.applied_palette = palette;
         }
-        // egui changes the fonts as the next pass of any window begins, which is a dialog's in the
-        // middle of this one: what this one has laid out by then would be painted from a texture
-        // that is gone. So all is drawn once more, with the new ones. The interface's face is seen
-        // to here for the same reason, before Settings does.
+        // A change of theme changes the text options of the visuals, and egui makes a new font
+        // texture for them as the next pass of any window begins, which is a dialog's in the middle
+        // of this one: what this one has laid out by then would be painted from a texture that is
+        // gone. So all is drawn once more. New fonts alone take hold at once, nothing being laid out
+        // here yet, and the second pass they ask for is spare.
         if self.windows.stand()
             && (crossfx_ui::typeface::sync(ctx, palette.is_windows()) || changed)
         {

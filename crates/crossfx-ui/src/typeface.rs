@@ -816,7 +816,8 @@ pub fn install(ctx: &egui::Context, original_look: bool) {
 /// whose fonts were set another way.
 ///
 /// Cheap enough for every frame: a read of the registry and, while Gilroy is shown or wanted, of
-/// the language's code. Returns whether it was installed; it is in use from the next pass.
+/// the language's code. Returns whether it was installed: it is in use at once if the window's
+/// pass has laid out no text yet, else from the next one.
 pub fn sync(ctx: &egui::Context, original_look: bool) -> bool {
     let Some(installed) = ctx.data(|data| data.get_temp::<Installed>(installed_id())) else {
         return false;
