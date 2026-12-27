@@ -429,8 +429,9 @@ fn a_box_over_import_or_export_has_a_window_over_theirs_and_is_answered_once() {
                         "Escape under it" => windows.give(under, [key(Key::Escape)]),
                         _ => windows.close(id),
                     }
-                    windows.frame(shell);
-                    windows.frame(shell);
+                    if shell.is_open(over) {
+                        windows.frame(shell);
+                    }
                     while windows.children().len() > usize::from(pane == Pane::Import) {
                         assert_eq!(windows.next_frame(), Duration::ZERO, "{pane:?}: {way}");
                         windows.frame(shell);
@@ -525,10 +526,10 @@ fn presets_are_imported_from_the_folder_the_picker_answers_with() {
 
 /// The middle of the button `named` of a dialog whose title may say the same.
 fn presets_button(windows: &Windows, id: ViewportId, named: &str) -> Pos2 {
-    let found = texts(windows, id)
+    let mut found = texts(windows, id)
         .into_iter()
         .filter(|(text, _)| text == named);
-    found.last().expect("the button").1.center()
+    found.next_back().expect("the button").1.center()
 }
 
 /// Settings come from the tray, and Import stays over them as it was (Р4 of the design).
