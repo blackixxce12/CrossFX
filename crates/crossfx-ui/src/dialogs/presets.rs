@@ -1566,6 +1566,69 @@ mod tests {
     }
 
     #[test]
+    fn a_box_drawn_apart_asks_what_the_one_inside_does_and_its_answers_stand_for_the_same() {
+        let ctx = test_context();
+        let mut state = ExportState::default();
+        assert!(!state.has_box() && state.in_front(&ctx).is_none());
+        state.finished = Some(false);
+        assert!(!state.has_box(), "nothing to announce");
+        state.finished = Some(true);
+        let done = Some((tr(EXPORT_SUCCEEDED), ConfirmStyle::Ok));
+        assert!(state.has_box() && state.in_front(&ctx) == done);
+        for choice in [ConfirmChoice::Ok, ConfirmChoice::Dismissed] {
+            assert_eq!(
+                state.answered(choice),
+                [
+                    PresetsAction::RevealExportFolder,
+                    PresetsAction::CloseExport
+                ]
+            );
+        }
+        state.finished = None;
+        state.collisions = vec!["One".to_owned(), "Two".to_owned()];
+        let asked = overwrite_message(&state.collisions);
+        assert_eq!(state.in_front(&ctx), Some((asked, ConfirmStyle::YesNo)));
+        for (choice, means) in [
+            (ConfirmChoice::Yes, OverwriteChoice::OverwriteAll),
+            (ConfirmChoice::No, OverwriteChoice::SkipAll),
+            (ConfirmChoice::Dismissed, OverwriteChoice::Cancel),
+        ] {
+            assert_eq!(state.answered(choice), [PresetsAction::Overwrite(means)]);
+        }
+        let import = ImportState {
+            notice: Some(NO_PRESETS_FOUND.to_owned()),
+            ..ImportState::default()
+        };
+        assert_eq!(import.in_front(), Some(tr(NO_PRESETS_FOUND)));
+
+        // Apart, the windows themselves leave their Escape to it.
+        let mut assets = AssetCache::new();
+        let palette = Palette::new(ThemeMode::Dark);
+        let outer = Rect::from_min_size(pos2(0.0, 0.0), export::WINDOW_SIZE);
+        let escape = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = || egui::RawInput {
+            screen_rect: Some(outer),
+            events: vec![escape.clone()],
+            ..egui::RawInput::default()
+        };
+        let mut said = Vec::new();
+        let output = ctx.run_ui(input(), |ui| {
+            let dialog = ImportDialog::new(&import).box_apart();
+            said.extend(dialog.show(ui, outer, palette, &mut assets, "t").actions);
+            let dialog = ExportDialog::new(&state).box_apart();
+            said.extend(dialog.show(ui, outer, palette, &mut assets, "t").actions);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(said, []);
+    }
+
+    #[test]
     fn the_export_window_draws_its_list_its_progress_bar_and_its_prompt() {
         let ctx = test_context();
         let mut assets = AssetCache::new();

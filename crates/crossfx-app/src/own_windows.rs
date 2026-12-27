@@ -521,11 +521,6 @@ impl Shell<'_> {
         for window in &gone {
             system.forget(window.id);
         }
-        if !gone.is_empty() {
-            // The one that was under it answers from the next frame on, and may have something to
-            // say by itself: an export that is over closes its window.
-            ui.ctx().request_repaint();
-        }
 
         let Some((top, lower)) = windows.standing.split_last() else {
             windows.escape = false;

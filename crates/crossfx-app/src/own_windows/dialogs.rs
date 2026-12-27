@@ -406,8 +406,15 @@ fn a_box_over_import_or_export_has_a_window_over_theirs_and_is_answered_once() {
                     let window = |id| windows.window(id).expect("there");
                     assert_eq!(window(id).owner, Some(under));
                     assert_eq!(window(id).pixels, message::WINDOW_SIZE);
-                    let content = || format!("{:?}", texts(windows, under));
-                    assert!(!content().contains("OK"), "it is not drawn there too");
+                    for _ in 0..5 {
+                        windows.frame(shell);
+                    }
+                    for (shown, _) in texts(windows, under) {
+                        assert!(
+                            !["OK", "Yes"].contains(&&*shown),
+                            "it is not drawn there too"
+                        );
+                    }
                     // Under it the dialog answers nothing.
                     windows.close(under);
                     windows.frame(shell);
