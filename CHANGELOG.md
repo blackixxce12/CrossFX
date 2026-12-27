@@ -38,6 +38,12 @@ whose entries keep the names of their time. The format follows
   prompt brought it back. It now stays and passes the voice through unchanged while it is not in
   use. It goes when you click **Remove APO…**, uninstall CrossFX, choose **Virtual cable** and the
   cable does carry the microphone, or when Windows cannot load it.
+- **CrossFX no longer takes the effect off the speakers because of a moment's fault (APO mode).**
+  When the effect's file could not be read for a moment, for example while an antivirus looked at
+  it, the effect went from every playback device for good and the sound moved to another audio mode.
+  CrossFX now goes on as before, and takes the effect off only when the fault has lasted 30 seconds,
+  or when Windows does not load the effect while sound plays, and then only from the devices that
+  have the fault. If sound goes unprocessed meanwhile, CrossFX leaves APO mode and says why.
 - **Echo no longer comes back with the first beats after a pause (Windows, echo cancellation).** While
   a held or fading chord played, CrossFX could lose track of how late the echo arrives, and the next
   beats after a pause then passed from the speakers into the microphone. In 41 recordings from one

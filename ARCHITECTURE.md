@@ -630,18 +630,42 @@ its cable and the far end. Power off, sleep, shutdown, detach, exit, the origina
 and console loss disengage; the crash guard (`crossfx.exe --guard`) calls
 `crossfx_audio::disengage_apo_all_registered()` as an explicit duty whenever it is free, and the
 lease is the backstop if both processes die. If the target is playing with no fresh Processing
-heartbeat for 5 s, or the registration probe is broken, the engine runs path U: the
+heartbeat for 5 s, or the registration has read broken for 30 s in a row, the engine runs path U: the
 console-session app removes only its own compiled-in CLSID from the endpoint's composite EFX `,15`
 by read-modify-write in `FxProperties` (re-reading before writing, deleting the value if empty,
 never touching other CLSIDs or lists; bumping the same code never adds), sets the negative load
 verdict, re-probes, resolves the next mode, disengages and waits for its acknowledgement before the
-fallback lane starts. `UiToAudio::RefreshApo` clears the verdict and re-probes;
+fallback lane starts (see "When CrossFX itself takes the output's effect off" below).
+`UiToAudio::RefreshApo` clears the verdict and re-probes;
 `UiToAudio::DisengageApoOutput` disengages and suspends the render effect until `RefreshApo`,
 `UiToAudio::DisengageApoInput` does the same for the capture effect alone, and `UiToAudio::
 DisengageApo` does both for older callers.
 `AudioToUi::ApoStatus` carries the latest heartbeat snapshot, `fresh`, `processing`, `engaged`,
 `target`, `load_failed`; output status and meters are synthesized from the heartbeat and CAPX
 meters.
+
+**When CrossFX itself takes the output's effect off.** The rule is the microphone's (below), since
+1.3.1; before, one bad reading took the effect off every output for good. Besides "Remove APO…",
+uninstalling and an installer under an enforcing Smart App Control, only path U does it:
+- A fault of the registration has to be read for 30 s in a row (`apo::BrokenRegistration`, shared
+  with the microphone: readings more than 5 s apart, as over a sleep, do not count together, and
+  another fault has a time and one attempt of its own). A COM class, `AudioEngine` entry or DLL that
+  is not as it should be, or Smart App Control, is every output's fault; a missing context key is
+  that of its own output alone. Never while `restart_pending`, and only in the console session.
+- The load watchdog's verdict is on the output it watched, and takes the effect off that one alone.
+
+Until a fault has lasted that long, APO mode goes on as if nothing had been read, so that no mode,
+default device or notice changes for a moment without the DLL: also at the start and right after a
+set-up. It is not to hide unprocessed sound: when the target plays and its heartbeat is not fresh,
+the mode is left at once with `not_loaded`, the registration stays, and the mode comes back with the
+next healthy reading. An enforcing Smart App Control is no misreading and ends the mode at once.
+
+Which outputs failed is kept for the run (until `RefreshApo` or a Processing heartbeat). The mode
+reads `not_loaded` when the output the user hears is one of them (the main default, or the output
+lane's device while that default is virtual), or when none is left that did not fail; another output
+that is set up is processed again once it is chosen, and the sound is never moved to it. For the same
+reason an output that has our context key and no longer lists our CLSID, which is how path U leaves
+one, reads `not_set_up` while it is the one heard, at a later start too, even if others are set up.
 
 **The capture effect (the microphone's APO).** The capture object is a second COM class in
 `crossfx-apo` (`capture.rs`, `capture_shell.rs`), with non-delegating inner/outer `IUnknown`,
