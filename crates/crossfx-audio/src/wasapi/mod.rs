@@ -7179,6 +7179,18 @@ impl<S: System> Engine<S> {
             .map_or_else(|| id.to_owned(), |endpoint| endpoint.label().to_owned())
     }
 
+    /// The stream of the input lane that processes the microphone, if one runs: the one that the
+    /// echo canceller and the PC's sound belong to. Not the calibration's measurement
+    /// (`StreamPlan::capture_only`), which has neither whatever the settings say, and which a rule
+    /// that compared the two would restart at every beat (`capture_mode` begins and ends it).
+    fn microphones_own_stream(&self) -> Option<&dyn LaneStream> {
+        self.lanes
+            .input
+            .stream
+            .as_deref()
+            .filter(|stream| !stream.plan().capture_only)
+    }
+
     /// Echo cancellation was switched on or off: a microphone stream running with the other
     /// setting is restarted with this one (`super::stream::EchoPlan`: never switched inside
     /// the stream's loop). The cable's recorders record on through the gap.
@@ -7189,10 +7201,7 @@ impl<S: System> Engine<S> {
         self.echo_cancel = want;
         self.choose_far(now);
         let running = self
-            .lanes
-            .input
-            .stream
-            .as_ref()
+            .microphones_own_stream()
             .is_some_and(|stream| stream.plan().echo != self.echo_plan());
         if running {
             self.restart_microphone();
@@ -7249,10 +7258,7 @@ impl<S: System> Engine<S> {
         self.sync_capture(now);
         let wanted = self.pc_mix_plan();
         if self
-            .lanes
-            .input
-            .stream
-            .as_ref()
+            .microphones_own_stream()
             .is_some_and(|stream| stream.plan().pc_mix != wanted)
         {
             self.restart_microphone();
@@ -7264,7 +7270,7 @@ impl<S: System> Engine<S> {
     /// mode or device while the setting is on): its plan carries the tap.
     fn follow_pc_mix(&mut self, _now: Instant) {
         let wanted = self.pc_mix_plan();
-        let running = match self.lanes.input.stream.as_ref() {
+        let running = match self.microphones_own_stream() {
             Some(stream) => stream.plan().pc_mix != wanted,
             None => false,
         };
@@ -7328,7 +7334,7 @@ impl<S: System> Engine<S> {
     /// A far device gone has the endpoints read again: it may have been unplugged, and another one
     /// is chosen.
     fn follow_far_end(&mut self, now: Instant) {
-        let Some(stream) = self.lanes.input.stream.as_ref() else {
+        let Some(stream) = self.microphones_own_stream() else {
             self.far.waiting_since = None;
             self.far.next_probe = None;
             self.far.running_since = None;

@@ -1131,6 +1131,57 @@ fn capture_calibration_measurement_uses_a_real_capture_only_stream_in_raw_and_af
     h.send(UiToAudio::KeepInputAwake(false));
 }
 
+/// The wizard's measurement has no echo canceller in its plan. The rule that follows the canceller's
+/// far device for the lane's own stream took it for one with the wrong device: it was restarted half
+/// a second after it began and at every beat from then on, and the wizard said that the microphone
+/// delivered no signal.
+#[test]
+fn the_calibration_measurement_runs_on_while_echo_cancelling_is_on() {
+    for raw in [true, false] {
+        let mut probe = mic_probe(&microphone().id);
+        probe.raw_supported = Some(raw);
+        let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+        h.fake().mic_raw = Some(raw);
+        start_capture(&mut h);
+        h.send(UiToAudio::KeepInputAwake(true));
+        h.send(UiToAudio::CaptureMeasurement(true));
+        if !raw {
+            let _ = start_hold(&mut h, 21);
+        }
+        h.tick(Duration::from_millis(200));
+        let measures = |h: &Harness| {
+            let stream = h.engine.lanes.input.stream.as_ref();
+            stream.is_some_and(|stream| stream.plan().capture_only)
+        };
+        let moves = |h: &Harness| -> Vec<Did> {
+            let moved = |did: &Did| matches!(did, Did::Started(IN, ..) | Did::Stopped(IN, _));
+            h.did().into_iter().filter(moved).collect()
+        };
+        assert!(measures(&h), "the measurement began: raw {raw}");
+        assert!(h.engine.echo_cancel && h.engine.echo_plan().is_some());
+        h.forget();
+        // The wizard's three phases and then some.
+        for _ in 0..80 {
+            h.tick(Duration::from_millis(200));
+        }
+        assert_eq!(moves(&h), [], "raw {raw}");
+        // Nor does the switch, changed meanwhile, begin it anew.
+        h.send(UiToAudio::SetEchoCancel(false));
+        h.send(UiToAudio::SetEchoCancel(true));
+        h.tick(Duration::from_millis(200));
+        assert_eq!(moves(&h), [], "raw {raw}, after the switch");
+        assert!(measures(&h), "it still runs: raw {raw}");
+
+        // The PC's sound takes the microphone off the effect: that ends the measurement, once.
+        h.send(UiToAudio::SetPcSoundInMic(true));
+        for _ in 0..20 {
+            h.tick(Duration::from_millis(200));
+        }
+        assert_eq!(moves(&h).len(), 1, "raw {raw}: {:?}", moves(&h));
+        assert!(!measures(&h));
+    }
+}
+
 #[test]
 fn capture_calibration_retry_after_open_failure_opens_again() {
     // RAW: a failed measurement open is cleared by the end of the run and a new request.
