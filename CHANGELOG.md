@@ -5,6 +5,29 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.4] - 2026-12-28
+
+CrossFX 1.3.4 is about one thing on Windows: with echo cancellation on, your voice no longer goes
+missing when music starts while you talk in headphones. Nothing changes on Linux but the version.
+
+### Added
+- **What you hear the PC on: Automatic, Headphones or Speakers.** The list stands beside **Echo
+  cancellation** in Settings > Microphone. With **Headphones** the echo canceller starts by counting
+  on no echo, so your voice stays from the first moment; an echo that comes all the same is taken out
+  once the canceller has found it. With **Speakers** the echo is taken out from the start, as before.
+  **Automatic** goes by what Windows says of the device. Headphones in a computer's jack often count
+  as speakers there: pick **Headphones** for them, and never while you listen on speakers, or the
+  others hear the start of your music. In APO mode a change counts from the next time a program opens
+  the microphone.
+
+### Fixed
+- **The voice under the start of music (Windows).** Until it had found an echo, or found that there
+  was none, the echo canceller took the echo to be as loud as the music and muted what was quieter.
+  In two recordings with Bluetooth headphones half a second and about a second of speech were lost.
+  It now takes the echo to be no louder than the microphone allows. That also gives the voice back
+  sooner on **Speakers**, where the first half second can still be lost. The new modes were measured
+  on made-up sound on the computer, not yet in live use.
+
 ## [1.3.3] - 2026-12-28
 
 CrossFX 1.3.3 changes one thing, on Windows and Linux: **Calibrate microphone** now listens to how

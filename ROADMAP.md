@@ -1,9 +1,14 @@
 # Roadmap
 
-What has shipped in CrossFX 1.3.3, 1.3.2, 1.3.1, 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
+What has shipped in CrossFX 1.3.4, 1.3.3, 1.3.2, 1.3.1, 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
 plan, not a promise: there are no dates, and something that turns out not to work well is changed or left out.
 What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.3.4
+
+Shipped in CrossFX 1.3.4: with echo cancellation on, the voice no longer goes missing when music
+starts in headphones, and a list says whether you listen on headphones or speakers (Windows).
 
 ## CrossFX 1.3.3
 
@@ -216,7 +221,7 @@ devices, settings and data are not exposed, while the power switch is global and
 microphone processing on or off. Device and program names shown to the assistant are sent to its
 service, which the pane warns about directly.
 
-## After 1.3.3
+## After 1.3.4
 
 ### A newer driver
 
