@@ -5,6 +5,18 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-28
+
+CrossFX 1.3.2 repairs one thing: on Windows, the microphone's calibration works again in **APO mode**
+while echo cancellation is on. Nothing else has changed since 1.3.1.
+
+### Fixed
+- **Calibrate microphone (Windows, APO mode).** With **Echo cancellation** on, as it is by default,
+  the calibration always ended with "The microphone delivered no signal." after the first three
+  seconds, however well the microphone worked: CrossFX restarted its own measurement about ten times
+  a second. It now measures to the end. Whoever switched echo cancellation off for the calibration
+  can leave it on.
+
 ## [1.3.1] - 2026-12-28
 
 CrossFX 1.3.1 is mostly fixes. On Windows, Settings and the other dialogs open in **windows of their

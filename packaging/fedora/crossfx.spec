@@ -408,6 +408,9 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Mon Dec 28 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.2-1
+- Update to 1.3.2: a fix for the microphone's calibration on Windows; nothing changes on Linux
+
 * Mon Dec 28 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.1-1
 - Update to 1.3.1: the visualizer's intensity, the reverb in the speed popup, a microphone that
   comes up after CrossFX is processed; on Windows dialogs in windows of their own, less echo after
