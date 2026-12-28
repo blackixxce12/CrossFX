@@ -1,9 +1,14 @@
 # Roadmap
 
-What has shipped in CrossFX 1.3.2, 1.3.1, 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
+What has shipped in CrossFX 1.3.3, 1.3.2, 1.3.1, 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
 plan, not a promise: there are no dates, and something that turns out not to work well is changed or left out.
 What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.3.3
+
+Shipped in CrossFX 1.3.3: the microphone's calibration asks the pitch of the voice before it sets the
+low cut, so that a low voice keeps its lowest part.
 
 ## CrossFX 1.3.2
 
@@ -211,7 +216,7 @@ devices, settings and data are not exposed, while the power switch is global and
 microphone processing on or off. Device and program names shown to the assistant are sent to its
 service, which the pane warns about directly.
 
-## After 1.3.2
+## After 1.3.3
 
 ### A newer driver
 
@@ -233,20 +238,16 @@ works, the dialogs stay inside the main window there.
 
 ### A microphone calibration that hears more of the voice
 
-A plan, not a promise, in two parts.
-
-- **The calibration there is today** picks its low cut from the room's noise alone, so it can cut
-  into a low voice in a room that is quiet enough not to need it. It is to look at the pitch of the
-  voice too, and at how far the rumble lies under it.
-- **An advanced calibration** beside it, for whoever has two or three minutes. A prompter in CrossFX
-  leads through free speech, typing without speech, sounds that pop and sounds that hiss, and quiet,
-  loud and distant speech. From these come the low cut and its steepness, the gate, the de-esser, the
-  gain and a gentle equalizer curve, of 2 dB at most either way. At the end you hear yourself with
-  the settings before and after, equally loud, and choose. The recording would stay in memory only
-  and be gone when the window closes.
+A plan, not a promise. The first part, a low cut that looks at the pitch of the voice, came with
+1.3.3. The second is an **advanced calibration** beside the one there is, for whoever has two or
+three minutes. A prompter in CrossFX leads through free speech, typing without speech, sounds that
+pop and sounds that hiss, and quiet, loud and distant speech. From these come the low cut and its
+steepness, the gate, the de-esser, the gain and a gentle equalizer curve, of 2 dB at most either
+way. At the end you hear yourself with the settings before and after, equally loud, and choose. The
+recording would stay in memory only and be gone when the window closes.
 
 To be tried first: whether the same rules suit low and high voices and different microphones. If
-they do not, only the first part comes.
+they do not, it stays with the first part.
 
 ### Your PC's sound in the microphone without a cable (Windows)
 
@@ -265,15 +266,12 @@ until the echo canceller has learned the sound. The echo that came back later, w
 beats after a pause, had another cause, which has been found and changed (see `CHANGELOG.md`); that
 was judged on recordings from one Windows 11 PC and still has to prove itself in use.
 
-The start could be made cleaner by trusting the canceller's first guess later. In the same recordings
-a wait of 1 s in place of 0.4 s left echo in 9 % of the first 1.5 s in place of 32 %, but it took
-2 to 3 dB more off a voice that speaks over the music in the first 3 s. With headphones there is next
-to no echo to remove, and the voice stays as it is.
-
-The canceller's library, `sonora`, has an open proposal that makes this wait a setting
-([sonora#60](https://github.com/dignifiedquire/sonora/pull/60)). The plan is a trial build with 1 s,
-compared by ear: less echo at the start against a quieter voice in the same seconds. If the voice
-gets too quiet, 0.4 s stays; this is not a promise.
+Trusting the canceller's first guess after 1 s in place of 0.4 s was tried for 1.3.3, on music and a
+voice put together on the computer, and compared by ear. It left less echo, but it also took away most
+of what was said between about half a second and a second after the music began, even over a faint
+echo. So 0.4 s stays. The canceller's library, `sonora`, has an open proposal that makes this wait a
+setting ([sonora#60](https://github.com/dignifiedquire/sonora/pull/60)); a cleaner start needs another
+way than a longer wait.
 
 ### A clearer original pitch in the speed modes
 

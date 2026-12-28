@@ -1,3 +1,10 @@
+crossfx (1.3.3-1) unstable; urgency=medium
+
+  * New upstream release: the microphone's calibration keeps its low cut under
+    a low voice. See the CHANGELOG.
+
+ -- CrossFX contributors <blackixxce12@users.noreply.github.com>  Mon, 28 Dec 2026 19:00:00 +0400
+
 crossfx (1.3.2-1) unstable; urgency=medium
 
   * New upstream release: a fix for the microphone's calibration on Windows;

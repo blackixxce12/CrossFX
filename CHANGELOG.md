@@ -5,6 +5,21 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.3] - 2026-12-28
+
+CrossFX 1.3.3 changes one thing, on Windows and Linux: **Calibrate microphone** now listens to how
+low your voice is before it cuts the low sounds. The presets and the calibrations you already have
+sound as they did; to get the new low cut, calibrate the microphone once more.
+
+### Changed
+- **Calibrate microphone keeps a low voice whole.** In a room with mostly low noise, such as a fan or
+  traffic, the calibration put the high-pass at 120 Hz, however quiet that noise was, and so took
+  away the lowest part of a low voice. It now measures the pitch of the voice while you speak, and how
+  far the noise lies under it, and keeps the cut under the pitch: at 80 Hz for most low voices, and in
+  between for the voices in between. A high voice gets the 120 Hz as before, and so does a voice whose
+  pitch cannot be told. A calibration that starts from the Headset preset keeps that preset's 120 Hz,
+  which are there against the boom of a microphone close to the mouth.
+
 ## [1.3.2] - 2026-12-28
 
 CrossFX 1.3.2 repairs one thing: on Windows, the microphone's calibration works again in **APO mode**
