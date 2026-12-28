@@ -217,13 +217,14 @@ and run the driver checks in CI again.
 
 ### Settings and dialogs in windows of their own on Linux
 
-On Windows they are since 1.3.1. On Linux this is still a plan. There they are all drawn inside the main window, which grows to fit them.
-It waits for a check on real hardware. On Hyprland with the NVIDIA driver a second window
-opened at the right size and stayed empty, and we have found no fix for that in egui, the toolkit
-CrossFX is drawn with, up to version 0.38.1. Two more faults of second windows on Wayland are open
-there: [#5145](https://github.com/emilk/egui/issues/5145), a freeze when the main window covers
-the second one, and [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after
-closing. Until this works, the dialogs stay inside the main window there.
+On Windows they open so since 1.3.1; on Linux this is still a plan. There they are all drawn inside
+the main window, which grows to fit them. It waits for a check on real hardware. On Hyprland with
+the NVIDIA driver a second window opened at the right size and stayed empty, and we have found no
+fix for that in egui, the toolkit CrossFX is drawn with, up to version 0.38.1. Two more faults of
+second windows on Wayland are open there: [#5145](https://github.com/emilk/egui/issues/5145), a
+freeze when the main window covers the second one, and
+[#9296](https://github.com/emilk/egui/issues/9296), an empty window left after closing. Until this
+works, the dialogs stay inside the main window there.
 
 ### Your PC's sound in the microphone without a cable (Windows)
 
