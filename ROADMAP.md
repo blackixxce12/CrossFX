@@ -231,6 +231,23 @@ freeze when the main window covers the second one, and
 [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after closing. Until this
 works, the dialogs stay inside the main window there.
 
+### A microphone calibration that hears more of the voice
+
+A plan, not a promise, in two parts.
+
+- **The calibration there is today** picks its low cut from the room's noise alone, so it can cut
+  into a low voice in a room that is quiet enough not to need it. It is to look at the pitch of the
+  voice too, and at how far the rumble lies under it.
+- **An advanced calibration** beside it, for whoever has two or three minutes. A prompter in CrossFX
+  leads through free speech, typing without speech, sounds that pop and sounds that hiss, and quiet,
+  loud and distant speech. From these come the low cut and its steepness, the gate, the de-esser, the
+  gain and a gentle equalizer curve, of 2 dB at most either way. At the end you hear yourself with
+  the settings before and after, equally loud, and choose. The recording would stay in memory only
+  and be gone when the window closes.
+
+To be tried first: whether the same rules suit low and high voices and different microphones. If
+they do not, only the first part comes.
+
 ### Your PC's sound in the microphone without a cable (Windows)
 
 A plan, not a promise. Today **Your PC's sound along with the microphone** needs a virtual cable:
