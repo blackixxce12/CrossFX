@@ -599,6 +599,7 @@ impl InputEngine {
             capture_low_share: self.capture_rumble.share(),
             capture_low_cancelled: self.capture_rumble.behind_canceller(),
             capture_pitch_hz: self.capture_pitch.hz(),
+            capture_pitch_doubtful: self.capture_pitch.is_doubtful(),
             far_end_peak: 0.0,
             capture_floor_db: if self.capture_floor_db.is_finite() {
                 self.capture_floor_db

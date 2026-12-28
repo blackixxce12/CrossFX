@@ -6,9 +6,12 @@
 //! left little of the fundamental itself. The median over a phase, weighted by energy, is the
 //! voice's pitch.
 //!
-//! Real-time safe: no allocation, no locks. One comparison is at most some 13 000 multiplications,
-//! and the meter falls silent [`LISTEN_SECONDS`] after a reset, so it costs nothing outside a
-//! calibration.
+//! A hum under a high voice can spoil the likeness at the voice's own period and not at twice or
+//! three times it, which then reads as a low voice. The voice's own period still shows as a lesser
+//! peak there, and the meter says so ([`PitchMeter::is_doubtful`]).
+//!
+//! Real-time safe: no allocation, no locks. One comparison is at most some 25 000 multiplications.
+//! The meter listens for [`LISTEN_SECONDS`] after the wizard's reset, and costs nothing otherwise.
 
 use crate::biquad::{Real, Section, calc_butterworth_highpass, calc_butterworth_lowpass};
 
@@ -34,6 +37,12 @@ const VOICED: Real = 0.75;
 /// The shortest period that repeats nearly as well as the best one is the pitch: twice the period
 /// repeats just as well.
 const NEARLY: Real = 0.9;
+
+/// A peak this high beside the best one, at a half or a third of the period taken, may be the voice's
+/// own; and the share of the energy with one from which the whole pitch is in doubt. Voices of 165
+/// to 300 Hz over a hum of 60 to 120 Hz lie well over both, and voices under 135 Hz mostly under.
+const OWN_PERIOD: Real = 0.5;
+const DOUBTFUL_SHARE: f64 = 0.35;
 
 /// Half a second of voiced sound, or there is no pitch to speak of.
 const ENOUGH: u32 = 20;
@@ -62,6 +71,8 @@ pub(super) struct PitchMeter {
     voiced: u32,
     /// The energy heard at each pitch.
     heard: [f64; BINS],
+    /// The part of it that may have been a voice two or three times as high.
+    doubtful: f64,
 }
 
 impl PitchMeter {
@@ -80,6 +91,7 @@ impl PitchMeter {
             power_sum: 0.0,
             voiced: 0,
             heard: [0.0; BINS],
+            doubtful: 0.0,
         };
         meter.set_sample_rate(sample_rate);
         meter
@@ -94,11 +106,20 @@ impl PitchMeter {
         for section in &mut self.lowpass {
             section.coeffs = calc_butterworth_lowpass(sample_rate, BAND_HZ.1);
         }
+        let listening = self.left > 0;
         self.restart();
+        if !listening {
+            self.left = 0;
+        }
     }
 
     /// Listen afresh from here.
     pub(super) fn restart(&mut self) {
+        for section in self.lowpass.iter_mut().chain([&mut self.highpass]) {
+            let coeffs = section.coeffs;
+            *section = Section::new();
+            section.coeffs = coeffs;
+        }
         self.skipped = 0;
         self.next = 0;
         // The first look waits until the history is full.
@@ -108,6 +129,7 @@ impl PitchMeter {
         self.power_sum = 0.0;
         self.voiced = 0;
         self.heard = [0.0; BINS];
+        self.doubtful = 0.0;
         self.history = [0.0; HISTORY];
     }
 
@@ -213,12 +235,26 @@ impl PitchMeter {
         else {
             return;
         };
+        let own_period = |part: Real| {
+            (shortest..=longest).filter_map(peak).any(|(at, lag)| {
+                at >= OWN_PERIOD * best && (lag * part / period - 1.0).abs() < 0.12
+            })
+        };
+        if own_period(2.0) || own_period(3.0) {
+            self.doubtful += power;
+        }
         let hz = self.rate / period;
         let bin = ((hz / PITCH_HZ.0).log2() * PER_OCTAVE).max(0.0) as usize;
         if let Some(slot) = self.heard.get_mut(bin.min(BINS - 1)) {
             *slot += power;
             self.voiced = self.voiced.saturating_add(1);
         }
+    }
+
+    /// Whether [`Self::hz`] may be a half or a third of the voice's pitch. A steady hum under the
+    /// voice does that; without one the pitch is right all the same.
+    pub(super) fn is_doubtful(&self) -> bool {
+        self.doubtful > DOUBTFUL_SHARE * self.heard.iter().sum::<f64>()
     }
 
     /// The voice's pitch since the restart, hertz; zero where too little of what was heard has one.
@@ -285,6 +321,7 @@ mod tests {
 
     fn heard(fs: f32, signal: &[f32]) -> f32 {
         let mut meter = PitchMeter::new(fs);
+        meter.restart();
         for &x in signal {
             meter.push(x);
         }
@@ -358,6 +395,15 @@ mod tests {
         for x in speech(48_000.0, 107.0, 5.0) {
             meter.push(x);
         }
+        assert_eq!(meter.looks, 0, "nobody has asked yet");
+        meter.restart();
+        for x in speech(48_000.0, 107.0, 5.0) {
+            meter.push(x);
+        }
+        assert_near(meter.hz(), 107.0, "asked");
+        // What no filter gets over by itself.
+        meter.push(f32::MAX);
+        meter.push(f32::MAX);
         meter.restart();
         assert_eq!(meter.hz(), 0.0);
         for x in speech(48_000.0, 210.0, 13.0) {

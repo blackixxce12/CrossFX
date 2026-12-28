@@ -948,6 +948,7 @@ impl Engine {
             capture_low_share: 0.0,
             capture_low_cancelled: false,
             capture_pitch_hz: 0.0,
+            capture_pitch_doubtful: false,
             far_end_peak: 0.0,
             capture_floor_db: 0.0,
             // The output lane's holder fills it in.

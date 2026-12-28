@@ -116,8 +116,10 @@ pub const HIGHPASS_UNDER_PITCH: f32 = 0.75;
 /// while there is none: nothing of a low voice is given up for it.
 pub const RUMBLE_MASKED_DB: f32 = 20.0;
 
-/// A hum nearer than this under the speech is loud enough to be taken for the voice.
-const HUM_UNDER_SPEECH_DB: f32 = 10.0;
+/// A hum nearer than this under the speech is loud enough to be taken for the voice, and one nearer
+/// than the second to spoil its pitch.
+const HUM_AS_VOICE_DB: f32 = 10.0;
+const HUM_IN_VOICE_DB: f32 = 16.0;
 
 /// How long something has to play in the silence or in the speech before the wizard mentions it.
 /// A notification's sound is shorter, and the quietest block is deaf to it.
@@ -351,6 +353,8 @@ pub struct Reading {
     pub low_cancelled: bool,
     /// The pitch of the voice heard, hertz; `None` where there was too little of one.
     pub pitch_hz: Option<f32>,
+    /// Whether that may be a half or a third of the voice's pitch.
+    pub pitch_doubtful: bool,
     /// The phase's quietest ten-millisecond block with anything in it, RMS in dBFS; −100 when
     /// every block was digital zeros.
     pub quietest_db: f32,
@@ -373,6 +377,7 @@ impl Reading {
             low_share: meters.capture_low_share,
             low_cancelled: meters.capture_low_cancelled,
             pitch_hz: (meters.capture_pitch_hz > 0.0).then_some(meters.capture_pitch_hz),
+            pitch_doubtful: meters.capture_pitch_doubtful,
             quietest_db: meters.capture_floor_db,
         }
     }
@@ -427,16 +432,17 @@ fn voice_over_rumble_db(silence: &Reading, speech: &Reading) -> Option<f32> {
     Some(power_db(voice) - power_db(rumble))
 }
 
-/// The voice's pitch in `speech`, unless it may be the room's: a hum less than
-/// [`HUM_UNDER_SPEECH_DB`] under the speech gives its own pitch to a voice an octave over it.
+/// The voice's pitch in `speech`, unless a hum in the room may have made it: one that is loud enough
+/// gives a high voice its own pitch, or a half or a third of the voice's.
 fn voice_pitch_hz(silence: &Reading, speech: &Reading) -> Option<f32> {
     let pitch = speech.pitch_hz?;
-    let rumble_db = silence.rms_db + power_db(f64::from(silence.low_share));
-    let is_the_hums = silence
-        .pitch_hz
-        .is_some_and(|hum| (pitch / hum).log2().abs() < 0.1)
-        && rumble_db > speech.rms_db - HUM_UNDER_SPEECH_DB;
-    (!is_the_hums).then_some(pitch)
+    let Some(hum) = silence.pitch_hz else {
+        return Some(pitch);
+    };
+    let under_speech_db = speech.rms_db - (silence.rms_db + power_db(f64::from(silence.low_share)));
+    let is_the_hums = (pitch / hum).log2().abs() < 0.1 && under_speech_db < HUM_AS_VOICE_DB;
+    let is_a_part = speech.pitch_doubtful && under_speech_db < HUM_IN_VOICE_DB;
+    (!is_the_hums && !is_a_part).then_some(pitch)
 }
 
 /// The high-pass for this room and this voice, before the shipped preset's own.
@@ -2446,7 +2452,7 @@ mod tests {
 
     #[test]
     fn a_loud_hum_is_not_taken_for_the_voice() {
-        let pitch = |room_db: f32, hum_hz: f32| {
+        let pitch = |room_db: f32, hum_hz: f32, doubtful: bool| {
             let silence = Reading::of(&Meters {
                 capture_low_share: 0.9,
                 capture_pitch_hz: hum_hz,
@@ -2454,18 +2460,112 @@ mod tests {
             });
             let speech = Reading::of(&Meters {
                 capture_pitch_hz: 101.0,
+                capture_pitch_doubtful: doubtful,
                 ..talking()
             });
             voice_pitch_hz(&silence, &speech)
         };
+        assert_eq!(pitch(-35.0, 100.0, false), None, "the hum's own");
+        assert_eq!(pitch(-45.0, 100.0, false), Some(101.0), "too quiet for it");
+        assert_eq!(pitch(-35.0, 120.0, false), Some(101.0), "not the hum's");
+        assert_eq!(pitch(-40.0, 120.0, true), None, "perhaps a voice of 202 Hz");
         assert_eq!(
-            pitch(-35.0, 100.0),
-            None,
-            "a high voice over it reads the same"
+            pitch(-50.0, 120.0, true),
+            Some(101.0),
+            "too quiet to spoil it"
         );
-        assert_eq!(pitch(-45.0, 100.0), Some(101.0), "too quiet for that");
-        assert_eq!(pitch(-35.0, 120.0), Some(101.0), "not the hum's");
-        assert_eq!(pitch(-35.0, 0.0), Some(101.0));
+        assert_eq!(pitch(-35.0, 0.0, true), Some(101.0), "nothing hums");
+    }
+
+    /// Words of 300 ms with 150 ms between them: a voice's harmonics through three formants, its
+    /// pitch gliding and shaking a little, at one part in twenty-five of full scale.
+    fn voice(fs: f32, hz: f32, formants: [f32; 3], frames: usize) -> Vec<f32> {
+        use std::f32::consts::{PI, TAU};
+        let count = (3_500.0 / hz) as usize;
+        let gains: Vec<f32> = (1..=count)
+            .map(|k| {
+                let at = hz * k as f32;
+                let through: f32 = formants
+                    .iter()
+                    .zip([80.0, 100.0, 130.0])
+                    .map(|(f, width)| f * f / (f * f - at * at).hypot(at * width))
+                    .product();
+                through / k as f32
+            })
+            .collect();
+        let mut phase = 0.0_f32;
+        let wave: Vec<f32> = (0..frames)
+            .map(|n| {
+                let t = n as f32 / fs;
+                let word = t % 0.45;
+                let shake = 1.0 + 0.01 * (t * 37.0 * TAU).sin();
+                phase = (phase + hz * shake * ((word / 0.3 - 0.5) * 0.17).exp2() / fs) % 1.0;
+                if word > 0.3 {
+                    return 0.0;
+                }
+                let sum: f32 = (1..)
+                    .zip(&gains)
+                    .map(|(k, gain)| {
+                        let k = k as f32;
+                        gain * ((phase * k + k * k * 0.37) % 1.0 * TAU).sin()
+                    })
+                    .sum();
+                (word / 0.3 * PI).sin() * sum
+            })
+            .collect();
+        at_rms(wave, 0.04)
+    }
+
+    fn at_rms(signal: Vec<f32>, rms: f32) -> Vec<f32> {
+        let is = (signal.iter().map(|x| x * x).sum::<f32>() / signal.len() as f32).sqrt();
+        signal.into_iter().map(|x| x / is * rms).collect()
+    }
+
+    #[test]
+    fn a_hum_under_a_voice_costs_neither_the_high_nor_the_low_one_its_corner() {
+        // From the signal to the corner, through the engine that listens in the real lane.
+        const FS: f32 = 16_000.0;
+        let heard = |mut signal: Vec<f32>| {
+            let mut engine = crossfx_dsp::input::InputEngine::new(FS, 160, 1);
+            engine.reset_capture_stats();
+            for block in signal.chunks_mut(160) {
+                engine.process(block, 1);
+            }
+            Reading::of(&engine.meters())
+        };
+        for (hum_hz, under_db) in [(100.0, 8.0), (100.0, 12.0), (120.0, 10.0), (120.0, 15.0)] {
+            let level = 0.04 * 10.0_f32.powf(-under_db / 20.0);
+            let hum = |frames: usize| {
+                let wave = (0..frames).map(|n| {
+                    let turn = n as f32 / FS * hum_hz % 1.0 * std::f32::consts::TAU;
+                    turn.sin() + 0.3 * (2.0 * turn).sin()
+                });
+                at_rms(wave.collect(), level)
+            };
+            let silence = heard(hum(48_000));
+            for hz in [90.0, 110.0, 183.0, 201.0, 219.0, 246.0, 273.0] {
+                for formants in [
+                    [750.0, 1200.0, 2600.0],
+                    [900.0, 1400.0, 2800.0],
+                    [500.0, 1900.0, 2600.0],
+                ] {
+                    let speech = voice(FS, hz, formants, 80_000);
+                    let mixed = speech.iter().zip(hum(80_000)).map(|(x, y)| x + y);
+                    let speech = heard(mixed.collect());
+                    let mut m = measured(-57.0, -28.0, -8.0);
+                    m.low_band_share = silence.low_share;
+                    m.pitch_hz = voice_pitch_hz(&silence, &speech);
+                    m.voice_over_rumble_db = voice_over_rumble_db(&silence, &speech);
+                    let got = measured_highpass_hz(&m);
+                    let what = format!("{hz} Hz, {formants:?}, {hum_hz} Hz {under_db} dB under");
+                    if hz > 160.0 {
+                        assert_eq!(got, 120.0, "{what}: heard {:?}", speech.pitch_hz);
+                    } else if under_db >= 10.0 {
+                        assert_eq!(got, 80.0, "{what}: heard {:?}", speech.pitch_hz);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2508,6 +2608,7 @@ mod tests {
             low_share: 0.0,
             low_cancelled: false,
             pitch_hz: None,
+            pitch_doubtful: false,
             quietest_db,
         };
         assert_eq!(floor_db(&reading(-50.0, -53.0)), -53.0);

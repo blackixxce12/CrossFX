@@ -715,6 +715,8 @@ pub struct Meters {
     /// The pitch of the voice since the reset, hertz; zero where too little of what was heard has
     /// one. The wizard keeps the high-pass under it.
     pub capture_pitch_hz: f32,
+    /// Whether that may be a half or a third of the voice's pitch, as over a loud hum.
+    pub capture_pitch_doubtful: bool,
     /// The peak of what the echo canceller hears the computer play, held and decaying, linear;
     /// zero where the lane has none of its own in front of the chain. Not since the reset.
     pub far_end_peak: f32,
@@ -760,6 +762,7 @@ impl Default for Meters {
             capture_low_share: 0.0,
             capture_low_cancelled: false,
             capture_pitch_hz: 0.0,
+            capture_pitch_doubtful: false,
             far_end_peak: 0.0,
             capture_floor_db: 0.0,
             probe: crate::calibration::ProbeReport::default(),
