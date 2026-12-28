@@ -11,7 +11,8 @@
 //! peak there, and the meter says so ([`PitchMeter::is_doubtful`]).
 //!
 //! Real-time safe: no allocation, no locks. One comparison is at most some 25 000 multiplications.
-//! The meter listens for [`LISTEN_SECONDS`] after the wizard's reset, and costs nothing otherwise.
+//! The meter listens for [`LISTEN_SECONDS`] after the wizard's reset, and costs nothing otherwise:
+//! an engine put in place of another in the middle of a phase hears no pitch before the next one.
 
 use crate::biquad::{Real, Section, calc_butterworth_highpass, calc_butterworth_lowpass};
 
@@ -40,7 +41,8 @@ const NEARLY: Real = 0.9;
 
 /// A peak this high beside the best one, at a half or a third of the period taken, may be the voice's
 /// own; and the share of the energy with one from which the whole pitch is in doubt. Voices of 165
-/// to 300 Hz over a hum of 60 to 120 Hz lie well over both, and voices under 135 Hz mostly under.
+/// to 300 Hz over a hum of 50 to 120 Hz lie well over both, and lower ones mostly under; voices
+/// about twice as high as a loud 60 Hz hum may not.
 const OWN_PERIOD: Real = 0.5;
 const DOUBTFUL_SHARE: f64 = 0.35;
 

@@ -2607,11 +2607,12 @@ Since 1.3.3 that corner also asks the voice, and only ever comes down for it.
 `crossfx_dsp::input::pitch` compares the speech with itself every 25 ms and publishes the median
 pitch, weighted by energy (`Meters::capture_pitch_hz`). The corner stays at or under 0.75 of that
 pitch, in steps of 5 Hz, but not under the 80 Hz of a room without rumble. It is 80 Hz at once for
-such a voice when it stands 20 dB or more over the rumble in the rumble's own band. A voice from
-160 Hz up leaves the 120 Hz as they are, and so does speech without a pitch. A loud hum can make a
-high voice read as the hum or as a half or a third of itself; where the silence hums less than 10 or
-16 dB under the speech and the reading shows signs of either, the pitch is not believed. The base preset's own corner still holds: Headset's 120 Hz are there against
-the proximity effect, not the room.
+such a voice when it stands 20 dB or more over the rumble in the rumble's own band. A voice from 160
+Hz up leaves the 120 Hz as they are, and so does speech without a pitch. Loud rumble can make a high
+voice read as a hum's own pitch, or as a half or a third of itself; where the rumble lies less than
+10 or 16 dB under the speech and the reading shows signs of either, the pitch is not believed. The
+base preset's own corner still holds: Headset's 120 Hz are there against the proximity effect, not
+the room.
 
 Clipping is counted on the samples as the device delivered them, before the echo canceller and the
 volume: those at full scale, and runs of five or more equal samples at the very top of the wave,

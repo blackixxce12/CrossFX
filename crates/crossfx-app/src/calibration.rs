@@ -432,15 +432,15 @@ fn voice_over_rumble_db(silence: &Reading, speech: &Reading) -> Option<f32> {
     Some(power_db(voice) - power_db(rumble))
 }
 
-/// The voice's pitch in `speech`, unless a hum in the room may have made it: one that is loud enough
-/// gives a high voice its own pitch, or a half or a third of the voice's.
+/// The voice's pitch in `speech`, unless the room may have made it: rumble that is loud enough gives
+/// a high voice a hum's own pitch, or a half or a third of the voice's.
 fn voice_pitch_hz(silence: &Reading, speech: &Reading) -> Option<f32> {
     let pitch = speech.pitch_hz?;
-    let Some(hum) = silence.pitch_hz else {
-        return Some(pitch);
-    };
     let under_speech_db = speech.rms_db - (silence.rms_db + power_db(f64::from(silence.low_share)));
-    let is_the_hums = (pitch / hum).log2().abs() < 0.1 && under_speech_db < HUM_AS_VOICE_DB;
+    let is_the_hums = under_speech_db < HUM_AS_VOICE_DB
+        && silence
+            .pitch_hz
+            .is_some_and(|hum| (pitch / hum).log2().abs() < 0.1);
     let is_a_part = speech.pitch_doubtful && under_speech_db < HUM_IN_VOICE_DB;
     (!is_the_hums && !is_a_part).then_some(pitch)
 }
@@ -2474,7 +2474,9 @@ mod tests {
             Some(101.0),
             "too quiet to spoil it"
         );
-        assert_eq!(pitch(-35.0, 0.0, true), Some(101.0), "nothing hums");
+        // A 50 Hz hum with its harmonics, or a broad rumble, has no pitch the meter can tell.
+        assert_eq!(pitch(-35.0, 0.0, true), None);
+        assert_eq!(pitch(-35.0, 0.0, false), Some(101.0));
     }
 
     /// Words of 300 ms with 150 ms between them: a voice's harmonics through three formants, its
