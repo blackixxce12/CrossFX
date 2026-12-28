@@ -1,9 +1,28 @@
 # Roadmap
 
-What has shipped in CrossFX 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
+What has shipped in CrossFX 1.3.1, 1.3.0, 1.2.2, 1.2.1 and 1.2.0, and what may come after them. It is a
 plan, not a promise: there are no dates, and something that turns out not to work well is changed or left out.
 What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.3.1
+
+### Settings and dialogs in windows of their own (Windows)
+
+Shipped in CrossFX 1.3.1: as in the original FxSound, Settings, preset import and export and the
+questions CrossFX asks open as separate windows, and so do CrossFX's own calibration wizards and
+changelog. For Linux it is still a plan, see below.
+
+### Less echo after a pause, and a steadier APO mode (Windows)
+
+Shipped in CrossFX 1.3.1: the echo canceller no longer loses track of the echo while a note fades, so
+much less echo comes back with the next beats. The effect no longer goes from the microphone or the
+speakers because of a moment's fault or a setting that does not need it to.
+
+### Smaller things
+
+Shipped in CrossFX 1.3.1: the visualizer's intensity, the reverb's type in the speed popup, and a
+microphone that comes up after CrossFX is processed.
 
 ## CrossFX 1.3.0
 
@@ -187,7 +206,7 @@ devices, settings and data are not exposed, while the power switch is global and
 microphone processing on or off. Device and program names shown to the assistant are sent to its
 service, which the pane warns about directly.
 
-## After 1.3.0
+## After 1.3.1
 
 ### A newer driver
 
@@ -196,19 +215,15 @@ A newer signed build of FxSound LLC's driver once it ships with the fixes report
 [#12](https://github.com/fxsound2/fxsound-driver/issues/12): bump the pin, reset the release gate
 and run the driver checks in CI again.
 
-### Settings and dialogs in windows of their own
+### Settings and dialogs in windows of their own on Linux
 
-As in the original FxSound, Settings, preset import and export and the questions CrossFX asks open
-as separate windows, and so do CrossFX's own calibration wizards and changelog.
-
-- **Windows**: done, for the next version.
-- **Linux**: still a plan. There they are all drawn inside the main window, which grows to fit them.
-  It waits for a check on real hardware. On Hyprland with the NVIDIA driver a second window
-  opened at the right size and stayed empty, and we have found no fix for that in egui, the toolkit
-  CrossFX is drawn with, up to version 0.38.1. Two more faults of second windows on Wayland are open
-  there: [#5145](https://github.com/emilk/egui/issues/5145), a freeze when the main window covers
-  the second one, and [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after
-  closing. Until this works, the dialogs stay inside the main window there.
+On Windows they are since 1.3.1. On Linux this is still a plan. There they are all drawn inside the main window, which grows to fit them.
+It waits for a check on real hardware. On Hyprland with the NVIDIA driver a second window
+opened at the right size and stayed empty, and we have found no fix for that in egui, the toolkit
+CrossFX is drawn with, up to version 0.38.1. Two more faults of second windows on Wayland are open
+there: [#5145](https://github.com/emilk/egui/issues/5145), a freeze when the main window covers
+the second one, and [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after
+closing. Until this works, the dialogs stay inside the main window there.
 
 ### Your PC's sound in the microphone without a cable (Windows)
 

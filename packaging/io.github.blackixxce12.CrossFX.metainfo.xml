@@ -67,6 +67,22 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.3.1" date="2026-12-28">
+      <description>
+        <p>
+          Mostly fixes. New are a slider for the visualizer's intensity and the reverb's type in the
+          popup of the speed modes. A microphone that the system brings up after CrossFX has started
+          is processed without being chosen again.
+        </p>
+        <p>
+          On Windows, Settings and the other dialogs open in windows of their own, much less echo
+          comes back into the microphone after a pause in the music, and in APO mode the effect no
+          longer goes from the microphone or the speakers without a good reason. Presets and their
+          sound are unchanged.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.3.0" date="2026-12-25">
       <description>
         <p>

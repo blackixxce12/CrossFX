@@ -1196,7 +1196,7 @@ shows a startup window for it. The manual buttons above stay available either wa
   driver, scripting and status bars, and the differences from the original.
 - `man crossfx` ([`packaging/crossfx.1`](packaging/crossfx.1)) is the reference: every option, the
   `--status --json` document key by key, the `--watch` events, the files CrossFX reads and writes.
-- [ROADMAP.md](ROADMAP.md) says what shipped in 1.3.0 and the 1.2 releases and what may come
+- [ROADMAP.md](ROADMAP.md) says what shipped in the 1.3 and 1.2 releases and what may come
   later.
 - [docs/1.1.1-comparison.md](docs/1.1.1-comparison.md) measures CrossFX 1.1.1 and FxSound 1.2.18.0
   side by side: start, load, added delay and sound.

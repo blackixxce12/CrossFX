@@ -5,7 +5,18 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.3.1] - 2026-12-28
+
+CrossFX 1.3.1 is mostly fixes. On Windows, Settings and the other dialogs open in **windows of their
+own**, much less echo comes back into the microphone after a pause in the music, and in **APO mode**
+the effect no longer goes from the microphone or the speakers without a good reason. New everywhere
+are the visualizer's intensity and the reverb in the speed popup. Presets, their sound and the
+browser script are unchanged. After an update on Windows, restart the computer if CrossFX asks for
+it, so that Windows loads the new effect.
+
+**Known limits.** After you choose a folder in the preset import on Windows, another program's window
+can come in front of CrossFX. With **Keep the original pitch** the browser stretches the sound, and
+slowed music can tremble a little.
 
 ### Added
 - **Visualizer intensity (Settings > Appearance).** A slider from 50 to 400 % says how strongly the
@@ -64,8 +75,7 @@ whose entries keep the names of their time. The format follows
   echo arrives, and the next beats after a pause then passed from the speakers into the microphone.
   In recordings from one computer, a beat after such a pause now loses most of its echo; a few
   hundredths of a second at its start can still pass, and so can the first second or two of loud
-  music. `--status --json` now has `delay_ms` in
-  `apo.microphone.alignment`.
+  music. `--status --json` now has `delay_ms` in `apo.microphone.alignment`.
 - **No more advice to install VB-CABLE while the APO is only being started (Windows).** Setting the
   effect up restarts the audio service, and for a moment the window said that there was no virtual
   playback device. It now waits for the APO, and says so when all it needs is a restart.

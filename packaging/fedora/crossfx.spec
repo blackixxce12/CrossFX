@@ -408,6 +408,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Mon Dec 28 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.1-1
+- Update to 1.3.1: the visualizer's intensity, the reverb in the speed popup, a microphone that
+  comes up after CrossFX is processed; on Windows dialogs in windows of their own, less echo after
+  a pause and a steadier APO mode
+
 * Fri Dec 25 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.0-1
 - Update to 1.3.0: calibration and preset by application in APO mode on Windows, more microphones
   and a live meter for the microphone effect, a hearing check, correction with a measurement
