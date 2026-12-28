@@ -286,6 +286,52 @@ sound stays with the picture, and on which sites the page lets a script work on 
 does not, the browser's stretching stays). Some traces will remain at strong slowing: no method is
 free of them.
 
+### Plugins (CLAP) in the chain, and the chain to see (Windows and Linux)
+
+A plan, not a promise, and large enough for a version of its own. The idea is that effects in the
+open [CLAP](https://github.com/free-audio/clap) format work beside CrossFX's own, for the PC's sound
+and for the microphone.
+
+**The chain as a picture.** The stages stand in a row as blocks: drag them, add one with "+", bypass
+it, or put a plugin in its place. Each shows its level in and out, its delay and what it costs the
+processor, and under them stands the delay of the whole. A plugin's own window opens separately. The
+chain, with the plugins' settings, is saved in the preset; where a plugin is missing, its block is
+passed over and says so. The picture is of use without plugins too.
+
+**Where a plugin can go.** Between any two stages, in the place of one (a compressor or equalizer of
+your own; the built-in one is switched off, not removed), or alone, with all of CrossFX's own stages
+bypassed. Two places are fixed: the echo canceller stays first on the microphone, and a protective
+limiter stays last.
+
+**Plugins run in a process of their own,** never in the effect inside Windows' audio engine (APO)
+nor in CrossFX itself: a plugin that crashes there would take the sound of the whole system with it.
+In APO mode the effect and that process exchange sound through shared memory:
+
+- The effect never waits. It hands over the newest block and takes back one that is ready; where none
+  is, it fades to its own chain, without the plugins. By a rough estimate that costs 10 to 20 ms, and
+  the plugins' own delay comes on top.
+- The sound goes over once, not once for each plugin. The process runs CrossFX's own stages and the
+  plugins together, in any order; the echo canceller and the last limiter stay in the effect.
+- The effect makes the shared memory, opens it to the user only, and checks all that comes back.
+- The delay is told to Windows when a stream opens. If a plugin changes its delay, the stream is
+  opened again, with a short break in the sound.
+- After a crash the process is started again; after several in a row, the plugin at fault is switched
+  off. A process of its own guards against a plugin's faults, not against a malicious one.
+
+On Linux the same process would do the work, with PipeWire bringing the sound. Placing a plugin's
+window inside another is hard on Wayland, so there too the windows open on their own.
+
+In this order:
+
+1. A trial with no plugin at all: the effect sends the sound to an empty process and back. Measured:
+   the delay, blocks that come late under load, and what is heard when the process is killed. If that
+   does not work well, plugins stay out of APO mode, and a driver or a cable carries the sound for them.
+2. The chain as a picture, with CrossFX's own stages.
+3. One plugin on the microphone.
+4. Plugins between the stages and in their place, in both chains.
+
+VST3 is not part of the plan for now.
+
 ### A microphone without VB-CABLE: the virtual USB microphone (Windows)
 
 Programs would simply choose the CrossFX microphone and hear the processed voice, with no virtual
