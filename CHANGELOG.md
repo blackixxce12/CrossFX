@@ -92,6 +92,10 @@ slowed music can tremble a little.
 - **"Device effects" no longer says that volume levelling is on when it does nothing (Windows).**
   Dolby's effect declares its leveler to Windows even at a strength of 0, as in the "Game" profile
   of many laptops. CrossFX now checks Dolby's and Realtek's own settings.
+- **Another program can no longer cut CrossFX off from D-Bus (Linux).** With an unusual message, a
+  program on your session bus could stop CrossFX's tray icon, notifications and D-Bus service until
+  it was started again. The D-Bus library, zbus, is updated
+  ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)).
 
 ## [1.3.0] - 2026-12-25
 
