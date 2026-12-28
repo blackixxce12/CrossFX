@@ -1256,8 +1256,9 @@ pub const APO_CAPTURE_BLOB_MINOR: u16 = 0;
 /// Highest capture-blob minor whose fields this build decodes and applies.
 pub const APO_CAPTURE_BLOB_KNOWN_MINOR: u16 = 1;
 /// The minor of a blob that asks for the live meters: v1.0's body and four bytes after it, the
-/// first of them flags (bit 0: the meters are wanted), which an effect of 1.2 leaves unread. A
-/// blob that does not ask is written as v1.0, byte for byte as 1.2 wrote it.
+/// first of them flags (bit 0: the meters are wanted; bit 1, which an effect of 1.3 leaves
+/// unread: the user hears the PC in headphones), which an effect of 1.2 leaves unread. A blob with
+/// neither is written as v1.0, byte for byte as 1.2 wrote it.
 pub const APO_CAPTURE_BLOB_MINOR_METERS: u16 = 1;
 /// Body bytes of capture blob v1.1.
 pub const APO_CAPTURE_BLOB_BODY_LEN_V1_1: usize = APO_CAPTURE_BLOB_BODY_LEN_V1_0 + 4;
@@ -1285,6 +1286,9 @@ pub struct ApoCaptureBlob {
     /// Whether the effect writes its live meters ([`ApoCaptureMeters`]): only while somebody
     /// looks at them.
     pub meters: bool,
+    /// Whether the canceller counts on headphones ([`crate::EchoListening`]): read when the
+    /// effect builds its canceller, at a lock.
+    pub headphones: bool,
     /// Non-RT computed frames left under the lease; never encoded.
     pub budget_frames: u64,
 }
@@ -1433,10 +1437,11 @@ fn deesser_mode_from_u8(v: u8) -> crate::DeEsserMode {
 }
 
 /// Encode a capture control blob as v1.0 (header + [`APO_CAPTURE_BLOB_BODY_LEN_V1_0`]), or as
-/// v1.1 when it asks for the meters.
+/// v1.1 when it asks for the meters or says headphones.
 #[must_use]
 pub fn encode_capture_blob(blob: &ApoCaptureBlob) -> Vec<u8> {
-    let (minor, length) = if blob.meters {
+    let flags = u8::from(blob.meters) | u8::from(blob.headphones) << 1;
+    let (minor, length) = if flags != 0 {
         let minor = blob.minor.max(APO_CAPTURE_BLOB_MINOR_METERS);
         (minor, APO_CAPTURE_BLOB_BODY_LEN_V1_1)
     } else {
@@ -1514,8 +1519,8 @@ pub fn encode_capture_blob(blob: &ApoCaptureBlob) -> Vec<u8> {
         out.len(),
         APO_BLOB_HEADER_LEN + APO_CAPTURE_BLOB_BODY_LEN_V1_0
     );
-    if blob.meters {
-        out.extend_from_slice(&[1, 0, 0, 0]);
+    if flags != 0 {
+        out.extend_from_slice(&[flags, 0, 0, 0]);
     }
     out
 }
@@ -1615,9 +1620,12 @@ pub fn decode_capture_blob(bytes: &[u8]) -> Option<ApoCaptureBlob> {
     if cursor != APO_CAPTURE_BLOB_BODY_LEN_V1_0 {
         return None;
     }
-    let meters = minor >= APO_CAPTURE_BLOB_MINOR_METERS
-        && length >= APO_CAPTURE_BLOB_BODY_LEN_V1_1
-        && body.get(cursor).is_some_and(|flags| flags & 1 != 0);
+    let flags =
+        if minor >= APO_CAPTURE_BLOB_MINOR_METERS && length >= APO_CAPTURE_BLOB_BODY_LEN_V1_1 {
+            body.get(cursor).copied().unwrap_or(0)
+        } else {
+            0
+        };
     let mut params = InputDspParams {
         power,
         mute,
@@ -1665,7 +1673,8 @@ pub fn decode_capture_blob(bytes: &[u8]) -> Option<ApoCaptureBlob> {
         echo_cancel,
         params,
         minor,
-        meters,
+        meters: flags & 1 != 0,
+        headphones: flags & 2 != 0,
         budget_frames: 0,
     })
 }

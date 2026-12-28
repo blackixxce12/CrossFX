@@ -69,8 +69,8 @@ use crate::assets::{AssetCache, FxImage, rasterise};
 use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ApoPrimary, ModesPane, NO_APO_MARK};
 use crate::speed::Translate;
 use crate::state::{
-    BrowserSummary, CABLE_NAMES_BUTTON, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble,
-    GET_VB_CABLE, LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE,
+    BrowserSummary, CABLE_NAMES_BUTTON, DEVICE_EFFECTS_BUTTON, ECHO_LISTENING_HINT, ECHO_REFERENCE,
+    EchoCancelTrouble, GET_VB_CABLE, LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE,
     OPEN_WINDOWS_SETTINGS, PC_SOUND_IN_APO_MODE, PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble,
     RULE_BY_APP_FRONT, RULE_BY_APP_HEADING, RULE_BY_APP_NO_APPS, RULE_BY_APP_ONE_PRESET,
     SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
@@ -90,9 +90,9 @@ use crossfx_core::reverb::{
 use crossfx_core::settings::VISUALIZER_INTENSITIES;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
-    InterfaceFont, NoiseSuppressionOverride, PageAction, PageKey, ParityClass, Platform,
-    ReverbAlgorithm, ReverbConfig, Settings, SpeedMode, ThemeMode, ThemePreset, VisualizerStyle,
-    WindowsLook, WindowsParity,
+    EchoListening, InterfaceFont, NoiseSuppressionOverride, PageAction, PageKey, ParityClass,
+    Platform, ReverbAlgorithm, ReverbConfig, Settings, SpeedMode, ThemeMode, ThemePreset,
+    VisualizerStyle, WindowsLook, WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -1897,6 +1897,8 @@ pub enum SettingsAction {
     /// «Источник эха» / "Echo reference": the playback device the echo canceller takes its far
     /// end from, by its ID, or `None` for "Automatic" ([`Platform::echo_reference`]: Windows).
     SetEchoReference(Option<String>),
+    /// What the user hears the PC on, beside "Echo cancellation" (Windows).
+    SetEchoListening(EchoListening),
     /// Open the calibration wizard. Only emitted while a microphone is selected.
     OpenCalibration,
     /// Settings ▸ Audio ▸ "Calibrate…": open the calibration of speakers and headphones for the
@@ -4639,6 +4641,17 @@ pub fn echo_toggle_rect_on(pane: Rect, platform: Platform) -> Rect {
     )
 }
 
+/// What the user hears the PC on ([`EchoListening`]): a combo in the steppers' column of the "Echo
+/// cancellation" row, on the platform that has the choice ([`Platform::echo_reference`]).
+#[must_use]
+pub fn echo_listening_combo_rect(pane: Rect) -> Rect {
+    let row = echo_toggle_rect_on(pane, Platform::WINDOWS);
+    Rect::from_min_max(
+        pos2(row.right() - microphone::STEPPER_WIDTH, row.top()),
+        row.max,
+    )
+}
+
 /// The echo canceller's status line, directly under the checkbox and indented to its caption.
 #[must_use]
 pub fn echo_status_rect(pane: Rect) -> Rect {
@@ -4936,9 +4949,16 @@ fn microphone_pane(
 
     // The echo canceller, where there is one: PipeWire's on Linux, the lane's own on Windows.
     if state.platform.echo_cancel {
+        let mut rect = echo_toggle_rect_on(pane, state.platform);
+        if state.platform.echo_reference {
+            let combo = echo_listening_combo_rect(pane);
+            // Half the usual gap: the longest caption (Ukrainian) needs it.
+            rect.max.x = combo.left() - microphone::LABEL_GAP / 2.0;
+            echo_listening(ui, combo, state, palette, assets, id, response);
+        }
         if toggle(
             ui,
-            echo_toggle_rect_on(pane, state.platform),
+            rect,
             &tr(ECHO_CANCELLATION),
             state.settings.echo_cancel,
             true,
@@ -5212,6 +5232,34 @@ fn microphone_pane(
         id.with("microphones"),
         response,
     );
+}
+
+/// The choice of [`EchoListening`]. Greyed out while echo cancellation is off.
+fn echo_listening(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    assets: &mut AssetCache,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let items = EchoListening::ALL.map(|choice| tr(choice.label()));
+    let selected = EchoListening::ALL
+        .iter()
+        .position(|choice| *choice == state.settings.echo_listening);
+    let (combo, picked) = FxComboBox::new(&items, selected)
+        .enabled(state.settings.echo_cancel)
+        .show(ui, rect, palette, assets, id.with("echo-listening"));
+    if !state.settings.hide_help_tooltips {
+        let _ = combo.on_hover_text(tr(ECHO_LISTENING_HINT));
+    }
+    if let Some(choice) = picked
+        .filter(|&picked| Some(picked) != selected)
+        .and_then(|picked| EchoListening::ALL.get(picked))
+    {
+        response.push(SettingsAction::SetEchoListening(*choice));
+    }
 }
 
 /// «Источник эха» / "Echo reference" and its combo: "Automatic" first, then the playback devices
@@ -13813,6 +13861,16 @@ mod tests {
         frame(&ctx, |ui| {
             problems.extend(wider_than(ui, ECHO_REFERENCE, &normal_font(), caption));
             problems.extend(wider_than(ui, AUTOMATIC, &normal_font(), combo));
+            for choice in EchoListening::ALL {
+                problems.extend(wider_than(ui, choice.label(), &normal_font(), combo));
+            }
+            // The checkbox's caption, short of the combo beside it.
+            let caption = echo_listening_combo_rect(pane).left()
+                - microphone::LABEL_GAP / 2.0
+                - echo_toggle_rect_on(pane, Platform::WINDOWS).left()
+                - TICK_BOX_SIDE
+                - TICK_BOX_GAP;
+            problems.extend(wider_than(ui, ECHO_CANCELLATION, &normal_font(), caption));
             // The status lines as the pane prints them, each language's words together.
             for language in &LANGUAGES {
                 let table = Catalogue::for_language(language);
@@ -14287,6 +14345,24 @@ mod tests {
         };
         state.settings.echo_cancel = true;
         state
+    }
+
+    #[test]
+    fn what_the_user_listens_on_is_picked_beside_the_checkbox() {
+        let mut state = echo_reference_state();
+        let combo = echo_listening_combo_rect(shown_pane());
+        for choice in [EchoListening::Headphones, EchoListening::Speakers] {
+            assert_eq!(
+                Window::new(ThemeMode::Dark).pick(&state, combo, choice.label()),
+                [SettingsAction::SetEchoListening(choice)]
+            );
+        }
+        state.settings.echo_cancel = false;
+        assert_eq!(click_settings(&state, combo.center()), [], "greyed out");
+        // Linux has no such choice, and its checkbox the whole row.
+        state.platform = Platform::LINUX;
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(!painted(&shapes).iter().any(|text| text == AUTOMATIC));
     }
 
     #[test]

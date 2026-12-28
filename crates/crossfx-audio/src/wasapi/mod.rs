@@ -2265,6 +2265,8 @@ pub(crate) struct Engine<S: System> {
     /// Echo cancellation is asked for (`UiToAudio::SetEchoCancel`): the microphone's stream runs
     /// the canceller when it knows a far device ([`Self::echo_plan`]).
     echo_cancel: bool,
+    /// What the user hears the far end on (`UiToAudio::SetEchoListening`).
+    echo_listening: crossfx_core::EchoListening,
     /// Where the canceller's far end comes from, its retries and its report ([`echo`]).
     far: echo::FarEnd,
     /// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone" (Windows, 1.2):
@@ -2607,6 +2609,7 @@ impl<S: System> Engine<S> {
             disconnected: false,
             generation: 0,
             echo_cancel: false,
+            echo_listening: crossfx_core::EchoListening::Automatic,
             far: echo::FarEnd::default(),
             pc_sound_in_mic: options.pc_sound_in_mic,
             pc_sound_told: None,
@@ -3421,6 +3424,9 @@ impl<S: System> Engine<S> {
                 }
                 self.far.pick = pick.filter(|pick| !pick.is_empty());
             }
+            // A running microphone stream is restarted with it at the next settle
+            // ([`Self::held_echo_plan`]); the effect takes it at its next lock.
+            UiToAudio::SetEchoListening(choice) => self.echo_listening = choice,
             UiToAudio::SetPcSoundInMic(want) => self.set_pc_sound_in_mic(want, now),
             UiToAudio::SetCableNames(wish) => self.naming.wish(wish),
             UiToAudio::SeedRememberedDefaults { output, input } => {
@@ -7051,7 +7057,38 @@ impl<S: System> Engine<S> {
             return None;
         }
         let far = self.far.choice.id()?.to_owned();
-        Some(EchoPlan { far })
+        let headphones = self
+            .echo_listening
+            .in_headphones(self.says_headphones(&far));
+        Some(EchoPlan { far, headphones })
+    }
+
+    /// Whether Windows says that the playback endpoint `id` is headphones or a headset.
+    fn says_headphones(&self, id: &str) -> bool {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id)
+            .is_some_and(|endpoint| {
+                matches!(
+                    endpoint.form_factor(),
+                    crate::FormFactor::Headphones | crate::FormFactor::Headset
+                )
+            })
+    }
+
+    /// Whether the microphone effect's canceller is to count on headphones. Windows gives it its
+    /// reference from one of the two default playback devices and does not say beforehand which:
+    /// "Automatic" takes headphones only where both are.
+    fn effect_in_headphones(&self) -> bool {
+        let defaults = self.defaults.get(DeviceDirection::Output);
+        let both = [Role::Console, Role::Communications]
+            .into_iter()
+            .all(|role| {
+                defaults
+                    .get(role)
+                    .is_some_and(|id| self.says_headphones(id))
+            });
+        self.echo_listening.in_headphones(both)
     }
 
     /// The echo canceller the input lane's rules give a microphone stream on `capture` and

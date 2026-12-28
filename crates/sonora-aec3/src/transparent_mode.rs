@@ -29,6 +29,9 @@ pub(crate) struct TransparentModeState {
 const BLOCKS_SINCE_CONVERGED_FILTER_INIT: usize = 10000;
 const BLOCKS_SINCE_CONSISTENT_ESTIMATE_INIT: usize = 10000;
 const INITIAL_TRANSPARENT_STATE_PROBABILITY: f32 = 0.2;
+// crossfx: the start in headphones: over the 0.95 that activates the state, so that the first
+// active block does, and low enough for a handful of converged blocks to end it.
+const HEADPHONES_TRANSPARENT_STATE_PROBABILITY: f32 = 0.99;
 
 /// Transparent mode detection — reduces echo suppression when there is
 /// no echo (e.g. headset scenarios).
@@ -53,6 +56,10 @@ impl TransparentMode {
                     Some(Self::Legacy(LegacyTransparentMode::new(config)))
                 }
                 TransparentModeType::Hmm => Some(Self::Hmm(HmmTransparentMode::new())),
+                // crossfx: see `TransparentModeType::HmmHeadphones`.
+                TransparentModeType::HmmHeadphones => {
+                    Some(Self::Hmm(HmmTransparentMode::in_headphones()))
+                }
             }
         }
     }
@@ -211,13 +218,25 @@ impl LegacyTransparentMode {
 pub(crate) struct HmmTransparentMode {
     transparency_activated: bool,
     prob_transparent_state: f32,
+    // crossfx: what `new` and `reset` start from.
+    initial_probability: f32,
 }
 
 impl HmmTransparentMode {
     pub(crate) fn new() -> Self {
+        Self::starting_at(INITIAL_TRANSPARENT_STATE_PROBABILITY)
+    }
+
+    // crossfx: see `TransparentModeType::HmmHeadphones`.
+    pub(crate) fn in_headphones() -> Self {
+        Self::starting_at(HEADPHONES_TRANSPARENT_STATE_PROBABILITY)
+    }
+
+    fn starting_at(initial_probability: f32) -> Self {
         Self {
             transparency_activated: false,
-            prob_transparent_state: INITIAL_TRANSPARENT_STATE_PROBABILITY,
+            prob_transparent_state: initial_probability,
+            initial_probability,
         }
     }
 
@@ -227,7 +246,7 @@ impl HmmTransparentMode {
 
     fn reset(&mut self) {
         self.transparency_activated = false;
-        self.prob_transparent_state = INITIAL_TRANSPARENT_STATE_PROBABILITY;
+        self.prob_transparent_state = self.initial_probability;
     }
 
     fn update(&mut self, any_coarse_filter_converged: bool, active_render: bool) {
@@ -315,6 +334,23 @@ mod tests {
         config.echo_removal_control.transparent_mode = TransparentModeType::Hmm;
         let mode = TransparentMode::create(&config);
         assert!(matches!(mode, Some(TransparentMode::Hmm(_))));
+    }
+
+    // crossfx
+    #[test]
+    fn in_headphones_the_first_active_block_is_transparent_and_convergence_ends_it() {
+        let mut hmm = HmmTransparentMode::in_headphones();
+        hmm.update(false, false);
+        assert!(!hmm.active(), "nothing plays yet");
+        hmm.update(false, true);
+        assert!(hmm.active());
+        for _ in 0..5 {
+            hmm.update(true, true);
+        }
+        assert!(!hmm.active(), "an echo was found");
+        hmm.reset();
+        hmm.update(false, true);
+        assert!(hmm.active(), "a reset starts from the same place");
     }
 
     #[test]

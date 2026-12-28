@@ -56,6 +56,8 @@ countries: tr
 "De-reverb" = "Yankılanma giderme"
 "Echo cancellation" = "Yankı engelleme"
 "Echo reference" = "Yankı kaynağı"
+"Speakers" = "Hoparlörler"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Bilgisayarı neyle dinlediğiniz. Kulaklık: ses çalmaya başladığında sesiniz bütün kalır. Hoparlörler: yankı baştan itibaren giderilir, bu da sesinizi bir an için kesebilir."
 "Automatic" = "Otomatik"
 "Calibrate microphone…" = "Mikrofonu kalibre et…"
 "Speech" = "Konuşma"

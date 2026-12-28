@@ -4,7 +4,8 @@
 
 use crate::aec_state::AecState;
 use crate::common::FFT_LENGTH_BY_2_PLUS_1;
-use crate::config::{EchoCanceller3Config, EchoModel};
+use crate::config::{EchoCanceller3Config, EchoModel, TransparentModeType};
+use crate::echo_path_bound::EchoPathBound;
 use crate::render_buffer::RenderBuffer;
 use crate::reverb_model::ReverbModel;
 use crate::spectrum_buffer::SpectrumBuffer;
@@ -125,6 +126,9 @@ pub(crate) struct ResidualEchoEstimator {
     early_reflections_general_gain: f32,
     late_reflections_general_gain: f32,
     erle_onset_compensation_in_dominant_nearend: bool,
+    // crossfx: how loud the echo can be at most, going by the microphone; `None` with the legacy
+    // transparent mode, which stays as upstream has it.
+    echo_path_bound: Option<EchoPathBound>,
     x2_noise_floor: [f32; FFT_LENGTH_BY_2_PLUS_1],
     x2_noise_floor_counter: [i32; FFT_LENGTH_BY_2_PLUS_1],
     echo_reverb: ReverbModel,
@@ -153,6 +157,9 @@ impl ResidualEchoEstimator {
             early_reflections_general_gain,
             late_reflections_general_gain,
             erle_onset_compensation_in_dominant_nearend,
+            echo_path_bound: (config.echo_removal_control.transparent_mode
+                != TransparentModeType::Legacy)
+                .then(EchoPathBound::new),
             x2_noise_floor: [0.0; FFT_LENGTH_BY_2_PLUS_1],
             x2_noise_floor_counter: [0; FFT_LENGTH_BY_2_PLUS_1],
             echo_reverb: ReverbModel::new(),
@@ -175,6 +182,10 @@ impl ResidualEchoEstimator {
 
         // Estimate the power of stationary noise in the render signal.
         self.update_render_noise_power(input.render_buffer);
+        // crossfx:
+        if let Some(bound) = &mut self.echo_path_bound {
+            bound.update(input.render_buffer.spectrum(0), input.y2);
+        }
 
         // NeuralResidualEchoEstimator is skipped (not ported).
 
@@ -236,6 +247,13 @@ impl ResidualEchoEstimator {
                     *x2_k = x2_k.max(0.0);
                 }
 
+                // crossfx: transparent mode has a gain of its own.
+                if !input.aec_state.transparent_mode_active()
+                    && let Some(bound) = &self.echo_path_bound
+                {
+                    bound.apply(&mut x2);
+                }
+
                 non_linear_estimate(echo_path_gain, &x2, r2);
                 non_linear_estimate(echo_path_gain, &x2, r2_unbounded);
             }
@@ -269,6 +287,13 @@ impl ResidualEchoEstimator {
                     *r2u_k *= rs_k;
                 }
             }
+        }
+    }
+
+    // crossfx: another delay is another echo path.
+    pub(crate) fn forget_echo_path(&mut self) {
+        if let Some(bound) = &mut self.echo_path_bound {
+            bound.reset();
         }
     }
 
@@ -358,8 +383,16 @@ impl ResidualEchoEstimator {
             }
             ReverbType::NonLinear => {
                 let echo_path_gain = self.get_echo_path_gain(aec_state, false);
+                // crossfx: the reverb of an echo is held to the same bound as the echo.
+                let mut bounded = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+                bounded.copy_from_slice(render_power_ref);
+                if !aec_state.transparent_mode_active()
+                    && let Some(bound) = &self.echo_path_bound
+                {
+                    bound.apply(&mut bounded);
+                }
                 self.echo_reverb.update_reverb_no_freq_shaping(
-                    render_power_ref,
+                    &bounded,
                     echo_path_gain,
                     reverb_decay,
                 );

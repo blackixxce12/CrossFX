@@ -1028,6 +1028,9 @@ pub enum UiToAudio {
     /// message is taken and ignored. Never answered: the [`AudioToUi::EchoCancel`] and
     /// [`AudioToUi::EchoCancelStats`] that follow say where the far end comes from.
     SetEchoReference(Option<String>),
+    /// What the user hears the far end on (Settings > Microphone, beside "Echo cancellation").
+    /// Windows only; on Linux the canceller is PipeWire's, and the message is taken and ignored.
+    SetEchoListening(crate::EchoListening),
     /// Settings > Microphone > "Your PC's sound along with the microphone" (Windows, 1.2): mix
     /// what the PC's programs play into the processed microphone after the voice chain, leaving
     /// out programs that record sound (a call application and its process tree). Answered with

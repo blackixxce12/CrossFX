@@ -82,6 +82,9 @@ pub(crate) struct CaptureApoSession {
     pub last_params: InputDspParams,
     /// Echo cancellation flag last written.
     pub last_echo_cancel: bool,
+    /// Whether the effect's canceller is to count on headphones, as things stand now: said with
+    /// the next blob while echo cancellation is on.
+    pub headphones: bool,
     /// Last blob written.
     pub last_blob: Option<ApoCaptureBlob>,
     /// When the last blob was written.
@@ -115,6 +118,7 @@ impl CaptureApoSession {
             params,
             minor: APO_CAPTURE_BLOB_MINOR,
             meters: engaged && meters,
+            headphones: engaged && echo_cancel && self.headphones,
             budget_frames: 0,
         }
     }
@@ -149,7 +153,10 @@ impl CaptureApoSession {
         }
         let mut current = *params;
         current.sanitise();
-        if last.params != current || last.echo_cancel != echo_cancel {
+        if last.params != current
+            || last.echo_cancel != echo_cancel
+            || last.headphones != (echo_cancel && self.headphones)
+        {
             return self
                 .last_push
                 .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(33));
@@ -536,6 +543,7 @@ pub(crate) fn disengage_capture_blob(now_ft: u64) -> ApoCaptureBlob {
         params: InputDspParams::default(),
         minor: APO_CAPTURE_BLOB_MINOR,
         meters: false,
+        headphones: false,
         budget_frames: 0,
     }
 }
@@ -701,6 +709,14 @@ mod tests {
         assert!(asked.write_due("mic", true, &params, true, false, t0));
         assert!(!s.next_blob(false, params, true, true, ft).meters);
         assert!(s.write_due("mic", false, &params, true, false, t0));
+        // Headphones are said while echo cancellation is on, and a change of them is written.
+        let mut worn = s.clone();
+        worn.headphones = true;
+        let later = t0 + Duration::from_millis(40);
+        assert!(worn.write_due("mic", true, &params, true, false, later));
+        assert!(worn.next_blob(true, params, true, false, ft).headphones);
+        assert!(!worn.next_blob(true, params, false, false, ft).headphones);
+        assert!(!worn.next_blob(false, params, true, false, ft).headphones);
         let off = s.next_blob(false, params, true, false, ft + 1);
         assert!(!off.engaged && !off.echo_cancel);
         assert!(off.generation >= 2);

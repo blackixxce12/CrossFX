@@ -56,6 +56,8 @@ countries: pl
 "De-reverb" = "Redukcja pogłosu"
 "Echo cancellation" = "Usuwanie echa"
 "Echo reference" = "Źródło echa"
+"Speakers" = "Głośniki"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Na czym słuchasz komputera. Słuchawki: Twój głos pozostaje cały, gdy zaczyna grać dźwięk. Głośniki: echo jest usuwane od początku, co może na chwilę wyciszyć Twój głos."
 "Automatic" = "Automatycznie"
 "Calibrate microphone…" = "Kalibruj mikrofon…"
 "Speech" = "Mowa"

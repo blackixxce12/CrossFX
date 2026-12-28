@@ -33,12 +33,15 @@ const CASES: [Case; 4] = [
     ("echo cancelling", all_off, true),
 ];
 
-/// Per case, for 1 and 2 channels: what 1.2.2 made.
+/// Per case, for 1 and 2 channels: what 1.2.2 made. But for the last one, two channels with echo
+/// cancelling, which is what came out with the bound on the echo by what the microphone hears
+/// (`crates/sonora-aec3/src/echo_path_bound.rs`): a voice over the reference's start is held down
+/// less. With the bound taken out it was 1.2.2's 0x01de_c037_da6b_5056 again.
 const GOLDEN: [[u64; 2]; 4] = [
     [0x7a0e_abf3_ae4f_dc70, 0xcc80_e2a0_92b5_c756],
     [0x7376_420f_8283_2397, 0x8c69_6f7d_cbac_3544],
     [0xbc69_4ae8_8b0e_c8c7, 0x7582_7947_20aa_9ba8],
-    [0xb530_c1b3_4a14_a5ad, 0x01de_c037_da6b_5056],
+    [0xb530_c1b3_4a14_a5ad, 0x7e8b_2f31_fbe0_3ce4],
 ];
 
 /// The maths the hashes were taken with ([`platform_maths`]). Elsewhere the test says "NOT
@@ -149,6 +152,7 @@ fn hash_of(ep: &'static str, channels: usize, params: InputDspParams, echo_cance
         params,
         minor: 0,
         meters: false,
+        headphones: false,
         budget_frames: 0,
     });
     let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));

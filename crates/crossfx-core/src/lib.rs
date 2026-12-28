@@ -1207,6 +1207,58 @@ impl DenoiseChannelMode {
     }
 }
 
+/// What the user hears the far end on, for the echo canceller (Settings ▸ Microphone, Windows).
+///
+/// Until it has found an echo or found that there is none, the canceller has to guess. On speakers
+/// it takes the echo to be loud, and a voice over music that has just started is held down with
+/// it; in headphones there is next to no echo, and the voice may pass from the first moment.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EchoListening {
+    /// By what Windows says of the playback device; anything but headphones counts as speakers.
+    #[default]
+    Automatic,
+    /// Headphones, whatever Windows says: a jack often reads as speakers.
+    Headphones,
+    /// Speakers, whatever Windows says.
+    Speakers,
+}
+
+impl EchoListening {
+    /// Every choice, in the order the interface lists them.
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Headphones, Self::Speakers];
+
+    /// The English label, and so the `tr` key.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Headphones => "Headphones",
+            Self::Speakers => "Speakers",
+        }
+    }
+
+    /// Whether this is [`Self::Automatic`], which the settings file does not write.
+    #[must_use]
+    pub fn is_automatic(&self) -> bool {
+        *self == Self::Automatic
+    }
+
+    /// Whether the canceller is to count on headphones, `says_headphones` being what Windows says
+    /// of the device.
+    #[must_use]
+    pub const fn in_headphones(self, says_headphones: bool) -> bool {
+        match self {
+            Self::Automatic => says_headphones,
+            Self::Headphones => true,
+            Self::Speakers => false,
+        }
+    }
+}
+
 /// Where the de-esser puts its band.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,

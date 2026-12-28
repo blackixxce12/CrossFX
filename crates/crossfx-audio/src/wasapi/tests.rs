@@ -5079,7 +5079,10 @@ fn echo_cancellation_is_part_of_the_microphone_stream_s_plan_and_a_switch_restar
     );
     assert_eq!(
         echo(&h),
-        Some(Some(EchoPlan { far: speakers().id })),
+        Some(Some(EchoPlan {
+            far: speakers().id,
+            headphones: false
+        })),
         "the far end is the device the output lane plays to"
     );
 
@@ -6387,6 +6390,39 @@ fn the_user_s_pick_of_the_far_device_comes_first() {
     h.forget();
     h.send(UiToAudio::SetEchoReference(Some(fxsound().id)));
     assert_eq!(h.did(), []);
+}
+
+/// [`crossfx_core::EchoListening`]: by what Windows says of the far device, unless the user says
+/// otherwise; the microphone's stream is restarted with the other canceller.
+#[test]
+fn the_canceller_counts_on_headphones_by_the_device_or_by_the_users_word() {
+    use crossfx_core::EchoListening as L;
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    let worn = |h: &Harness| h.engine.echo_plan().map(|plan| plan.headphones);
+    assert_eq!(worn(&h), Some(false), "the speakers");
+    h.forget();
+    h.send(UiToAudio::SetEchoListening(L::Headphones));
+    for _ in 0..5 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_ne!(h.did(), [], "the running stream takes it");
+    assert_eq!(worn(&h), Some(true));
+    assert!(h.engine.effect_in_headphones());
+    h.send(UiToAudio::SetEchoListening(L::Automatic));
+    for _ in 0..5 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    h.forget();
+    h.send(UiToAudio::SetEchoReference(Some(headphones().id)));
+    assert!(restarted_after_the_hold(&mut h), "{:?}", h.did());
+    assert_eq!(worn(&h), Some(true), "Windows says headphones");
+    assert!(
+        !h.engine.effect_in_headphones(),
+        "the effect goes by the default devices"
+    );
+    h.send(UiToAudio::SetEchoListening(L::Speakers));
+    assert_eq!(worn(&h), Some(false));
 }
 
 /// Q3-F10, «Да, 0,5 с»: a far device chosen and taken back within [`echo::FAR_CHANGE_HOLD`]

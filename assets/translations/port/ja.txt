@@ -56,6 +56,8 @@ countries: ja
 "De-reverb" = "残響除去"
 "Echo cancellation" = "エコーキャンセル"
 "Echo reference" = "エコーの参照元"
+"Speakers" = "スピーカー"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "PC の音を何で聞いているか。ヘッドホン: 音の再生が始まっても声が途切れません。スピーカー: 最初からエコーを除去するため、声が一瞬消えることがあります。"
 "Automatic" = "自動"
 "Calibrate microphone…" = "マイクのキャリブレーション…"
 "Speech" = "話し声"

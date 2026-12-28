@@ -61,6 +61,8 @@ countries: no
 "De-reverb" = "Romklangfjerning"
 "Echo cancellation" = "Ekkokansellering"
 "Echo reference" = "Ekkokilde"
+"Speakers" = "Høyttalere"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Hva du hører PC-en med. Hodetelefoner: stemmen din forblir hel når lyden starter. Høyttalere: ekkoet fjernes fra starten, noe som kan dempe stemmen din et øyeblikk."
 "Automatic" = "Automatisk"
 "Calibrate microphone…" = "Kalibrer mikrofon…"
 "Speech" = "Tale"

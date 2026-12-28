@@ -56,6 +56,8 @@ countries: cz
 "De-reverb" = "Potlačení dozvuku"
 "Echo cancellation" = "Potlačení ozvěny"
 "Echo reference" = "Zdroj ozvěny"
+"Speakers" = "Reproduktory"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Na čem posloucháte počítač. Sluchátka: váš hlas zůstane celý, když začne hrát zvuk. Reproduktory: ozvěna se odstraňuje od začátku, což může váš hlas na okamžik ztlumit."
 "Automatic" = "Automaticky"
 "Calibrate microphone…" = "Kalibrovat mikrofon…"
 "Speech" = "Řeč"

@@ -560,6 +560,11 @@ pub enum EchoCancelTrouble {
 /// [`EchoCancelTrouble::NoReference`] names through `%s`, so that the name is changed in one place.
 pub const ECHO_REFERENCE: &str = "Echo reference";
 
+/// The tooltip of the choice of [`crossfx_core::EchoListening`] beside "Echo cancellation".
+pub const ECHO_LISTENING_HINT: &str = "What you hear the PC on. Headphones: your voice stays whole \
+                                       when sound starts to play. Speakers: the echo is removed \
+                                       from the start, which can mute your voice for a moment.";
+
 /// [`EchoCancelTrouble::NoReference`]'s reason, `%s` being [`ECHO_REFERENCE`] translated.
 pub const NO_ECHO_REFERENCE: &str = "choose a device under “%s”";
 

@@ -56,6 +56,8 @@ countries: id
 "De-reverb" = "Peredam gaung"
 "Echo cancellation" = "Pembatalan gema"
 "Echo reference" = "Sumber gema"
+"Speakers" = "Speaker"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Dengan apa Anda mendengarkan PC. Headphone: suara Anda tetap utuh saat bunyi mulai diputar. Speaker: gema dihilangkan sejak awal, yang dapat membisukan suara Anda sesaat."
 "Automatic" = "Otomatis"
 "Calibrate microphone…" = "Kalibrasi mikrofon…"
 "Speech" = "Ucapan"

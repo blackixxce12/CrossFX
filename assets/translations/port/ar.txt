@@ -56,6 +56,8 @@ countries: EG sa
 "De-reverb" = "إزالة الارتداد"
 "Echo cancellation" = "إلغاء الصدى"
 "Echo reference" = "مصدر الصدى"
+"Speakers" = "مكبرات الصوت"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "ما تسمع به صوت الكمبيوتر. سماعات الرأس: يبقى صوتك كاملاً عندما يبدأ تشغيل الصوت. مكبرات الصوت: يُزال الصدى من البداية، وقد يكتم ذلك صوتك للحظة."
 "Automatic" = "تلقائي"
 "Calibrate microphone…" = "معايرة الميكروفون…"
 "Speech" = "الكلام"

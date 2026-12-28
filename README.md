@@ -647,7 +647,11 @@ its recording side.
   page. In the capture APO path Windows chooses the reference and the row is read-only ("Chosen by
   Windows: …"), with the direction to make the call app's playback device the default when the
   echo is heard. At the start, until CrossFX has found that no echo is left, your voice may be up
-  to 3 dB quieter. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
+  to 3 dB quieter. The list beside the box says what you hear the PC on (Windows). With **Speakers**
+  the echo is taken out from the first moment, which can mute your voice for up to a second when
+  music starts while you talk; with **Headphones** your voice stays. **Automatic** goes by what
+  Windows says of the device. Headphones in a computer's jack often count as speakers there: pick
+  **Headphones** for them. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
 - **On Windows, CrossFX captures the microphone in RAW mode** where the device supports it, without
   Windows' own processing such as Voice Clarity, so that the voice preset does the work. The voice
   may be quieter than in 1.0 and the room's noise louder: raise the preset's makeup gain, or run the

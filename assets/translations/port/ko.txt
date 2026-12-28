@@ -56,6 +56,8 @@ countries: kr
 "De-reverb" = "잔향 제거"
 "Echo cancellation" = "에코 제거"
 "Echo reference" = "에코 기준 장치"
+"Speakers" = "스피커"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "PC 소리를 듣는 기기입니다. 헤드폰: 소리가 재생되기 시작해도 목소리가 온전히 유지됩니다. 스피커: 처음부터 에코를 제거하므로 목소리가 잠시 끊길 수 있습니다."
 "Automatic" = "자동"
 "Calibrate microphone…" = "마이크 보정…"
 "Speech" = "말소리"

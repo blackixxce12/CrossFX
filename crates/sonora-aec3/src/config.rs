@@ -711,6 +711,11 @@ pub enum TransparentModeType {
     /// the probability of being in a "transparent" (no-echo) state. Generally
     /// more responsive than Legacy mode.
     Hmm,
+    // crossfx: for a far end known to play in headphones.
+    /// [`Hmm`](Self::Hmm) that starts, and starts again after a delay change, in the transparent
+    /// state: for a far end heard in headphones, whose echo is weak or missing. A filter that
+    /// converges on an echo all the same ends that state, as in `Hmm`.
+    HmmHeadphones,
 }
 
 /// Top-level echo removal control settings.

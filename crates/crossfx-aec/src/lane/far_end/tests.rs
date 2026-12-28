@@ -731,6 +731,7 @@ mod with_the_canceller {
             capture_channels: 1,
             render_sample_rate: far_nominal,
             render_channels: 1,
+            headphones: false,
         })
         .expect("a canceller");
         // As the stream thread hints it: the FIFO's fill brought to the microphone's rate.

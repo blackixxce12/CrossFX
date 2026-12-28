@@ -56,6 +56,8 @@ countries: pt
 "De-reverb" = "Antirreverberação"
 "Echo cancellation" = "Cancelamento de eco"
 "Echo reference" = "Fonte do eco"
+"Speakers" = "Altifalantes"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Com o que ouve o PC. Auscultadores: a sua voz mantém-se inteira quando um som começa. Altifalantes: o eco é removido desde o início, o que pode silenciar a sua voz por um instante."
 "Automatic" = "Automático"
 "Calibrate microphone…" = "Calibrar microfone…"
 "Speech" = "Fala"

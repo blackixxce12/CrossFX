@@ -116,6 +116,7 @@ fn chain_without_denoiser() -> Vec<u8> {
         },
         minor: 0,
         meters: false,
+        headphones: false,
         budget_frames: 0,
     })
 }

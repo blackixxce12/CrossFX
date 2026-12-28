@@ -2952,7 +2952,7 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SetEchoCancel(want) => set_echo_cancel(shared, want),
         // The echo canceller here takes the monitor of the device the output lane plays to
         // (`aec`): the pick is the Windows engine's, whose far end is a device's loopback.
-        UiToAudio::SetEchoReference(_) => {}
+        UiToAudio::SetEchoReference(_) | UiToAudio::SetEchoListening(_) => {}
         // Mixing the PC's sound into the microphone is the Windows engine's (1.2).
         UiToAudio::SetPcSoundInMic(_) => {}
         // The virtual cable is Windows'; here CrossFX's devices are its own nodes, named by it.

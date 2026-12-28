@@ -905,6 +905,7 @@ mod tests {
             params: InputDspParams::default(),
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 480_000,
         })
     }
@@ -2452,6 +2453,7 @@ mod tests {
             params: InputDspParams::default(),
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 0,
         };
         let f = make_capture_fixture(EP, MODE_DEFAULT, Some(encode_capture_blob(&blob)));
@@ -2908,6 +2910,7 @@ mod tests {
             params: InputDspParams::default(),
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 2_000_000,
         });
         let f = make_capture_fixture(ep, MODE_DEFAULT, Some(blob));
@@ -3160,6 +3163,7 @@ mod tests {
             params: InputDspParams::default(),
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&changed));
@@ -3227,6 +3231,7 @@ mod tests {
             params: InputDspParams::default(),
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 480_000,
         };
         f.store_state.lock().unwrap().user_blob = Some(encode_capture_blob(&next));

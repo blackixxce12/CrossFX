@@ -1177,6 +1177,7 @@ impl<S: System> Engine<S> {
         };
         let hold_active = self.capture_hold.is_some();
         let meters = self.capture_meters_wanted();
+        self.capture_session.headphones = self.effect_in_headphones();
         let desired =
             self.should_engage_capture() && params.power && target.is_some() && !hold_active;
         let mut disengaged_now: Vec<String> = Vec::new();

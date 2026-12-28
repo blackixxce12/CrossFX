@@ -71,7 +71,12 @@
 //!   40 dB, as if the echo were as loud as the far end; with a headset, where there is little or
 //!   no echo, that lasted about twelve seconds of a call, during which the other side heard the
 //!   user cut off whenever they spoke at once. The HMM mode keeps the user within about a decibel
-//!   there, and removes the same echo where there is one.
+//!   of a talking far end there, and removes the same echo where there is one. Music, which does
+//!   not pause, is another matter: after its first block the HMM mode still needs about 2 s of it,
+//!   and a voice over it went missing for 0.5 to 1 s live. Two changes to the vendored AEC3 are
+//!   against that: a bound on the echo by what the microphone hears (`echo_path_bound.rs`), and,
+//!   where the caller knows the user wears headphones ([`AecConfig::headphones`]), a start in the
+//!   transparent state.
 //! * **The full band at 48 kHz** inside rather than 32 kHz: no extra resampling (it is cheaper)
 //!   and no 16 kHz low-pass on the voice.
 //!
@@ -187,6 +192,10 @@ pub struct AecConfig {
     pub render_sample_rate: u32,
     /// The far end's channels, interleaved in [`EchoCanceller::analyze_render`].
     pub render_channels: usize,
+    /// The user hears the far end in headphones: AEC3 starts by counting on no echo (the crate's
+    /// documentation, "Tuning"). An echo that comes all the same is let through until AEC3 has
+    /// found it, so this is not for speakers.
+    pub headphones: bool,
 }
 
 impl AecConfig {
@@ -197,6 +206,7 @@ impl AecConfig {
             capture_channels,
             render_sample_rate: sample_rate,
             render_channels,
+            headphones: false,
         }
     }
 }
@@ -694,7 +704,11 @@ fn build(config: &AecConfig) -> AudioProcessing {
             ..Pipeline::default()
         },
         echo_canceller: Some(EchoCancellerConfig {
-            transparent_mode: TransparentModeType::Hmm,
+            transparent_mode: if config.headphones {
+                TransparentModeType::HmmHeadphones
+            } else {
+                TransparentModeType::Hmm
+            },
             ..EchoCancellerConfig::default()
         }),
         ..Config::default()

@@ -56,6 +56,8 @@ countries: se
 "De-reverb" = "Efterklangsreducering"
 "Echo cancellation" = "Ekoeliminering"
 "Echo reference" = "Ekokälla"
+"Speakers" = "Högtalare"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Vad du hör datorn med. Hörlurar: din röst förblir hel när ljud börjar spelas. Högtalare: ekot tas bort från början, vilket kan tysta din röst ett ögonblick."
 "Automatic" = "Automatiskt"
 "Calibrate microphone…" = "Kalibrera mikrofon…"
 "Speech" = "Tal"

@@ -42,9 +42,29 @@ some 140 to 300 ms or one of beeps plays, more echo can stay than there until th
 `crates/crossfx-aec/tests/held_tones.rs` holds both sides: its chords fail on the registry's crate
 and with a plain time limit, and its loops fail without the way out.
 
+## Added: a bound on the echo by the microphone (`src/echo_path_bound.rs`)
+
+Until the linear filter is of use or transparent mode has set in, AEC3 takes the residual echo to
+be as loud as the far end and suppresses what is quieter. The HMM transparent mode needs about 2 s
+of sounding far end without a converged filter, and a few converged blocks by chance put it back.
+With headphones a voice over music that has just started was therefore lost: for 0.5 and 1 s in two
+live recordings. Now the echo is taken to be no louder than the microphone allows: by band, its
+level over the least the far end had at any lag of the last 0.36 s, plus 3 dB. The bound only
+falls, until the delay changes. It is used in the residual echo estimate (`residual_echo_estimator.rs`)
+with the HMM modes only; the legacy one stays as upstream has it.
+
+The window is a trade: 0.16 s gives the voice back sooner, but let an echo 0.2 s late through.
+
+## Added: `TransparentModeType::HmmHeadphones`
+
+The HMM mode that starts, and starts again after a delay change, in the transparent state, for a
+far end known to play in headphones. A converged filter ends it as before.
+
+`crates/crossfx-aec/tests/headphones.rs` holds both.
+
 ## Taking a newer upstream
 
-Replace `src/` with the new release's, apply the change again if upstream has none of its own, and
+Replace `src/` with the new release's, apply the changes again if upstream has none of its own, and
 set the version here. If upstream has fixed it, delete this folder and both `[patch.crates-io]`
 entries, and regenerate `THIRD-PARTY-NOTICES.txt`.
 

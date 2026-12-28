@@ -28,7 +28,8 @@ use crate::messages::TargetVolume;
 use crate::parity::{ParityClass, WindowsParity};
 use crate::platform::{PLATFORM, Platform};
 use crate::{
-    DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection, NoiseSuppressionOverride,
+    DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection, EchoListening,
+    NoiseSuppressionOverride,
 };
 
 /// The visualizer moving as the original's does, in percent ([`Settings::visualizer_intensity`]).
@@ -518,6 +519,10 @@ pub struct Settings {
     /// "Automatic" ([`Platform::echo_reference`]: Windows). Written only when set (1.1.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub echo_reference: Option<String>,
+    /// What the user hears the far end on: Settings ▸ Microphone, beside "Echo cancellation"
+    /// ([`Platform::echo_reference`]: Windows). Written only when it is not "Automatic".
+    #[serde(skip_serializing_if = "EchoListening::is_automatic")]
+    pub echo_listening: EchoListening,
     /// Settings ▸ Microphone ▸ "Your PC's sound along with the microphone" (Windows, 1.2): mix
     /// what the PC's programs play into the processed microphone, leaving out programs that
     /// record sound and could carry the other side's voice. Off by default; written only when
@@ -948,6 +953,7 @@ impl Default for Settings {
             echo_cancel: false,
             echo_cancel_chosen: false,
             echo_reference: None,
+            echo_listening: EchoListening::Automatic,
             pc_sound_in_mic: false,
             dereverb: DereverbLevel::Off,
             calibration: None,
@@ -3062,6 +3068,7 @@ num_bands = 4000000
             echo_cancel: true,
             echo_cancel_chosen: true,
             echo_reference: Some("{0.0.0.00000000}.{headphones}".to_owned()),
+            echo_listening: EchoListening::Headphones,
             windows_microphone: true,
             dereverb: DereverbLevel::Medium,
             calibration: Some(CalibrationRecord {

@@ -57,6 +57,8 @@ countries: fr
 "De-reverb" = "Déréverbération"
 "Echo cancellation" = "Annulation d'écho"
 "Echo reference" = "Source de l'écho"
+"Speakers" = "Haut-parleurs"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Ce avec quoi vous écoutez le PC. Casque : votre voix reste entière quand un son démarre. Haut-parleurs : l’écho est supprimé dès le début, ce qui peut couper votre voix un instant."
 "Automatic" = "Automatique"
 "Calibrate microphone…" = "Calibrer le microphone…"
 "Speech" = "Parole"

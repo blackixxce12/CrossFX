@@ -1052,7 +1052,16 @@ what you hear: a loopback of the real playback device, chosen in this order:
 With none of them, the microphone runs without cancellation and Settings says *unavailable ·
 choose a device under "Echo reference"*. When the device chosen changes, the microphone's stream
 restarts for it once the new choice has held for half a second, so the other side hears a short
-break in your voice then; a choice that changes back sooner restarts nothing. Until the lane has
+break in your voice then; a choice that changes back sooner restarts nothing.
+
+The list beside the checkbox (`echo_listening` in the settings file, `crossfx_core::EchoListening`)
+says what the user hears the PC on. In headphones the canceller starts by counting on no echo. In
+the lane "Automatic" goes by the far device's form factor. The microphone effect gets its reference
+from Windows, so there "Automatic" takes headphones only where the default playback device and the
+default communications device both are; the word travels in the capture blob's flags (bit 1) and is
+taken at the effect's next lock.
+
+Until the lane has
 found that no echo is left, the voice preset's makeup gain is held up to 3 dB lower, so that a
 preset with gain such as "Noisy Room" has no echo to build a howl from. `crossfx --status --json`
 says under `echo_cancel` which device the echo comes from and why (`far_end`, `far_end_from`)

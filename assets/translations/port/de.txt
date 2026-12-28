@@ -56,6 +56,8 @@ countries: de at ch
 "De-reverb" = "Hallunterdrückung"
 "Echo cancellation" = "Echounterdrückung"
 "Echo reference" = "Echoquelle"
+"Speakers" = "Lautsprecher"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Worüber Sie den PC hören. Kopfhörer: Ihre Stimme bleibt vollständig, wenn Ton einsetzt. Lautsprecher: Das Echo wird von Anfang an entfernt, was Ihre Stimme kurz stummschalten kann."
 "Automatic" = "Automatisch"
 "Calibrate microphone…" = "Mikrofon kalibrieren…"
 "Speech" = "Sprache"

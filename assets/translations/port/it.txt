@@ -56,6 +56,8 @@ countries: it
 "De-reverb" = "Riduzione del riverbero"
 "Echo cancellation" = "Cancellazione dell'eco"
 "Echo reference" = "Sorgente dell'eco"
+"Speakers" = "Altoparlanti"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Con che cosa ascolta il PC. Cuffie: la voce resta intera quando parte un suono. Altoparlanti: l’eco viene rimossa dall’inizio, il che può silenziare la voce per un momento."
 "Automatic" = "Automatica"
 "Calibrate microphone…" = "Calibra microfono…"
 "Speech" = "Parlato"

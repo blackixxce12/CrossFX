@@ -56,6 +56,8 @@ countries: ro
 "De-reverb" = "Reducerea reverberației"
 "Echo cancellation" = "Anularea ecoului"
 "Echo reference" = "Sursa ecoului"
+"Speakers" = "Difuzoare"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Cu ce ascultați PC-ul. Căști: vocea rămâne întreagă când începe un sunet. Difuzoare: ecoul este eliminat de la început, ceea ce vă poate întrerupe vocea pentru o clipă."
 "Automatic" = "Automat"
 "Calibrate microphone…" = "Calibrează microfonul…"
 "Speech" = "Vorbire"

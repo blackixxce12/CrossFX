@@ -384,6 +384,7 @@ fn capture_blob_sample() -> ApoCaptureBlob {
         params,
         minor: 0,
         meters: false,
+        headphones: false,
         budget_frames: 0,
     }
 }
@@ -417,6 +418,26 @@ fn a_blob_that_asks_for_meters_is_the_old_one_with_a_tail() {
     let mut later = new;
     later[390] = 0b10;
     assert!(!decode_capture_blob(&later).expect("decodes").meters);
+}
+
+/// The word on headphones shares the meters' tail, which an effect of 1.3 reads without it.
+#[test]
+fn a_blob_that_says_headphones_asks_for_no_meters() {
+    let plain = capture_blob_sample();
+    let said = ApoCaptureBlob {
+        headphones: true,
+        ..plain
+    };
+    let bytes = encode_capture_blob(&said);
+    assert_eq!((bytes.len(), bytes[390]), (394, 0b10));
+    let decoded = decode_capture_blob(&bytes).expect("decodes");
+    assert_eq!(decoded, ApoCaptureBlob { minor: 1, ..said });
+    let both = encode_capture_blob(&ApoCaptureBlob {
+        meters: true,
+        ..said
+    });
+    let decoded = decode_capture_blob(&both).expect("decodes");
+    assert!(decoded.meters && decoded.headphones);
 }
 
 #[test]

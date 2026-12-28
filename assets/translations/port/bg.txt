@@ -56,6 +56,8 @@ countries: bg
 "De-reverb" = "Потискане на реверба"
 "Echo cancellation" = "Потискане на ехото"
 "Echo reference" = "Източник на ехото"
+"Speakers" = "Високоговорители"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "На какво слушате компютъра. Слушалки: гласът ви остава цял, когато започне звук. Високоговорители: ехото се премахва от самото начало, което може за миг да заглуши гласа ви."
 "Automatic" = "Автоматично"
 "Calibrate microphone…" = "Калибриране на микрофона…"
 "Speech" = "Реч"

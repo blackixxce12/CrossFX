@@ -309,6 +309,8 @@ impl EchoRemover {
 
             if echo_path_variability.delay_change != DelayAdjustment::None {
                 self.suppression_gain.set_initial_state(true);
+                // crossfx:
+                self.residual_echo_estimator.forget_echo_path();
             }
         }
         if self.gain_change_hangover > 0 {

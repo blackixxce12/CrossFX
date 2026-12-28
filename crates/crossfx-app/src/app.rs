@@ -5878,6 +5878,9 @@ fn startup_messages(settings: &Settings) -> Vec<UiToAudio> {
     if settings.echo_reference.is_some() {
         messages.push(UiToAudio::SetEchoReference(settings.echo_reference.clone()));
     }
+    if !settings.echo_listening.is_automatic() {
+        messages.push(UiToAudio::SetEchoListening(settings.echo_listening));
+    }
     if settings.echo_cancel {
         messages.push(UiToAudio::SetEchoCancel(true));
     }
@@ -7132,6 +7135,14 @@ impl App {
                 // The engine re-chooses the far end and restarts the microphone if it moved.
                 if let Some(engine) = &self.engine {
                     engine.send(UiToAudio::SetEchoReference(pick.clone()));
+                }
+                self.persist_settings();
+            }
+            A::SetEchoListening(choice) => {
+                self.settings.echo_listening = *choice;
+                state.settings.echo_listening = *choice;
+                if let Some(engine) = &self.engine {
+                    engine.send(UiToAudio::SetEchoListening(*choice));
                 }
                 self.persist_settings();
             }
@@ -12137,6 +12148,15 @@ mod tests {
             [UiToAudio::SetEchoReference(Some("{speakers}".into()))]
         );
         assert_eq!(app.settings().echo_reference.as_deref(), Some("{speakers}"));
+        // What the user listens on: the engine's own start is not said either, a choice is.
+        let worn = UiToAudio::SetEchoListening(crossfx_core::EchoListening::Headphones);
+        app.handle_settings(
+            &SettingsAction::SetEchoListening(crossfx_core::EchoListening::Headphones),
+            &mut pane,
+        );
+        assert_eq!(engine.take_sent(), std::slice::from_ref(&worn));
+        assert!(startup_messages(app.settings()).contains(&worn));
+        assert!(!startup_messages(&Settings::default()).contains(&worn));
         assert_eq!(pane.settings.echo_reference.as_deref(), Some("{speakers}"));
         app.handle_settings(&SettingsAction::SetEchoReference(None), &mut pane);
         assert_eq!(engine.take_sent(), [UiToAudio::SetEchoReference(None)]);

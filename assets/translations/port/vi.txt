@@ -56,6 +56,8 @@ countries: vn
 "De-reverb" = "Khử vang"
 "Echo cancellation" = "Khử tiếng vọng"
 "Echo reference" = "Nguồn tiếng vọng"
+"Speakers" = "Loa"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Bạn nghe máy tính bằng gì. Tai nghe: giọng nói của bạn vẫn nguyên vẹn khi âm thanh bắt đầu phát. Loa: tiếng vọng được loại bỏ ngay từ đầu, có thể làm mất giọng nói của bạn trong chốc lát."
 "Automatic" = "Tự động"
 "Calibrate microphone…" = "Hiệu chỉnh micrô…"
 "Speech" = "Lời nói"

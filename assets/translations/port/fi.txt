@@ -56,6 +56,8 @@ countries: fi
 "De-reverb" = "Jälkikaiun poisto"
 "Echo cancellation" = "Kaiunpoisto"
 "Echo reference" = "Kaiun lähde"
+"Speakers" = "Kaiuttimet"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Millä kuuntelet tietokonetta. Kuulokkeet: äänesi säilyy kokonaisena, kun toisto alkaa. Kaiuttimet: kaiku poistetaan alusta asti, mikä voi mykistää äänesi hetkeksi."
 "Automatic" = "Automaattinen"
 "Calibrate microphone…" = "Kalibroi mikrofoni…"
 "Speech" = "Puhetaso"

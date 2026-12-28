@@ -21,6 +21,8 @@ pub(crate) mod decimator;
 pub(crate) mod delay_estimate;
 pub(crate) mod downsampled_render_buffer;
 pub(crate) mod echo_audibility;
+// crossfx:
+pub(crate) mod echo_path_bound;
 pub(crate) mod echo_path_delay_estimator;
 pub(crate) mod echo_path_variability;
 pub(crate) mod echo_remover;

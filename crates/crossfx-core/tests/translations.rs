@@ -33,8 +33,8 @@ use crossfx_core::audio_mode::{Entry, InputEntry, InputReason, Reason};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
-    DeviceDirection, Effect, NoiseSuppressionOverride, PageAction, ReverbAlgorithm, SpeedMode,
-    WindowsParity,
+    DeviceDirection, EchoListening, Effect, NoiseSuppressionOverride, PageAction, ReverbAlgorithm,
+    SpeedMode, WindowsParity,
 };
 
 /// The crates that draw text, relative to this one. Everything else passes strings *to* them.
@@ -116,6 +116,7 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("channels.label()", &[]),
     ("deesser.label()", &[]),
     ("dereverb.label()", &[]),
+    ("choice.label()", &[]),
     // The calibration wizard's recommended denoiser level (`crossfx-app/src/calibration.rs`).
     ("self.denoise.label()", &[]),
     ("effect.label()", &[]),
@@ -732,6 +733,7 @@ fn core_labels() -> BTreeSet<&'static str> {
     keys.extend(DenoiseChannelMode::ALL.iter().map(|v| v.label()));
     keys.extend(DeEsserMode::ALL.iter().map(|v| v.label()));
     keys.extend(DereverbLevel::ALL.iter().map(|v| v.label()));
+    keys.extend(EchoListening::ALL.iter().map(|v| v.label()));
     keys.extend(NoiseSuppressionOverride::ALL.iter().map(|v| v.label()));
     keys.extend(DenoiseChannelsOverride::ALL.iter().map(|v| v.label()));
     keys.extend(DeviceDirection::ALL.iter().map(|v| v.label()));

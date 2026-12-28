@@ -57,6 +57,8 @@ countries: ua
 "De-reverb" = "Придушення реверба"
 "Echo cancellation" = "Придушення відлуння"
 "Echo reference" = "Джерело відлуння"
+"Speakers" = "Колонки"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "На чому ви слухаєте комп’ютер. Навушники: голос не зникає, коли починає грати звук. Колонки: луна прибирається від самого початку, через що голос може на мить зникнути."
 "Automatic" = "Автоматично"
 "Calibrate microphone…" = "Калібрувати мікрофон…"
 "Speech" = "Мовлення"

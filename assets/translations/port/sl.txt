@@ -58,6 +58,8 @@ countries: sl
 "De-reverb" = "Odstranjevanje odzvena"
 "Echo cancellation" = "Odpravljanje odmeva"
 "Echo reference" = "Vir odmeva"
+"Speakers" = "Zvočniki"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Na čem poslušate računalnik. Slušalke: vaš glas ostane cel, ko se začne predvajati zvok. Zvočniki: odmev se odstranjuje od začetka, kar lahko vaš glas za trenutek utiša."
 "Automatic" = "Samodejno"
 "Calibrate microphone…" = "Umeri mikrofon…"
 "Speech" = "Govor"

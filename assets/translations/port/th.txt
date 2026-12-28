@@ -56,6 +56,8 @@ countries: th
 "De-reverb" = "ลดเสียงก้อง"
 "Echo cancellation" = "การตัดเสียงสะท้อน"
 "Echo reference" = "แหล่งเสียงสะท้อน"
+"Speakers" = "ลำโพง"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "คุณฟังเสียงคอมพิวเตอร์ผ่านอะไร หูฟัง: เสียงพูดของคุณยังครบถ้วนเมื่อเริ่มมีเสียงเล่น ลำโพง: ตัดเสียงสะท้อนตั้งแต่แรก ซึ่งอาจทำให้เสียงพูดของคุณหายไปชั่วขณะ"
 "Automatic" = "อัตโนมัติ"
 "Calibrate microphone…" = "ปรับเทียบไมโครโฟน…"
 "Speech" = "ระดับเสียงพูด"

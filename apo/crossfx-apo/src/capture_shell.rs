@@ -314,8 +314,9 @@ pub(crate) struct CaptureShell {
     locked_engaged: bool,
     locked_latency: usize,
     canceller: Option<EchoCanceller>,
-    /// The voice's channels and the reference stream's rate the canceller was built for.
-    canceller_format: Option<(usize, u32)>,
+    /// The voice's channels, the reference stream's rate and whether it counts on headphones: what
+    /// the canceller was built for.
+    canceller_format: Option<(usize, u32, bool)>,
     engine: Option<InputEngine>,
     engine_channels: Option<usize>,
     /// The way to 48 kHz and back; `None` for a microphone that is there already.
@@ -534,7 +535,8 @@ impl CaptureShell {
         }
 
         // Build/reuse the echo canceller once per format (headroom probe first).
-        if self.canceller_format != Some((voice_channels, far_rate)) {
+        let headphones = blob.is_some_and(|blob| blob.headphones);
+        if self.canceller_format != Some((voice_channels, far_rate, headphones)) {
             #[cfg(feature = "test-hooks")]
             if crate::test_hooks::take_oom_arm() {
                 return LockInfo {
@@ -550,12 +552,13 @@ impl CaptureShell {
             }
             let config = AecConfig {
                 render_sample_rate: far_rate,
+                headphones,
                 ..AecConfig::new(CORE_RATE, voice_channels, 1)
             };
             match EchoCanceller::new(config) {
                 Ok(c) => {
                     self.canceller = Some(c);
-                    self.canceller_format = Some((voice_channels, far_rate));
+                    self.canceller_format = Some((voice_channels, far_rate, headphones));
                 }
                 Err(_) => {
                     self.canceller = None;
@@ -1198,6 +1201,7 @@ mod tests {
             },
             minor: 0,
             meters: false,
+            headphones: false,
             budget_frames: 480_000,
         }
     }
@@ -1210,6 +1214,32 @@ mod tests {
         assert!(!info.locked_engaged);
         assert!(!info.unsupported_format);
         assert!(!info.out_of_memory);
+    }
+
+    /// The canceller lives through the locks of one format, and is built anew for headphones.
+    #[test]
+    fn a_lock_takes_the_word_on_headphones() {
+        let mut shell = CaptureShell::try_new().expect("shell");
+        let speakers = blob(true, 48_000);
+        let headphones = ApoCaptureBlob {
+            headphones: true,
+            ..speakers
+        };
+        for (blob, worn) in [(speakers, false), (headphones, true), (speakers, false)] {
+            let now = blob.published_at(blob.renewed_at, 48_000);
+            let info = shell.lock_format(
+                48_000.0,
+                1,
+                4,
+                true,
+                true,
+                Some(&now),
+                (true, true, 48_000, 1),
+            );
+            assert!(info.locked_engaged, "{info:?}");
+            let canceller = shell.canceller.as_ref().expect("canceller");
+            assert_eq!(canceller.config().headphones, worn);
+        }
     }
 
     #[test]

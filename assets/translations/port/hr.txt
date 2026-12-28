@@ -57,6 +57,8 @@ countries: HR
 "De-reverb" = "Uklanjanje odjeka"
 "Echo cancellation" = "Poništavanje jeke"
 "Echo reference" = "Izvor jeke"
+"Speakers" = "Zvučnici"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "Na čemu slušate računalo. Slušalice: vaš glas ostaje cijel kada zvuk krene. Zvučnici: jeka se uklanja od početka, što može nakratko utišati vaš glas."
 "Automatic" = "Automatski"
 "Calibrate microphone…" = "Kalibriraj mikrofon…"
 "Speech" = "Govor"

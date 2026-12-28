@@ -56,6 +56,8 @@ countries: ir
 "De-reverb" = "حذف ریورب"
 "Echo cancellation" = "حذف اکو"
 "Echo reference" = "منبع اکو"
+"Speakers" = "بلندگوها"
+"What you hear the PC on. Headphones: your voice stays whole when sound starts to play. Speakers: the echo is removed from the start, which can mute your voice for a moment." = "صدای رایانه را با چه می‌شنوید. هدفون: وقتی پخش صدا شروع می‌شود، صدای شما کامل می‌ماند. بلندگوها: پژواک از همان ابتدا حذف می‌شود و ممکن است صدای شما لحظه‌ای قطع شود."
 "Automatic" = "خودکار"
 "Calibrate microphone…" = "کالیبره کردن میکروفون…"
 "Speech" = "گفتار"

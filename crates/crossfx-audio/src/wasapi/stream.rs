@@ -192,6 +192,8 @@ pub(crate) struct StreamPlan {
 pub(crate) struct EchoPlan {
     /// The far end: the ID of the real playback endpoint the user hears, looped back.
     pub(crate) far: String,
+    /// The user hears it in headphones (`crossfx_core::EchoListening`).
+    pub(crate) headphones: bool,
 }
 
 impl StreamPlan {
@@ -1446,6 +1448,7 @@ struct FarRequest {
     /// The microphone's endpoint ID and the far device's.
     microphone: String,
     far: String,
+    headphones: bool,
     mic: StreamFormat,
     /// The microphone stream's packet, in frames.
     mic_packet: usize,
@@ -1462,6 +1465,7 @@ impl FarRequest {
         Self {
             microphone: plan.capture.clone(),
             far: echo.far.clone(),
+            headphones: echo.headphones,
             mic: capture.format(),
             mic_packet: capture.period(),
             mic_mono: capture.native_mono(),
@@ -1585,6 +1589,7 @@ fn far_built(request: &FarRequest) -> FarOpened {
         capture_channels: usize::from(mic.channels),
         render_sample_rate: far.rate,
         render_channels: usize::from(far.channels),
+        headphones: request.headphones,
     };
     // A mono microphone is opened as a pair of equal channels: cancelled once and copied, at half
     // the cost of one AEC3 per channel (review a6).
