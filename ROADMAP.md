@@ -245,8 +245,13 @@ was judged on recordings from one Windows 11 PC and still has to prove itself in
 
 The start could be made cleaner by trusting the canceller's first guess later. In the same recordings
 a wait of 1 s in place of 0.4 s left echo in 9 % of the first 1.5 s in place of 32 %, but it took
-2 to 3 dB more off a voice that speaks over the music in the first 3 s. Whether that is worth it is
-open; this is not a promise. With headphones there is next to no echo to remove.
+2 to 3 dB more off a voice that speaks over the music in the first 3 s. With headphones there is next
+to no echo to remove, and the voice stays as it is.
+
+The canceller's library, `sonora`, has an open proposal that makes this wait a setting
+([sonora#60](https://github.com/dignifiedquire/sonora/pull/60)). The plan is a trial build with 1 s,
+compared by ear: less echo at the start against a quieter voice in the same seconds. If the voice
+gets too quiet, 0.4 s stays; this is not a promise.
 
 ### A clearer original pitch in the speed modes
 
