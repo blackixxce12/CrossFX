@@ -2601,10 +2601,20 @@ neither is known do the crest of the speech and the room choose. The high-pass g
 more than a quarter of the silence's energy lies between 42 and 133 Hz, or more than 0.18 of it
 where the Windows echo canceller stood in front: its high-pass (AEC3's) has taken most of 42 to
 80 Hz out by then, so a room reads 0.09 there instead of 0.18, and a fan's 100 Hz hum 6 dB over it
-0.27 instead of 0.33 (`crossfx_dsp::input::capture` has the reference cases for both). Clipping
-is counted on the samples as the device delivered them, before the echo canceller and the volume:
-those at full scale, and runs of five or more equal samples at the very top of the wave, which is
-how a converter that ran out looks behind a volume under 100 %.
+0.27 instead of 0.33 (`crossfx_dsp::input::capture` has the reference cases for both).
+
+Since 1.3.3 that corner also asks the voice, and only ever comes down for it.
+`crossfx_dsp::input::pitch` compares the speech with itself every 25 ms and publishes the median
+pitch, weighted by energy (`Meters::capture_pitch_hz`). The corner stays at or under 0.75 of that
+pitch, in steps of 5 Hz, but not under the 80 Hz of a room without rumble. It is 80 Hz at once for
+such a voice when it stands 20 dB or more over the rumble in the rumble's own band. A voice from
+160 Hz up leaves the 120 Hz as they are, and so does speech without a pitch, or with one that a loud
+hum may have given it. The base preset's own corner still holds: Headset's 120 Hz are there against
+the proximity effect, not the room.
+
+Clipping is counted on the samples as the device delivered them, before the echo canceller and the
+volume: those at full scale, and runs of five or more equal samples at the very top of the wave,
+which is how a converter that ran out looks behind a volume under 100 %.
 
 What no preset can put right has a sentence of its own, in one place over the buttons, and CrossFX
 never writes a microphone's level to carry it out. *Sound was playing on the computer…* goes first,

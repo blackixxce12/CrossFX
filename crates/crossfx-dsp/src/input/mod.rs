@@ -31,6 +31,7 @@ pub mod gate;
 pub mod highpass;
 pub mod limiter;
 pub mod makeup;
+mod pitch;
 pub mod processor;
 
 use crate::biquad::Real;

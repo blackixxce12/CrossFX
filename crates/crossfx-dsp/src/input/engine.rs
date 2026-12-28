@@ -32,6 +32,7 @@
 use crate::input::InputChain;
 use crate::input::capture::{ClipCounter, RumbleMeter};
 use crate::input::detector::linear_to_db;
+use crate::input::pitch::PitchMeter;
 use crate::input::processor::{ChainSpec, StageKind};
 use crate::smooth::{Dip, dip_frames};
 use crate::spectrum::SpectrumAnalyser;
@@ -96,6 +97,7 @@ pub struct InputEngine {
     capture_peak: f32,
     capture_clipped: ClipCounter,
     capture_rumble: RumbleMeter,
+    capture_pitch: PitchMeter,
     /// The quietest block with anything in it since the reset, dBFS; `+inf` until there is one.
     capture_floor_db: f32,
 }
@@ -178,6 +180,7 @@ impl InputEngine {
             capture_peak: 0.0,
             capture_clipped: ClipCounter::default(),
             capture_rumble: RumbleMeter::new(sample_rate),
+            capture_pitch: PitchMeter::new(sample_rate),
             capture_floor_db: f32::INFINITY,
         };
         let params = engine.applied;
@@ -227,6 +230,7 @@ impl InputEngine {
         self.chain.set_sample_rate(sample_rate);
         self.spectrum.set_sample_rate(sample_rate);
         self.capture_rumble.set_sample_rate(sample_rate);
+        self.capture_pitch.set_sample_rate(sample_rate);
         self.dip.set_length(dip_frames(sample_rate));
         self.floor_block_frames = floor_block_frames(sample_rate);
         self.floor_block_sum = 0.0;
@@ -336,6 +340,7 @@ impl InputEngine {
         self.capture_peak = 0.0;
         self.capture_clipped.restart();
         self.capture_rumble.restart();
+        self.capture_pitch.restart();
         self.capture_floor_db = f32::INFINITY;
     }
 
@@ -487,7 +492,9 @@ impl InputEngine {
             // the channel count: `sqrt(Δsum / Δframes)` is the RMS.
             let mean_sq = f64::from(sum_sq) / channels as f64;
             self.capture_sum_squares += mean_sq;
-            self.capture_rumble.push(sum / channels as f32);
+            let mono = sum / channels as f32;
+            self.capture_rumble.push(mono);
+            self.capture_pitch.push(mono);
             frames += 1;
 
             self.floor_block_sum += mean_sq;
@@ -591,6 +598,7 @@ impl InputEngine {
             capture_clipped: self.capture_clipped.clipped(),
             capture_low_share: self.capture_rumble.share(),
             capture_low_cancelled: self.capture_rumble.behind_canceller(),
+            capture_pitch_hz: self.capture_pitch.hz(),
             far_end_peak: 0.0,
             capture_floor_db: if self.capture_floor_db.is_finite() {
                 self.capture_floor_db

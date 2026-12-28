@@ -104,6 +104,21 @@ pub const LOW_BAND_LIMIT: f32 = 0.25;
 /// 50 Hz hum is gone by then, and needs no higher corner.
 pub const LOW_BAND_LIMIT_BEHIND_CANCELLER: f32 = 0.18;
 
+/// The high-pass in a room without rumble, and in one with it where the voice leaves room for it.
+const OPEN_HIGHPASS_HZ: f32 = 80.0;
+const RUMBLE_HIGHPASS_HZ: f32 = 120.0;
+
+/// How far under the voice's pitch, its median over the speech, the high-pass stays: a sentence
+/// goes about a fifth under its median, and a corner at 0.75 of the pitch is still under that.
+pub const HIGHPASS_UNDER_PITCH: f32 = 0.75;
+
+/// Rumble this far under the voice in the same band is masked while there is speech, and gated
+/// while there is none: nothing of a low voice is given up for it.
+pub const RUMBLE_MASKED_DB: f32 = 20.0;
+
+/// A hum nearer than this under the speech is loud enough to be taken for the voice.
+const HUM_UNDER_SPEECH_DB: f32 = 10.0;
+
 /// How long something has to play in the silence or in the speech before the wizard mentions it.
 /// A notification's sound is shorter, and the quietest block is deaf to it.
 pub const PLAYING_LIMIT: Duration = Duration::from_millis(700);
@@ -334,6 +349,8 @@ pub struct Reading {
     pub low_share: f32,
     /// Whether that share was heard behind the echo canceller's high-pass.
     pub low_cancelled: bool,
+    /// The pitch of the voice heard, hertz; `None` where there was too little of one.
+    pub pitch_hz: Option<f32>,
     /// The phase's quietest ten-millisecond block with anything in it, RMS in dBFS; −100 when
     /// every block was digital zeros.
     pub quietest_db: f32,
@@ -355,6 +372,7 @@ impl Reading {
             clipped: meters.capture_clipped,
             low_share: meters.capture_low_share,
             low_cancelled: meters.capture_low_cancelled,
+            pitch_hz: (meters.capture_pitch_hz > 0.0).then_some(meters.capture_pitch_hz),
             quietest_db: meters.capture_floor_db,
         }
     }
@@ -395,6 +413,63 @@ pub fn floor_db(silence: &Reading) -> f32 {
         .min(silence.rms_db)
 }
 
+/// How far the voice in `speech` stands over the rumble in `silence`, both in the rumble's band.
+/// The speech phase heard the rumble too, so that comes off first.
+fn voice_over_rumble_db(silence: &Reading, speech: &Reading) -> Option<f32> {
+    if silence.low_cancelled != speech.low_cancelled {
+        return None;
+    }
+    let low = |reading: &Reading| {
+        10.0_f64.powf(f64::from(reading.rms_db) / 10.0) * f64::from(reading.low_share)
+    };
+    let rumble = low(silence);
+    let voice = (low(speech) - rumble).max(0.0);
+    Some(power_db(voice) - power_db(rumble))
+}
+
+/// The voice's pitch in `speech`, unless it may be the room's: a hum less than
+/// [`HUM_UNDER_SPEECH_DB`] under the speech gives its own pitch to a voice an octave over it.
+fn voice_pitch_hz(silence: &Reading, speech: &Reading) -> Option<f32> {
+    let pitch = speech.pitch_hz?;
+    let rumble_db = silence.rms_db + power_db(f64::from(silence.low_share));
+    let is_the_hums = silence
+        .pitch_hz
+        .is_some_and(|hum| (pitch / hum).log2().abs() < 0.1)
+        && rumble_db > speech.rms_db - HUM_UNDER_SPEECH_DB;
+    (!is_the_hums).then_some(pitch)
+}
+
+/// The high-pass for this room and this voice, before the shipped preset's own.
+///
+/// The voice is asked only where the room rumbles, and can only lower the corner: without a pitch
+/// it is the room's alone, as it was before 1.3.3.
+fn measured_highpass_hz(m: &Measurement) -> f32 {
+    let limit = if m.low_band_cancelled {
+        LOW_BAND_LIMIT_BEHIND_CANCELLER
+    } else {
+        LOW_BAND_LIMIT
+    };
+    if m.low_band_share <= limit {
+        return OPEN_HIGHPASS_HZ;
+    }
+    let Some(pitch) = m.pitch_hz else {
+        return RUMBLE_HIGHPASS_HZ;
+    };
+    // Whole steps of five: a person reads the preset file.
+    let under_voice = (pitch * HIGHPASS_UNDER_PITCH / 5.0).floor() * 5.0;
+    if under_voice >= RUMBLE_HIGHPASS_HZ {
+        // The corner costs this voice nothing.
+        RUMBLE_HIGHPASS_HZ
+    } else if m
+        .voice_over_rumble_db
+        .is_some_and(|db| db >= RUMBLE_MASKED_DB)
+    {
+        OPEN_HIGHPASS_HZ
+    } else {
+        under_voice.max(OPEN_HIGHPASS_HZ)
+    }
+}
+
 /// Everything a calibration measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measurement {
@@ -407,6 +482,11 @@ pub struct Measurement {
     /// Whether the silence was heard behind the echo canceller's high-pass
     /// ([`LOW_BAND_LIMIT_BEHIND_CANCELLER`]).
     pub low_band_cancelled: bool,
+    /// How far the voice stands over that rumble in the rumble's own band, dB; `None` where the
+    /// two were not heard alike, one of them behind the canceller.
+    pub voice_over_rumble_db: Option<f32>,
+    /// The pitch of the speech, hertz, where it has one.
+    pub pitch_hz: Option<f32>,
     /// The speech phase's RMS, pauses and all, dBFS.
     pub speech_rms_db: f32,
     /// The speech phase's peak, dBFS.
@@ -554,19 +634,8 @@ impl Recommendation {
             DenoiseLevel::Strong
         };
 
-        // 120 Hz when the silence is mostly rumble, the 80 Hz every voice gets otherwise, and
-        // never under the preset's own.
-        let limit = if m.low_band_cancelled {
-            LOW_BAND_LIMIT_BEHIND_CANCELLER
-        } else {
-            LOW_BAND_LIMIT
-        };
-        let measured_hz: f32 = if m.low_band_share > limit {
-            120.0
-        } else {
-            80.0
-        };
-        let highpass_hz = measured_hz.max(shipped_highpass_hz(preset));
+        // Never under the preset's own.
+        let highpass_hz = measured_highpass_hz(m).max(shipped_highpass_hz(preset));
 
         // Eight over the floor, backed off to twelve under speech for a quiet talker, but never
         // within four of the room as the gate hears it, which is behind the noise suppression: a
@@ -1225,6 +1294,8 @@ impl CalibrationState {
             silence_rms_db: silence.rms_db,
             low_band_share: silence.low_share,
             low_band_cancelled: silence.low_cancelled,
+            voice_over_rumble_db: voice_over_rumble_db(&silence, &speech),
+            pitch_hz: voice_pitch_hz(&silence, &speech),
             speech_rms_db: speech.rms_db,
             speech_peak_db: speech.peak_db,
             clipped_ratio: (loud.clipped as f64 / samples as f64).clamp(0.0, 1.0) as f32,
@@ -1404,6 +1475,8 @@ mod tests {
             silence_rms_db: floor_db + 2.0,
             low_band_share: 0.1,
             low_band_cancelled: false,
+            voice_over_rumble_db: None,
+            pitch_hz: None,
             speech_rms_db,
             speech_peak_db,
             clipped_ratio: 0.0,
@@ -2302,6 +2375,118 @@ mod tests {
         assert_eq!(result.recommendation.highpass_hz, 120.0);
     }
 
+    /// The meters of a run in a room with `share` of rumble at `room_db`, and of a voice of
+    /// `pitch_hz` with `voice_share` of its energy down there; and the high-pass that comes of it.
+    fn highpass_for(
+        room_db: f32,
+        share: f32,
+        pitch_hz: f32,
+        voice_share: f32,
+        canceller: bool,
+    ) -> f32 {
+        let silence = Meters {
+            capture_low_share: share,
+            capture_low_cancelled: canceller,
+            ..counted(3.0, room_db, room_db + 12.0, 0, room_db - 2.0)
+        };
+        let speech = Meters {
+            capture_low_share: voice_share,
+            capture_low_cancelled: canceller,
+            capture_pitch_hz: pitch_hz,
+            ..talking()
+        };
+        let (wizard, _) = run(MIC, &silence, &speech, &shouting());
+        let result = wizard.result().expect("a result");
+        assert_eq!(result.recommendation.preset, CLEAN_VOICE);
+        result.recommendation.highpass_hz
+    }
+
+    #[test]
+    fn a_low_voice_far_over_the_rumble_keeps_its_fundamental() {
+        // A quiet room whose noise is mostly low: once 120 Hz, over the voice's own pitch.
+        for canceller in [false, true] {
+            for pitch in [85.0, 107.0, 125.0, 150.0] {
+                assert_eq!(
+                    highpass_for(-65.0, 0.4, pitch, 0.3, canceller),
+                    80.0,
+                    "{pitch} Hz, canceller {canceller}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_voice_over_a_real_hum_gets_the_corner_that_stays_under_it() {
+        for canceller in [false, true] {
+            for (pitch, hz) in [(85.0, 80.0), (107.0, 80.0), (125.0, 90.0), (150.0, 110.0)] {
+                let got = highpass_for(-46.0, 0.6, pitch, 0.3, canceller);
+                assert_eq!(got, hz, "{pitch} Hz, canceller {canceller}");
+                assert!(got < pitch);
+            }
+        }
+    }
+
+    #[test]
+    fn a_high_voice_loses_the_rumble_as_before() {
+        for canceller in [false, true] {
+            for (room, share) in [(-65.0, 0.4), (-46.0, 0.6)] {
+                assert_eq!(highpass_for(room, share, 210.0, 0.02, canceller), 120.0);
+                // And nothing else than before where there is none.
+                assert_eq!(highpass_for(room, 0.1, 210.0, 0.02, canceller), 80.0);
+            }
+        }
+    }
+
+    #[test]
+    fn speech_without_a_pitch_is_judged_by_the_room_alone() {
+        for (room, share, hz) in [(-65.0, 0.4, 120.0), (-46.0, 0.6, 120.0), (-65.0, 0.1, 80.0)] {
+            assert_eq!(highpass_for(room, share, 0.0, 0.3, false), hz);
+        }
+    }
+
+    #[test]
+    fn a_loud_hum_is_not_taken_for_the_voice() {
+        let pitch = |room_db: f32, hum_hz: f32| {
+            let silence = Reading::of(&Meters {
+                capture_low_share: 0.9,
+                capture_pitch_hz: hum_hz,
+                ..counted(3.0, room_db, room_db + 3.0, 0, room_db)
+            });
+            let speech = Reading::of(&Meters {
+                capture_pitch_hz: 101.0,
+                ..talking()
+            });
+            voice_pitch_hz(&silence, &speech)
+        };
+        assert_eq!(
+            pitch(-35.0, 100.0),
+            None,
+            "a high voice over it reads the same"
+        );
+        assert_eq!(pitch(-45.0, 100.0), Some(101.0), "too quiet for that");
+        assert_eq!(pitch(-35.0, 120.0), Some(101.0), "not the hum's");
+        assert_eq!(pitch(-35.0, 0.0), Some(101.0));
+    }
+
+    #[test]
+    fn rumble_and_voice_are_compared_only_where_both_were_heard_alike() {
+        let silence = Reading::of(&Meters {
+            capture_low_share: 0.5,
+            ..quiet_room()
+        });
+        let speech = Reading::of(&Meters {
+            capture_low_share: 0.25,
+            ..talking()
+        });
+        let over = voice_over_rumble_db(&silence, &speech).expect("heard alike");
+        assert!((over - 24.0).abs() < 0.1, "{over}");
+        let cancelled = Reading {
+            low_cancelled: true,
+            ..speech
+        };
+        assert_eq!(voice_over_rumble_db(&silence, &cancelled), None);
+    }
+
     #[test]
     fn a_low_crest_is_a_headset_a_room_near_the_voice_a_laptop_and_anything_else_clean_voice() {
         // Peaks 9 dB over the RMS: a boom close to the mouth, whatever the room.
@@ -2322,6 +2507,7 @@ mod tests {
             clipped: 0,
             low_share: 0.0,
             low_cancelled: false,
+            pitch_hz: None,
             quietest_db,
         };
         assert_eq!(floor_db(&reading(-50.0, -53.0)), -53.0);
