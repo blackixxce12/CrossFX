@@ -4,7 +4,6 @@
 
 #[cfg(windows)]
 use crossfx_audio::APO_ORIGINAL_FXSOUND_RUNNING;
-#[cfg(windows)]
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::ApoMicrophoneSnapshot;
 use crossfx_core::apo::{MIC_ON_CABLE, MicApo};
