@@ -1023,32 +1023,14 @@ impl PrivateGraph {
     }
 
     /// What `default.configured.audio.<sink|source>` names right now, if anything.
-    ///
-    /// A listing without the key is asked for again a few times before it is believed: on a busy
-    /// machine one reading of `pw-metadata` has come back without a key that was there before and
-    /// after. A key that names something is believed at once, so a default that moved is not
-    /// waited out.
     pub(crate) fn configured_default(&self, direction: DeviceDirection) -> Option<String> {
-        const READINGS: usize = 5;
+        let listing = self.tool("pw-metadata", &["-n", "default"])?;
         let key = format!("key:'{}'", devices::configured_default_key(direction));
-        for reading in 1..=READINGS {
-            let listing = self.tool("pw-metadata", &["-n", "default"]);
-            let named = listing.as_deref().and_then(|listing| {
-                listing
-                    .lines()
-                    .find(|line| line.contains(&key))
-                    .and_then(|line| line.split("value:'").nth(1))
-                    .and_then(devices::parse_default_node_name)
-            });
-            if named.is_some() {
-                return named;
-            }
-            println!("reading {reading} of {READINGS}: no {key} in {listing:?}");
-            if reading < READINGS {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        None
+        listing
+            .lines()
+            .find(|line| line.contains(&key))
+            .and_then(|line| line.split("value:'").nth(1))
+            .and_then(devices::parse_default_node_name)
     }
 
     /// Wait until the configured default of `direction` names `want`. `None` when `pw-metadata` is
