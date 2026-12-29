@@ -1407,6 +1407,15 @@ fn a_running_stream_is_known_through_its_own_probe_and_its_clients_and_both_go_w
         }),
         "the player's stream or client was kept after it exited"
     );
+    // The registry may say that an object went before the server removes its proxy: the probe is
+    // then retired, and dropped by the first tick after the removal.
+    assert!(
+        harness.until("the probes removed", |shared| {
+            (shared.retired_probes.iter()).all(|probe| probe.removed.get())
+        }),
+        "the server never removed the probe of an object that went"
+    );
+    harness.supervise_for(1);
     let shared = harness.shared.borrow();
     assert!(!shared.app_probes.contains_key(&stream_id));
     assert!(
