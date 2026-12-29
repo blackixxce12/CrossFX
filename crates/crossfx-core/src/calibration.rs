@@ -11,6 +11,9 @@
 //!   Played last, behind the volume (`crossfx_dsp::speakers`).
 //! * **The hearing check** (1.3.0): what each ear of the person needs, seven gains a side, played
 //!   behind the volume and in front of the test sounds (`crossfx_dsp::side_eq`).
+//! * **Tuning by ear** (1.3.5): what somebody found wrong in the sweep, and the tonal balance they
+//!   chose over their own music. Filters like a profile's, kept apart from it and played right behind
+//!   it (`crossfx_dsp::correction`). The two are switched on and taken out separately.
 //! * **The full-range response** (1.3.0): a few wide filters for each front speaker, found with a
 //!   calibrated microphone, played behind the speakers part (`crossfx_dsp::side_eq`).
 //!
@@ -48,6 +51,14 @@ pub const PREAMP_DB: std::ops::RangeInclusive<f32> = -30.0..=20.0;
 /// The lowest preamp a profile may need to raise no frequency above its input: one that needs
 /// less is refused (design §3.2): no headphone needs it.
 pub const LOWEST_NEEDED_PREAMP_DB: f32 = -15.0;
+
+/// The most filters the tonal balance has, and the most the sweep has: together they fill one
+/// [`ProfileSpec`], which is how they are played.
+pub const MOST_TONE_FILTERS: usize = 12;
+pub const MOST_SWEEP_FILTERS: usize = 8;
+const _: () = assert!(MOST_TONE_FILTERS + MOST_SWEEP_FILTERS <= MOST_FILTERS);
+/// The gain of a filter of either, dB.
+pub const TUNING_GAIN_DB: std::ops::RangeInclusive<f32> = -15.0..=12.0;
 
 /// How far the front pair may be turned down, in dB (design §3.3). Cuts only.
 pub const FRONT_LEVEL_DB: std::ops::RangeInclusive<f32> = -6.0..=0.0;
@@ -605,10 +616,15 @@ pub struct CalibrationSpec {
     pub hearing: Option<HearingSpec>,
     /// The full-range response, when switched on, usable and changing something.
     pub response: Option<ResponseSpec>,
+    /// The sweep's filters and the tonal balance's behind them, when either is switched on, usable
+    /// and changing something. Played as a second profile, right behind the first.
+    pub tuning: Option<ProfileSpec>,
     /// "Hold to compare": the profile rests, level-matched, without its filters.
     pub compare: bool,
     /// "Hold to compare" on the hearing check's page: its gains rest, level-matched.
     pub compare_hearing: bool,
+    /// "Hold to compare" on the pages of the tuning by ear: its filters rest, level-matched.
+    pub compare_tuning: bool,
     /// The calibration window previews this: a speaker's level may rise in a 20 ms glide rather
     /// than at most 3 dB a second.
     pub preview: bool,
@@ -622,6 +638,8 @@ pub struct Compare {
     pub profile: bool,
     /// The hearing check's gains ([`CalibrationSpec::compare_hearing`]).
     pub hearing: bool,
+    /// The tuning by ear ([`CalibrationSpec::compare_tuning`]).
+    pub tuning: bool,
 }
 
 /// What of the calibration the output lane plays, as the engine reports it in its status
@@ -644,6 +662,8 @@ pub struct Playing {
     pub hearing: bool,
     /// The full-range response plays.
     pub response: bool,
+    /// The tuning by ear plays: the sweep's part, the tonal balance, or both.
+    pub tuning: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// The calibration window previews an entry.
@@ -677,6 +697,10 @@ pub struct Playing {
 /// hearing_left_path_db = [0.0, 0.1, -2.5, -0.8, -0.3, 0.0, 0.0]    # the response, at the check
 /// response_on = true
 /// response_left = ["PK 2000 -2.5 1"]
+/// sweep_on = true
+/// sweep_filters = ["PK 6200 -3 5"]
+/// tone_on = true
+/// tone_filters = ["LSC 45 1.5 0.7", "PK 1600 -0.8 1.1"]
 /// ```
 ///
 /// Read without ever failing (see the module documentation); a key of the wrong type, and every
@@ -770,14 +794,30 @@ pub struct OutputCalibration {
     /// The front right speaker's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub response_right: Vec<String>,
+    /// Whether what was marked in the sweep plays.
+    #[serde(skip_serializing_if = "is_false")]
+    pub sweep_on: bool,
+    /// Its filters, one a mark, in the form [`ProfileFilter::parse`] reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sweep_filters: Vec<String>,
+    /// Whether the tonal balance plays.
+    #[serde(skip_serializing_if = "is_false")]
+    pub tone_on: bool,
+    /// Its filters, likewise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tone_filters: Vec<String>,
+    /// The preamp a preview asks for, dB, at most 0: what is compared plays equally loud. Never
+    /// saved: the filters' own headroom is worked out where they are designed.
+    #[serde(skip)]
+    pub tuning_preamp_db: f32,
     /// Every key this version does not know or could not read, kept and written back (later
     /// versions' distances, design §5.5, among them).
     #[serde(flatten)]
     pub extra: toml::Table,
 }
 
-/// Everything but what the hearing check found: that says something of the person's health, and what
-/// is printed can end in a log. A key that could not be read may be one of its, so of those only the
+/// Everything but what the hearing check and the tuning by ear found: that says something of the
+/// person, and what is printed can end in a log. A key that could not be read may be one of its, so of those only the
 /// names are shown.
 impl std::fmt::Debug for OutputCalibration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -802,6 +842,8 @@ impl std::fmt::Debug for OutputCalibration {
             .field("response_on", &self.response_on)
             .field("response_left", &self.response_left)
             .field("response_right", &self.response_right)
+            .field("sweep_on", &self.sweep_on)
+            .field("tone_on", &self.tone_on)
             .field("extra", &self.extra.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
@@ -838,6 +880,10 @@ const HEARING_KEYS: [&str; 8] = [
 ];
 /// The keys of the full-range response, likewise.
 const RESPONSE_KEYS: [&str; 3] = ["response_on", "response_left", "response_right"];
+/// The keys of the sweep's part and of the tonal balance's, likewise: a part of the two that could
+/// not be read is off, and the other plays.
+const SWEEP_KEYS: [&str; 2] = ["sweep_on", "sweep_filters"];
+const TONE_KEYS: [&str; 2] = ["tone_on", "tone_filters"];
 
 impl<'de> Deserialize<'de> for OutputCalibration {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -960,6 +1006,8 @@ impl OutputCalibration {
         for (key, slot) in [
             ("response_left", &mut entry.response_left),
             ("response_right", &mut entry.response_right),
+            ("sweep_filters", &mut entry.sweep_filters),
+            ("tone_filters", &mut entry.tone_filters),
         ] {
             if let Some(value) = take(&mut table, key, texts) {
                 *slot = value;
@@ -969,6 +1017,8 @@ impl OutputCalibration {
             ("hearing_on", &mut entry.hearing_on),
             ("hearing_both", &mut entry.hearing_both),
             ("response_on", &mut entry.response_on),
+            ("sweep_on", &mut entry.sweep_on),
+            ("tone_on", &mut entry.tone_on),
         ] {
             if let Some(value) = take(&mut table, key, toml::Value::as_bool) {
                 *slot = value;
@@ -1005,6 +1055,8 @@ impl OutputCalibration {
             && self.hearing_right_path_db.is_empty()
             && self.response_left.is_empty()
             && self.response_right.is_empty()
+            && self.sweep_filters.is_empty()
+            && self.tone_filters.is_empty()
             && self.extra.is_empty()
     }
 
@@ -1259,6 +1311,71 @@ impl OutputCalibration {
         Ok((!spec.is_neutral()).then_some(spec))
     }
 
+    /// The sweep's filters as they may play: none when it is switched off, and `Err` with the reason
+    /// when it is damaged. The reason names no value, as the hearing check's does not.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn sweep_part(&self) -> Result<Vec<ProfileFilter>, String> {
+        self.tuning_part(
+            &SWEEP_KEYS,
+            self.sweep_on,
+            &self.sweep_filters,
+            MOST_SWEEP_FILTERS,
+        )
+    }
+
+    /// The tonal balance's filters, likewise.
+    ///
+    /// # Errors
+    /// The reason the part cannot play.
+    pub fn tone_part(&self) -> Result<Vec<ProfileFilter>, String> {
+        self.tuning_part(
+            &TONE_KEYS,
+            self.tone_on,
+            &self.tone_filters,
+            MOST_TONE_FILTERS,
+        )
+    }
+
+    fn tuning_part(
+        &self,
+        keys: &[&str],
+        on: bool,
+        texts: &[String],
+        most: usize,
+    ) -> Result<Vec<ProfileFilter>, String> {
+        if let Some(key) = keys.iter().find(|key| self.extra.contains_key(**key)) {
+            return Err(format!("`{key}` could not be read"));
+        }
+        if !on {
+            return Ok(Vec::new());
+        }
+        if texts.len() > most {
+            return Err(format!("more than {most} filters"));
+        }
+        (texts.iter())
+            .map(|text| {
+                ProfileFilter::parse(text)
+                    .filter(|filter| TUNING_GAIN_DB.contains(&filter.gain_db))
+                    .ok_or_else(|| "a filter is not valid".to_owned())
+            })
+            .collect()
+    }
+
+    /// The tuning by ear as it plays: the sweep's filters, then the tonal balance's; a damaged part
+    /// leaves the other. `None` when nothing is on or nothing changes.
+    #[must_use]
+    pub fn tuning_spec(&self) -> Option<ProfileSpec> {
+        let mut filters = self.sweep_part().unwrap_or_default();
+        filters.extend(self.tone_part().unwrap_or_default());
+        filters.retain(|filter| filter.gain_db != 0.0);
+        if filters.is_empty() {
+            return None;
+        }
+        ProfileSpec::new(&filters, self.tuning_preamp_db.min(0.0))
+    }
+
     /// What the lane plays for this entry: each part when it is on and usable, nothing of a
     /// damaged part.
     #[must_use]
@@ -1270,6 +1387,7 @@ impl OutputCalibration {
             room: self.room_spec().ok().flatten(),
             hearing: self.hearing_spec().ok().flatten(),
             response: self.response_spec().ok().flatten(),
+            tuning: self.tuning_spec(),
             ..CalibrationSpec::default()
         }
     }
@@ -1320,6 +1438,9 @@ impl OutputCalibration {
         }
         if spec.response.is_some() {
             parts.push("full range corrected".to_owned());
+        }
+        if spec.tuning.is_some() {
+            parts.push("tuned by ear".to_owned());
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
@@ -1420,6 +1541,18 @@ pub fn sanitise(table: &mut Vec<OutputCalibration>) {
         if let Err(reason) = entry.response_spec() {
             log::warn!(
                 "settings: the full-range part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.sweep_part() {
+            log::warn!(
+                "settings: the sweep's part of `{}` is off: {reason}",
+                entry.device
+            );
+        }
+        if let Err(reason) = entry.tone_part() {
+            log::warn!(
+                "settings: the tonal balance of `{}` is off: {reason}",
                 entry.device
             );
         }
@@ -1594,6 +1727,62 @@ pub fn tone_fits(hz: u8, rate: f64) -> bool {
         .is_some_and(|&hz| f64::from(hz) * 1.05 <= 0.45 * rate)
 }
 
+/// The sweep's frequencies: [`SweepSound::low`] and [`SweepSound::high`] count twenty-fourths of an
+/// octave from here, Hz.
+pub const SWEEP_BASE_HZ: f64 = 20.0;
+/// Those steps in an octave, and the highest there is: 20.48 kHz.
+pub const SWEEP_STEPS: u8 = 24;
+pub const SWEEP_TOP: u8 = 240;
+/// The least a sweep spans, in the same steps: a sixth of an octave.
+pub const SWEEP_LEAST: u8 = 4;
+
+/// The sweep of the tuning by ear: one soft sound gliding evenly through the octaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SweepSound {
+    /// The lowest and the highest frequency, in steps ([`Self::hz`]).
+    pub low: u8,
+    pub high: u8,
+    /// From the top down, rather than up.
+    pub falls: bool,
+    /// A narrow band of noise rather than a pure tone.
+    pub noise: bool,
+    /// There and back, over and over, until it is stopped: for looking at one place closely.
+    pub round: bool,
+}
+
+impl SweepSound {
+    /// The frequency of a step, Hz.
+    #[must_use]
+    pub fn hz(step: f64) -> f64 {
+        SWEEP_BASE_HZ * (step / f64::from(SWEEP_STEPS)).exp2()
+    }
+
+    /// The step closest to a frequency, within what there is.
+    #[must_use]
+    pub fn step(hz: f64) -> u8 {
+        let step = f64::from(SWEEP_STEPS) * (hz / SWEEP_BASE_HZ).max(1.0).log2();
+        step.round().min(f64::from(SWEEP_TOP)) as u8
+    }
+
+    /// The octaves it spans.
+    #[must_use]
+    pub fn octaves(&self) -> f64 {
+        f64::from(self.high.saturating_sub(self.low)) / f64::from(SWEEP_STEPS)
+    }
+
+    /// Whether its ends name a sweep there is.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        self.high <= SWEEP_TOP && self.low <= self.high && self.high - self.low >= SWEEP_LEAST
+    }
+
+    /// Whether a stream at `rate` carries all of it.
+    #[must_use]
+    pub fn fits(&self, rate: f64) -> bool {
+        self.is_known() && Self::hz(f64::from(self.high)) <= 0.45 * rate
+    }
+}
+
 /// What a test sound plays (design §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeSound {
@@ -1611,6 +1800,9 @@ pub enum ProbeSound {
     /// by `down` dB from the loudest there is, [`TONE_SILENT`] for silence. How loud that is does not
     /// depend on [`Listening`] or on "Louder": it is always the headphones' row, −42 dBFS RMS.
     Tone { ear: Ear, hz: u8, down: u8 },
+    /// The sweep of the tuning by ear, from both front channels. In the headphones' row whoever
+    /// listens, and heard through the profile and the tuning as they stand.
+    Sweep(SweepSound),
 }
 
 impl ProbeSound {
@@ -2416,6 +2608,75 @@ response_right = ["PK 900 1.1 0.5"]
         alone = OutputCalibration::new("d", "");
         alone.response_left = vec!["PK 2000 -2.5 1".to_owned()];
         assert!(!alone.is_empty());
+    }
+
+    /// The tuning by ear: written only when there is one, each part off alone, a preview's preamp
+    /// never saved.
+    #[test]
+    fn the_tuning_is_read_played_and_written_back_part_by_part() {
+        let read = entry(
+            r#"
+device = "d"
+sweep_on = true
+sweep_filters = ["PK 6200 -3 5"]
+tone_on = true
+tone_filters = ["LSC 45 1.5 0.7", "PK 1600 0 1.1"]
+"#,
+        );
+        let tuning = read.spec().tuning.expect("both play");
+        assert_eq!(tuning.filters().len(), 2, "a filter of 0 dB is none");
+        assert_eq!(tuning.filters()[0].fc, 6200.0, "the sweep's come first");
+        assert_eq!(read.summary().as_deref(), Some("tuned by ear"));
+        assert_eq!(entry(&toml::to_string(&read).expect("toml")), read);
+        assert!(!format!("{read:?}").contains("6200"), "not for a log");
+
+        let mut previewed = read.clone();
+        previewed.tuning_preamp_db = -7.5;
+        assert_eq!(previewed.tuning_spec().expect("plays").preamp_db, -7.5);
+        let written = toml::to_string(&previewed).expect("toml");
+        assert!(!written.contains("preamp"), "{written}");
+
+        let mut one = read.clone();
+        one.sweep_on = false;
+        assert_eq!(one.tuning_spec().expect("the balance").filters().len(), 1);
+        for damage in ["PK 6200 -16 5", "PK 6200 13 5", "nonsense"] {
+            let mut damaged = read.clone();
+            damaged.sweep_filters[0] = damage.to_owned();
+            assert!(damaged.sweep_part().is_err(), "{damage}");
+            assert_eq!(damaged.tuning_spec().expect("the balance").filters().len(), 1);
+        }
+        let mut many = read.clone();
+        many.tone_filters = vec!["PK 1000 1 1".to_owned(); MOST_TONE_FILTERS + 1];
+        assert!(many.tone_part().is_err());
+        assert_eq!(many.tuning_spec().expect("the sweep").filters().len(), 1);
+        let odd = entry("device = \"d\"\ntone_on = true\ntone_filters = 5\n");
+        assert!(odd.tone_part().is_err() && odd.tuning_spec().is_none());
+
+        let mut alone = OutputCalibration::new("d", "");
+        assert_eq!(alone.tuning_spec(), None);
+        alone.sweep_filters = vec!["PK 6200 -3 5".to_owned()];
+        assert!(!alone.is_empty(), "kept while off");
+        assert_eq!(alone.tuning_spec(), None);
+    }
+
+    #[test]
+    fn a_sweep_names_its_ends_and_fits_the_rate() {
+        assert_eq!(SweepSound::step(20.0), 0);
+        assert_eq!(SweepSound::step(1_000_000.0), SWEEP_TOP);
+        for hz in [1000.0, 4000.0, 16_000.0] {
+            let back = SweepSound::hz(f64::from(SweepSound::step(hz)));
+            assert!((back / hz).log2().abs() <= 0.5 / 24.0 + 1e-9, "{hz} {back}");
+        }
+        let sweep = SweepSound {
+            low: SweepSound::step(1000.0),
+            high: SweepSound::step(16_000.0),
+            falls: false,
+            noise: false,
+            round: false,
+        };
+        assert!((sweep.octaves() - 4.0).abs() < 0.05);
+        assert!(sweep.fits(48_000.0) && !sweep.fits(32_000.0));
+        assert!(!SweepSound { high: sweep.low, ..sweep }.is_known());
     }
 
     #[test]

@@ -1698,6 +1698,7 @@ impl Default for AudioStatus {
                 room: false,
                 hearing: false,
                 response: false,
+                tuning: false,
                 added_latency_ms: 0.0,
                 preview: false,
                 compare: false,

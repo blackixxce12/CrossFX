@@ -14,7 +14,8 @@
 //! [`ModeReverb::Custom`]. Same major with a higher minor: the known prefix is decoded and the
 //! tail ignored. A v1.0 reader (minor 0) knows no custom reverb tag and so takes tag 2 as
 //! [`ModeReverb::Off`]; unknown tags always decode as `Off`. v1.2 ([`APO_BLOB_BODY_LEN_V1_2`]) adds
-//! the calibration, the soft stop and the test sound behind them (`crate::apo_stages`). Any other major, a truncated or
+//! the calibration, the soft stop and the test sound behind them (`crate::apo_stages`), and v1.3
+//! ([`APO_BLOB_BODY_LEN_V1_3`]) the tuning by ear. Any other major, a truncated or
 //! oversized blob, a bad length or a malformed body decodes to `None`, which the effect treats as
 //! **disengaged** (never as "keep the previous snapshot"). There is no unleased blob:
 //! `renewed_at == 0`, `lease_ms == 0` or a `renewed_at` in the future is stale.
@@ -403,11 +404,14 @@ pub const APO_BLOB_MINOR_V1_1: u16 = 1;
 /// Minor version that adds the calibration, the soft stop and the test sound after the v1.1 body
 /// ([`ApoStages`]).
 pub const APO_BLOB_MINOR_V1_2: u16 = 2;
+/// Minor version that adds the tuning by ear after the v1.2 body, and the sweep to the test sounds
+/// (1.3.5).
+pub const APO_BLOB_MINOR_V1_3: u16 = 3;
 /// Highest minor version this build knows and may write. Every encoded blob carries the minimal
 /// minor its body needs ([`ApoControlBlob::required_minor`]): v1.0 (372 bytes) for Off and Hall,
 /// v1.1 (404 bytes) for a [`ModeReverb::Custom`] snapshot, v1.2 (1160 bytes) only with something in
-/// its [`ApoStages`].
-pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_2;
+/// its [`ApoStages`], v1.3 (1488 bytes) only with a tuning by ear among it.
+pub const APO_BLOB_MINOR: u16 = APO_BLOB_MINOR_V1_3;
 /// Header bytes: magic (4) + major (2) + minor (2) + length (4) + reserved (4).
 pub const APO_BLOB_HEADER_LEN: usize = 16;
 /// Body bytes of blob v1.0 (the parameters, lease and events of this design).
@@ -427,14 +431,14 @@ pub const APO_LEASE_MIN_MS: u32 = 2_000;
 pub const APO_LEASE_MAX_MS: u32 = 30_000;
 /// How often CrossFX's audio control thread renews the lease: 2 s.
 pub const APO_RENEW_MS: u64 = 2_000;
-/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.2
-/// (`APO_BLOB_MINOR_V1_2`, the calibration, the soft stop and the test sound). A blob written with a higher minor is
+/// Highest blob minor version whose fields this build of the APO decodes and applies: v1.3
+/// (`APO_BLOB_MINOR_V1_3`, the tuning by ear and the sweep). A blob written with a higher minor is
 /// decoded as its known prefix and the tail is ignored; the effect's heartbeat reports
 /// `applied_minor = min(blob.minor, APO_BLOB_KNOWN_MINOR)` so writers and the UI know which
 /// minor's fields actually took effect. Fields added for a later minor must be gated on
 /// `APO_BLOB_KNOWN_MINOR >= <that minor>` (both in the decoder and in the UI that offers the
 /// feature) rather than trusted from the writer's header minor.
-pub const APO_BLOB_KNOWN_MINOR: u16 = APO_BLOB_MINOR_V1_2;
+pub const APO_BLOB_KNOWN_MINOR: u16 = APO_BLOB_MINOR_V1_3;
 
 /// The fixed event counter slots of a control blob (each a monotonic counter, 0 = never sent).
 pub const APO_EVENT_SLOTS: usize = 8;
@@ -572,6 +576,8 @@ impl ApoControlBlob {
     pub fn required_minor(&self) -> u16 {
         if self.stages.is_empty() {
             required_blob_minor(&self.params)
+        } else if self.stages.is_tuned() {
+            APO_BLOB_MINOR_V1_3
         } else {
             APO_BLOB_MINOR_V1_2
         }
@@ -608,7 +614,7 @@ pub const fn required_blob_minor(params: &DspParams) -> u16 {
 /// Encode a control blob with the minimal minor its body needs
 /// ([`ApoControlBlob::required_minor`]): v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`], 372 bytes) for
 /// Off and Hall, v1.1 (header + [`APO_BLOB_BODY_LEN_V1_1`], 404 bytes) for a `Custom` reverb, v1.2
-/// (header + [`APO_BLOB_BODY_LEN_V1_2`], 1160 bytes) with [`ApoStages`] to carry. The blob's `minor` field is
+/// (header + [`APO_BLOB_BODY_LEN_V1_2`], 1160 bytes) with [`ApoStages`] to carry, v1.3 (1488 bytes) with a tuning by ear among them. The blob's `minor` field is
 /// ignored on encode: a writer cannot accidentally require v1.1 (and an APO build with only the
 /// v1.0 reader) for a snapshot the v1.0 layout already carries. The v1.0 layout stays the frozen
 /// wire table of rev 4 R4-D37 and the v1.1 extension is the explicit reverb slot.
@@ -621,7 +627,9 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
     let minor = blob.required_minor();
     let extended = minor >= APO_BLOB_MINOR_V1_1;
     let staged = minor >= APO_BLOB_MINOR_V1_2;
-    let body_len = if staged {
+    let body_len = if minor >= APO_BLOB_MINOR_V1_3 {
+        APO_BLOB_BODY_LEN_V1_3
+    } else if staged {
         APO_BLOB_BODY_LEN_V1_2
     } else if extended {
         APO_BLOB_BODY_LEN_V1_1
@@ -895,7 +903,7 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
     let stages = if minor >= APO_BLOB_MINOR_V1_2 {
         // A body too short for the extension keeps the presets and plays none of the rest.
         body.get(APO_BLOB_BODY_LEN_V1_1..)
-            .and_then(ApoStages::decode)
+            .and_then(|ext| ApoStages::decode(ext, minor))
             .unwrap_or_default()
     } else {
         ApoStages::default()

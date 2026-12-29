@@ -66,8 +66,10 @@ fn decoding_any_wire_value_allocates_nothing() {
                 room: RoomSpec::new(&[RoomCut::NONE; MOST_ROOM_CUTS]),
                 hearing: HearingSpec::new([1.0; HEARING_BANDS], [2.0; HEARING_BANDS]),
                 response: Some(ResponseSpec::NONE),
+                tuning: ProfileSpec::new(&[ProfileFilter::NONE; MOST_FILTERS], -3.0),
                 compare: true,
                 compare_hearing: true,
+                compare_tuning: true,
                 preview: true,
             },
             probe: Some(ApoProbeArm {
@@ -84,7 +86,7 @@ fn decoding_any_wire_value_allocates_nothing() {
     let newer = {
         let mut bytes = blob.clone();
         bytes[6..8].copy_from_slice(&9_u16.to_le_bytes());
-        bytes[8..12].copy_from_slice(&((APO_BLOB_BODY_LEN_V1_2 + 8) as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&((APO_BLOB_BODY_LEN_V1_3 + 8) as u32).to_le_bytes());
         bytes.extend_from_slice(&[0xAA; 8]);
         bytes
     };

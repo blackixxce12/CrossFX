@@ -24,7 +24,18 @@
 //! the first position byte is the ear: 1 left, 2 right, 3 both), 7 the full-range sweeps (two
 //! positions), 8 the subwoofer's alignment.
 //!
-//! A writer uses it only when there is something in it ([`ApoStages::is_empty`]), and an effect
+//! # The v1.3 extension (1.3.5)
+//!
+//! [`APO_BLOB_TUNING_EXT_LEN`] bytes behind the v1.2 one, written only when there is a tuning by
+//! ear: its filters, laid out as the headphone profile's are (count, 3 reserved, preamp, 20
+//! filters). Its two flags stand with the others. An effect that knows only v1.2 plays everything
+//! else as before, and says so by its `known_minor`.
+//!
+//! The sound 9 is the sweep: where it starts and ends (`SweepSound`), and in the first position byte
+//! which way it goes, whether it is noise and whether it goes round. An older effect does not know
+//! it and refuses it, so the writer asks for `known_minor` first ([`least_minor_for`]).
+//!
+//! A writer uses the v1.2 extension only when there is something in it ([`ApoStages::is_empty`]), and an effect
 //! that knows only v1.1 or v1.0 ignores it, so an old effect plays the presets as before.
 //!
 //! **Every part is read fail-closed on its own**, as the settings are (`crate::calibration`): one
@@ -41,13 +52,26 @@ use crate::calibration::{
     CalibrationSpec, DELAY_MS, Ear, FilterKind, HEARING_BANDS, HearingSpec, Listening,
     MOST_FILTERS, MOST_RESPONSE_FILTERS, MOST_ROOM_CUTS, MeasureKind, Position, ProbePhase,
     ProbeReport, ProbeSound, ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut,
-    RoomSpec, SpeakerSpec, TIMING_GROUP, TimingSpec, tone_is_known,
+    RoomSpec, SpeakerSpec, SweepSound, TIMING_GROUP, TimingSpec, tone_is_known,
 };
 
 /// Bytes of the v1.2 extension.
 pub const APO_BLOB_STAGES_EXT_LEN: usize = 756;
 /// Body bytes of blob v1.2: the v1.1 body followed by [`APO_BLOB_STAGES_EXT_LEN`].
 pub const APO_BLOB_BODY_LEN_V1_2: usize = APO_BLOB_BODY_LEN_V1_1 + APO_BLOB_STAGES_EXT_LEN;
+/// Bytes of the v1.3 extension: a profile's 328.
+pub const APO_BLOB_TUNING_EXT_LEN: usize = 8 + MOST_FILTERS * 16;
+/// Body bytes of blob v1.3: the v1.2 body followed by [`APO_BLOB_TUNING_EXT_LEN`].
+pub const APO_BLOB_BODY_LEN_V1_3: usize = APO_BLOB_BODY_LEN_V1_2 + APO_BLOB_TUNING_EXT_LEN;
+
+/// The least minor an effect has to know to play `sound`.
+#[must_use]
+pub const fn least_minor_for(sound: ProbeSound) -> u16 {
+    match sound {
+        ProbeSound::Sweep(_) => crate::apo::APO_BLOB_MINOR_V1_3,
+        _ => crate::apo::APO_BLOB_MINOR_V1_2,
+    }
+}
 
 const FLAG_SOFT_STOP: u32 = 1 << 0;
 const FLAG_PROFILE: u32 = 1 << 1;
@@ -61,6 +85,13 @@ const FLAG_PROBE: u32 = 1 << 8;
 const FLAG_HEARING: u32 = 1 << 9;
 const FLAG_RESPONSE: u32 = 1 << 10;
 const FLAG_COMPARE_HEARING: u32 = 1 << 11;
+const FLAG_TUNING: u32 = 1 << 12;
+const FLAG_COMPARE_TUNING: u32 = 1 << 13;
+
+/// The bits of the sweep's first position byte.
+const SWEEP_FALLS: u8 = 1 << 0;
+const SWEEP_NOISE: u8 = 1 << 1;
+const SWEEP_ROUND: u8 = 1 << 2;
 
 /// Where the hearing check's gains start, and each side of the full-range response.
 const HEARING_AT: usize = 548;
@@ -127,7 +158,14 @@ impl ApoStages {
         *self == Self::default()
     }
 
-    /// Append the extension, [`APO_BLOB_STAGES_EXT_LEN`] bytes.
+    /// Whether the v1.3 extension is needed to carry it whole.
+    #[must_use]
+    pub const fn is_tuned(&self) -> bool {
+        self.calibration.tuning.is_some()
+    }
+
+    /// Append the v1.2 extension, [`APO_BLOB_STAGES_EXT_LEN`] bytes, and the v1.3 one where it is
+    /// needed ([`Self::is_tuned`]).
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
         let put = |out: &mut Vec<u8>, value: f32| out.extend_from_slice(&value.to_le_bytes());
@@ -147,6 +185,8 @@ impl ApoStages {
             (FLAG_HEARING, calibration.hearing.is_some()),
             (FLAG_RESPONSE, calibration.response.is_some()),
             (FLAG_COMPARE_HEARING, calibration.compare_hearing),
+            (FLAG_TUNING, calibration.tuning.is_some()),
+            (FLAG_COMPARE_TUNING, calibration.compare_tuning),
         ] {
             if on {
                 flags |= flag;
@@ -154,24 +194,7 @@ impl ApoStages {
         }
         out.extend_from_slice(&flags.to_le_bytes());
 
-        let (filters, len, preamp) = calibration
-            .profile
-            .map_or(([ProfileFilter::NONE; MOST_FILTERS], 0, 0.0), |profile| {
-                (profile.filters, profile.len, profile.preamp_db)
-            });
-        out.extend_from_slice(&[len, 0, 0, 0]);
-        put(out, preamp);
-        for filter in &filters {
-            let kind = match filter.kind {
-                FilterKind::Peak => 0,
-                FilterKind::LowShelf => 1,
-                FilterKind::HighShelf => 2,
-            };
-            out.extend_from_slice(&[kind, 0, 0, 0]);
-            put(out, filter.fc);
-            put(out, filter.gain_db);
-            put(out, filter.q);
-        }
+        encode_profile(calibration.profile.as_ref(), out);
 
         let inverted = speakers
             .invert
@@ -230,6 +253,16 @@ impl ApoStages {
                     (7, 0, 0)
                 }
                 ProbeSound::Measure(MeasureKind::Sub) => (8, 0, 0),
+                ProbeSound::Sweep(sweep) => {
+                    for (bit, on) in [
+                        (SWEEP_FALLS, sweep.falls),
+                        (SWEEP_NOISE, sweep.noise),
+                        (SWEEP_ROUND, sweep.round),
+                    ] {
+                        places[0] |= if on { bit } else { 0 };
+                    }
+                    (9, sweep.low, sweep.high)
+                }
             };
             probe[12] = sound;
             probe[13] = first;
@@ -263,12 +296,23 @@ impl ApoStages {
             }
         }
         debug_assert_eq!(out.len() - start, APO_BLOB_STAGES_EXT_LEN);
+        if self.is_tuned() {
+            encode_profile(calibration.tuning.as_ref(), out);
+            debug_assert_eq!(
+                out.len() - start,
+                APO_BLOB_STAGES_EXT_LEN + APO_BLOB_TUNING_EXT_LEN
+            );
+        }
     }
 
     /// Read the extension: `None` when it is shorter than [`APO_BLOB_STAGES_EXT_LEN`]. A part with
-    /// a value out of its range is off (see the module documentation). Allocation-free.
+    /// a value out of its range is off (see the module documentation), and so is the tuning when
+    /// the body ends before it or its minor (`minor`) did not have one. Allocation-free.
     #[must_use]
-    pub(crate) fn decode(ext: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(ext: &[u8], minor: u16) -> Option<Self> {
+        let tuning = (minor >= crate::apo::APO_BLOB_MINOR_V1_3)
+            .then(|| ext.get(APO_BLOB_STAGES_EXT_LEN..)?.get(..APO_BLOB_TUNING_EXT_LEN))
+            .flatten();
         let ext = ext.get(..APO_BLOB_STAGES_EXT_LEN)?;
         let word = |at: usize| -> Option<u32> {
             Some(u32::from_le_bytes(ext.get(at..at + 4)?.try_into().ok()?))
@@ -278,30 +322,7 @@ impl ApoStages {
         let on = |flag: u32| flags & flag != 0;
 
         let profile = if on(FLAG_PROFILE) {
-            let len = usize::from(*ext.get(4)?);
-            let mut filters = [ProfileFilter::NONE; MOST_FILTERS];
-            let mut known = true;
-            for (index, filter) in filters.iter_mut().enumerate().take(len) {
-                let at = 12 + index * 16;
-                filter.kind = match ext.get(at)? {
-                    0 => FilterKind::Peak,
-                    1 => FilterKind::LowShelf,
-                    2 => FilterKind::HighShelf,
-                    _ => {
-                        known = false;
-                        FilterKind::Peak
-                    }
-                };
-                filter.fc = number(at + 4)?;
-                filter.gain_db = number(at + 8)?;
-                filter.q = number(at + 12)?;
-            }
-            let preamp = number(8)?;
-            // More filters than there are places has no such slice, and is refused with it.
-            filters
-                .get(..len)
-                .filter(|_| known)
-                .and_then(|filters| ProfileSpec::new(filters, preamp))
+            decode_profile(ext.get(4..332)?)
         } else {
             None
         };
@@ -400,13 +421,62 @@ impl ApoStages {
                 room,
                 hearing,
                 response,
+                tuning: tuning.filter(|_| on(FLAG_TUNING)).and_then(decode_profile),
                 compare: on(FLAG_COMPARE),
                 compare_hearing: on(FLAG_COMPARE_HEARING),
+                compare_tuning: on(FLAG_COMPARE_TUNING),
                 preview: on(FLAG_PREVIEW),
             },
             probe,
         })
     }
+}
+
+/// A profile as the blob has it: count `u8`, 3 reserved, preamp `f32`, 20 × (kind `u8`, 3 reserved,
+/// fc, gain, Q `f32`); zeros for none.
+fn encode_profile(profile: Option<&ProfileSpec>, out: &mut Vec<u8>) {
+    let put = |out: &mut Vec<u8>, value: f32| out.extend_from_slice(&value.to_le_bytes());
+    let (filters, len, preamp) = profile
+        .map_or(([ProfileFilter::NONE; MOST_FILTERS], 0, 0.0), |profile| {
+            (profile.filters, profile.len, profile.preamp_db)
+        });
+    out.extend_from_slice(&[len, 0, 0, 0]);
+    put(out, preamp);
+    for filter in &filters {
+        let kind = match filter.kind {
+            FilterKind::Peak => 0,
+            FilterKind::LowShelf => 1,
+            FilterKind::HighShelf => 2,
+        };
+        out.extend_from_slice(&[kind, 0, 0, 0]);
+        put(out, filter.fc);
+        put(out, filter.gain_db);
+        put(out, filter.q);
+    }
+}
+
+/// [`encode_profile`]'s bytes read back; `None` for a profile that cannot play as it stands.
+/// Allocation-free.
+fn decode_profile(bytes: &[u8]) -> Option<ProfileSpec> {
+    let number = |at: usize| -> Option<f32> {
+        Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let len = usize::from(*bytes.first()?);
+    let mut filters = [ProfileFilter::NONE; MOST_FILTERS];
+    // More filters than there are places has no such slice, and is refused with it.
+    for (index, filter) in filters.get_mut(..len)?.iter_mut().enumerate() {
+        let at = 8 + index * 16;
+        filter.kind = match bytes.get(at)? {
+            0 => FilterKind::Peak,
+            1 => FilterKind::LowShelf,
+            2 => FilterKind::HighShelf,
+            _ => return None,
+        };
+        filter.fc = number(at + 4)?;
+        filter.gain_db = number(at + 8)?;
+        filter.q = number(at + 12)?;
+    }
+    ProfileSpec::new(filters.get(..len)?, number(4)?)
 }
 
 /// The test sound's 32 bytes; `None` for anything this version cannot play exactly as asked.
@@ -464,6 +534,23 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
             ProbeSound::Measure(MeasureKind::Full { channels })
         }
         8 => ProbeSound::Measure(MeasureKind::Sub),
+        9 => {
+            let how = *bytes.get(17)?;
+            if how & !(SWEEP_FALLS | SWEEP_NOISE | SWEEP_ROUND) != 0 {
+                return None;
+            }
+            let sweep = SweepSound {
+                low: *bytes.get(13)?,
+                high: *bytes.get(14)?,
+                falls: how & SWEEP_FALLS != 0,
+                noise: how & SWEEP_NOISE != 0,
+                round: how & SWEEP_ROUND != 0,
+            };
+            if !sweep.is_known() {
+                return None;
+            }
+            ProbeSound::Sweep(sweep)
+        }
         _ => return None,
     };
     if id == 0 {
@@ -473,8 +560,11 @@ fn decode_probe(bytes: &[u8]) -> Option<ApoProbeArm> {
         id,
         generation: u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?),
         sound,
-        // Anything but a plain "speakers" is the headphones' quiet row, and a tone is always in it.
-        listening: if *bytes.get(15)? == 1 && !matches!(sound, ProbeSound::Tone { .. }) {
+        // Anything but a plain "speakers" is the headphones' quiet row, and a tone and the sweep are
+        // always in it.
+        listening: if *bytes.get(15)? == 1
+            && !matches!(sound, ProbeSound::Tone { .. } | ProbeSound::Sweep(_))
+        {
             Listening::Speakers
         } else {
             Listening::Headphones
@@ -592,7 +682,7 @@ pub fn decode_apo_probe(bytes: &[u8]) -> Option<ApoProbeStatus> {
 
 /// The largest blob a writer of this version makes, header included. Far below
 /// [`crate::apo::APO_BLOB_MAX_LEN`], whatever the profile holds: the extension's length is fixed.
-pub const APO_BLOB_LARGEST_LEN: usize = APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_2;
+pub const APO_BLOB_LARGEST_LEN: usize = APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_3;
 const _: () = assert!(APO_BLOB_LARGEST_LEN <= crate::apo::APO_BLOB_MAX_LEN);
 
 #[cfg(test)]
@@ -655,8 +745,10 @@ mod tests {
                     [6.0, 5.5, 4.0, 3.0, 2.0, 1.0, 0.25],
                 ),
                 response: ResponseSpec::new(&response, &response[1..]),
+                tuning: ProfileSpec::new(&filters[3..], -4.5),
                 compare: true,
                 compare_hearing: true,
+                compare_tuning: true,
                 preview: true,
             },
             probe: Some(ApoProbeArm {
@@ -698,10 +790,10 @@ mod tests {
         );
         let bytes = encode_apo_blob(&sent);
         assert_eq!(bytes.len(), APO_BLOB_LARGEST_LEN);
-        assert_eq!(bytes.len(), 1160);
+        assert_eq!(bytes.len(), 1488);
         assert!(bytes.len() <= APO_BLOB_MAX_LEN);
         let back = decode_apo_blob(&bytes).expect("decodes");
-        assert_eq!(back.minor, 2);
+        assert_eq!(back.minor, 3);
         assert_eq!(back.stages, stages);
         assert!(matches!(back.params.mode_reverb, ModeReverb::Custom(_)));
     }
@@ -743,6 +835,20 @@ mod tests {
                 hz: 3,
                 down: crate::calibration::TONE_SILENT,
             },
+            ProbeSound::Sweep(SweepSound {
+                low: 135,
+                high: 231,
+                falls: false,
+                noise: false,
+                round: false,
+            }),
+            ProbeSound::Sweep(SweepSound {
+                low: 0,
+                high: crate::calibration::SWEEP_LEAST,
+                falls: true,
+                noise: true,
+                round: true,
+            }),
         ] {
             let stages = ApoStages {
                 probe: Some(ApoProbeArm {
@@ -769,7 +875,56 @@ mod tests {
             soft_stop: true,
             ..ApoStages::default()
         };
-        assert_eq!(encode_apo_blob(&blob(soft)).len(), APO_BLOB_LARGEST_LEN);
+        assert_eq!(encode_apo_blob(&blob(soft)).len(), 1160);
+    }
+
+    /// 1.3.0's effect is given the bytes 1.3.4 gave it until there is a tuning, and with one it
+    /// plays all it knows: the tuning is behind what it reads.
+    #[test]
+    fn without_a_tuning_the_blob_is_that_of_1_2_and_with_one_its_start() {
+        let mut plain = full();
+        plain.calibration.tuning = None;
+        plain.calibration.compare_tuning = false;
+        let before = encode_apo_blob(&blob(plain));
+        assert_eq!((before.len(), before[6]), (1160, 2));
+        assert_eq!(decode_apo_blob(&before).expect("decodes").stages, plain);
+
+        let mut tuned = encode_apo_blob(&blob(full()));
+        tuned[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        let mut read = decode_apo_blob(&tuned).expect("decodes").stages;
+        assert_eq!(read.calibration.tuning, None, "not by a v1.2 writer's word");
+        read.calibration.compare_tuning = false;
+        assert_eq!(read, plain);
+    }
+
+    #[test]
+    fn a_damaged_tuning_and_a_sweep_there_is_none_of_are_off_alone() {
+        let tuning_at = APO_BLOB_STAGES_EXT_LEN;
+        for (at, bytes) in [
+            (tuning_at, [21, 0, 0, 0]),
+            (tuning_at + 4, f32::NAN.to_le_bytes()),
+            (tuning_at + 8, [3, 0, 0, 0]),
+            (tuning_at + 12, 5.0_f32.to_le_bytes()),
+            (tuning_at + 16, 25.0_f32.to_le_bytes()),
+        ] {
+            let read = damaged(at, bytes);
+            assert_eq!(read.calibration.tuning, None, "at {at}");
+            assert_eq!(read.calibration.profile, full().calibration.profile);
+            assert_eq!(read.probe, full().probe);
+        }
+        let sweep = |low: u8, high: u8, how: u8, listening: u8| {
+            let mut bytes = [0_u8; 32];
+            bytes[4] = 1;
+            bytes[12..18].copy_from_slice(&[9, low, high, listening, 0, how]);
+            decode_probe(&bytes)
+        };
+        let known = sweep(135, 231, 0, 1).expect("known");
+        assert_eq!(known.listening, Listening::Headphones, "always the quiet row");
+        for (low, high, how) in [(231, 135, 0), (100, 103, 0), (0, 241, 0), (0, 24, 8)] {
+            assert_eq!(sweep(low, high, how, 0), None, "{low} {high} {how}");
+        }
+        assert_eq!(least_minor_for(known.sound), 3);
+        assert_eq!(least_minor_for(ProbeSound::Front), 2);
     }
 
     #[test]
@@ -789,16 +944,23 @@ mod tests {
     fn a_later_minor_s_tail_is_ignored_and_a_short_extension_plays_nothing_of_its_own() {
         let mut bytes = encode_apo_blob(&blob(full()));
         bytes.extend_from_slice(&[0xAB; 40]);
-        bytes[6..8].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&4_u16.to_le_bytes());
         let len = (bytes.len() - APO_BLOB_HEADER_LEN) as u32;
         bytes[8..12].copy_from_slice(&len.to_le_bytes());
         assert_eq!(decode_apo_blob(&bytes).expect("decodes").stages, full());
 
-        let mut short = encode_apo_blob(&blob(full()));
-        short.truncate(APO_BLOB_LARGEST_LEN - 1);
-        let len = (short.len() - APO_BLOB_HEADER_LEN) as u32;
-        short[8..12].copy_from_slice(&len.to_le_bytes());
-        let read = decode_apo_blob(&short).expect("the presets are whole");
+        let cut = |len: usize| {
+            let mut short = encode_apo_blob(&blob(full()));
+            short.truncate(len);
+            let len = (short.len() - APO_BLOB_HEADER_LEN) as u32;
+            short[8..12].copy_from_slice(&len.to_le_bytes());
+            decode_apo_blob(&short).expect("the presets are whole")
+        };
+        // Short of the tuning alone: everything else plays.
+        let mut untuned = full();
+        untuned.calibration.tuning = None;
+        assert_eq!(cut(APO_BLOB_LARGEST_LEN - 1).stages, untuned);
+        let read = cut(1159);
         assert!(read.stages.is_empty());
         assert_eq!(read.params, blob(full()).params);
     }
