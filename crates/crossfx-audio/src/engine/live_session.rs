@@ -1379,7 +1379,7 @@ fn a_running_stream_is_known_through_its_own_probe_and_its_clients_and_both_go_w
         }),
         "the player was never known well enough to report"
     );
-    let (stream_id, client_id) = {
+    let (stream_id, client_id, probes) = {
         let shared = harness.shared.borrow();
         let listed = shared.apps.report();
         let player = listed
@@ -1395,9 +1395,14 @@ fn a_running_stream_is_known_through_its_own_probe_and_its_clients_and_both_go_w
             .stream(player.id)
             .and_then(|stream| stream.client)
             .expect("a stream names its client");
-        assert!(shared.app_probes.contains_key(&player.id));
-        assert!(shared.app_probes.contains_key(&client));
-        (player.id, client)
+        let probes = [player.id, client].map(|id| {
+            let probe = shared
+                .app_probes
+                .get(&id)
+                .expect("the player's stream and its client each have a probe");
+            Rc::clone(&probe.removed)
+        });
+        (player.id, client, probes)
     };
 
     drop(app);
@@ -1409,8 +1414,18 @@ fn a_running_stream_is_known_through_its_own_probe_and_its_clients_and_both_go_w
     );
     let shared = harness.shared.borrow();
     assert!(!shared.app_probes.contains_key(&stream_id));
+    // The player's two probes, and not that nothing at all is retired: `pw_cat` watches for the
+    // player with `pw-dump`, and a `pw-dump` that had gone before this loop bound its client leaves
+    // a retired probe of its own, which only the supervisor's tick drops — and no tick runs here.
     assert!(
-        shared.retired_probes.is_empty(),
+        probes.iter().all(|removed| removed.get()),
+        "the registry said the player had gone before the server removed its probes"
+    );
+    assert!(
+        !shared
+            .retired_probes
+            .iter()
+            .any(|retired| probes.iter().any(|ours| Rc::ptr_eq(ours, &retired.removed))),
         "a probe the server had removed was kept"
     );
     assert!(!shared.restart_requested);

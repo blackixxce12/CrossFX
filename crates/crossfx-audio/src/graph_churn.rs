@@ -1023,14 +1023,31 @@ impl PrivateGraph {
     }
 
     /// What `default.configured.audio.<sink|source>` names right now, if anything.
+    ///
+    /// A listing that names nothing is asked for again, for half a second at most. One such listing
+    /// came from a graph whose key had been set seconds before (Arch, PipeWire 1.6.12, once in many
+    /// CI runs), and why is not known; the engine cannot have made it, since it only ever writes a
+    /// node's name to the key and never deletes it. So a single empty listing is no sign of a
+    /// hand-back, whereas a name is an answer at once, the wrong one too. Each empty listing goes
+    /// to the test's output, which the harness shows if the test fails.
     pub(crate) fn configured_default(&self, direction: DeviceDirection) -> Option<String> {
-        let listing = self.tool("pw-metadata", &["-n", "default"])?;
         let key = format!("key:'{}'", devices::configured_default_key(direction));
-        listing
-            .lines()
-            .find(|line| line.contains(&key))
-            .and_then(|line| line.split("value:'").nth(1))
-            .and_then(devices::parse_default_node_name)
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let listing = self.tool("pw-metadata", &["-n", "default"])?;
+            let named = listing
+                .lines()
+                .find(|line| line.contains(&key))
+                .and_then(|line| line.split("value:'").nth(1))
+                .and_then(devices::parse_default_node_name);
+            if named.is_some() {
+                return named;
+            }
+            println!("pw-metadata listed no name for {key}:\n{listing}");
+        }
+        None
     }
 
     /// Wait until the configured default of `direction` names `want`. `None` when `pw-metadata` is
