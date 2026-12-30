@@ -1130,7 +1130,7 @@ mod tests {
     fn listeners_end_closer_to_what_they_want_than_they_began() {
         let (mut befores, mut afters, mut worse, mut count) = (0.0, 0.0, 0, 0);
         for shape in 0..6 {
-            let (mut before, mut after, mut asked) = (0.0, 0.0, 0);
+            let (mut before, mut after) = (0.0, 0.0);
             const EACH: u32 = 8;
             for person in 0..EACH {
                 let mut dice = Dice(u64::from(person) * 977 + shape as u64);
@@ -1142,25 +1142,15 @@ mod tests {
                 };
                 let (b, a, n) = session(&mut listener, person);
                 assert!((LEAST..=MOST).contains(&n));
-                (before, after, asked) = (before + b, after + a, asked + n);
+                (before, after) = (before + b, after + a);
                 if a > b {
                     worse += 1;
                 }
                 count += 1;
             }
-            println!(
-                "shape {shape}: {:.2} -> {:.2} dB, {:.1} answers",
-                before / f64::from(EACH),
-                after / f64::from(EACH),
-                asked as f64 / f64::from(EACH)
-            );
             assert!(after < 0.75 * before, "shape {shape}");
             (befores, afters) = (befores + before, afters + after);
         }
-        println!(
-            "all: {:.2} of it left, {worse} of {count} worse",
-            afters / befores
-        );
         assert!(afters < 0.5 * befores);
         assert!(worse * 20 <= count, "{worse} of {count} got worse");
     }
@@ -1175,8 +1165,7 @@ mod tests {
                 wrong: 0.0,
                 dice: Dice(u64::from(seed)),
             };
-            let (_, after, asked) = session(&mut listener, seed);
-            println!("flat, seed {seed}: {after:.2} dB after {asked}");
+            let (_, after, _) = session(&mut listener, seed);
             assert!(after < 0.8, "{after}");
             all += after / 8.0;
         }
@@ -1230,7 +1219,6 @@ mod tests {
                 }
             }
             let (rms, size) = (f64::sqrt(squares / draws), f64::sqrt(size / draws));
-            println!("smoothed {broad}: {rms:.2} dB RMS of {size:.2}, worst {worst:.2}");
             assert!(
                 rms < most_rms && worst < most_worst,
                 "{broad} {rms} {worst}"
@@ -1451,27 +1439,21 @@ mod tests {
     }
 
     #[test]
-    fn timing() {
-        let mut balance = Balance::new(1);
-        let mut worst = 0.0_f64;
-        while balance.question().is_some() {
-            let start = std::time::Instant::now();
-            balance.answer(Some(0.4), &Music::new());
-            worst = worst.max(start.elapsed().as_secs_f64());
+    fn there_are_questions_about_every_part_of_the_sound() {
+        let candidates = &tables().candidates;
+        for shape in [Shape::LowShelf, Shape::HighShelf, Shape::Bump] {
+            assert!((candidates.iter()).any(|candidate| candidate.shape == shape));
         }
-        let start = std::time::Instant::now();
-        balance.undo();
-        println!(
-            "answer {:.1} ms, undo {:.1} ms",
-            worst * 1e3,
-            start.elapsed().as_secs_f64() * 1e3
+        let mut last = 0.0;
+        for candidate in candidates.iter().filter(|c| c.shape == Shape::Bump) {
+            // The bank leaves no hole wider than an octave (the widest bumps begin anew).
+            assert!(candidate.at - last <= 1.0, "{} {last}", candidate.at);
+            last = candidate.at;
+        }
+        assert!(
+            (60..120).contains(&candidates.len()),
+            "{}",
+            candidates.len()
         );
-        let start = std::time::Instant::now();
-        let positions = balance.positions();
-        println!("positions {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
-        let start = std::time::Instant::now();
-        let _ = crate::tuning::Loudness::pink().level(&positions);
-        println!("level {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
-        println!("candidates {}", tables().candidates.len());
     }
 }

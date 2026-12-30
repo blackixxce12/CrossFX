@@ -205,8 +205,9 @@ impl Mark {
         Self::new(self.hz, self.width_oct / WIDTH_STEP, self.db)
     }
 
-    /// Why this mark is not raised, if it is not; `top_hz` is where the sweep it was caught in
-    /// ended. Only boosts are refused: a cut is safe wherever it is.
+    /// Why this mark is not raised, if it is not; `top_hz` is the top of the whole sweep
+    /// ([`once`]), never that of a round, whose end says nothing of hearing. Only boosts are refused:
+    /// a cut is safe wherever it is.
     #[must_use]
     pub fn refusal(&self, top_hz: f64) -> Option<Refusal> {
         if self.db <= 0.0 {
