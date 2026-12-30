@@ -1327,6 +1327,15 @@ mod tests {
                     q: 1.0,
                 }],
             ),
+            tuning: ProfileSpec::new(
+                &[ProfileFilter {
+                    kind: FilterKind::LowShelf,
+                    fc: 200.0,
+                    gain_db: 4.0,
+                    q: 0.7,
+                }],
+                -4.0,
+            ),
             ..CalibrationSpec::default()
         }
     }
@@ -1405,6 +1414,8 @@ mod tests {
             engine.reset();
             engine.apply(&control.blob.params);
             engine.set_profile_designed(spec.profile.as_ref(), design.designed.as_ref(), false);
+            engine.set_tuning_designed(spec.tuning.as_ref(), design.tuning.as_ref(), false);
+            assert!(design.tuning.is_some_and(|tuning| tuning.design.is_some()));
             speakers.set_spec(spec.speakers.as_ref(), false);
             speakers.set_delays(design.delays.as_ref());
             room.set_designed(design.room.as_ref());
