@@ -67,6 +67,15 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.3.5" date="2026-12-30">
+      <description>
+        <p>
+          Headphones can be tuned by ear: a sweep finds the places where they get louder or quieter,
+          and a tonal balance asks which sound you like best over your own music.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.3.4" date="2026-12-28">
       <description>
         <p>

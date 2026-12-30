@@ -595,9 +595,11 @@ calls are non-RT.
 reverb; minor 2 appends a fixed 756-byte extension with the soft stop, the output calibration
 (headphone profile, speakers, delays, room cuts, the hearing check's gains, the full-range
 response) and the request for a test sound; the table of offsets is in the header of
-`crossfx_core::apo_stages`, and the largest blob is 1,160 bytes of the 4,096 the property may hold.
-Every part is read fail-closed on its own, and a writer uses minor 2 only when there is something
-in it, so an older DLL plays the presets as before. The effect runs soft stop → chain → mute →
+`crossfx_core::apo_stages`. Minor 3 (1.3.5) appends the tuning by ear: 332 bytes, a profile's
+filters and the loudness the window states for a preview; the largest blob is 1,492 bytes of the
+4,096 the property may hold. Every part is read fail-closed on its own, and a writer uses minor 2, and 3, only when there is
+something in it, so an older DLL plays what it knows as before; the heartbeat's `known_minor` tells
+the window whether the sweep and the tuning can be asked for. The effect runs soft stop → chain → mute →
 hearing → test sound → speakers → response → room; the filters are designed on the watcher thread
 and reach the RT block through a triple buffer. A test sound plays at most once: its id is the
 request's `FILETIME`, and an id older than the lock or than 3 s is not played. Its gain is worked
@@ -2333,12 +2335,12 @@ channels are the front pair.
 Each real output device, and on Linux each port of it, can carry a calibration
 (`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile, the
 speakers' sides, polarity and levels, per-position delays (`timing_on`, `delays_ms`, K3), room
-bass cuts (`room_on`, `room_cuts`, K5) and, since 1.3.0, the hearing check's gains and a
-full-range correction. The stages in `crossfx-dsp` play it, on Linux and Windows, and since 1.3.0
+bass cuts (`room_on`, `room_cuts`, K5), since 1.3.0 the hearing check's gains and a
+full-range correction, and since 1.3.5 a tuning by ear. The stages in `crossfx-dsp` play it, on Linux and Windows, and since 1.3.0
 in the APO effect too ([the APO mode](#the-apo-mode-windows-11)):
 
 ```
-decode → soft stop → boost → [ profile → the chain above ] → mute → volume/fade → hearing
+decode → soft stop → boost → [ profile → tuning → the chain above ] → mute → volume/fade → hearing
        → test sound → speakers (swap, polarity, level, delays) → response → room (bass cuts) → ring
 ```
 
@@ -2500,6 +2502,34 @@ check: if it, mute, the mode or the lane's rate changes, the answers are thrown 
 until saved, it is not a medical test, and its numbers are kept in `settings.toml`
 (`hearing_*` in `[[output_calibrations]]`) and, in the APO mode, the gains alone in the device's
 properties; they are never logged or put in `--status`.
+
+**The tuning by ear (1.3.5)** (`crossfx_dsp::tuning`, *Sweep…* and *Tonal balance…*) is for
+headphones, and is two parts of an entry, each with its own switch: `sweep_filters` (at most 8) and
+`tone_filters` (at most 12). Together they fill one `ProfileSpec`, which a second `Correction` stage
+plays right behind the profile, by the same rules: its own headroom, a 30 ms crossfade, and at most
+3 dB/s where the sound gets louder. Without them the stage returns before touching a sample.
+
+*The sweep* is a test sound (`ProbeSound::Sweep`): a sine, or a sixth of an octave of noise, at 6 s an
+octave, in the headphones' row of caps whoever listens: about −66 dBFS RMS to begin with, up to 18 dB
+more by "Louder", and never above −42 whatever is raised.
+It joins behind the chain like the others, so `Probe::set_path` gives it the gain the profile and the
+tuning have at its frequency: a second pass tells what the first one left. The window works out where
+the tone stood from the moment the lane reports it as playing, less 190 ms of reaction; the
+latency of the device itself is not known, and at this pace 200 ms of it (Bluetooth) are a thirtieth
+of an octave. A mark becomes one peak, −9 to +3 dB.
+
+*The tonal balance* keeps a mixture of gaussian models of the wanted curve at 41 quarter-octave knots,
+asks for the best place along one shelf or bump at a time (bass, treble, then whatever tells the
+most), and stops after 4 to 12 answers. Twelve fixed bands are fitted to the curve, and the model is
+told the response of those filters, not the curve they were meant to draw. All places of one slider
+have one loudness: BS.1770 weighting over the spectrum of the music, which is gathered from the ten
+bands of the visualizer's meter with the tuning that plays taken out. The preview carries that
+loudness beside its preamp (`tuning_loudness_db`, never saved), because the stage would otherwise
+judge by pink noise and bring one end of the slider up slowly. On 1,200 simulated listeners with noise and
+wrong answers about 36 % of the error was left after 7 to 8 questions, and 2.75 % of them ended worse
+than they began; no trial with people has been made. The model, the choice of questions and the
+rules of the marks are ported from [unveil-eq](https://github.com/EduardR02/unveil-eq) (MIT, see
+NOTICE). The filters are never logged or put in `--status`, which has `tuning_active` alone.
 
 **A measurement microphone's file and the full range (1.3.0).** `crossfx_core::mic_file` reads the
 microphone's own calibration file whole or refuses it (at most 16 are kept, `mic_calibrations`);

@@ -408,6 +408,9 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Wed Dec 30 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.5-1
+- Update to 1.3.5: headphones can be tuned by ear, with a sweep and a tonal balance
+
 * Mon Dec 28 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.3.4-1
 - Update to 1.3.4: a fix for the echo canceller on Windows; nothing changes on Linux
 

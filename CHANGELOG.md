@@ -5,6 +5,33 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] - 2026-12-30
+
+CrossFX 1.3.5 lets you tune your headphones by ear, on Windows and Linux: a **Sweep** that finds the
+places where they get louder or quieter, and a **Tonal balance** that asks which sound you like best
+over your own music. Until you save one of them everything sounds as before.
+
+### Added
+- **Sweep (headphones).** **Settings > Audio > Calibrate… > Sweep…** plays a quiet tone, or a narrow
+  band of noise, that glides from 1 kHz up to 16 kHz, and down again if you want. Hold a button, or the Up or Down
+  key, while it sounds louder or quieter than before; then go through the places one by one, with each
+  one repeating while you change how strong and how wide its correction is. Cuts go down to 9 dB.
+  Raises stay at 3 dB, and narrow dips between 6.5 and 10.5 kHz, or a tone that fades away at the top,
+  are not raised at all.
+- **Tonal balance (headphones).** **Tonal balance…** asks 4 to 12 questions while your own music plays
+  in any program. Each is a slider: put it where the music sounds best, or say that you hear no
+  difference. Every place of a slider plays equally loud, measured on the music that plays, so that
+  the louder one does not win for being louder. From the answers CrossFX works out one smooth curve.
+  It is the sound you like, not the one correct sound.
+- Both come behind the headphone profile and in front of the presets. Each is switched, compared and
+  removed on its own, and nothing gets louder than before. `--status` says only that a tuning plays
+  (`tuning_active`), and none of its numbers is in the log. In APO mode the effect has to be the one
+  of 1.3.5: until Windows loads it, the two pages say so and the rest of the calibration plays.
+
+The way the questions are chosen and the marks are read comes from
+[unveil-eq](https://github.com/EduardR02/unveil-eq) by EduardR02 (MIT). It was checked on made-up
+listeners on the computer, not yet with people.
+
 ## [1.3.4] - 2026-12-28
 
 CrossFX 1.3.4 is about one thing on Windows: with echo cancellation on, your voice no longer goes
