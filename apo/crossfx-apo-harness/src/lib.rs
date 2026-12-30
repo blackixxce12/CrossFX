@@ -32,7 +32,7 @@ mod tests {
     use crossfx_core::calibration::{
         CalibrationSpec, Ear, FilterKind, HearingSpec, Listening, Position, ProbePhase, ProbeSound,
         ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut, RoomSpec, SpeakerSpec,
-        TimingSpec,
+        SweepSound, TimingSpec,
     };
     use crossfx_core::messages::{DspParams, InputDspParams, ModeReverb};
     use crossfx_dsp::Engine;
@@ -1476,11 +1476,11 @@ mod tests {
         // A blob from a newer APO with the same major and a future minor's tail: the known v1.1
         // prefix must decode, and the heartbeat must report only the minor this build knows.
         let mut future = blob_bytes(true, 1, params);
-        future[6..8].copy_from_slice(&3_u16.to_le_bytes());
+        future[6..8].copy_from_slice(&4_u16.to_le_bytes());
         future.extend_from_slice(&[0x5A; 8]);
         let future_body_len = (future.len() - 16) as u32;
         future[8..12].copy_from_slice(&future_body_len.to_le_bytes());
-        assert_eq!(decode_apo_blob(&future).expect("known prefix").minor, 3);
+        assert_eq!(decode_apo_blob(&future).expect("known prefix").minor, 4);
         let f = make_fixture(
             "{0.0.0.00000000}.{eeeeeeee-1111-2222-3333-444444444444}",
             MODE_DEFAULT,
@@ -1503,7 +1503,7 @@ mod tests {
         );
         assert_eq!(
             crossfx_core::apo::APO_BLOB_KNOWN_MINOR,
-            crossfx_core::apo::APO_BLOB_MINOR_V1_2
+            crossfx_core::apo::APO_BLOB_MINOR_V1_3
         );
 
         // The blob disappears: the heartbeat forgets the previously applied version.
@@ -2098,6 +2098,7 @@ mod tests {
                 }; 6],
                 &[],
             ),
+            tuning: Some(ProfileSpec::new(&filters, -6.0).expect("a tuning")),
             ..CalibrationSpec::default()
         }
     }
@@ -2171,7 +2172,7 @@ mod tests {
         );
         lock(&f, &f.fmt);
         let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
-        assert_eq!(hb.applied_minor, crossfx_core::apo::APO_BLOB_MINOR_V1_2);
+        assert_eq!(hb.applied_minor, crossfx_core::apo::APO_BLOB_MINOR_V1_3);
 
         let input: Vec<f32> = (0..960)
             .map(|i| ((i / 2) as f32 * 0.13).sin() * 0.2)
@@ -2211,6 +2212,35 @@ mod tests {
         let tone = run_blocks(&f, &silence, 100);
         assert!(tone > 1e-3 && tone < 0.0113, "{tone}");
         run_blocks(&f, &silence, 200);
+        wait_probe(&f, id, ProbePhase::Ended);
+        blob.stages.calibration = whole;
+        // The sweep of the tuning by ear, heard through the profile and the tuning: under the
+        // headphones' highest cap whoever listens, and no block allocates, a change of the tuning
+        // under it included.
+        let id = now_ft();
+        let sweep = ProbeSound::Sweep(SweepSound {
+            low: SweepSound::step(500.0),
+            high: SweepSound::step(1_000.0),
+            falls: false,
+            noise: false,
+            round: false,
+        });
+        blob.stages.probe = Some(ApoProbeArm {
+            sound: sweep,
+            step: u8::MAX,
+            volume_db: -100.0,
+            ..front(id)
+        });
+        publish(&f, &mut blob);
+        let heard = run_blocks(&f, &silence, 100);
+        assert!(heard > 1e-4 && heard < 0.0113, "{heard}");
+        wait_probe(&f, id, ProbePhase::Playing);
+        blob.stages.calibration.tuning = None;
+        publish(&f, &mut blob);
+        let heard = run_blocks(&f, &silence, 100);
+        assert!(heard > 1e-4 && heard < 0.0113, "{heard}");
+        // Six seconds in all.
+        run_blocks(&f, &silence, 500);
         wait_probe(&f, id, ProbePhase::Ended);
         blob.stages.calibration = whole;
         // Renewed with the arm still in it, and locked again: it is over.

@@ -115,6 +115,47 @@ fn a_side_stage_costs_as_little_and_is_designed_as_fast() {
     }
 }
 
+/// The tuning by ear: the engine's second profile, at its most filters, and the sweep heard through
+/// both, whose gain is worked out from every one of them as it glides.
+#[test]
+fn the_tuning_and_the_sweep_cost_as_little() {
+    use crossfx_core::calibration::{MOST_SWEEP_FILTERS, MOST_TONE_FILTERS, SweepSound};
+    use crossfx_dsp::probe::{Probe, ProbeKind};
+    let slower = if cfg!(debug_assertions) { 40.0 } else { 1.0 };
+    let tuning = profile(MOST_SWEEP_FILTERS + MOST_TONE_FILTERS);
+    for (channels, rate, release_budget) in [(2, 48_000.0, 1.0), (8, 192_000.0, 20.0)] {
+        let designed = Designed::for_rate(&tuning, rate);
+        let mut stage = Correction::new(rate);
+        stage.set_profile_designed(Some(&tuning), Some(&designed), false);
+        let (ns, share) = measure(rate, channels, |block| stage.process(block, channels));
+        println!(
+            "tuning, {channels} channels, {rate} Hz: {ns:.0} ns a 10 ms block, {share:.3} % of it"
+        );
+        assert!(share < release_budget * slower, "{share:.3} %");
+
+        for noise in [false, true] {
+            let mut probe = Probe::new(rate);
+            let path = designed.design.expect("plays");
+            probe.set_path(Some(&path), Some(&path));
+            let sweep = SweepSound {
+                low: 100,
+                high: 200,
+                falls: false,
+                noise,
+                round: true,
+            };
+            probe.arm(ProbeKind::Sweep(sweep), &[1.0; 8]);
+            let (ns, share) = measure(rate, channels, |block| probe.process(block, channels));
+            assert!(probe.is_playing(), "measured while it sounds");
+            println!(
+                "sweep (noise: {noise}), {channels} channels, {rate} Hz: {ns:.0} ns a 10 ms \
+                 block, {share:.3} % of it"
+            );
+            assert!(share < release_budget * slower, "{share:.3} %");
+        }
+    }
+}
+
 /// Designing a profile (`Designed::for_rate`): what the control side does when a profile, its
 /// device or the lane's rate changes, so that the audio thread never does it (design §3.2).
 /// Printed with `--nocapture`; the assertion only keeps it well under a frame of the window.

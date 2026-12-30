@@ -2350,6 +2350,133 @@ fn an_older_effect_is_told_apart_and_its_status_claims_no_calibration() {
     assert!(h.engine.measure.is_none());
 }
 
+/// A sweep of the tuning by ear from 1 to 16 kHz: longer than any other test sound.
+fn sweep(generation: u32, device: &str) -> crossfx_core::calibration::ProbeRequest {
+    use crossfx_core::calibration::{ProbeSound, SweepSound};
+    crossfx_core::calibration::ProbeRequest {
+        sound: ProbeSound::Sweep(SweepSound {
+            low: SweepSound::step(1_000.0),
+            high: SweepSound::step(16_000.0),
+            falls: false,
+            noise: false,
+            round: false,
+        }),
+        ..sound(generation, device)
+    }
+}
+
+/// An effect of 1.3.0 to 1.3.4 plays everything but the tuning by ear: the status says that none
+/// plays, and a sweep, which it cannot read, is refused. This version's is given both.
+#[test]
+fn an_effect_without_the_tuning_is_refused_a_sweep_and_claims_no_tuning() {
+    for (known, plays) in [
+        (crossfx_core::apo::APO_BLOB_MINOR_V1_2, false),
+        (crossfx_core::apo::APO_BLOB_MINOR_V1_3, true),
+    ] {
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        let mut entry = calibrated();
+        entry.tone_on = true;
+        entry.tone_filters = vec!["PK 1000 -3 1".to_owned()];
+        h.send(UiToAudio::SetOutputCalibrations(vec![entry]));
+        let says = |h: &mut Harness| {
+            let heartbeat = ApoHeartbeat {
+                known_minor: known,
+                ..new_effect(h, ApoAckState::Processing)
+            };
+            effect_says(h, heartbeat);
+        };
+        says(&mut h);
+        h.tick(Duration::from_millis(250));
+        h.tick(Duration::from_millis(1_000));
+        let playing = h.engine.lanes.output.last_status.calibration;
+        assert!(playing.speakers, "the rest of the calibration plays");
+        assert_eq!(playing.tuning, plays, "{known}");
+
+        let _ = h.messages();
+        take_writes(&mut h);
+        h.send(UiToAudio::PlayProbe(sweep(7, &speakers().id)));
+        says(&mut h);
+        h.tick(Duration::from_millis(33));
+        h.tick(Duration::from_millis(33));
+        let asked = take_writes(&mut h)
+            .iter()
+            .find_map(|(_, blob)| blob.stages.probe);
+        let refused = h.messages().contains(&AudioToUi::ProbeRefused {
+            generation: 7,
+            reason: ProbeRefusal::EffectOutdated,
+        });
+        assert_eq!(
+            (refused, asked.map(|arm| arm.sound)),
+            (!plays, plays.then(|| sweep(7, "").sound)),
+            "{known}"
+        );
+        assert_eq!(h.engine.probe_silence.is_some(), plays);
+        // Any other sound is played by both.
+        h.send(UiToAudio::PlayProbe(sound(8, &speakers().id)));
+        says(&mut h);
+        h.tick(Duration::from_millis(33));
+        h.tick(Duration::from_millis(33));
+        let arm = take_writes(&mut h)
+            .iter()
+            .find_map(|(_, blob)| blob.stages.probe.filter(|arm| arm.generation == 8));
+        assert!(arm.is_some(), "{known}");
+    }
+}
+
+/// The silence under a sweep outlasts it, and the effect is waited for as long; the other sounds
+/// keep theirs.
+#[test]
+fn the_silence_under_a_sweep_and_the_wait_for_it_last_as_long_as_it_takes() {
+    let request = sweep(1, &speakers().id);
+    let longest = test_sound::silence_longest(request.sound);
+    assert_eq!(
+        longest - test_sound::SILENCE_LONGEST,
+        Duration::from_secs_f64(
+            crossfx_dsp::probe::longest_seconds(request.sound)
+                - crossfx_dsp::probe::LONGEST_SECONDS
+        )
+    );
+    assert!(longest > Duration::from_secs(24), "four octaves, 6 s each");
+    for request in [request, sound(1, &speakers().id)] {
+        let longest = test_sound::silence_longest(request.sound);
+        let ordinary = longest == test_sound::SILENCE_LONGEST;
+        let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+        h.start();
+        let says = |h: &mut Harness| {
+            let heartbeat = ApoHeartbeat {
+                known_minor: crossfx_core::apo::APO_BLOB_MINOR_V1_3,
+                ..new_effect(h, ApoAckState::Processing)
+            };
+            effect_says(h, heartbeat);
+        };
+        h.send(UiToAudio::PlayProbe(request));
+        says(&mut h);
+        h.tick(Duration::from_millis(33));
+        h.tick(Duration::from_millis(33));
+        let arm = take_writes(&mut h)
+            .pop()
+            .and_then(|(_, blob)| blob.stages.probe)
+            .expect("asked for");
+        effect_answers(&mut h, arm, ProbePhase::Playing);
+        h.tick(Duration::from_millis(33));
+        // Still playing, over its silence, when an ordinary sound is long given up.
+        h.tick(test_sound::SILENCE_LONGEST + Duration::from_millis(100));
+        let over = |h: &Harness| {
+            let dropped = h.engine.probe_status.load().phase == ProbePhase::Dropped;
+            (dropped, h.engine.probe_silence.is_none())
+        };
+        assert_eq!(over(&h), (ordinary, ordinary));
+        if ordinary {
+            continue;
+        }
+        h.tick(longest - test_sound::SILENCE_LONGEST - Duration::from_millis(400));
+        assert_eq!(over(&h), (false, false));
+        h.tick(Duration::from_millis(400));
+        assert_eq!(over(&h), (true, true));
+    }
+}
+
 #[test]
 fn an_effect_that_passes_the_sound_through_and_the_original_fxsound_claim_no_calibration() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);

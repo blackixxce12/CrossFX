@@ -195,8 +195,9 @@ impl Glide {
             if sweep.noise {
                 self.g = (PI * hz / rate).tan();
                 // White noise of variance 1/3 through two equal band-passes: what is left of it is
-                // the share of the band they let through.
-                let through = PI * hz / (4.0 * GLIDE_Q);
+                // the share of the band they let through. The bilinear transform narrows that band
+                // towards half the rate, by sin(w)/w.
+                let through = rate * (TAU * hz / rate).sin() / (8.0 * GLIDE_Q);
                 self.level = (3.0 * 0.5 * rate / through).sqrt();
             }
         }
@@ -2246,5 +2247,428 @@ mod tests {
             seen |= signal.iter().any(|&value| value.abs() > 0.01);
         }
         assert!(seen);
+    }
+
+    /// A sweep between two frequencies, as the calibration window names them.
+    fn swept(low_hz: f64, high_hz: f64) -> SweepSound {
+        SweepSound {
+            low: SweepSound::step(low_hz),
+            high: SweepSound::step(high_hz),
+            falls: false,
+            noise: false,
+            round: false,
+        }
+    }
+
+    /// The frames before a sound.
+    fn lead_frames(rate: f64) -> usize {
+        ((MUSIC_OUT_SECONDS * rate).round() + (SILENCE_SECONDS * rate).round()) as usize
+    }
+
+    /// The left channel of `frames` frames of `probe` over silence.
+    fn left(probe: &mut Probe, frames: usize, block: usize) -> Vec<f64> {
+        let heard = run(probe, frames, 2, block, 0.0);
+        heard.iter().step_by(2).map(|&x| f64::from(x)).collect()
+    }
+
+    fn steepest(samples: &[f64]) -> f64 {
+        (samples.windows(2)).fold(0.0, |most, pair| most.max((pair[1] - pair[0]).abs()))
+    }
+
+    fn loudest(samples: &[f64]) -> f64 {
+        samples.iter().fold(0.0, |most, x| most.max(x.abs()))
+    }
+
+    fn rms(samples: &[f64]) -> f64 {
+        (samples.iter().map(|x| x * x).sum::<f64>() / samples.len() as f64).sqrt()
+    }
+
+    /// The peak of the loudest sweep there is: the tone's ceiling, a sine's peak above it.
+    fn sweep_peak() -> f64 {
+        std::f64::consts::SQRT_2 * 10_f64.powf(TONE_DBFS / 20.0)
+    }
+
+    fn filtered(fc: f32, gain_db: f32, q: f32) -> Design {
+        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+        let filter = ProfileFilter {
+            kind: FilterKind::Peak,
+            fc,
+            gain_db,
+            q,
+        };
+        let spec = ProfileSpec::new(&[filter], 0.0).expect("in range");
+        crate::correction::design(&spec, 48_000.0).expect("plays")
+    }
+
+    /// The frequency read off the samples' own zero crossings, a tenth of a second at a time, is
+    /// the one `sweep_hz` names for the middle of that tenth: rising, falling and going round.
+    #[test]
+    fn the_sweep_s_frequency_follows_sweep_hz() {
+        let rate = 48_000.0;
+        for (falls, round, seconds) in [
+            (false, false, 12.0),
+            (true, false, 12.0),
+            (false, true, 9.0),
+        ] {
+            let sweep = SweepSound {
+                falls,
+                round,
+                ..swept(500.0, if round { 1000.0 } else { 2000.0 })
+            };
+            let mut probe = Probe::new(rate);
+            probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+            let lead = lead_frames(rate);
+            let heard = left(&mut probe, lead + (seconds * rate) as usize, 441);
+            let sound = &heard[lead..];
+            let crossings: Vec<f64> = (1..sound.len())
+                .filter(|&at| sound[at - 1] < 0.0 && sound[at] >= 0.0)
+                .map(|at| ((at - 1) as f64 + sound[at - 1] / (sound[at - 1] - sound[at])) / rate)
+                .collect();
+            // Where a round turns, the mean of a window is not the frequency in its middle.
+            let way = sweep_way_seconds(&sweep);
+            let turns = |from: f64, to: f64| round && (from / way).floor() != (to / way).floor();
+            let mut windows = 0;
+            let mut from = 0;
+            while from < crossings.len() {
+                let mut to = from;
+                while to + 1 < crossings.len() && crossings[to] - crossings[from] < 0.1 {
+                    to += 1;
+                }
+                let (start, end) = (crossings[from], crossings[to]);
+                // Past the rise, and before the fall.
+                if end - start >= 0.1 && start > 0.05 && end < seconds - 0.1 && !turns(start, end) {
+                    let hz = (to - from) as f64 / (end - start);
+                    let named = sweep_hz(&sweep, (start + end) / 2.0);
+                    assert!(
+                        (hz / named - 1.0).abs() < 0.003,
+                        "falls {falls}, round {round}, at {start:.2}: {hz} for {named}"
+                    );
+                    windows += 1;
+                }
+                from = to.max(from + 1);
+            }
+            assert!(windows > 60, "{windows}");
+        }
+        // The ends, and where a round turns.
+        let once = swept(500.0, 2000.0);
+        let (low, high) = (
+            SweepSound::hz(f64::from(once.low)),
+            SweepSound::hz(f64::from(once.high)),
+        );
+        let falls = SweepSound {
+            falls: true,
+            ..once
+        };
+        assert!((sweep_hz(&once, 0.0) - low).abs() < 1e-9);
+        assert!((sweep_hz(&once, 1e9) - high).abs() < 1e-9);
+        assert!((sweep_hz(&falls, -1.0) - high).abs() < 1e-9);
+        let round = SweepSound {
+            round: true,
+            ..once
+        };
+        let way = sweep_way_seconds(&round);
+        assert!((sweep_hz(&round, way) - high).abs() < 1e-9);
+        assert!((sweep_hz(&round, 2.0 * way) - low).abs() < 1e-9);
+        assert!((sweep_hz(&round, 0.5 * way) - sweep_hz(&round, 1.5 * way)).abs() < 1e-9);
+    }
+
+    /// The sweep's promise, as the tone's: whoever listens, however often "Louder" was pressed,
+    /// whatever gain a caller comes with and whatever the path does, it is never louder than the
+    /// headphones' highest cap.
+    #[test]
+    fn no_sweep_is_louder_than_the_headphones_ceiling_whatever_it_is_armed_with() {
+        let rate = 48_000.0;
+        let sweep = SweepSound {
+            round: true,
+            ..swept(700.0, 1400.0)
+        };
+        let kind = ProbeKind::Sweep(sweep);
+        assert!(kind.is_level() && !kind.is_tone() && !kind.is_measure());
+        for listening in [Listening::Headphones, Listening::Speakers] {
+            for step in 0..=u8::MAX {
+                assert_eq!(
+                    kind.cap_db(listening, step),
+                    cap_db(Listening::Headphones, step)
+                );
+                for volume in [0.0, -100.0, f32::MIN, 40.0, f32::NAN] {
+                    let (gain, _) = kind.effect_gain_db(listening, step, volume);
+                    assert!(gain <= TONE_CAP_DB, "{listening:?} {step} {volume}: {gain}");
+                }
+            }
+        }
+        assert_eq!(kind.most_gain(), 10_f32.powf(TONE_CAP_DB / 20.0));
+
+        let (boost, profile) = (filtered(1000.0, 12.0, 0.7), filtered(900.0, 12.0, 0.7));
+        let paths = [
+            (None, None),
+            (Some(&profile), None),
+            (None, Some(&boost)),
+            (Some(&profile), Some(&boost)),
+        ];
+        let noise_peak = 10_f64.powf((PEAK_DBFS + f64::from(TONE_CAP_DB)) / 20.0);
+        for gain in [1.0, f32::MAX, f32::INFINITY, f32::NAN] {
+            for (profile, tuning) in paths {
+                for noise in [false, true] {
+                    let mut probe = Probe::new(rate);
+                    probe.set_path(profile, tuning);
+                    probe.arm(
+                        ProbeKind::Sweep(SweepSound { noise, ..sweep }),
+                        &[gain; MAX_CHANNELS],
+                    );
+                    let heard = left(&mut probe, 6 * 48_000, 480);
+                    if !gain.is_finite() {
+                        assert_eq!(loudest(&heard), 0.0, "{gain}");
+                        continue;
+                    }
+                    assert!(loudest(&heard) > 0.0);
+                    let peak = if noise { noise_peak } else { sweep_peak() };
+                    assert!(loudest(&heard) <= peak * 1.0001, "{}", loudest(&heard));
+                    // Every tenth of a second of a tone, the whole of the noise.
+                    if noise {
+                        let level = 20.0 * rms(&heard[48_000..]).log10();
+                        assert!(level <= TONE_DBFS + 1.5, "{level}");
+                    } else {
+                        for window in heard.chunks(4_800) {
+                            let level = 20.0 * rms(window).max(1e-12).log10();
+                            assert!(level <= TONE_DBFS + 0.05, "{level}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The noise is as loud as the tone it stands in for, at the bottom and the top of what is swept
+    /// and at every rate.
+    #[test]
+    fn the_sweep_s_noise_is_as_loud_as_its_tone() {
+        for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for hz in [100.0, 1000.0, 8000.0, 16_000.0] {
+                let level = |noise| {
+                    let step = SweepSound::step(hz);
+                    let sweep = SweepSound {
+                        low: step - 2,
+                        high: step + 2,
+                        falls: false,
+                        noise,
+                        round: true,
+                    };
+                    let mut probe = Probe::new(rate);
+                    probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+                    let heard = left(&mut probe, (11.0 * rate) as usize, 480);
+                    20.0 * rms(&heard[rate as usize..]).log10()
+                };
+                let apart = level(true) - level(false);
+                assert!(apart.abs() <= 1.5, "{hz} Hz at {rate}: {apart:.2} dB");
+            }
+        }
+    }
+
+    /// What a mark does to its frequency is heard at its size, 6 dB under the cap being "as it is",
+    /// and no raise, however large, goes over the cap.
+    #[test]
+    fn the_sweep_is_heard_through_the_profile_and_the_tuning_and_never_over_its_cap() {
+        let rate = 48_000.0;
+        let sweep = swept(500.0, 2000.0);
+        let low = SweepSound::hz(f64::from(sweep.low));
+        // The level against the cap when the sweep passes `hz`, dB.
+        let at = |profile: Option<&Design>, tuning: Option<&Design>, hz: f64| {
+            let mut probe = Probe::new(rate);
+            probe.set_path(profile, tuning);
+            probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+            let seconds = SWEEP_OCTAVE_SECONDS * (hz / low).log2();
+            let middle = lead_frames(rate) + (seconds * rate) as usize;
+            let heard = left(&mut probe, middle + 240, 480);
+            20.0 * (loudest(&heard[middle - 240..]) / sweep_peak()).log10()
+        };
+        let (cut, raise, more) = (
+            filtered(1000.0, -9.0, 6.0),
+            filtered(1000.0, 3.0, 6.0),
+            filtered(1000.0, 12.0, 6.0),
+        );
+        let profile = filtered(1000.0, 5.0, 6.0);
+        for (profile, tuning, there, away) in [
+            (None, None, -6.0, -6.0),
+            (None, Some(&cut), -15.0, -6.0),
+            (None, Some(&raise), -3.0, -6.0),
+            // More than the room there is: the rest sinks, the raised place stays at the cap.
+            (None, Some(&more), 0.0, -12.0),
+            (Some(&profile), None, -6.0, -11.0),
+            (Some(&profile), Some(&cut), -15.0, -11.0),
+        ] {
+            let got = at(profile, tuning, 1000.0);
+            assert!((got - there).abs() < 0.2, "at 1 kHz: {got} for {there}");
+            let got = at(profile, tuning, 1800.0);
+            assert!((got - away).abs() < 0.6, "away: {got} for {away}");
+        }
+    }
+
+    /// Another tuning in the middle of a round is heard at once and without a step.
+    #[test]
+    fn a_change_of_path_under_a_sweep_does_not_click() {
+        let rate = 48_000.0;
+        let sweep = SweepSound {
+            round: true,
+            ..swept(150.0, 300.0)
+        };
+        let (cut, raise, profile) = (
+            filtered(212.0, -9.0, 1.0),
+            filtered(212.0, 12.0, 1.0),
+            filtered(212.0, 5.0, 1.0),
+        );
+        let mut probe = Probe::new(rate);
+        probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+        let mut heard = Vec::new();
+        for change in 0..24 {
+            match change % 4 {
+                0 => probe.set_path(None, None),
+                1 => probe.set_path(None, Some(&cut)),
+                2 => probe.set_path(None, Some(&raise)),
+                _ => probe.set_path(Some(&profile), None),
+            }
+            // Never a whole number of the glide's looks.
+            heard.extend(left(&mut probe, 12_001 + change, 333));
+        }
+        let own = std::f64::consts::TAU * SweepSound::hz(f64::from(sweep.high)) / rate;
+        // The sine's own slope, and the gain's way over one look of 32 frames.
+        let most = sweep_peak() * (own + 1.0 / f64::from(GLIDE_FRAMES)) * 1.01;
+        assert!(steepest(&heard) <= most, "{} {most}", steepest(&heard));
+        let level = |change: usize| loudest(&heard[change * 12_012 + 6_000..][..4_000]);
+        assert!(level(1) < 0.6 * level(4) && level(2) > 1.5 * level(4));
+    }
+
+    #[test]
+    fn a_stopped_sweep_is_silent_within_20_ms_with_no_step() {
+        let rate = 48_000.0;
+        let sweep = swept(500.0, 2000.0);
+        let own = std::f64::consts::TAU * SweepSound::hz(f64::from(sweep.high)) / rate;
+        let most = sweep_peak() * (own + 1.0 / (MUSIC_OUT_SECONDS * rate)) * 1.01;
+        for noise in [false, true] {
+            // In the music's fade, in the sweep's rise, and well into it.
+            for frames in [500, 9_003, 100_007] {
+                let mut probe = Probe::new(rate);
+                probe.arm(
+                    ProbeKind::Sweep(SweepSound { noise, ..sweep }),
+                    &[1.0; MAX_CHANNELS],
+                );
+                let mut heard = left(&mut probe, frames, 480);
+                probe.stop();
+                let after = left(&mut probe, 4_800, 64);
+                assert!(after[961..].iter().all(|&x| x == 0.0), "{noise} {frames}");
+                assert!(!probe.is_playing());
+                if !noise {
+                    heard.extend(after);
+                    assert!(steepest(&heard) <= most, "{frames}: {}", steepest(&heard));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sweep_ends_by_itself_after_its_seconds() {
+        let rate = 8_000.0;
+        let once = swept(500.0, 2000.0);
+        let round = SweepSound {
+            round: true,
+            ..once
+        };
+        assert!((sweep_seconds(&once) - once.octaves() * SWEEP_OCTAVE_SECONDS).abs() < 1e-9);
+        assert_eq!(sweep_seconds(&round), SWEEP_ROUND_SECONDS);
+        assert_eq!(longest_seconds(ProbeSound::Front), LONGEST_SECONDS);
+        for sweep in [once, round] {
+            let lead = lead_frames(rate);
+            let frames = lead + (sweep_seconds(&sweep) * rate).round() as usize;
+            let longest = longest_seconds(ProbeSound::Sweep(sweep));
+            assert!((longest - frames as f64 / rate).abs() < 0.001, "{longest}");
+            let mut probe = Probe::new(rate);
+            probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+            let heard = left(&mut probe, frames - 1, 480);
+            assert!(probe.is_playing());
+            // It still sounds a quarter of a second before the end, and fades out at it.
+            assert!(loudest(&heard[frames - 2_000..frames - 1_200]) > 0.001);
+            assert!(loudest(&heard[frames - 9..]) < 1e-5);
+            run(&mut probe, 1, 2, 1, 0.0);
+            assert!(!probe.is_playing(), "{sweep:?}");
+            run(&mut probe, 4_000, 2, 480, 0.0);
+            assert!(probe.is_idle());
+        }
+    }
+
+    #[test]
+    fn a_new_sweep_fades_the_old_one_out_in_20_ms() {
+        let rate = 48_000.0;
+        let first = swept(500.0, 1000.0);
+        let second = SweepSound {
+            falls: true,
+            ..swept(1000.0, 2000.0)
+        };
+        let mut probe = Probe::new(rate);
+        probe.arm(ProbeKind::Sweep(first), &[1.0; MAX_CHANNELS]);
+        let mut heard = left(&mut probe, 48_000, 480);
+        probe.arm(ProbeKind::Sweep(second), &[1.0; MAX_CHANNELS]);
+        let after = left(&mut probe, 48_000, 64);
+        assert!(loudest(&after[..240]) > 2.0 * loudest(&after[720..960]));
+        assert!(loudest(&after[720..960]) > 0.0);
+        // The new one's lead, then the new one.
+        assert!(after[961..lead_frames(rate)].iter().all(|&x| x == 0.0));
+        assert!(loudest(&after[30_000..]) > 0.9 * 0.5 * sweep_peak());
+        heard.extend(after);
+        let own = std::f64::consts::TAU * SweepSound::hz(f64::from(second.high)) / rate;
+        let most = sweep_peak() * (own + 1.0 / (MUSIC_OUT_SECONDS * rate)) * 1.01;
+        assert!(steepest(&heard) <= most, "{} {most}", steepest(&heard));
+    }
+
+    #[test]
+    fn the_music_is_silent_under_a_sweep_and_comes_back() {
+        let sweep = swept(500.0, 1000.0);
+        let mut probe = Probe::new(48_000.0);
+        probe.arm(ProbeKind::Sweep(sweep), &[1.0; MAX_CHANNELS]);
+        // Two channels behind the front pair carry the music alone.
+        let out = run(&mut probe, 48_000 * 8, 4, 256, 0.25);
+        let frames = out.as_chunks::<4>().0;
+        let end = lead_frames(48_000.0) + (sweep_seconds(&sweep) * 48_000.0).round() as usize;
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame[2] <= 0.25 && frame[3] <= 0.25)
+        );
+        assert!(
+            frames[960..end]
+                .iter()
+                .all(|frame| frame[2] == 0.0 && frame[3] == 0.0)
+        );
+        assert!((frames[end + 7_200][2] - 0.125).abs() < 0.01);
+        assert_eq!(frames[end + 14_500], [0.25; 4]);
+    }
+
+    #[test]
+    fn a_sweep_plays_on_a_front_pair_and_only_at_a_rate_that_carries_it() {
+        use Position as P;
+        let stereo = [Some(P::FrontLeft), Some(P::FrontRight)];
+        let sweep = swept(1000.0, 16_000.0);
+        let kind = ProbeKind::of(ProbeSound::Sweep(sweep), &stereo).expect("a sweep");
+        assert_eq!(kind, ProbeKind::Sweep(sweep));
+        assert!(kind.fits(44_100.0) && !kind.fits(32_000.0));
+        assert_eq!(
+            ProbeKind::of(ProbeSound::Sweep(sweep), &[Some(P::Mono)]),
+            None
+        );
+        for unknown in [
+            SweepSound {
+                high: sweep.low,
+                ..sweep
+            },
+            SweepSound {
+                low: sweep.high,
+                high: sweep.low,
+                ..sweep
+            },
+            SweepSound {
+                high: u8::MAX,
+                ..sweep
+            },
+        ] {
+            assert_eq!(ProbeKind::of(ProbeSound::Sweep(unknown), &stereo), None);
+        }
     }
 }

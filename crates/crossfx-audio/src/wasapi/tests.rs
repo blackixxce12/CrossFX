@@ -1657,6 +1657,44 @@ fn a_test_sound_goes_to_the_output_lane_with_silence_into_its_virtual_device() {
     assert!(h.engine.probe_silence.is_none());
 }
 
+/// The sweep of the tuning by ear lasts longer than any other test sound, and so does its silence;
+/// a sound asked for after it has the usual one.
+#[test]
+fn the_silence_under_a_sweep_lasts_as_long_as_the_sweep() {
+    use crossfx_core::calibration::{Listening, ProbeRequest, ProbeSound, SweepSound};
+    let mut h = harness();
+    h.start();
+    let request = |generation: u32, sound| ProbeRequest {
+        generation,
+        device: speakers().id,
+        port: String::new(),
+        sound,
+        listening: Listening::Headphones,
+        step: 0,
+    };
+    let sweep = ProbeSound::Sweep(SweepSound {
+        low: SweepSound::step(1_000.0),
+        high: SweepSound::step(16_000.0),
+        falls: true,
+        noise: true,
+        round: true,
+    });
+    let longest = test_sound::silence_longest(sweep);
+    assert!(
+        longest > Duration::from_secs(60),
+        "it goes round for a minute"
+    );
+    h.send(UiToAudio::PlayProbe(request(1, sweep)));
+    h.tick(longest - Duration::from_millis(100));
+    assert!(h.engine.probe_silence.is_some());
+    h.tick(Duration::from_millis(200));
+    assert!(h.engine.probe_silence.is_none());
+
+    h.send(UiToAudio::PlayProbe(request(2, ProbeSound::Channel(0))));
+    h.tick(test_sound::SILENCE_LONGEST + Duration::from_millis(100));
+    assert!(h.engine.probe_silence.is_none());
+}
+
 /// The hearing check asks for a tone every few seconds for minutes, with nothing else playing: at no
 /// moment of it may the lane be left without a stream of silence that still runs, or its tone never
 /// starts or never ends (N14-1). And it goes as after a single sound: on a stop, with the lane, when
