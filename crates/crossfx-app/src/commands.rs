@@ -2916,14 +2916,18 @@ pub struct CalibrationStatus {
     pub hearing_active: bool,
     /// Whether the full-range response plays.
     pub response_active: bool,
+    /// Whether the tuning by ear plays: the sweep's part, the tonal balance, or both. That it does
+    /// and nothing more, as of the hearing check: it says something of the user's hearing and taste.
+    pub tuning_active: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
-    /// `low_rate`, `compare` or `refused`; `power_off` too when the hearing check is what
-    /// the power rests, or another part is (Windows, where it ends the lane); `effect_outdated`
-    /// when nothing of a saved calibration plays, because Windows still runs an older version of
-    /// the APO mode's effect (known while sound plays: `null` once that effect has been silent for
-    /// a few seconds); `null` otherwise.
+    /// `low_rate`, `compare` or `refused`; `power_off` too when the hearing check or the tuning by
+    /// ear is what the power rests, or another part is (Windows, where it ends the lane), and
+    /// `original_sound` when that keeps the tuning by ear from playing; `effect_outdated`
+    /// when nothing of a saved calibration plays, or no tuning by ear beside no profile, because
+    /// Windows still runs an older version of the APO mode's effect (known while sound plays:
+    /// `null` once that effect has been silent for a few seconds); `null` otherwise.
     pub reason: Option<&'static str>,
     /// Whether microphone measurement is available for this device and microphone, and why not:
     /// the same pure availability policy the calibration wizard uses, reported for diagnostics.
@@ -2993,8 +2997,13 @@ impl CalibrationStatus {
             let rests = !original
                 && !preview
                 && entry.is_some()
-                && ((playing.hearing && !power) || (desk && lane_off));
-            rests.then_some("power_off")
+                && (((playing.hearing || playing.tuning) && !power) || (desk && lane_off));
+            if rests {
+                Some("power_off")
+            } else {
+                (original && playing.tuning && !preview && entry.is_some())
+                    .then_some("original_sound")
+            }
         } else if original {
             Some("original_sound")
         } else if playing.compare {
@@ -3041,6 +3050,7 @@ impl CalibrationStatus {
             // The power rests the person's part and not the speakers', as in the lane.
             hearing_active: playing.hearing && parts_heard && power && entry.is_some(),
             response_active: playing.response && parts_heard && entry.is_some(),
+            tuning_active: playing.tuning && parts_heard && power && entry.is_some(),
             added_latency_ms: if timing_active {
                 playing.added_latency_ms
             } else {
@@ -3068,6 +3078,26 @@ impl CalibrationStatus {
             } else {
                 "original_sound"
             });
+        }
+        self
+    }
+
+    /// The effect in use plays everything but the tuning by ear, and the entry in force, of
+    /// `table`, has one. A profile that plays keeps its own reason, which is none.
+    #[must_use]
+    pub fn with_tuning_outdated(
+        mut self,
+        outdated: bool,
+        playing: crossfx_core::calibration::Playing,
+        table: &[crossfx_core::calibration::OutputCalibration],
+    ) -> Self {
+        let tuned = || {
+            (playing.entry)
+                .and_then(|index| table.get(usize::from(index)))
+                .is_some_and(|entry| entry.tuning_spec().is_some())
+        };
+        if outdated && self.reason.is_none() && self.profile.is_none() && tuned() {
+            self.reason = Some("effect_outdated");
         }
         self
     }
@@ -3101,6 +3131,9 @@ impl CalibrationStatus {
         }
         if self.response_active {
             parts.push("full range corrected".to_owned());
+        }
+        if self.tuning_active {
+            parts.push("tuned by ear".to_owned());
         }
         if parts.is_empty() {
             "none".to_owned()
@@ -3219,6 +3252,11 @@ pub fn status_document(app: &App) -> StatusDocument {
                     status.sample_rate,
                 )
                 .with_measurement(&app.calibration_measurement_availability())
+                .with_tuning_outdated(
+                    app.apo_tuning_outdated(),
+                    status.calibration,
+                    &app.settings().output_calibrations,
+                )
             }),
         }
     };
@@ -6449,6 +6487,49 @@ mod tests {
             ..both
         };
         assert!(!status_of(unsaved, true).hearing_active);
+        // The tuning by ear likewise; and the original's sound and an older effect say so.
+        let tuned = Playing {
+            entry: Some(0),
+            tuning: true,
+            ..Playing::default()
+        };
+        let plays = status_of(tuned, true);
+        assert!(plays.tuning_active && !plays.hearing_active);
+        assert_eq!(
+            (plays.reason, plays.line().as_str()),
+            (None, "tuned by ear")
+        );
+        let rests = status_of(tuned, false);
+        assert!(!rests.tuning_active);
+        assert_eq!(rests.reason, Some("power_off"));
+        let original = CalibrationStatus::of(tuned, &table, true, true, 48_000);
+        assert!(!original.tuning_active);
+        assert_eq!(original.reason, Some("original_sound"));
+        let mut by_ear = table.clone();
+        by_ear[0].sweep_on = true;
+        by_ear[0].sweep_filters = vec!["PK 6213 -3.25 5".to_owned()];
+        // An effect of 1.3.4 plays the rest, so the engine reports no tuning.
+        let old = Playing {
+            tuning: false,
+            speakers: true,
+            ..tuned
+        };
+        let of = |outdated, table: &[_]| {
+            CalibrationStatus::of(old, table, true, false, 48_000)
+                .with_tuning_outdated(outdated, old, table)
+        };
+        assert_eq!(of(true, &by_ear).reason, Some("effect_outdated"));
+        assert!(of(true, &by_ear).speakers_active);
+        assert_eq!(of(false, &by_ear).reason, None);
+        assert_eq!(of(true, &table).reason, None, "nothing is missing");
+        let printed = format!(
+            "{} {}",
+            serde_json::to_string(&of(true, &by_ear)).expect("JSON"),
+            of(true, &by_ear).line()
+        );
+        for personal in ["6213", "3.25", "sweep", "tone"] {
+            assert!(!printed.contains(personal), "{printed}");
+        }
         assert!(!preview.timing_active && !preview.room_active && !preview.speakers_active);
         assert!(!preview.profile_active);
         assert!(preview.delays.is_empty() && preview.room_cuts == 0);
