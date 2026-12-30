@@ -28,8 +28,16 @@
 //!
 //! [`APO_BLOB_TUNING_EXT_LEN`] bytes behind the v1.2 one, written only when there is a tuning by
 //! ear: its filters, laid out as the headphone profile's are (count, 3 reserved, preamp, 20
-//! filters). Its two flags stand with the others. An effect that knows only v1.2 plays everything
-//! else as before, and says so by its `known_minor`.
+//! filters), and how loud a preview says it is. Its three flags stand with the others. An effect
+//! that knows only v1.2 plays everything else as before, and says so by its `known_minor`.
+//!
+//! | Offset | Bytes | What |
+//! |---|---|---|
+//! | 0 | 328 | the tuning's filters |
+//! | 328 | 4 | its loudness on the music that plays, `f32` dB ([`TUNING_LOUDNESS_DB`]) |
+//!
+//! The loudness is read with its flag and the preview's alone; one out of range is left out, and
+//! the tuning plays by what pink noise says of it.
 //!
 //! The sound 9 is the sweep: where it starts and ends (`SweepSound`), and in the first position byte
 //! which way it goes, whether it is noise and whether it goes round. An older effect does not know
@@ -52,15 +60,17 @@ use crate::calibration::{
     CalibrationSpec, DELAY_MS, Ear, FilterKind, HEARING_BANDS, HearingSpec, Listening,
     MOST_FILTERS, MOST_RESPONSE_FILTERS, MOST_ROOM_CUTS, MeasureKind, Position, ProbePhase,
     ProbeReport, ProbeSound, ProfileFilter, ProfileSpec, ResponseFilter, ResponseSpec, RoomCut,
-    RoomSpec, SpeakerSpec, SweepSound, TIMING_GROUP, TimingSpec, tone_is_known,
+    RoomSpec, SpeakerSpec, SweepSound, TIMING_GROUP, TUNING_LOUDNESS_DB, TimingSpec, tone_is_known,
 };
 
 /// Bytes of the v1.2 extension.
 pub const APO_BLOB_STAGES_EXT_LEN: usize = 756;
 /// Body bytes of blob v1.2: the v1.1 body followed by [`APO_BLOB_STAGES_EXT_LEN`].
 pub const APO_BLOB_BODY_LEN_V1_2: usize = APO_BLOB_BODY_LEN_V1_1 + APO_BLOB_STAGES_EXT_LEN;
-/// Bytes of the v1.3 extension: a profile's 328.
-pub const APO_BLOB_TUNING_EXT_LEN: usize = 8 + MOST_FILTERS * 16;
+/// Bytes of the v1.3 extension: a profile's 328, and the loudness behind them.
+pub const APO_BLOB_TUNING_EXT_LEN: usize = LOUDNESS_AT + 4;
+/// Where the tuning's loudness stands in the v1.3 extension.
+const LOUDNESS_AT: usize = 8 + MOST_FILTERS * 16;
 /// Body bytes of blob v1.3: the v1.2 body followed by [`APO_BLOB_TUNING_EXT_LEN`].
 pub const APO_BLOB_BODY_LEN_V1_3: usize = APO_BLOB_BODY_LEN_V1_2 + APO_BLOB_TUNING_EXT_LEN;
 
@@ -87,6 +97,7 @@ const FLAG_RESPONSE: u32 = 1 << 10;
 const FLAG_COMPARE_HEARING: u32 = 1 << 11;
 const FLAG_TUNING: u32 = 1 << 12;
 const FLAG_COMPARE_TUNING: u32 = 1 << 13;
+const FLAG_TUNING_LOUDNESS: u32 = 1 << 14;
 
 /// The bits of the sweep's first position byte.
 const SWEEP_FALLS: u8 = 1 << 0;
@@ -171,6 +182,7 @@ impl ApoStages {
         let put = |out: &mut Vec<u8>, value: f32| out.extend_from_slice(&value.to_le_bytes());
         let calibration = &self.calibration;
         let speakers = calibration.speakers.unwrap_or(SpeakerSpec::NEUTRAL);
+        let loudness = calibration.tuning_loudness_db.filter(|_| self.is_tuned());
         let mut flags = 0;
         for (flag, on) in [
             (FLAG_SOFT_STOP, self.soft_stop),
@@ -187,6 +199,7 @@ impl ApoStages {
             (FLAG_COMPARE_HEARING, calibration.compare_hearing),
             (FLAG_TUNING, calibration.tuning.is_some()),
             (FLAG_COMPARE_TUNING, calibration.compare_tuning),
+            (FLAG_TUNING_LOUDNESS, loudness.is_some()),
         ] {
             if on {
                 flags |= flag;
@@ -298,6 +311,7 @@ impl ApoStages {
         debug_assert_eq!(out.len() - start, APO_BLOB_STAGES_EXT_LEN);
         if self.is_tuned() {
             encode_profile(calibration.tuning.as_ref(), out);
+            put(out, loudness.unwrap_or(0.0));
             debug_assert_eq!(
                 out.len() - start,
                 APO_BLOB_STAGES_EXT_LEN + APO_BLOB_TUNING_EXT_LEN
@@ -415,6 +429,14 @@ impl ApoStages {
             None
         };
 
+        // Pink noise's word for a value that cannot be, not one near it.
+        let loudness = (tuning.and_then(|tuning| tuning.get(LOUDNESS_AT..)?.first_chunk()))
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .filter(|db| {
+                on(FLAG_TUNING_LOUDNESS) && on(FLAG_PREVIEW) && TUNING_LOUDNESS_DB.contains(db)
+            });
+        let tuning = tuning.filter(|_| on(FLAG_TUNING)).and_then(decode_profile);
+
         Some(Self {
             soft_stop: on(FLAG_SOFT_STOP),
             calibration: CalibrationSpec {
@@ -424,7 +446,8 @@ impl ApoStages {
                 room,
                 hearing,
                 response,
-                tuning: tuning.filter(|_| on(FLAG_TUNING)).and_then(decode_profile),
+                tuning,
+                tuning_loudness_db: loudness.filter(|_| tuning.is_some()),
                 compare: on(FLAG_COMPARE),
                 compare_hearing: on(FLAG_COMPARE_HEARING),
                 compare_tuning: on(FLAG_COMPARE_TUNING),
@@ -749,6 +772,7 @@ mod tests {
                 ),
                 response: ResponseSpec::new(&response, &response[1..]),
                 tuning: ProfileSpec::new(&filters[3..], -4.5),
+                tuning_loudness_db: Some(-7.25),
                 compare: true,
                 compare_hearing: true,
                 compare_tuning: true,
@@ -793,7 +817,7 @@ mod tests {
         );
         let bytes = encode_apo_blob(&sent);
         assert_eq!(bytes.len(), APO_BLOB_LARGEST_LEN);
-        assert_eq!(bytes.len(), 1488);
+        assert_eq!(bytes.len(), 1492);
         assert!(bytes.len() <= APO_BLOB_MAX_LEN);
         let back = decode_apo_blob(&bytes).expect("decodes");
         assert_eq!(back.minor, 3);
@@ -887,6 +911,7 @@ mod tests {
     fn without_a_tuning_the_blob_is_that_of_1_2_and_with_one_its_start() {
         let mut plain = full();
         plain.calibration.tuning = None;
+        plain.calibration.tuning_loudness_db = None;
         plain.calibration.compare_tuning = false;
         let before = encode_apo_blob(&blob(plain));
         assert_eq!((before.len(), before[6]), (1160, 2));
@@ -935,6 +960,41 @@ mod tests {
     }
 
     #[test]
+    fn a_loudness_that_cannot_be_is_left_out_and_the_tuning_plays() {
+        let at = APO_BLOB_STAGES_EXT_LEN + 328;
+        let whole = full().calibration;
+        for (db, read) in [
+            (0.0, Some(0.0)),
+            (-60.0, Some(-60.0)),
+            (f32::NAN, None),
+            (f32::NEG_INFINITY, None),
+            (0.1, None),
+            (-61.0, None),
+        ] {
+            let calibration = damaged(at, db.to_le_bytes()).calibration;
+            assert_eq!(calibration.tuning_loudness_db, read, "{db}");
+            assert_eq!(calibration.tuning, whole.tuning, "{db}");
+        }
+        // Without a preview's flag, its own, or a tuning it is not read.
+        let flags = |without: u32| {
+            let blob = encode_apo_blob(&blob(full()));
+            let at = APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_1;
+            let flags = u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
+            damaged(0, (flags & !without).to_le_bytes()).calibration
+        };
+        for without in [FLAG_PREVIEW, FLAG_TUNING_LOUDNESS] {
+            let read = flags(without);
+            assert_eq!((read.tuning_loudness_db, read.tuning), (None, whole.tuning));
+        }
+        let read = flags(FLAG_TUNING);
+        assert_eq!((read.tuning_loudness_db, read.tuning), (None, None));
+        let mut silent = full();
+        silent.calibration.tuning_loudness_db = None;
+        let back = decode_apo_blob(&encode_apo_blob(&blob(silent))).expect("decodes");
+        assert_eq!(back.stages, silent);
+    }
+
+    #[test]
     fn a_reader_of_an_older_minor_plays_the_presets_as_before() {
         // What 1.2's effect does with the bytes: it reads the v1.0 body, the reverb slot at its old
         // place only for a custom reverb, and nothing behind them. Here: the same bytes under the
@@ -966,6 +1026,7 @@ mod tests {
         // Short of the tuning alone: everything else plays.
         let mut untuned = full();
         untuned.calibration.tuning = None;
+        untuned.calibration.tuning_loudness_db = None;
         assert_eq!(cut(APO_BLOB_LARGEST_LEN - 1).stages, untuned);
         let read = cut(1159);
         assert!(read.stages.is_empty());

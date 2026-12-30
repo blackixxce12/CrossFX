@@ -534,6 +534,7 @@ impl DspShell {
             spec.tuning.as_ref(),
             design.tuning.as_ref(),
             spec.compare_tuning,
+            spec.tuning_loudness_db,
         );
         self.probe.set_path(design);
         self.hearing
@@ -1336,6 +1337,8 @@ mod tests {
                 }],
                 -4.0,
             ),
+            // What it rests at while the power is off.
+            tuning_loudness_db: Some(-1.5),
             ..CalibrationSpec::default()
         }
     }
@@ -1414,7 +1417,12 @@ mod tests {
             engine.reset();
             engine.apply(&control.blob.params);
             engine.set_profile_designed(spec.profile.as_ref(), design.designed.as_ref(), false);
-            engine.set_tuning_designed(spec.tuning.as_ref(), design.tuning.as_ref(), false);
+            engine.set_tuning_designed(
+                spec.tuning.as_ref(),
+                design.tuning.as_ref(),
+                false,
+                spec.tuning_loudness_db,
+            );
             assert!(design.tuning.is_some_and(|tuning| tuning.design.is_some()));
             speakers.set_spec(spec.speakers.as_ref(), false);
             speakers.set_delays(design.delays.as_ref());

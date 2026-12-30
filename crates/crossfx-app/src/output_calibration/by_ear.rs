@@ -120,6 +120,7 @@ pub(super) fn copy_tuning(from: &OutputCalibration, to: &mut OutputCalibration) 
     to.tone_on = from.tone_on;
     to.tone_filters.clone_from(&from.tone_filters);
     to.tuning_preamp_db = 0.0;
+    to.tuning_loudness_db = None;
 }
 
 /// The parts of `entry` that play, in the window's words. Never a number.

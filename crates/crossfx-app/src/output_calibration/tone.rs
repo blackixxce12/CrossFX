@@ -8,9 +8,15 @@
 //! one question ([`Level`]). Without music yet it is pink noise, until there is enough to go by or
 //! the slider is moved, whichever comes first.
 //!
+//! The engine knows pink noise alone, and would let the place that is louder on it rise from below.
+//! So a preview says how loud it is on the music ([`OutputCalibration::tuning_loudness_db`]): one
+//! number for every place of a slider, and on the result page the one "Hold to compare" rests at.
+//! The first question, and the one at which the music becomes known, are no louder on it than what
+//! played before them. The others are not held to that, or the level would creep down.
+//!
 //! **From nothing.** A new session replaces the saved balance: while it asks, the saved one does not
 //! play. The saved sweep does, under every place of the slider alike. On the result page the balance
-//! plays as saving it would leave it, and "Hold to compare" is matched in loudness by the engine.
+//! plays as saving it would leave it, and "Hold to compare" plays at its loudness on the music.
 //!
 //! The answers say what one person likes. They live here while the window is open.
 
@@ -18,7 +24,7 @@ use std::time::Instant;
 
 use crossfx_core::SpectrumFrame;
 use crossfx_core::calibration::{
-    Compare, FilterKind, OutputCalibration, ProfileFilter, ProfileSpec,
+    Compare, FilterKind, OutputCalibration, ProfileFilter, ProfileSpec, TUNING_LOUDNESS_DB,
 };
 use crossfx_dsp::correction;
 use crossfx_dsp::tuning::{Balance, Loudness, Music, Region};
@@ -38,7 +44,7 @@ const NEXT_TO_NOTHING: ProfileFilter = ProfileFilter {
     q: 1.0,
 };
 
-/// How loud one question plays, the same at every place of its slider.
+/// How loud one question plays, the same at every place of its slider, or the result.
 #[derive(Clone)]
 struct Level {
     loudness: Loudness,
@@ -49,12 +55,37 @@ struct Level {
     share: f64,
 }
 
+impl Level {
+    /// It as a preview states it, unless it cannot be a loudness.
+    fn stated(&self) -> Option<f32> {
+        let db = self.db as f32;
+        TUNING_LOUDNESS_DB.contains(&db).then_some(db)
+    }
+}
+
 /// What of the tuning plays now: what the bars have to be cleared of.
 #[derive(Clone)]
 struct Played {
     spec: ProfileSpec,
     rate: f64,
     design: Option<correction::Design>,
+}
+
+impl Played {
+    fn new(spec: ProfileSpec, rate: f64) -> Self {
+        Self {
+            spec,
+            rate,
+            design: correction::design(&spec, rate).ok(),
+        }
+    }
+
+    /// How loud it is on what `loudness` heard, dB; one that is refused plays nothing.
+    fn loudness_db(&self, loudness: &Loudness) -> f64 {
+        (self.design.as_ref()).map_or(0.0, |design| {
+            loudness.of(self.spec.filters()) + design.preamp_db
+        })
+    }
 }
 
 /// What the page keeps while the window is open.
@@ -74,6 +105,8 @@ pub(super) struct State {
     /// The balance's filters as they are previewed, and the preamp of the question's level.
     filters: Vec<ProfileFilter>,
     preamp_db: f32,
+    /// How loud the preview says it is.
+    stated_db: Option<f32>,
     comparing: bool,
     curve: Vec<(f32, f32)>,
 }
@@ -156,6 +189,10 @@ impl Wizard {
             (ToneAction::Compare(held), ToneStage::Result) => {
                 if held != self.tone.comparing {
                     self.tone.comparing = held;
+                    // Music that was not known yet may be by now. Letting go changes nothing.
+                    if held && !self.tone.level.as_ref().is_some_and(|level| level.known) {
+                        self.freeze_result();
+                    }
                     commands.extend(self.tone_preview());
                 }
             }
@@ -189,10 +226,14 @@ impl Wizard {
 
     /// The question the balance stands at, its slider in the middle.
     fn ask(&mut self) -> Vec<Command> {
+        self.look_at_what_plays();
+        let first = self.tone.stage == ToneStage::Intro;
+        let learnt = self.tone.level.as_ref().is_some_and(|level| !level.known)
+            && is_known(&self.tone.music);
         self.tone.stage = ToneStage::Asking;
         self.tone.value = 0.0;
         self.tone.touched = false;
-        self.freeze_level();
+        self.freeze_level(first || learnt);
         self.tone_preview()
     }
 
@@ -211,14 +252,37 @@ impl Wizard {
     /// No more questions: what they came to plays as saving it would leave it.
     fn found_tone(&mut self) -> Vec<Command> {
         self.tone.stage = ToneStage::Result;
-        self.tone.level = None;
         self.tone.value = 0.0;
         self.tone.touched = false;
+        self.freeze_result();
         self.tone_preview()
     }
 
-    /// Find the level of the question that is asked, by the music as it is known now.
-    fn freeze_level(&mut self) {
+    /// Find how loud the result plays, by the music as it is known now: at the engine's own preamp.
+    fn freeze_result(&mut self) {
+        let Some(balance) = &self.tone.balance else {
+            return;
+        };
+        let filters = balance.result();
+        let share = share_beside(&self.beside(Part::Tone), &filters);
+        let mut both = [self.sweep_playing(), scaled(filters, share)].concat();
+        both.retain(|filter| filter.gain_db != 0.0);
+        let loudness = self.tone.music.weights();
+        let db = (ProfileSpec::new(&both, 0.0)).map_or(0.0, |spec| {
+            Played::new(spec, self.hearing_rate()).loudness_db(&loudness)
+        });
+        let known = is_known(&self.tone.music);
+        self.tone.level = Some(Level {
+            loudness,
+            db,
+            known,
+            share,
+        });
+    }
+
+    /// Find the level of the question that is asked, by the music as it is known now; `capped`: no
+    /// louder than what plays ([`State::played`]).
+    fn freeze_level(&mut self, capped: bool) {
         let Some(balance) = &self.tone.balance else {
             return;
         };
@@ -233,7 +297,10 @@ impl Wizard {
             .map(|filters| [sweep.as_slice(), &scaled(filters, share)].concat())
             .collect();
         let loudness = self.tone.music.weights();
-        let db = loudness.level(&variants);
+        let mut db = loudness.level(&variants);
+        if let Some(played) = self.tone.played.as_ref().filter(|_| capped) {
+            db = db.min(played.loudness_db(&loudness));
+        }
         let known = is_known(&self.tone.music);
         self.tone.level = Some(Level {
             loudness,
@@ -267,11 +334,11 @@ impl Wizard {
         } else {
             bars
         };
-        let comparing = self.tone.comparing;
+        let (comparing, stated) = (self.tone.comparing, self.tone.stated_db);
         let played = (self.tone.played.as_ref())
             .and_then(|played| played.design.as_ref().map(|design| (design, played.rate)));
         let does = |hz: f64| match played {
-            Some((design, _)) if comparing => design.loudness_db,
+            Some((design, _)) if comparing => stated.map_or(design.loudness_db, f64::from),
             Some((design, rate)) => design.response_db(hz, rate),
             None => 0.0,
         };
@@ -280,7 +347,7 @@ impl Wizard {
             && !self.tone.touched
             && (self.tone.level.as_ref()).is_some_and(|level| !level.known);
         if waits && !self.tuning_rests && is_known(&self.tone.music) {
-            self.freeze_level();
+            self.freeze_level(true);
             return self.tone_preview();
         }
         Vec::new()
@@ -306,11 +373,7 @@ impl Wizard {
             _ => false,
         };
         if !same {
-            self.tone.played = spec.map(|spec| Played {
-                spec,
-                rate,
-                design: correction::design(&spec, rate).ok(),
-            });
+            self.tone.played = spec.map(|spec| Played::new(spec, rate));
         }
     }
 
@@ -326,6 +389,7 @@ impl Wizard {
             }
             entry.tuning_preamp_db = self.tone.preamp_db;
         }
+        entry.tuning_loudness_db = self.tone.stated_db;
         entry
     }
 
@@ -340,13 +404,13 @@ impl Wizard {
                 let filters = scaled(balance.at(f64::from(self.tone.value)), level.share);
                 let both = [self.sweep_playing().as_slice(), &filters].concat();
                 self.tone.preamp_db = level.loudness.preamp(level.db, &both);
+                self.tone.stated_db = level.stated();
                 self.tone.filters = filters;
             }
-            (ToneStage::Result, _) => {
-                let filters = balance.result();
-                let share = share_beside(&self.beside(Part::Tone), &filters);
-                self.tone.filters = scaled(filters, share);
+            (ToneStage::Result, Some(level)) => {
+                self.tone.filters = scaled(balance.result(), level.share);
                 self.tone.preamp_db = 0.0;
+                self.tone.stated_db = level.stated();
                 self.tone.curve = curve(&self.tone.filters);
             }
             _ => return vec![Command::Preview(None)],

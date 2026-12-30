@@ -59,6 +59,8 @@ pub const MOST_SWEEP_FILTERS: usize = 8;
 const _: () = assert!(MOST_TONE_FILTERS + MOST_SWEEP_FILTERS <= MOST_FILTERS);
 /// The gain of a filter of either, dB.
 pub const TUNING_GAIN_DB: std::ops::RangeInclusive<f32> = -15.0..=12.0;
+/// How loud a preview may say a tuning is, dB against none: it raises nothing above its input.
+pub const TUNING_LOUDNESS_DB: std::ops::RangeInclusive<f32> = -60.0..=0.0;
 
 /// How far the front pair may be turned down, in dB (design §3.3). Cuts only.
 pub const FRONT_LEVEL_DB: std::ops::RangeInclusive<f32> = -6.0..=0.0;
@@ -619,6 +621,10 @@ pub struct CalibrationSpec {
     /// The sweep's filters and the tonal balance's behind them, when either is switched on, usable
     /// and changing something. Played as a second profile, right behind the first.
     pub tuning: Option<ProfileSpec>,
+    /// How loud a preview of the tuning is on the music that plays, its preamp included, dB within
+    /// [`TUNING_LOUDNESS_DB`]: only the window that listens to the music knows. `None` for what
+    /// pink noise says of it, as for every tuning that is saved.
+    pub tuning_loudness_db: Option<f32>,
     /// "Hold to compare": the profile rests, level-matched, without its filters.
     pub compare: bool,
     /// "Hold to compare" on the hearing check's page: its gains rest, level-matched.
@@ -810,6 +816,10 @@ pub struct OutputCalibration {
     /// saved: the filters' own headroom is worked out where they are designed.
     #[serde(skip)]
     pub tuning_preamp_db: f32,
+    /// How loud a preview says its tuning is ([`CalibrationSpec::tuning_loudness_db`]). Never saved
+    /// either: it holds for the music that plays.
+    #[serde(skip)]
+    pub tuning_loudness_db: Option<f32>,
     /// Every key this version does not know or could not read, kept and written back (later
     /// versions' distances, design §5.5, among them).
     #[serde(flatten)]
@@ -1380,6 +1390,7 @@ impl OutputCalibration {
     /// damaged part.
     #[must_use]
     pub fn spec(&self) -> CalibrationSpec {
+        let tuning = self.tuning_spec();
         CalibrationSpec {
             profile: self.profile_spec().ok().flatten(),
             speakers: self.speaker_spec().ok().flatten(),
@@ -1387,7 +1398,9 @@ impl OutputCalibration {
             room: self.room_spec().ok().flatten(),
             hearing: self.hearing_spec().ok().flatten(),
             response: self.response_spec().ok().flatten(),
-            tuning: self.tuning_spec(),
+            tuning_loudness_db: (self.tuning_loudness_db)
+                .filter(|db| tuning.is_some() && TUNING_LOUDNESS_DB.contains(db)),
+            tuning,
             ..CalibrationSpec::default()
         }
     }
@@ -2642,6 +2655,14 @@ tone_filters = ["LSC 45 1.5 0.7", "PK 1600 0 1.1"]
         let mut previewed = read.clone();
         previewed.tuning_preamp_db = -7.5;
         assert_eq!(previewed.tuning_spec().expect("plays").preamp_db, -7.5);
+        // How loud it says it is goes with a tuning alone, and only when it can be.
+        for (db, stated) in [(-8.5, Some(-8.5)), (0.5, None), (f32::NAN, None)] {
+            previewed.tuning_loudness_db = Some(db);
+            assert_eq!(previewed.spec().tuning_loudness_db, stated);
+        }
+        let mut none = OutputCalibration::new("card", "");
+        none.tuning_loudness_db = Some(-8.5);
+        assert_eq!(none.spec(), CalibrationSpec::default());
         let written = toml::to_string(&previewed).expect("toml");
         assert!(!written.contains("preamp"), "{written}");
 

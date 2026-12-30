@@ -888,11 +888,12 @@ fn the_tuning_and_the_sweep_allocate_nothing() {
     let n = allocations_on_a_fresh_thread(|| {
         for step in 0..60 {
             match step {
-                5 => engine.set_tuning_designed(Some(&spec), Some(&designed), false),
-                10 => engine.set_tuning_designed(Some(&spec), Some(&designed), true),
+                5 => engine.set_tuning_designed(Some(&spec), Some(&designed), false, None),
+                7 => engine.set_tuning_designed(Some(&spec), Some(&designed), false, Some(-6.0)),
+                10 => engine.set_tuning_designed(Some(&spec), Some(&designed), true, Some(-6.0)),
                 20 => engine.apply(&off),
                 30 => engine.apply(&DspParams::default()),
-                40 => engine.set_tuning_designed(None, None, false),
+                40 => engine.set_tuning_designed(None, None, false, None),
                 _ => {}
             }
             engine.process(&mut block, 2);

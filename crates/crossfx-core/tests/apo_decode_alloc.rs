@@ -67,6 +67,7 @@ fn decoding_any_wire_value_allocates_nothing() {
                 hearing: HearingSpec::new([1.0; HEARING_BANDS], [2.0; HEARING_BANDS]),
                 response: Some(ResponseSpec::NONE),
                 tuning: ProfileSpec::new(&[ProfileFilter::NONE; MOST_FILTERS], -3.0),
+                tuning_loudness_db: Some(-6.0),
                 compare: true,
                 compare_hearing: true,
                 compare_tuning: true,

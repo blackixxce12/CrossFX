@@ -2232,9 +2232,10 @@ impl Wizard {
     fn store(&mut self, mut entry: OutputCalibration) -> Vec<Command> {
         entry.forget_replaced();
         self.hearing_follows(&mut entry);
-        // A preview's level is one question's. The channel check's draft, which is saved whole,
+        // A preview's level is one question's, and its loudness the music's of the moment. The channel check's draft, which is saved whole,
         // keeps both parts of the tuning.
         entry.tuning_preamp_db = 0.0;
+        entry.tuning_loudness_db = None;
         by_ear::copy_tuning(&entry, &mut self.draft);
         if entry.is_empty() {
             self.saved = None;

@@ -140,15 +140,21 @@ fn a_whole_session_comes_closer_to_what_is_wanted_and_is_saved() {
         play_music(&mut wizard, &mut now, 1);
         commands = answer(&mut wizard);
     }
-    let entry = previewed(&commands);
+    let mut entry = previewed(&commands);
     let found = filters(&entry.tone_filters);
     assert!(
         distance(&found) < 0.6 * distance(&[]),
         "{}",
         distance(&found)
     );
-    // The result plays as it will be saved, at the engine's own preamp.
+    // The result plays as it will be saved, at the engine's own preamp, and says how loud that
+    // makes the music.
     assert_eq!(entry.tuning_preamp_db, 0.0);
+    let spec = entry.tuning_spec().expect("plays");
+    let design = correction::design(&spec, 48_000.0).expect("plays");
+    let loud = wizard.tone.music.weights().of(spec.filters()) + design.preamp_db;
+    let stated = entry.tuning_loudness_db.expect("stated");
+    assert!((f64::from(stated) - loud).abs() < 0.02, "{stated} {loud}");
     let view = page(&wizard);
     assert_eq!((view.progress, view.can_undo), (1.0, true));
     assert_eq!(view.curve.len(), 160);
@@ -160,6 +166,7 @@ fn a_whole_session_comes_closer_to_what_is_wanted_and_is_saved() {
     let commands = LET_GO.map(|action| wizard.act(action, now)).concat();
     assert_eq!(commands, [Command::Preview(Some(entry.clone()))]);
     let commands = act(&mut wizard, ToneAction::Save);
+    entry.tuning_loudness_db = None;
     assert_eq!(saved(&commands), entry);
     assert!(entry.tone_on && !entry.sweep_on);
     assert_eq!(commands.last(), Some(&Command::Preview(None)));
@@ -203,6 +210,8 @@ fn every_place_of_a_slider_is_equally_loud_the_saved_sweep_included() {
                 // And the engine plays it at just that preamp.
                 let design = correction::design(&spec, 48_000.0).expect("plays");
                 assert!((design.preamp_db - f64::from(spec.preamp_db)).abs() < 0.15);
+                // Which is told that it is as loud as any other place.
+                assert_eq!(entry.tuning_loudness_db, Some(level.db as f32));
                 assert_eq!(
                     Some(&entry.sweep_filters),
                     sweep.as_ref().or(Some(&Vec::new()))
@@ -240,6 +249,68 @@ fn without_music_it_is_pink_noise_until_there_is_enough_or_the_slider_moves() {
     assert!(!known(&wizard), "not under the hand");
     act(&mut wizard, ToneAction::Choose);
     assert!(known(&wizard), "but for the next one");
+}
+
+/// Into the first question, and when the music becomes known in the middle of one or between two:
+/// no louder on that music than what played. Every other one has its own level.
+#[test]
+fn the_sound_gets_no_louder_when_the_questions_begin_or_the_music_becomes_known() {
+    // What `entry` does to the music as the wizard knows it now, dB.
+    let loud = |wizard: &Wizard, entry: &OutputCalibration| {
+        entry.tuning_spec().map_or(0.0, |spec| {
+            Played::new(spec, 48_000.0).loudness_db(&wizard.tone.music.weights())
+        })
+    };
+    let stated = |entry: &OutputCalibration| f64::from(entry.tuning_loudness_db.expect("stated"));
+    let mut quiet = tuned();
+    // Saved, and far quieter than a question needs to be.
+    quiet.table[0].tone_filters = vec!["LSC 100 11 0.7".to_owned(), "HSC 2000 -9 0.7".to_owned()];
+    let (mut wizard, mut now) = open_with(quiet.clone());
+    act(&mut wizard, ToneAction::Open);
+    play_music(&mut wizard, &mut now, 5);
+    let entry = previewed(&start_again(&mut wizard));
+    let before = loud(&wizard, &quiet.table[0]);
+    assert!((stated(&entry) - before).abs() < 1e-3, "{before}");
+    act(&mut wizard, ToneAction::Slide(0.5));
+    let next = previewed(&act(&mut wizard, ToneAction::Choose));
+    assert!(
+        stated(&next) > stated(&entry) + 0.5,
+        "not held down for ever"
+    );
+
+    let (mut wizard, mut now) = open_with(context());
+    let pink = previewed(&start(&mut wizard));
+    let entry = previewed(&play_music(&mut wizard, &mut now, 4));
+    assert!(stated(&entry) <= loud(&wizard, &pink) + 1e-3);
+
+    let (mut wizard, mut now) = open_with(context());
+    start(&mut wizard);
+    let pink = previewed(&act(&mut wizard, ToneAction::Slide(1.0)));
+    assert!(play_music(&mut wizard, &mut now, 4).is_empty());
+    let entry = previewed(&act(&mut wizard, ToneAction::Choose));
+    assert!(stated(&entry) <= loud(&wizard, &pink) + 1e-3);
+}
+
+/// "Hold to compare" goes by the music as it is known when it is first held, and letting go goes
+/// back to the same sound.
+#[test]
+fn a_result_found_without_music_learns_its_loudness_when_it_is_held() {
+    let (mut wizard, mut now) = open_with(tuned());
+    start(&mut wizard);
+    for _ in 0..4 {
+        act(&mut wizard, ToneAction::Slide(1.0));
+        act(&mut wizard, ToneAction::Choose);
+    }
+    let result = previewed(&act(&mut wizard, ToneAction::Finish));
+    assert!(play_music(&mut wizard, &mut now, 5).is_empty());
+    let mut held = |held| match act(&mut wizard, ToneAction::Compare(held)).as_slice() {
+        [Command::Compared(entry, _) | Command::Preview(Some(entry))] => entry.clone(),
+        other => panic!("{other:?}"),
+    };
+    let (first, let_go, again) = (held(true), held(false), held(true));
+    assert_ne!(first.tuning_loudness_db, result.tuning_loudness_db);
+    assert_eq!(first.tuning_spec(), result.tuning_spec());
+    assert_eq!((&let_go, &again), (&first, &first));
 }
 
 /// The bars are cleared of the tuning that plays: whatever it is, the music is the same.

@@ -38,7 +38,8 @@
 //! top of it, and before the power switch's bypass, where it rests at its loudness with no filter
 //! running. Without a profile it returns before touching a sample, and the chain is bit for bit
 //! what it was; at «Like the original FxSound LLC» with sound it plays nothing. The tuning by ear
-//! (1.3.5) is a second stage of the same kind right behind it, with the same rules.
+//! (1.3.5) is a second stage of the same kind right behind it, with the same rules; only a preview
+//! of it may state its loudness ("A stated loudness" there).
 //!
 //! The balance works by side, not by index: every left-hand speaker is turned down together and
 //! every right-hand one together, the centre and the subwoofer never (audit report #44). The
@@ -575,14 +576,18 @@ impl Engine {
     }
 
     /// The tuning by ear, designed ahead as the profile is ([`Self::set_profile_designed`]), and
-    /// whether "Hold to compare" rests it. The profile goes on playing either way.
+    /// whether "Hold to compare" rests it. The profile goes on playing either way. `stated` is how
+    /// loud a preview says it is on the music that plays, dB
+    /// ([`Correction::set_tuning_designed`]).
     pub fn set_tuning_designed(
         &mut self,
         tuning: Option<&crossfx_core::calibration::ProfileSpec>,
         designed: Option<&crate::correction::Designed>,
         compare: bool,
+        stated: Option<f32>,
     ) {
-        self.tuning.set_profile_designed(tuning, designed, compare);
+        self.tuning
+            .set_tuning_designed(tuning, designed, compare, stated);
     }
 
     /// The tuning's stage, to look at.
@@ -1232,7 +1237,7 @@ mod tests {
                     plain.apply(&snapshot);
                     told.apply(&snapshot);
                     told.set_profile(None, index % 2 == 0);
-                    told.set_tuning_designed(None, None, index % 2 == 0);
+                    told.set_tuning_designed(None, None, index % 2 == 0, None);
                     plain.process(x, channels);
                     told.process(y, channels);
                 }
@@ -1282,13 +1287,123 @@ mod tests {
             if index > 20 && index % 3 == 0 {
                 // From end to end and back, in jumps no hand would make.
                 let (spec, designed) = made([-6.0, 6.0, 0.0, 6.0, -3.0][index / 3 % 5]);
-                engine.set_tuning_designed(Some(&spec), Some(&designed), false);
+                engine.set_tuning_designed(Some(&spec), Some(&designed), false, None);
             }
             engine.process(block, 1);
         }
         assert!(engine.tuning().runs());
         let output = steepest(&signal[RATE / 5..]);
         assert!(output <= input * 1.1, "{output} against {input}");
+    }
+
+    /// Music that falls 3 dB an octave faster than pink noise: tones that all come round in 100 ms,
+    /// so that every such stretch of it is as loud as any other. Hz and power.
+    fn falling_music() -> Vec<(f64, f64)> {
+        let mut tones: Vec<f64> = (0..80)
+            .map(|step| (3.0 * 2_f64.powf(f64::from(step) / 8.0)).round() * 10.0)
+            .collect();
+        // At the bottom, where a tone every 10 Hz is all there is room for.
+        tones.dedup();
+        tones.iter().map(|&hz| (hz, 1e-3 * 30.0 / hz)).collect()
+    }
+
+    /// The K-weighted loudness of 100 ms of it at 48 kHz, dB.
+    fn loudness_of_music(heard: &[f32]) -> f64 {
+        assert_eq!(heard.len(), 4800);
+        let sum: f64 = falling_music()
+            .iter()
+            .map(|&(hz, _)| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (frame, sample) in heard.iter().enumerate() {
+                    let (sin, cos) = (std::f64::consts::TAU * hz * frame as f64 / 48e3).sin_cos();
+                    re += f64::from(*sample) * cos;
+                    im += f64::from(*sample) * sin;
+                }
+                (re * re + im * im) * crate::correction::k_weight(hz)
+            })
+            .sum();
+        10.0 * sum.log10()
+    }
+
+    /// The tuning's slider on music: the window finds the preamps by its spectrum and says how loud
+    /// they make it. Every place is as loud as the last one from the end of the crossfade on, and so
+    /// is "Hold to compare". By what pink noise says alone neither is.
+    #[test]
+    fn a_stated_loudness_makes_every_place_of_a_slider_as_loud_from_the_first_moment() {
+        use crate::correction::{Coeffs, Designed, k_weight};
+        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+        const RATE: f64 = 48_000.0;
+        let music = falling_music();
+        for (kind, fc) in [
+            (FilterKind::LowShelf, 120.0_f32),
+            (FilterKind::HighShelf, 4000.0),
+        ] {
+            let place = |gain_db: f32| ProfileFilter {
+                kind,
+                fc,
+                gain_db,
+                q: 0.7,
+            };
+            let on_music = |filter: &ProfileFilter| {
+                let gain = f64::from(filter.gain_db);
+                let made = Coeffs::design(kind, f64::from(fc), gain, f64::from(filter.q), RATE);
+                let (mut with, mut without) = (0.0, 0.0);
+                for &(hz, power) in &music {
+                    with += power * k_weight(hz) * made.power_at(hz, RATE);
+                    without += power * k_weight(hz);
+                }
+                10.0 * (with / without).log10()
+            };
+            let ends = [place(-5.0), place(5.0)];
+            let level = (ends.iter())
+                .map(|filter| on_music(filter) - f64::from(filter.gain_db.max(0.0)) - 0.2)
+                .fold(0.0, f64::min);
+            let made = ends.map(|filter| {
+                let preamp = (level - on_music(&filter)) as f32;
+                let spec = ProfileSpec::new(&[filter], preamp).expect("in range");
+                let designed = Designed::for_rate(&spec, RATE);
+                let played = designed.design.expect("plays").preamp_db;
+                assert!(
+                    (played - f64::from(preamp)).abs() < 1e-3,
+                    "{played} {preamp}"
+                );
+                (spec, designed)
+            });
+            // From end to end and back, then held to compare and let go.
+            let steps = [(0, false), (1, false), (0, false), (0, true), (0, false)];
+            let widest = |stated: Option<f32>| {
+                let mut engine = Engine::new(RATE as f32, 480, 1);
+                let late = engine.latency_frames();
+                let mut heard = Vec::new();
+                for (step, &(end, held)) in steps.iter().enumerate() {
+                    let (spec, designed) = &made[end];
+                    engine.set_tuning_designed(Some(spec), Some(designed), held, stated);
+                    if stated.is_some() {
+                        assert_eq!(engine.tuning().extra_db(), 0.0, "{kind:?} {step}");
+                    }
+                    let mut second: Vec<f32> = (0..48_000)
+                        .map(|frame| {
+                            let at = std::f64::consts::TAU * f64::from(frame) / RATE;
+                            let sample = |(tone, &(hz, power)): (usize, &(f64, f64))| {
+                                let phase = (tone * tone) as f64 * 2.4;
+                                (2.0 * power).sqrt() * (at * hz + phase).sin()
+                            };
+                            (0.2 * music.iter().enumerate().map(sample).sum::<f64>()) as f32
+                        })
+                        .collect();
+                    for block in second.chunks_mut(480) {
+                        engine.process(block, 1);
+                    }
+                    let from = 1440 + late;
+                    heard.push(loudness_of_music(&second[from..from + 4800]));
+                }
+                (heard[1..].iter()).fold(0.0, |most: f64, db| most.max((db - heard[0]).abs()))
+            };
+            let stated = widest(Some(level as f32));
+            assert!(stated < 0.3, "{kind:?}: {stated}");
+            let pink = widest(None);
+            assert!(pink > 1.0, "{kind:?}: {pink}, or it would not tell");
+        }
     }
 
     /// A profile plays from the first sample of a fresh engine, and the subwoofer and the balance

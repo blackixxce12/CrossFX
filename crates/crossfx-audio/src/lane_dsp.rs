@@ -986,6 +986,7 @@ impl OutputDsp {
                 spec.tuning.as_ref(),
                 calibration.tuning.as_ref(),
                 spec.compare_tuning,
+                spec.tuning_loudness_db,
             );
             let design = |made: &Option<crossfx_dsp::correction::Designed>| {
                 made.as_ref().and_then(|made| made.design)
@@ -1986,6 +1987,9 @@ impl CalibrationFeed {
             spec.compare = compare.profile;
             spec.compare_hearing = compare.hearing;
             spec.compare_tuning = compare.tuning;
+        } else {
+            // It holds for the music of the moment it was found in.
+            spec.tuning_loudness_db = None;
         }
         if let Some(next) = self.written.next(spec, self.rate, self.layout) {
             self.written = next;
@@ -5087,6 +5091,41 @@ pub(crate) mod tests {
         let db = apart(&mut with, &mut without);
         assert!(db.abs() < 1e-3, "the original's sound plays none: {db}");
         assert_eq!(runs(&mut with), (false, false));
+    }
+
+    /// How loud a preview says its tuning is reaches the stage, which rests at it, and goes with the
+    /// preview: an entry of the table states nothing, whatever stands in it.
+    #[test]
+    fn a_previews_loudness_reaches_the_stage_and_goes_with_it() {
+        let (mut with, mut without) = (wired(), wired());
+        let mut stating = tuned("card");
+        stating.tuning_loudness_db = Some(-12.0);
+        for (wired, entry) in [
+            (&mut with, stating.clone()),
+            (&mut without, with_profile("card")),
+        ] {
+            wired.calibration.set_table(vec![entry]);
+            wired.calibration.set_place(Some(("card", "")));
+            wired.calibration.set_rate(48_000.0);
+        }
+        let stated = |wired: &Wired| wired.calibration.handed().spec.tuning_loudness_db;
+        assert_eq!(stated(&with), None);
+        let compare = Compare {
+            tuning: true,
+            ..Compare::default()
+        };
+        with.calibration.set_preview(Some((stating, compare)));
+        assert_eq!(stated(&with), Some(-12.0));
+        let mut peaks = [0.0_f32; 2];
+        for index in 0..100 {
+            peaks = [&mut with, &mut without]
+                .map(|wired| peak(&run_block(&mut wired.lanes.output, index)));
+        }
+        let db = 20.0 * (peaks[0] / peaks[1]).log10();
+        assert!((db + 12.0).abs() < 0.3, "{db}");
+        with.calibration.set_preview(None);
+        assert_eq!(stated(&with), None);
+        assert!(with.calibration.playing().tuning);
     }
 
     #[test]

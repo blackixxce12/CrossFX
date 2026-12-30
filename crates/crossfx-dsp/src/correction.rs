@@ -30,6 +30,21 @@
 //! the old one, it starts at the old loudness and rises at most [`RISE_DB_PER_SECOND`]: one gain,
 //! `extra ≤ 0`, kept across pairs and formats, 0 when the stage is built.
 //!
+//! **A stated loudness.** The tonal balance's page listens to the music that plays, and pink noise is
+//! not it: two places of a slider that are equally loud on that music differ by decibels on pink
+//! noise, and the rise above would play one of them quieter for a second, always the same one. So its
+//! previews state how loud they are ([`Correction::set_tuning_designed`]), and rest at that.
+//! What `extra` takes when one sound gives way to another (`Loud::step_to`):
+//!
+//! * both stated, and the same: nothing. They are one question, or a result held to compare;
+//! * a stated one ends: the stated loudness against the most the next can have, which is its gain
+//!   when it runs no filter, and the input's own loudness when it does;
+//! * otherwise (into a preview, to the next question or the result) the larger step of the two
+//!   measures, pink noise standing in where nothing is stated.
+//!
+//! The same design under another statement goes on playing as it is: only what is known of it
+//! changed. The headphone profile never states one.
+//!
 //! With nothing to play and `extra` run out the stage returns before touching a sample: with no
 //! calibration the chain is bit for bit what it was.
 //!
@@ -393,6 +408,31 @@ enum Sound {
     Running,
 }
 
+/// How loud a sound is, as far as the stage knows.
+#[derive(Clone, Copy, Debug)]
+struct Loud {
+    /// On pink noise, dB.
+    pink_db: f64,
+    /// On the music that plays, as the window states it, dB.
+    stated_db: Option<f64>,
+    /// Whether filters run. Without them the loudness is one gain, whatever plays.
+    runs: bool,
+}
+
+impl Loud {
+    /// How much quieter `to` has to start than it is, dB, so that it is no louder than this one:
+    /// above 0 when it is the quieter one by itself. See "A stated loudness" of the module.
+    fn step_to(self, to: Self) -> f64 {
+        let pink = self.pink_db - to.pink_db;
+        match (self.stated_db, to.stated_db) {
+            (None, None) => pink,
+            (Some(from), Some(stated)) if from == stated => 0.0,
+            (Some(from), None) => from - if to.runs { 0.0 } else { to.pink_db },
+            (from, Some(stated)) => pink.min(from.unwrap_or(self.pink_db) - stated),
+        }
+    }
+}
+
 /// One of the two sounds a crossfade moves between, with its filters' history.
 #[derive(Clone, Debug)]
 struct Bank {
@@ -403,8 +443,10 @@ struct Bank {
     gain: f64,
     /// The subwoofer's gain, linear.
     lfe_gain: f64,
-    /// The loudness this sound has, dB.
+    /// The loudness this sound has on pink noise, dB.
     loudness_db: f64,
+    /// The one the window states for it ([`Correction::set_tuning_designed`]), dB.
+    stated: Option<f64>,
     state: [[[f64; 2]; MAX_CHANNELS]; MOST_FILTERS],
 }
 
@@ -417,13 +459,23 @@ impl Bank {
             gain: 1.0,
             lfe_gain: 1.0,
             loudness_db: 0.0,
+            stated: None,
             state: [[[0.0; 2]; MAX_CHANNELS]; MOST_FILTERS],
         }
     }
 
+    fn loud(&self) -> Loud {
+        Loud {
+            pink_db: self.loudness_db,
+            stated_db: self.stated,
+            runs: self.sound == Sound::Running,
+        }
+    }
+
     /// Become `sound`, from rest.
-    fn become_(&mut self, sound: Sound, design: Option<&Design>) {
+    fn become_(&mut self, sound: Sound, design: Option<&Design>, stated: Option<f64>) {
         self.sound = sound;
+        self.stated = stated;
         self.state = [[[0.0; 2]; MAX_CHANNELS]; MOST_FILTERS];
         self.len = 0;
         match (sound, design) {
@@ -437,10 +489,11 @@ impl Bank {
             (Sound::Resting { loudness_db }, _) => {
                 self.gain = db_to_gain(loudness_db);
                 self.lfe_gain = self.gain;
-                self.loudness_db = loudness_db;
+                self.loudness_db = design.map_or(loudness_db, |design| design.loudness_db);
             }
             _ => {
                 self.sound = Sound::Nothing;
+                self.stated = None;
                 self.gain = 1.0;
                 self.lfe_gain = 1.0;
                 self.loudness_db = 0.0;
@@ -504,6 +557,8 @@ pub struct Correction {
     /// The profile wanted, and its design for the rate (`None` when refused or absent).
     spec: Option<ProfileSpec>,
     design: Option<Design>,
+    /// How loud the window says it is on the music that plays, dB.
+    stated: Option<f64>,
     compare: bool,
     power: bool,
     original: bool,
@@ -538,6 +593,7 @@ impl Correction {
             lfe: None,
             spec: None,
             design: None,
+            stated: None,
             compare: false,
             power: true,
             original: false,
@@ -592,7 +648,21 @@ impl Correction {
         designed: Option<&Designed>,
         compare: bool,
     ) {
-        if spec.copied() == self.spec && compare == self.compare {
+        self.set_tuning_designed(spec, designed, compare, None);
+    }
+
+    /// [`Self::set_profile_designed`] for the tuning by ear. `stated` is how loud the calibration
+    /// window says it plays on the music that is playing, its preamp included, dB, at most 0:
+    /// `None` for pink noise's word ("A stated loudness" of the module).
+    pub fn set_tuning_designed(
+        &mut self,
+        spec: Option<&ProfileSpec>,
+        designed: Option<&Designed>,
+        compare: bool,
+        stated: Option<f32>,
+    ) {
+        let stated = stated.filter(|_| spec.is_some()).map(f64::from);
+        if spec.copied() == self.spec && compare == self.compare && stated == self.stated {
             return;
         }
         if spec.copied() != self.spec {
@@ -603,6 +673,7 @@ impl Correction {
             }
         }
         self.compare = compare;
+        self.stated = stated;
         self.change();
     }
 
@@ -680,7 +751,7 @@ impl Correction {
             Some(_) if self.original => Sound::Nothing,
             Some(design) if self.compare || !self.power || self.rate < LOWEST_RUNNING_RATE => {
                 Sound::Resting {
-                    loudness_db: design.loudness_db,
+                    loudness_db: self.stated.unwrap_or(design.loudness_db),
                 }
             }
             Some(_) => Sound::Running,
@@ -688,8 +759,20 @@ impl Correction {
     }
 
     /// The make-up the new sound starts with, so that it is no louder than the old one was.
-    fn carry_extra(&mut self, from: f64, to: f64) {
-        self.extra = (self.extra * db_to_gain(from - to)).min(1.0);
+    fn carry_extra(&mut self, from: Loud, to: Loud) {
+        self.extra = (self.extra * db_to_gain(from.step_to(to))).min(1.0);
+    }
+
+    /// The design that plays goes on under what is stated of it now: nothing of the sound changes.
+    /// When it is about to rest with nothing stated any more, the last word is what it rests from.
+    fn restate(&mut self, wanted: Sound) {
+        if self.banks[self.active].sound == Sound::Running
+            && self.design.is_some()
+            && !self.differs(Sound::Running)
+            && (self.stated.is_some() || wanted == Sound::Running)
+        {
+            self.banks[self.active].stated = self.stated;
+        }
     }
 
     /// Something changed what is wanted: crossfade to it, or wait for the crossfade under way.
@@ -703,15 +786,16 @@ impl Correction {
             return;
         }
         let wanted = self.wanted();
+        self.restate(wanted);
         if wanted == self.banks[self.active].sound && !self.differs(wanted) {
             return;
         }
-        let from = self.banks[self.active].loudness_db;
+        let from = self.banks[self.active].loud();
         self.outgoing_extra = self.extra;
         self.active ^= 1;
         let design = self.design;
-        self.banks[self.active].become_(wanted, design.as_ref());
-        let to = self.banks[self.active].loudness_db;
+        self.banks[self.active].become_(wanted, design.as_ref(), self.stated);
+        let to = self.banks[self.active].loud();
         self.carry_extra(from, to);
         self.fade_left = self.fade_frames;
     }
@@ -731,10 +815,11 @@ impl Correction {
     /// What is wanted plays now, from rest: in silence, or with the history cleared.
     fn land_at_once(&mut self) {
         let wanted = self.wanted();
-        let from = self.banks[self.active].loudness_db;
+        self.restate(wanted);
+        let from = self.banks[self.active].loud();
         let design = self.design;
-        self.banks[self.active].become_(wanted, design.as_ref());
-        let to = self.banks[self.active].loudness_db;
+        self.banks[self.active].become_(wanted, design.as_ref(), self.stated);
+        let to = self.banks[self.active].loud();
         self.carry_extra(from, to);
         self.banks[self.active ^ 1].clear();
         self.fade_left = 0;
@@ -1274,6 +1359,156 @@ mod tests {
             );
             assert!(!stage.is_transparent());
         }
+    }
+
+    /// A shelf in the bass, as a preview of the tuning gives it, and its design.
+    fn previewed(gain_db: f32, preamp: f32) -> (ProfileSpec, Designed) {
+        let spec = spec(&[(FilterKind::LowShelf, 120.0, gain_db, 0.7)], preamp);
+        (spec, Designed::for_rate(&spec, 48_000.0))
+    }
+
+    /// Give `stage` that tuning, stated `loudness` loud.
+    fn state(
+        stage: &mut Correction,
+        (spec, designed): &(ProfileSpec, Designed),
+        compare: bool,
+        loudness: Option<f32>,
+    ) {
+        stage.set_tuning_designed(Some(spec), Some(designed), compare, loudness);
+    }
+
+    /// A stage that has played `tuning` for half a second.
+    fn playing(tuning: &(ProfileSpec, Designed), loudness: Option<f32>) -> Correction {
+        let mut stage = Correction::new(48_000.0);
+        state(&mut stage, tuning, false, loudness);
+        stage.process(&mut pink(24_000, 2, 5), 2);
+        assert_eq!(stage.extra_db(), 0.0);
+        stage
+    }
+
+    #[test]
+    fn what_is_stated_says_how_a_preview_follows_another() {
+        let (bright, dark) = (previewed(-5.0, -3.0), previewed(5.0, -8.0));
+        let pink_db = |tuning: &(ProfileSpec, Designed)| tuning.1.design.unwrap().loudness_db;
+        assert!(
+            pink_db(&bright) > pink_db(&dark) + 1.0,
+            "or it tells little"
+        );
+        let near = |stage: &Correction, db: f64| {
+            let extra = stage.extra_db();
+            assert!((extra - db).abs() < 1e-6, "{extra} {db}");
+        };
+        // One question: at once, to the place that is louder on pink noise too, held or not.
+        let mut stage = playing(&dark, Some(-8.0));
+        state(&mut stage, &bright, false, Some(-8.0));
+        near(&stage, 0.0);
+        stage.process(&mut pink(4800, 2, 6), 2);
+        for held in [true, false] {
+            state(&mut stage, &bright, held, Some(-8.0));
+            near(&stage, 0.0);
+            if held {
+                let resting = &stage.banks[stage.active];
+                assert_eq!(resting.gain, db_to_gain(-8.0), "at what is stated");
+            }
+            stage.process(&mut pink(4800, 2, 6), 2);
+        }
+        // Another, louder one: from the loudness before it, by whichever measure is the stricter.
+        let mut stage = playing(&bright, Some(-8.0));
+        state(&mut stage, &dark, false, Some(-4.0));
+        near(&stage, -4.0);
+        stage.process(&mut pink(48_000, 2, 6), 2);
+        near(&stage, -1.0);
+        let mut stage = playing(&dark, Some(-4.2));
+        state(&mut stage, &bright, false, Some(-4.0));
+        near(&stage, pink_db(&dark) - pink_db(&bright));
+        // Into one from what states nothing, by the same rule.
+        let mut stage = playing(&dark, None);
+        state(&mut stage, &bright, false, Some(-1.0));
+        let step = pink_db(&dark) - pink_db(&bright);
+        near(&stage, step.min(pink_db(&dark) + 1.0));
+        // Out of it: nothing is the input itself, another tuning may be as loud as that, and one
+        // that rests is as loud as its gain.
+        for way in 0..3 {
+            let mut stage = playing(&dark, Some(-8.0));
+            match way {
+                0 => stage.set_tuning_designed(None, None, false, None),
+                1 => state(&mut stage, &bright, false, None),
+                _ => state(&mut stage, &bright, true, None),
+            }
+            near(
+                &stage,
+                if way < 2 {
+                    -8.0
+                } else {
+                    -8.0 - pink_db(&bright)
+                },
+            );
+        }
+        // The power off and on, another rate and a reset are no change of loudness.
+        let mut stage = playing(&dark, Some(-8.0));
+        stage.set_power(false);
+        near(&stage, 0.0);
+        stage.set_power(true);
+        stage.set_rate(96_000.0);
+        stage.reset();
+        near(&stage, 0.0);
+        // And landed at once, out of it is the same as crossfaded.
+        stage.set_tuning_designed(None, None, false, None);
+        near(&stage, -8.0);
+    }
+
+    /// The music becomes known in the middle of a question: the same filters, further down. No
+    /// window is louder than before, and none rises faster than 3 dB a second.
+    #[test]
+    fn a_question_that_goes_on_lower_gets_no_louder() {
+        for (from, to) in [((-6.0, -8.0), (-9.0, -10.0)), ((-6.0, -8.0), (-9.0, -7.0))] {
+            let (before, after) = (previewed(3.0, from.0), previewed(3.0, to.0));
+            let mut stage = Correction::new(48_000.0);
+            state(&mut stage, &before, false, Some(from.1));
+            let played = levels(&mut stage, 1.0, 256);
+            let settled = played[played.len() - 5..].iter().sum::<f64>() / 5.0;
+            state(&mut stage, &after, false, Some(to.1));
+            for (index, level) in levels(&mut stage, 1.0, 256).iter().enumerate() {
+                let allowed = settled + 3.0 * (index + 1) as f64 * 0.050 + 1.0;
+                assert!(*level <= allowed, "{index}: {level} > {allowed}");
+            }
+        }
+    }
+
+    /// Another statement alone moves no sample, whenever it comes: while a crossfade runs, while
+    /// `extra` rises, on a sound that has settled. The next change goes by the new one.
+    #[test]
+    fn another_statement_of_the_same_design_changes_no_sample() {
+        let (dark, bright) = (previewed(5.0, -8.0), previewed(-5.0, -3.0));
+        let mut stage = playing(&dark, Some(-8.0));
+        let mut twin = stage.clone();
+        for stage in [&mut stage, &mut twin] {
+            state(stage, &bright, false, Some(-4.0));
+        }
+        for (block, loudness) in [Some(-5.0), None, Some(-6.0), Some(-7.0), None, Some(-9.0)]
+            .into_iter()
+            .enumerate()
+        {
+            state(&mut stage, &bright, false, loudness);
+            // The first two come within the 30 ms.
+            let frames = if block < 2 { 256 } else { 24_000 };
+            let mut heard = pink(frames, 2, 7 + block as u64);
+            let mut meant = heard.clone();
+            stage.process(&mut heard, 2);
+            twin.process(&mut meant, 2);
+            assert_eq!(heard, meant, "{block}");
+            assert_eq!(stage.extra_db(), twin.extra_db());
+        }
+        stage.set_tuning_designed(None, None, false, None);
+        assert!((stage.extra_db() + 9.0).abs() < 1e-6);
+        // It came while a crossfade ran, and holds once that is over.
+        let mut stage = playing(&dark, Some(-8.0));
+        state(&mut stage, &bright, false, Some(-8.0));
+        stage.process(&mut pink(256, 2, 8), 2);
+        state(&mut stage, &bright, false, Some(-3.0));
+        stage.process(&mut pink(4800, 2, 9), 2);
+        stage.set_tuning_designed(None, None, false, None);
+        assert!((stage.extra_db() + 3.0).abs() < 1e-6);
     }
 
     #[test]
