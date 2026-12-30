@@ -1737,7 +1737,7 @@ pub const SWEEP_TOP: u8 = 240;
 pub const SWEEP_LEAST: u8 = 4;
 
 /// The sweep of the tuning by ear: one soft sound gliding evenly through the octaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SweepSound {
     /// The lowest and the highest frequency, in steps ([`Self::hz`]).
     pub low: u8,
@@ -1748,6 +1748,15 @@ pub struct SweepSound {
     pub noise: bool,
     /// There and back, over and over, until it is stopped: for looking at one place closely.
     pub round: bool,
+}
+
+/// Without its ends: a round goes about a place that somebody hears too loud or not at all.
+impl std::fmt::Debug for SweepSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepSound")
+            .field("round", &self.round)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SweepSound {
