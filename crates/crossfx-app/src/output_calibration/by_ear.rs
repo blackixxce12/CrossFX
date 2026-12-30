@@ -310,7 +310,7 @@ impl Wizard {
             commands.extend(if self.page == OcPage::Sweep {
                 self.sweep_preview()
             } else {
-                self.tone_preview()
+                self.tone_returns()
             });
         }
         commands

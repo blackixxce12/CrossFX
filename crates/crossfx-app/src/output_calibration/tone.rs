@@ -237,6 +237,16 @@ impl Wizard {
         self.tone_preview()
     }
 
+    /// What the page stands at plays again, after what is saved played in its place. A question is
+    /// then no louder than that, as the first one is; all its places move together.
+    pub(super) fn tone_returns(&mut self) -> Vec<Command> {
+        if self.tone.stage == ToneStage::Asking {
+            self.look_at_what_plays();
+            self.freeze_level(true);
+        }
+        self.tone_preview()
+    }
+
     fn answer_tone(&mut self, value: Option<f64>) -> Vec<Command> {
         let Some(balance) = self.tone.balance.as_mut() else {
             return Vec::new();

@@ -289,6 +289,23 @@ fn the_sound_gets_no_louder_when_the_questions_begin_or_the_music_becomes_known(
     assert!(play_music(&mut wizard, &mut now, 4).is_empty());
     let entry = previewed(&act(&mut wizard, ToneAction::Choose));
     assert!(stated(&entry) <= loud(&wizard, &pink) + 1e-3);
+
+    // The window hidden in the middle of a later question, and back: what is saved played meanwhile.
+    let (mut wizard, mut now) = open_with(quiet.clone());
+    act(&mut wizard, ToneAction::Open);
+    play_music(&mut wizard, &mut now, 5);
+    start_again(&mut wizard);
+    act(&mut wizard, ToneAction::Slide(0.5));
+    let entry = previewed(&act(&mut wizard, ToneAction::Choose));
+    assert!(stated(&entry) > loud(&wizard, &quiet.table[0]) + 0.5);
+    wizard.set_context(Context {
+        hidden: true,
+        ..quiet.clone()
+    });
+    wizard.interrupt();
+    wizard.set_context(quiet.clone());
+    let back = previewed(&wizard.tick(ProbeReport::default(), now));
+    assert!(stated(&back) <= loud(&wizard, &quiet.table[0]) + 1e-3);
 }
 
 /// "Hold to compare" goes by the music as it is known when it is first held, and letting go goes
@@ -457,7 +474,8 @@ fn an_interruption_gives_way_to_what_is_saved_and_loses_no_answer() {
             play_music(&mut wizard, &mut now, 1);
         }
         wizard.set_context(tuned());
-        assert_eq!(tick(&mut wizard), [Command::Preview(Some(there.clone()))]);
+        let back = previewed(&tick(&mut wizard));
+        assert_eq!(back.tone_filters, there.tone_filters);
         assert!(tick(&mut wizard).is_empty(), "once");
         let view = page(&wizard);
         assert_eq!((view.asked, view.value, view.touched), (1, -0.5, true));

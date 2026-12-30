@@ -40,7 +40,8 @@
 //! * a stated one ends: the stated loudness against the most the next can have, which is its gain
 //!   when it runs no filter, and the input's own loudness when it does;
 //! * otherwise (into a preview, to the next question or the result) the larger step of the two
-//!   measures, pink noise standing in where nothing is stated.
+//!   measures, pink noise standing in where nothing is stated. Out of filters nothing was stated of
+//!   it never gives any of `extra` back: on the music they may be quieter than on pink noise.
 //!
 //! The same design under another statement goes on playing as it is: only what is known of it
 //! changed. The headphone profile never states one.
@@ -428,7 +429,13 @@ impl Loud {
             (None, None) => pink,
             (Some(from), Some(stated)) if from == stated => 0.0,
             (Some(from), None) => from - if to.runs { 0.0 } else { to.pink_db },
-            (from, Some(stated)) => pink.min(from.unwrap_or(self.pink_db) - stated),
+            (Some(from), Some(stated)) => pink.min(from - stated),
+            // Filters nothing was stated of can be quieter on the music than on pink noise: what is
+            // still rising is not let off its rise on the word of a noise.
+            (None, Some(stated)) => {
+                let step = pink.min(self.pink_db - stated);
+                if self.runs { step.min(0.0) } else { step }
+            }
         }
     }
 }
@@ -1426,6 +1433,18 @@ mod tests {
         state(&mut stage, &bright, false, Some(-1.0));
         let step = pink_db(&dark) - pink_db(&bright);
         near(&stage, step.min(pink_db(&dark) + 1.0));
+        // And never by letting go of a rise under way: out of a question to what is saved, and
+        // back before the sound was up again.
+        let mut stage = playing(&bright, Some(-8.0));
+        state(&mut stage, &dark, false, None);
+        near(&stage, -8.0);
+        stage.process(&mut pink(24_000, 2, 6), 2);
+        let rising = stage.extra_db();
+        assert!((-7.0..-6.0).contains(&rising), "{rising}");
+        let lower = previewed(5.0, -14.0);
+        assert!(pink_db(&lower) < pink_db(&dark) - 3.0);
+        state(&mut stage, &lower, false, Some(-14.0));
+        near(&stage, rising);
         // Out of it: nothing is the input itself, another tuning may be as loud as that, and one
         // that rests is as loud as its gain.
         for way in 0..3 {
