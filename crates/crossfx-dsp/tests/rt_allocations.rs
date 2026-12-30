@@ -858,6 +858,77 @@ fn the_side_filters_and_a_tone_allocate_nothing() {
 }
 
 #[test]
+fn the_tuning_and_the_sweep_allocate_nothing() {
+    use crossfx_core::calibration::{
+        FilterKind, Position, ProbeSound, ProfileFilter, ProfileSpec, SweepSound,
+    };
+    use crossfx_dsp::correction::Designed;
+    use crossfx_dsp::probe::{Probe, ProbeKind};
+    let layout = [Some(Position::FrontLeft), Some(Position::FrontRight)];
+    let filters: Vec<ProfileFilter> = (0..20)
+        .map(|index| ProfileFilter {
+            kind: FilterKind::Peak,
+            fc: 40.0 * 1.35_f32.powi(index),
+            gain_db: if index % 2 == 0 { 2.0 } else { -3.0 },
+            q: 1.0,
+        })
+        .collect();
+    let spec = ProfileSpec::new(&filters, -3.0).expect("a valid profile");
+    let designed = Designed::for_rate(&spec, f64::from(FS));
+    let path = designed.design.expect("plays");
+    let mut engine = Engine::new(FS, 1_024, 2);
+    let mut probe = Probe::new(f64::from(FS));
+    probe.set_layout(None, Some((0, 1)));
+    let mut block = stereo_fixture(480);
+    let off = DspParams {
+        power: false,
+        ..DspParams::default()
+    };
+    let mut heard = 0.0_f32;
+    let n = allocations_on_a_fresh_thread(|| {
+        for step in 0..60 {
+            match step {
+                5 => engine.set_tuning_designed(Some(&spec), Some(&designed), false),
+                10 => engine.set_tuning_designed(Some(&spec), Some(&designed), true),
+                20 => engine.apply(&off),
+                30 => engine.apply(&DspParams::default()),
+                40 => engine.set_tuning_designed(None, None, false),
+                _ => {}
+            }
+            engine.process(&mut block, 2);
+        }
+        for (noise, round) in [(false, false), (true, false), (false, true), (true, true)] {
+            let sound = ProbeSound::Sweep(SweepSound {
+                low: 100,
+                high: 200,
+                falls: noise,
+                noise,
+                round,
+            });
+            // Armed over the sweep before it, which fades out under the new one's lead.
+            if let Some(kind) = ProbeKind::of(sound, &layout) {
+                probe.arm(kind, &[1.0; 8]);
+            }
+            for index in 0..40 {
+                if index == 20 {
+                    probe.set_path(Some(&path), Some(&path));
+                }
+                if index == 30 {
+                    probe.set_path(None, None);
+                }
+                block.fill(0.0);
+                probe.process(&mut block, 2);
+                heard = block.iter().fold(heard, |most, x| most.max(x.abs()));
+            }
+        }
+        probe.stop();
+        probe.process(&mut block, 2);
+    });
+    assert_eq!(n, 0);
+    assert!(heard > 1e-3, "{heard}");
+}
+
+#[test]
 fn the_measurements_signals_allocate_nothing() {
     use Position::{FrontLeft, FrontRight, Lfe};
     use crossfx_core::calibration::{MeasureKind, Position, ProbeSound, TIMING_GROUP};
