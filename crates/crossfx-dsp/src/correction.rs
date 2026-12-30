@@ -340,7 +340,7 @@ fn highest_response_db(design: &Design, rate: f64) -> f64 {
 }
 
 /// `|H|²` of BS.1770's K-weighting at `frequency` (its 48 kHz coefficients).
-fn k_weight(frequency: f64) -> f64 {
+pub(crate) fn k_weight(frequency: f64) -> f64 {
     let shelf = Coeffs {
         b0: 1.535_124_859_586_97,
         b1: -2.691_696_189_406_38,

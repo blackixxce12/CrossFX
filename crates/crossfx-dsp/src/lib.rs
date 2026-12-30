@@ -27,6 +27,7 @@ pub mod soft_stop;
 pub mod speakers;
 pub mod spectrum;
 pub mod subwoofer;
+pub mod tuning;
 
 pub use biquad::{BiquadCoeffs, Real, Section, cascade_db, magnitude};
 pub use effects::{Chain, Effect};
