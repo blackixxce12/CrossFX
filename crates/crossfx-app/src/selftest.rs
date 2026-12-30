@@ -1474,6 +1474,20 @@ fn output_calibrations_check(table: &[crossfx_core::calibration::OutputCalibrati
             }
             Ok(None | Some(Ok(()))) => {}
         }
+        // Nor of the tuning by ear, which says as much of a person.
+        for (part, name_of) in [
+            (entry.sweep_part(), "sweep"),
+            (entry.tone_part(), "tonal balance"),
+        ] {
+            if part.is_err() {
+                return Check::fail(NAME, format!("{name}: the {name_of} is off"));
+            }
+        }
+        if let Some(tuning) = entry.tuning_spec()
+            && crossfx_dsp::correction::verify(&tuning).is_err()
+        {
+            return Check::fail(NAME, format!("{name}: the tuning by ear cannot be played"));
+        }
         match entry.response_spec() {
             Err(reason) => {
                 return Check::fail(
@@ -3812,6 +3826,32 @@ pub(crate) mod tests {
         let check = output_calibrations_check(&[deaf]);
         assert_eq!(check.status, Status::Fail);
         assert_eq!(check.detail, "dev: the hearing part is off");
+        // The tuning by ear: each part, and both together, and never a number of them.
+        let mut tuned = good.clone();
+        tuned.sweep_on = true;
+        tuned.sweep_filters = vec!["PK 6200 3 5".to_owned()];
+        tuned.tone_on = true;
+        tuned.tone_filters = vec!["LSC 45 5 0.7".to_owned()];
+        assert_eq!(
+            output_calibrations_check(std::slice::from_ref(&tuned)).status,
+            Status::Ok
+        );
+        for (sweep, tone, detail) in [
+            ("PK 6200 -33 5", "LSC 45 5 0.7", "dev: the sweep is off"),
+            ("PK 6200 3 5", "LSC 45", "dev: the tonal balance is off"),
+        ] {
+            tuned.sweep_filters = vec![sweep.to_owned()];
+            tuned.tone_filters = vec![tone.to_owned()];
+            let check = output_calibrations_check(std::slice::from_ref(&tuned));
+            assert_eq!(
+                (check.status, check.detail.as_str()),
+                (Status::Fail, detail)
+            );
+        }
+        tuned.sweep_filters = vec!["PK 60 9 1".to_owned()];
+        tuned.tone_filters = vec!["PK 60 9 1".to_owned()];
+        let check = output_calibrations_check(&[tuned]);
+        assert_eq!(check.detail, "dev: the tuning by ear cannot be played");
         sides.response_right = vec!["PK 1000 3 1".to_owned(); 6];
         let check = output_calibrations_check(&[sides]);
         assert_eq!(check.status, Status::Fail, "18 dB in one place");
