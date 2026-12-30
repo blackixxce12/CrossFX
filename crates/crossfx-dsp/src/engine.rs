@@ -760,9 +760,9 @@ impl Engine {
         if buffer.iter().any(|sample| !sample.is_finite()) {
             buffer.fill(0.0);
             self.reset();
-            // A profile comes back over 300 ms rather than at once (design §3.2).
+            // A profile comes back over 300 ms rather than at once (design §3.2), and what the
+            // tuning behind it plays with it: a second fade would multiply the first.
             self.correction.recover();
-            self.tuning.recover();
         }
     }
 
@@ -2800,6 +2800,38 @@ mod tests {
                     block.iter().all(|s| s.is_finite()),
                     "{bad:?} was still poisoning the chain 200 blocks later"
                 );
+            }
+        }
+    }
+
+    /// The fade back in after a failure is one stage's, with or without a tuning: the tuning's
+    /// behind it does not square it.
+    #[test]
+    fn the_sound_comes_back_after_a_failure_as_one_stage_brings_it_back() {
+        let mut engine = Engine::new(48_000.0, 4096, 2);
+        // With the power off the gain is all that is behind the two stages.
+        engine.apply(&DspParams {
+            power: false,
+            master_gain_db: 6.0,
+            ..DspParams::default()
+        });
+        let mut steady = tone(4096, 2, 0.1);
+        engine.process(&mut steady, 2);
+        let gain = peak_of(&steady) / 0.1;
+        assert!(gain > 1.5, "{gain}");
+        // Finite as it comes in, and too large for a gain.
+        let mut bad = vec![f32::MAX; 512 * 2];
+        engine.process(&mut bad, 2);
+        assert!(bad.iter().all(|&sample| sample == 0.0));
+
+        let mut alone = Correction::new(48_000.0);
+        alone.recover();
+        for _ in 0..4 {
+            let (mut heard, mut meant) = (tone(4096, 2, 0.1), tone(4096, 2, 0.1));
+            engine.process(&mut heard, 2);
+            alone.process(&mut meant, 2);
+            for (heard, meant) in heard.iter().zip(&meant) {
+                assert!((heard - meant * gain).abs() < 1e-4, "{heard} {meant}");
             }
         }
     }
