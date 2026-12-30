@@ -616,8 +616,14 @@ fn result(page: &mut Page<'_, '_>, view: &SweepView) {
     if view.marks.iter().all(|mark| mark.refused.is_some()) {
         page.words(&tr(NOTHING_CHANGED), 2.0);
         other_way(page, view);
-        let close = tr("Close");
-        page.footer(&[], &[(close.as_str(), act(SweepAction::Back), true)]);
+        let (remove, close) = (tr(REMOVE), tr("Close"));
+        // Closing brings back what is saved, which may be just what was dropped here.
+        let left: &[(&str, OcAction, bool)] = if view.saved {
+            &[(remove.as_str(), act(SweepAction::Remove), true)]
+        } else {
+            &[]
+        };
+        page.footer(left, &[(close.as_str(), act(SweepAction::Back), true)]);
         return;
     }
     by_ear::graph(page, &view.curve, &tr(SWEEP));
@@ -1020,7 +1026,7 @@ mod tests {
                 ],
             ),
             ("nothing marked", vec![Again, Back, NextMark]),
-            ("nothing found", vec![Again, Back]),
+            ("nothing found", vec![Again, Remove, Back]),
             ("result", vec![Compare(true), Again, Back, Save]),
         ] {
             let reached = by_keyboard(&window(stage(name)));
@@ -1029,6 +1035,34 @@ mod tests {
             }
             assert_eq!(reached.contains(&OcAction::Stop), name == "playing");
         }
+    }
+
+    /// With every place dropped or refused there is nothing to save, and what is saved can go.
+    #[test]
+    fn an_empty_result_offers_to_remove_what_is_saved_and_only_that() {
+        let empty = stage("nothing found");
+        let refused = SweepView {
+            marks: vec![SweepMark {
+                refused: Some(tr(SWEEP_DIPS)),
+                ..SweepMark::default()
+            }],
+            ..empty.clone()
+        };
+        for page in [empty, refused] {
+            let remove = [act(SweepAction::Remove)];
+            assert_eq!(click(&window(page.clone()), REMOVE), remove);
+            let unsaved = SweepView {
+                saved: false,
+                ..page
+            };
+            let (_, texts) = frame(&test_context(), &window(unsaved), Vec::new());
+            assert!(texts.iter().all(|(text, _)| text != REMOVE));
+        }
+        let (_, texts) = frame(&test_context(), &window(stage("result")), Vec::new());
+        assert!(
+            texts.iter().all(|(text, _)| text != REMOVE),
+            "Save is there"
+        );
     }
 
     #[test]

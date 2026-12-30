@@ -303,6 +303,39 @@ fn a_saved_sweep_comes_back_as_its_marks_and_the_balance_stays() {
     assert!(wizard.draft.sweep_filters.is_empty());
 }
 
+/// Every place dropped, the saved ones among them: closing keeps what is saved, and Remove on the
+/// result takes it out and nothing else.
+#[test]
+fn a_saved_sweep_goes_from_a_result_with_every_place_dropped() {
+    for remove in [false, true] {
+        let (mut wizard, mut now) = open_with(with_table(full_entry()));
+        let first = start(&mut wizard, now);
+        play_through(&mut wizard, &first, &mut now, &[PEAK], f64::MAX);
+        assert_eq!(page(&wizard).marks.len(), 2);
+        for _ in 0..2 {
+            act(&mut wizard, SweepAction::Drop, now);
+        }
+        act(&mut wizard, SweepAction::NextMark, now);
+        let view = page(&wizard);
+        assert!(view.stage == SweepStage::Result && view.marks.is_empty() && view.saved);
+        assert!(act(&mut wizard, SweepAction::Save, now).is_empty());
+        if !remove {
+            let commands = act(&mut wizard, SweepAction::Back, now);
+            assert_eq!(commands, [Command::Preview(None)]);
+            assert_eq!(wizard.saved, Some(full_entry()));
+            continue;
+        }
+        let commands = act(&mut wizard, SweepAction::Remove, now);
+        let mut expected = full_entry();
+        expected.sweep_on = false;
+        expected.sweep_filters.clear();
+        assert_eq!(saved(&commands), expected);
+        assert_eq!(commands.last(), Some(&Command::Preview(None)));
+        assert_eq!(wizard.page(), OcPage::Start);
+        assert_eq!(wizard.view().sweep_switch, None);
+    }
+}
+
 #[test]
 fn a_sweep_alone_removed_takes_its_entry_along() {
     let mut entry = OutputCalibration::new(DEVICE, "");

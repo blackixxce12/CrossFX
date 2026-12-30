@@ -401,12 +401,20 @@ fn who_hears_no_difference_is_left_with_nothing_to_save() {
     let view = page(&wizard);
     assert_eq!(view.stage, ToneStage::Result);
     assert!(view.curve.is_empty());
-    assert!(act(&mut wizard, ToneAction::Save).is_empty());
-    act(&mut wizard, ToneAction::Back);
+    assert!(view.saved && act(&mut wizard, ToneAction::Save).is_empty());
+    let mut closed = wizard.clone();
+    act(&mut closed, ToneAction::Back);
     assert_eq!(
-        wizard.saved.as_ref().expect("kept").tone_filters,
+        closed.saved.as_ref().expect("kept").tone_filters,
         ["PK 400 5 0.7"]
     );
+    // But the balance that is saved can go from here, and it alone.
+    let mut expected = tuned().table[0].clone();
+    expected.tone_on = false;
+    expected.tone_filters.clear();
+    let commands = act(&mut wizard, ToneAction::Remove);
+    assert_eq!(saved(&commands), expected);
+    assert_eq!(wizard.page(), OcPage::Start);
 }
 
 /// The window hidden, the power, the mode, the mute: what is saved plays, the answers stay, and

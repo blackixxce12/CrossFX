@@ -303,16 +303,19 @@ fn ends(page: &mut Page<'_, '_>, view: &ToneView, region: &str) -> egui::Id {
 
 fn result(page: &mut Page<'_, '_>, view: &ToneView) {
     page.heading(&tr(TONAL_BALANCE));
-    let undo = tr(TONE_UNDO);
-    let left: &[(&str, OcAction, bool)] = if view.can_undo {
-        &[(undo.as_str(), act(ToneAction::Undo), true)]
-    } else {
-        &[]
-    };
+    let (undo, remove) = (tr(TONE_UNDO), tr(REMOVE));
+    let mut left = Vec::new();
+    if view.can_undo {
+        left.push((undo.as_str(), act(ToneAction::Undo), true));
+    }
     if by_ear::is_flat(&view.curve) {
         page.words(&tr(NOTHING_CHANGED), 2.0);
+        // Closing brings back the balance that is saved.
+        if view.saved {
+            left.push((remove.as_str(), act(ToneAction::Remove), true));
+        }
         let close = tr("Close");
-        page.footer(left, &[(close.as_str(), act(ToneAction::Back), true)]);
+        page.footer(&left, &[(close.as_str(), act(ToneAction::Back), true)]);
         return;
     }
     by_ear::graph(page, &view.curve, &tr(TONAL_BALANCE));
@@ -325,7 +328,7 @@ fn result(page: &mut Page<'_, '_>, view: &ToneView) {
     by_ear::compare(page, view.comparing, |held| act(ToneAction::Compare(held)));
     let (cancel, save) = (tr("Cancel"), tr("Save"));
     page.footer(
-        left,
+        &left,
         &[
             (cancel.as_str(), act(ToneAction::Back), true),
             (save.as_str(), act(ToneAction::Save), true),
@@ -525,12 +528,29 @@ mod tests {
             ("speakers", vec![Listen(Listener::SeparateSpeakers), Back]),
             ("asking", vec![Choose, Same, Undo, Finish, Back]),
             ("result", vec![Compare(true), Undo, Back, Save]),
-            ("nothing", vec![Undo, Back]),
+            ("nothing", vec![Undo, Remove, Back]),
         ] {
             let reached = by_keyboard(&window(stage(name)));
             for action in wanted {
                 assert!(reached.contains(&act(action)), "{name}: {action:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_flat_result_offers_to_remove_the_balance_that_is_saved_and_only_that() {
+        for (name, saved, offered) in [
+            ("nothing", true, true),
+            ("nothing", false, false),
+            ("result", true, false),
+        ] {
+            let page = ToneView {
+                saved,
+                ..stage(name)
+            };
+            let (_, texts) = frame(&test_context(), &window(page), Vec::new());
+            let shown = texts.iter().any(|(text, _)| text == REMOVE);
+            assert_eq!(shown, offered, "{name} {saved}");
         }
     }
 

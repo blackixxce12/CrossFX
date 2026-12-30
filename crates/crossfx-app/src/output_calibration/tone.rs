@@ -202,7 +202,7 @@ impl Wizard {
                     self.leave_tone(&mut commands);
                 }
             }
-            (ToneAction::Remove, ToneStage::Intro) => {
+            (ToneAction::Remove, ToneStage::Intro | ToneStage::Result) => {
                 self.remove_part(Part::Tone, &mut commands);
                 self.leave_tone(&mut commands);
             }

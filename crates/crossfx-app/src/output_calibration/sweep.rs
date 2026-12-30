@@ -186,7 +186,7 @@ impl Wizard {
                 }
             }
             (SweepAction::Save, SweepStage::Result) => self.save_sweep(&mut commands),
-            (SweepAction::Remove, SweepStage::Intro) => {
+            (SweepAction::Remove, SweepStage::Intro | SweepStage::Result) => {
                 self.remove_part(Part::Sweep, &mut commands);
                 self.leave_sweep(&mut commands);
             }
