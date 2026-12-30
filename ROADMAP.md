@@ -246,6 +246,21 @@ freeze when the main window covers the second one, and
 [#9296](https://github.com/emilk/egui/issues/9296), an empty window left after closing. Until this
 works, the dialogs stay inside the main window there.
 
+### Tuning by ear, closer to unveil-eq
+
+The sweep and the tonal balance of 1.3.5 follow [unveil-eq](https://github.com/EduardR02/unveil-eq),
+and leave two things of it out:
+
+- **A few more comparisons at the end of the tonal balance**, offered once the questions are over and
+  never required. They go back to what the answers left least certain and are weighed together with
+  all of them, rather than one after another.
+- **A strength for every place of the sweep.** Now one slider at the end holds for all of them, at 70 %
+  to begin with. Each place would start from a strength of its own, by its width, its frequency and
+  whether it is raised or cut, and could be set by itself over music.
+
+Both come after people have used 1.3.5: how loud the sweep is, and how well its marks meet what was
+heard, over Bluetooth too, is looked at first.
+
 ### A microphone calibration that hears more of the voice
 
 A plan, not a promise. The first part, a low cut that looks at the pitch of the voice, came with
