@@ -55,6 +55,19 @@ const TRANSLATING_CRATES: [&str; 1] = ["../crossfx-audio/src"];
 /// `every_label_a_core_enum_hands_to_tr_is_translated_in_every_language`, and `tip` — one of
 /// the equalizer's band tooltips — through the string table the scan gathers whole.
 const INDIRECT_CALLS: &[(&str, &[&str])] = &[
+    // The tuning by ear: why a place of the sweep is not raised (`output_calibration/sweep.rs`
+    // of the app) and the name of the page's kind (`output_calibration/by_ear.rs`).
+    (
+        "match refusal { Refusal::Null => SWEEP_DIPS, Refusal::Edge => SWEEP_EDGE, }",
+        &[
+            "Deep, narrow dips are not raised: that would only strain the headphones.",
+            "The tone fades away at the top here, so it is not raised.",
+        ],
+    ),
+    (
+        "match self { Self::Sweep => SWEEP, Self::Tone => TONAL_BALANCE, }",
+        &["Sweep", "Tonal balance"],
+    ),
     // `SettingsTab::nav_label` and `pane_title` in `dialogs/settings.rs`.
     (
         "tab.nav_label()",
@@ -1331,6 +1344,12 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Subwoofer…",
     "Sites",
     "Options…",
+    // The tuning by ear (1.3.5): "Sweep" is the audio word in several languages, "Bass" the
+    // Norwegian and Indonesian one too, and "Treble" the Indonesian one.
+    "Sweep",
+    "Sweep…",
+    "Bass",
+    "Treble",
 ];
 
 #[test]
