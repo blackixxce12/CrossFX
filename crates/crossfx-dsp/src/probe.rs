@@ -195,8 +195,9 @@ impl Glide {
             if sweep.noise {
                 self.g = (PI * hz / rate).tan();
                 // White noise of variance 1/3 through two equal band-passes: what is left of it is
-                // the share of the band they let through.
-                let through = PI * hz / (4.0 * GLIDE_Q);
+                // the share of the band they let through. The bilinear transform narrows that band
+                // towards half the rate, by sin(w)/w.
+                let through = rate * (TAU * hz / rate).sin() / (8.0 * GLIDE_Q);
                 self.level = (3.0 * 0.5 * rate / through).sqrt();
             }
         }
