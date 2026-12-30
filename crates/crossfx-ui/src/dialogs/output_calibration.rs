@@ -20,18 +20,23 @@
 //! application stops a sound that plays with it, and closes the window with a second one. Every
 //! control carries its name for a screen reader.
 
+mod by_ear;
 pub mod catalogue;
 pub mod hearing;
 pub mod mic_file;
 pub mod subwoofer;
+pub mod sweep;
 #[cfg(test)]
 mod testing;
+pub mod tone;
 
 pub use catalogue::{CatalogueAction, CatalogueView, Query};
 pub use hearing::{HearingAction, HearingEar, HearingHint, HearingStage, HearingView};
 pub use mic_file::{FullRangeResult, FullRangeView, MicFileAction, MicFileInfo, MicFileView};
 use subwoofer::{SUB_BLUETOOTH, SUB_NO_CHANNEL, SUB_WEAK_BASS};
 pub use subwoofer::{SubwooferAction, SubwooferResult, SubwooferView};
+pub use sweep::{SweepAction, SweepHeard, SweepMark, SweepStage, SweepView};
+pub use tone::{ToneAction, ToneRegion, ToneStage, ToneView};
 
 use super::{
     DialogChrome, DialogResponse, TextButton, draw_truncated, draw_wrapped, normal_font, small_font,
@@ -156,11 +161,15 @@ pub const SWITCH_DELAY: &str = "Speaker delay";
 pub const SWITCH_ROOM: &str = "Room correction";
 /// The ways to the pages of 1.3.0, each shown once the application offers its page ([`Offers`]).
 pub const OPEN_HEARING: &str = "Hearing check…";
+pub const OPEN_SWEEP: &str = "Sweep…";
+pub const OPEN_TONE: &str = "Tonal balance…";
 pub const OPEN_MIC_FILE: &str = "Microphone file…";
 pub const OPEN_CATALOGUE: &str = "Find your headphones…";
 pub const OPEN_SUBWOOFER: &str = "Subwoofer…";
 /// The switches of what those pages save.
 pub const HEARING_CHECK: &str = "Hearing check";
+pub const SWEEP: &str = "Sweep";
+pub const TONAL_BALANCE: &str = "Tonal balance";
 pub const FULL_RANGE: &str = "Full-range correction";
 pub const NO_DELAYS_HEADPHONES: &str = "Speaker timing does not apply to headphones.";
 pub const DELAY_HINT: &str = "The farthest speaker needs no delay. Delay the nearer ones.";
@@ -303,6 +312,10 @@ pub enum OcPage {
     Catalogue,
     /// The subwoofer's alignment ([`subwoofer`]), opened from the measurement page.
     Subwoofer,
+    /// The sweep ([`sweep`]), opened from the start page.
+    Sweep,
+    /// The tonal balance ([`tone`]), opened from the start page.
+    Tone,
 }
 
 /// Which of the pages with a file of their own the window leads to. A way to a page that is not
@@ -313,6 +326,8 @@ pub struct Offers {
     pub mic_file: bool,
     pub catalogue: bool,
     pub subwoofer: bool,
+    /// The tuning by ear: the sweep and the tonal balance.
+    pub tuning: bool,
 }
 
 /// The stage of the microphone measurement page (K5).
@@ -448,11 +463,16 @@ pub struct OutputCalibrationView {
     /// The switches of a saved hearing check and of a saved full-range response.
     pub hearing_switch: Option<bool>,
     pub response_switch: Option<bool>,
+    /// The switches of a saved sweep and of a saved tonal balance.
+    pub sweep_switch: Option<bool>,
+    pub tone_switch: Option<bool>,
     /// Each of them on its own page, `None` on the others.
     pub hearing_page: Option<HearingView>,
     pub mic_file_page: Option<MicFileView>,
     pub catalogue_page: Option<CatalogueView>,
     pub subwoofer_page: Option<SubwooferView>,
+    pub sweep_page: Option<SweepView>,
+    pub tone_page: Option<ToneView>,
 }
 
 /// One channel's row on the manual delay page.
@@ -642,13 +662,19 @@ pub enum OcAction {
     MicFile(MicFileAction),
     Catalogue(CatalogueAction),
     Subwoofer(SubwooferAction),
+    Sweep(SweepAction),
+    Tone(ToneAction),
 }
 
-/// What lets go of the buttons "Hold to compare", on whichever page there is one, for a window that
-/// will not hear of the pointer or the key coming up. Nothing where none is held.
-pub const LET_GO: [OcAction; 2] = [
+/// What lets go of the buttons that are held, "Hold to compare" and the sweep's two, on whichever
+/// page there is one, for a window that will not hear of the pointer or the key coming up. Nothing
+/// where none is held.
+pub const LET_GO: [OcAction; 5] = [
     OcAction::Compare(false),
     OcAction::Hearing(HearingAction::Compare(false)),
+    OcAction::Sweep(SweepAction::Release),
+    OcAction::Sweep(SweepAction::Compare(false)),
+    OcAction::Tone(ToneAction::Compare(false)),
 ];
 
 /// Where things are, in points.
@@ -750,6 +776,12 @@ impl<'a> OutputCalibrationDialog<'a> {
             OcPage::Subwoofer => {
                 subwoofer::draw(&mut page, &view.subwoofer_page.clone().unwrap_or_default());
             }
+            OcPage::Sweep => {
+                sweep::draw(&mut page, &view.sweep_page.clone().unwrap_or_default());
+            }
+            OcPage::Tone => {
+                tone::draw(&mut page, &view.tone_page.clone().unwrap_or_default());
+            }
         }
         // What a page draws keeps above its message and buttons, eight channels and all.
         #[cfg(test)]
@@ -766,6 +798,12 @@ impl<'a> OutputCalibrationDialog<'a> {
             .then(|| tr(SAME_FOR_HEADPHONES));
         if let Some(message) = view.message.as_ref().or(socket.as_ref()) {
             page.message(message);
+        }
+        // The page went while one of the sweep's buttons was held: the release is still owed.
+        if view.page != OcPage::Sweep
+            && let Some(release) = sweep::left(ui, id.with(OcPage::Sweep))
+        {
+            response.push(release);
         }
         let typing = ui.ctx().text_edit_focused();
         ui.data_mut(|data| data.insert_temp(typing_id, typing));
@@ -899,7 +937,12 @@ impl Page<'_, '_> {
 
     /// Buttons in a row from the left of the next row, each as wide as its label.
     fn button_row(&mut self, buttons: &[(&str, OcAction, bool)]) {
-        let row = self.row(layout::BUTTON_HEIGHT);
+        self.button_row_of(layout::BUTTON_HEIGHT, buttons);
+    }
+
+    /// [`Self::button_row`] in a row `height` high.
+    fn button_row_of(&mut self, height: f32, buttons: &[(&str, OcAction, bool)]) {
+        let row = self.row(height);
         let mut x = row.left();
         for (label, action, enabled) in buttons {
             let width = self
@@ -1058,38 +1101,53 @@ impl Page<'_, '_> {
 
 fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     page.heading(&tr(TITLE));
-    // With every part saved the switches are more rows than the page was made for: they then stand
-    // closer, so that the notes under them keep above the message.
-    let switches = [
-        view.channel_check,
-        view.profile,
-        view.hearing_switch,
-        view.delay_switch,
-        view.room_switch,
-        view.response_switch,
-    ];
-    let closer = if switches.iter().flatten().count() > 4 {
-        layout::GAP / 2.0
-    } else {
-        0.0
-    };
+    let count = |switches: &[Option<bool>]| switches.iter().flatten().count();
+    // The two of the tuning by ear share a row.
+    let tuned = view.sweep_switch.or(view.tone_switch);
+    let above = [view.channel_check, view.profile, view.hearing_switch, tuned];
+    let timed = [view.delay_switch, view.room_switch, view.response_switch];
+    let rows = start_rows(page, view, count(&above), count(&timed));
+    let closer = rows.closer;
     match &view.saved {
         Some(saved) => page.words(saved, 1.0),
         None if view.saved_off => page.words(&tr(SAVED_OFF), 2.0),
         None => page.words(&tr(NOTHING_SAVED), 1.0),
     }
     if let Some(on) = view.channel_check {
-        page.tick(&tr(CHANNEL_CHECK), on, OcAction::ChannelCheck);
+        let rect = page.row(rows.tick);
+        page.tick_at(rect, &tr(CHANNEL_CHECK), on, OcAction::ChannelCheck, true);
         page.y -= closer;
     }
     if let Some(on) = view.profile {
-        page.tick(&tr(HEADPHONE_PROFILE), on, OcAction::Profile);
+        let rect = page.row(rows.tick);
+        page.tick_at(rect, &tr(HEADPHONE_PROFILE), on, OcAction::Profile, true);
         page.y -= closer;
     }
     if let Some(on) = view.hearing_switch {
-        page.tick(&tr(HEARING_CHECK), on, |on| {
-            OcAction::Hearing(HearingAction::On(on))
-        });
+        let rect = page.row(rows.tick);
+        let action = |on| OcAction::Hearing(HearingAction::On(on));
+        page.tick_at(rect, &tr(HEARING_CHECK), on, action, true);
+        page.y -= closer;
+    }
+    if view.sweep_switch.is_some() || view.tone_switch.is_some() {
+        // Side by side: both names are short.
+        let row = page.row(rows.tick);
+        let half = (row.width() - layout::GAP) / 2.0;
+        if let Some(on) = view.sweep_switch {
+            let rect = Rect::from_min_size(row.min, vec2(half, row.height()));
+            let action = |on| OcAction::Sweep(SweepAction::On(on));
+            page.tick_at(rect, &tr(SWEEP), on, action, true);
+        }
+        if let Some(on) = view.tone_switch {
+            let left = if view.sweep_switch.is_some() {
+                row.right() - half
+            } else {
+                row.left()
+            };
+            let rect = Rect::from_min_size(pos2(left, row.top()), vec2(half, row.height()));
+            let action = |on| OcAction::Tone(ToneAction::On(on));
+            page.tick_at(rect, &tr(TONAL_BALANCE), on, action, true);
+        }
         page.y -= closer;
     }
     let (open_profile, open_hearing) = (tr(OPEN_PROFILE), tr(OPEN_HEARING));
@@ -1101,24 +1159,46 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
             true,
         ));
     }
-    page.button_row(&opens);
+    page.button_row_of(rows.button, &opens);
+    page.y -= rows.buttons_closer;
+    if view.offers.tuning {
+        let (open_sweep, open_tone) = (tr(OPEN_SWEEP), tr(OPEN_TONE));
+        page.button_row_of(
+            rows.button,
+            &[
+                (
+                    open_sweep.as_str(),
+                    OcAction::Sweep(SweepAction::Open),
+                    true,
+                ),
+                (open_tone.as_str(), OcAction::Tone(ToneAction::Open), true),
+            ],
+        );
+        page.y -= rows.buttons_closer;
+    }
     if view.timing_only_headphones {
         page.words(&tr(NO_DELAYS_HEADPHONES), 1.0);
     } else if view.timing_room {
-        page.small_line(&tr(TIMING_ROOM), FxColor::HighlightedText, 18.0);
+        if rows.timing_line {
+            page.small_line(&tr(TIMING_ROOM), FxColor::HighlightedText, 18.0);
+        }
         let (delay_label, measure_label) = (tr(OPEN_DELAYS), tr(MEASURE_MIC));
-        page.button_row(&[
-            (
-                delay_label.as_str(),
-                OcAction::OpenDelays,
-                view.timing_editable,
-            ),
-            (
-                measure_label.as_str(),
-                OcAction::OpenMeasure,
-                view.measure_open && view.timing_editable,
-            ),
-        ]);
+        page.button_row_of(
+            rows.button,
+            &[
+                (
+                    delay_label.as_str(),
+                    OcAction::OpenDelays,
+                    view.timing_editable,
+                ),
+                (
+                    measure_label.as_str(),
+                    OcAction::OpenMeasure,
+                    view.measure_open && view.timing_editable,
+                ),
+            ],
+        );
+        page.y -= rows.buttons_closer;
         if view.delay_switch.is_some()
             || view.room_switch.is_some()
             || view.response_switch.is_some()
@@ -1126,7 +1206,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
             // Full-width rows: translated switch captions in the longer languages do not fit a
             // half-width tick beside another one.
             if let Some(on) = view.delay_switch {
-                let rect = page.row(22.0);
+                let rect = page.row(rows.timing_tick);
                 page.tick_at(
                     rect,
                     &tr(SWITCH_DELAY),
@@ -1137,7 +1217,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                 page.y -= closer;
             }
             if let Some(on) = view.room_switch {
-                let rect = page.row(22.0);
+                let rect = page.row(rows.timing_tick);
                 page.tick_at(
                     rect,
                     &tr(SWITCH_ROOM),
@@ -1148,7 +1228,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
                 page.y -= closer;
             }
             if let Some(on) = view.response_switch {
-                let rect = page.row(22.0);
+                let rect = page.row(rows.timing_tick);
                 page.tick_at(
                     rect,
                     &tr(FULL_RANGE),
@@ -1197,6 +1277,80 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
             (begin.as_str(), OcAction::Begin, view.can_next),
         ],
     );
+}
+
+/// How tightly the rows of the start page stand.
+struct StartRows {
+    /// How much closer than usual a row stands to the one before.
+    closer: f32,
+    /// The same for the rows of buttons, which keep their distance on a page without the tuning by
+    /// ear.
+    buttons_closer: f32,
+    tick: f32,
+    timing_tick: f32,
+    button: f32,
+    /// The timing block has its line over it.
+    timing_line: bool,
+}
+
+/// The rows of the start page, which has `ticks` rows of switches above its buttons and `timed` in
+/// the timing block.
+///
+/// With every part saved they are more than the page was made for. They then close up and get
+/// lower by as much as keeps the notes under them above the message, and the timing block, whose
+/// switches and buttons name themselves, does without its line if that is not enough.
+fn start_rows(
+    page: &Page<'_, '_>,
+    view: &OutputCalibrationView,
+    ticks: usize,
+    timed: usize,
+) -> StartRows {
+    let mut rows = StartRows {
+        closer: if ticks + timed > 4 {
+            layout::GAP / 2.0
+        } else {
+            0.0
+        },
+        buttons_closer: 0.0,
+        tick: layout::ROW - 6.0,
+        timing_tick: 22.0,
+        button: layout::BUTTON_HEIGHT,
+        timing_line: true,
+    };
+    if !view.offers.tuning && view.sweep_switch.is_none() && view.tone_switch.is_none() {
+        return rows;
+    }
+    let pitch = |height: f32, count: usize| (height + layout::GAP) * count as f32;
+    let saved = if view.saved.is_none() && view.saved_off {
+        36.0
+    } else {
+        18.0
+    };
+    let timing = view.timing_room && !view.timing_only_headphones;
+    let timed = if timing { timed } else { 0 };
+    let buttons = 1 + usize::from(view.offers.tuning) + usize::from(timing);
+    let needed = pitch(saved, 1)
+        + pitch(rows.tick, ticks)
+        + pitch(rows.timing_tick, timed)
+        + pitch(rows.button, buttons)
+        + pitch(18.0, usize::from(timing || view.timing_only_headphones))
+        + pitch(36.0, view.notes.len());
+    // The most there is to give: gaps down to a point, and what the words can do without.
+    let (gap, tick, timing_tick, button) = (layout::GAP - 1.0, 4.0, 2.0, 4.0);
+    let most = gap * (ticks + timed + buttons) as f32
+        + tick * ticks as f32
+        + timing_tick * timed as f32
+        + button * buttons as f32;
+    let room = page.buttons_top() - layout::MESSAGE_HEIGHT - page.y;
+    let share = (needed - room) / most;
+    rows.timing_line = share <= 1.0;
+    let share = share.clamp(0.0, 1.0);
+    rows.closer = gap * share;
+    rows.buttons_closer = rows.closer;
+    rows.tick -= tick * share;
+    rows.timing_tick -= timing_tick * share;
+    rows.button -= button * share;
+    rows
 }
 
 fn listening(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
@@ -2258,17 +2412,22 @@ pub(super) mod tests {
                 mic_file: true,
                 catalogue: true,
                 subwoofer: true,
+                tuning: true,
             },
             hearing_switch: Some(true),
             response_switch: Some(true),
+            sweep_switch: Some(true),
+            tone_switch: Some(false),
             hearing_page: None,
             mic_file_page: None,
             catalogue_page: None,
             subwoofer_page: None,
+            sweep_page: None,
+            tone_page: None,
         }
     }
 
-    const PAGES: [OcPage; 13] = [
+    const PAGES: [OcPage; 15] = [
         OcPage::Start,
         OcPage::Listening,
         OcPage::Sides,
@@ -2282,6 +2441,8 @@ pub(super) mod tests {
         OcPage::MicFile,
         OcPage::Catalogue,
         OcPage::Subwoofer,
+        OcPage::Sweep,
+        OcPage::Tone,
     ];
 
     #[test]
@@ -2610,6 +2771,47 @@ pub(super) mod tests {
         draw(&middle, &mut assets);
     }
 
+    /// The start page with every part saved, two notes and either way of saying that they are off
+    /// keeps above its message (drawing it checks that), with the timing block's line or without;
+    /// and its switches and buttons of the tuning by ear say what they are.
+    #[test]
+    fn the_start_page_has_room_for_every_part_and_leads_to_the_tuning_by_ear() {
+        use super::testing::click;
+        let full = sample(OcPage::Start);
+        for (label, action) in [
+            (OPEN_SWEEP, OcAction::Sweep(SweepAction::Open)),
+            (OPEN_TONE, OcAction::Tone(ToneAction::Open)),
+            (SWEEP, OcAction::Sweep(SweepAction::On(false))),
+            (TONAL_BALANCE, OcAction::Tone(ToneAction::On(true))),
+            (OPEN_HEARING, OcAction::Hearing(HearingAction::Open)),
+            (SWITCH_ROOM, OcAction::RoomOn(false)),
+        ] {
+            assert_eq!(click(&full, label), [action], "{label}");
+        }
+        let mut crowded = full.clone();
+        crowded.notes.push(ORIGINAL_SOUND.to_owned());
+        click(&crowded, OPEN_TONE);
+        crowded.notes.pop();
+        crowded.saved = None;
+        crowded.saved_off = true;
+        click(&crowded, OPEN_TONE);
+        // One of the two alone, and neither offered.
+        let mut one = full.clone();
+        one.sweep_switch = None;
+        assert_eq!(
+            click(&one, TONAL_BALANCE),
+            [OcAction::Tone(ToneAction::On(true))]
+        );
+        one.offers.tuning = false;
+        click(&one, OPEN_PROFILE);
+        one.tone_switch = None;
+        one.offers.tuning = false;
+        let ctx = super::super::tests::test_context();
+        let (_, texts) = by_ear::testing::frame(&ctx, &one, Vec::new());
+        let named = |label: &str| texts.iter().any(|(text, _)| text == label);
+        assert!(!named(OPEN_SWEEP) && !named(OPEN_TONE) && !named(SWEEP));
+    }
+
     /// Every language's words of the window stay in the room the pages give them: a heading or a
     /// tick on one line, a note over the lines it is given (a longer one is clipped, never
     /// painted over what is below), a message over two, each row of buttons in the row, and a
@@ -2656,6 +2858,10 @@ pub(super) mod tests {
                     SWITCH_DELAY,
                     SWITCH_ROOM,
                     MEASURE_MIC,
+                    SWEEP,
+                    TONAL_BALANCE,
+                    sweep::SWEEP_NOISE,
+                    sweep::SWEEP_LOOP,
                 ] {
                     let text = say(key);
                     if one_line(&text, normal_font()) > across - 30.0 {
@@ -2715,7 +2921,11 @@ pub(super) mod tests {
                     ),
                     (CAPPED_TRIM, say(CAPPED_TRIM), 2),
                 ];
-                for (key, lines) in hearing::WORDS {
+                for (key, lines) in (hearing::WORDS.into_iter())
+                    .chain(by_ear::WORDS)
+                    .chain(sweep::WORDS)
+                    .chain(tone::WORDS)
+                {
                     if rows(&say(key), small_font(), across) > lines {
                         problems.push(format!("{code}: {key:?} needs more than {lines} lines"));
                     }
@@ -2785,7 +2995,18 @@ pub(super) mod tests {
                     (one_line(&say(key), font.clone()) + 2.0 * layout::BUTTON_PADDING)
                         .max(layout::BUTTON_MIN)
                 };
-                let button_rows: [(&str, Vec<&str>); 17] = [
+                let button_rows: [(&str, Vec<&str>); 22] = [
+                    ("the start page's tuning", vec![OPEN_SWEEP, OPEN_TONE]),
+                    (
+                        "a tuning page's first footer",
+                        vec![BACK, super::super::browser_extras::REMOVE, "Start"],
+                    ),
+                    ("the sweep's footer", vec![LOUDER, STOP]),
+                    ("a place's buttons", vec![sweep::SWEEP_DROP, LOUDER]),
+                    (
+                        "the questions' footer",
+                        vec![BACK, tone::TONE_UNDO, tone::TONE_FINISH],
+                    ),
                     (
                         "the hearing check's first footer",
                         vec![BACK, hearing::REMOVE_HEARING, NEXT],
