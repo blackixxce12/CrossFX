@@ -15,7 +15,7 @@ use crate::side_eq::{SideDesigned, Sides};
 
 /// The spec, and its parts designed for the stream's rate and layout. `generation` counts the
 /// changes: the audio thread compares it alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct StageDesign {
     pub spec: CalibrationSpec,
     pub designed: Option<Designed>,
@@ -31,6 +31,22 @@ pub struct StageDesign {
     /// The tuning by ear, a second profile.
     pub tuning: Option<Designed>,
     pub generation: u64,
+}
+
+/// Of the tuning by ear only whether it was designed, as its spec prints it.
+impl std::fmt::Debug for StageDesign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageDesign")
+            .field("spec", &self.spec)
+            .field("designed", &self.designed)
+            .field("delays", &self.delays)
+            .field("room", &self.room)
+            .field("hearing", &self.hearing)
+            .field("response", &self.response)
+            .field("tuning", &self.tuning.is_some())
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 impl StageDesign {
@@ -218,6 +234,11 @@ mod tests {
             ..spec
         };
         let tuned = first.next(tuned, Some(48e3), stereo).expect("news");
+        // Printed, it is there or not, in the spec and designed, and no number more.
+        let (printed, without) = (format!("{tuned:?}"), format!("{first:?}"));
+        assert_eq!(printed.matches("tuning: true").count(), 2);
+        let numbers = |printed: &str| printed.matches("b0").count() + printed.matches("fc").count();
+        assert_eq!(numbers(&printed), numbers(&without));
         assert_eq!(tuned.tuning, tuned.designed);
         assert_eq!(tuned.designed, first.designed);
         assert_eq!(tuned.next(tuned.spec, Some(48e3), stereo), None);

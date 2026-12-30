@@ -604,7 +604,7 @@ impl ResponseSpec {
 /// What the output lane plays for the device it is on (design §3.7): written by the engine's
 /// control side, read once a block by the lane. The default plays nothing and, with nothing to
 /// fade out of, touches no sample.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub struct CalibrationSpec {
     /// The profile, when one is switched on and usable.
     pub profile: Option<ProfileSpec>,
@@ -634,6 +634,27 @@ pub struct CalibrationSpec {
     /// The calibration window previews this: a speaker's level may rise in a 20 ms glide rather
     /// than at most 3 dB a second.
     pub preview: bool,
+}
+
+/// Of the tuning by ear only whether there is one: see [`OutputCalibration`]'s. The headphone
+/// profile, of the same type, is a published measurement and stays.
+impl std::fmt::Debug for CalibrationSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalibrationSpec")
+            .field("profile", &self.profile)
+            .field("speakers", &self.speakers)
+            .field("timing", &self.timing)
+            .field("room", &self.room)
+            .field("hearing", &self.hearing)
+            .field("response", &self.response)
+            .field("tuning", &self.tuning.is_some())
+            .field("tuning_loudness_db", &self.tuning_loudness_db.is_some())
+            .field("compare", &self.compare)
+            .field("compare_hearing", &self.compare_hearing)
+            .field("compare_tuning", &self.compare_tuning)
+            .field("preview", &self.preview)
+            .finish()
+    }
 }
 
 /// What "Hold to compare" rests while it is held, level-matched
@@ -2449,6 +2470,26 @@ levels_db = { FL = -1.5 }
         assert_eq!(again, read);
         read.extra.clear();
         assert_eq!(read, entry(FULL));
+    }
+
+    #[test]
+    fn what_was_tuned_by_ear_is_never_printed_and_the_profile_is() {
+        let mut read = entry("device = \"d\"\nprofile_on = true\nfilters = [\"PK 1234 3.5 1\"]\n");
+        read.sweep_on = true;
+        read.sweep_filters = vec!["PK 6213 -3.25 5".to_owned()];
+        read.tuning_preamp_db = -7.75;
+        read.tuning_loudness_db = Some(-8.5);
+        let spec = read.spec();
+        assert!(spec.tuning.is_some() && spec.tuning_loudness_db.is_some());
+        let stages = crate::apo_stages::ApoStages {
+            calibration: spec,
+            ..Default::default()
+        };
+        let printed = format!("{read:?} {spec:?} {stages:?}");
+        assert!(printed.contains("tuning: true") && printed.contains("1234"));
+        for number in ["6213", "3.25", "7.75", "8.5"] {
+            assert!(!printed.contains(number), "{number} in {printed}");
+        }
     }
 
     #[test]
