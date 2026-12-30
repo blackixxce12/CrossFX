@@ -4,13 +4,14 @@ Upstream-Contact: https://github.com/blackixxce12/CrossFX/issues
 Source: https://github.com/blackixxce12/CrossFX
 Comment:
  A note on what this file does and does not cover. Everything described below
- is a file that is actually in the source tarball, and four parts of it are
- not AGPL: the RNNoise code under crates/crossfx-rnnoise and the echo canceller
- under crates/sonora-aec3 (each under a BSD-3-Clause licence of its own), and
+ is a file that is actually in the source tarball, and five parts of it are
+ not AGPL alone: the parts of the tuning by ear ported from unveil-eq (MIT),
+ the RNNoise code under crates/crossfx-rnnoise and the echo canceller under
+ crates/sonora-aec3 (each under a BSD-3-Clause licence of its own), and
  the Noto and the Manrope faces under assets/fonts (SIL OFL 1.1, each with its
  own notice). All but the echo canceller, which only the Windows build uses,
  are compiled into the binary, and the stanzas below reproduce the notices and
- licences of all four, which is what these licences make the condition of
+ licences of all five, which is what these licences make the condition of
  shipping them. Three faces of egui's, which are not in the tree,
  are compiled in too, as the paragraph on egui below says.
  .
@@ -77,6 +78,15 @@ Comment:
  .
  All four inherit the original FxSound's terms, which are the same terms
  CrossFX uses.
+
+Files: crates/crossfx-dsp/src/tuning/*
+Copyright:
+ 2025-2026 CrossFX contributors
+ 2026 EduardR02
+License: AGPL-3.0-or-later and Expat
+Comment:
+ The model of the wanted curve, the choice of its questions and rules of the
+ sweep's marks are ported from https://github.com/EduardR02/unveil-eq.
 
 Files: assets/images/*
 Copyright: 2025 FxSound LLC
