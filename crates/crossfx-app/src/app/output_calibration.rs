@@ -13,10 +13,10 @@ use std::time::Instant;
 
 use super::App;
 use crate::output_calibration::{Command, Context, MicOption, Wizard, refit_hearing, tooltip};
-use crossfx_core::DeviceDirection;
 use crossfx_core::calibration::{Compare, OutputCalibration, ProbeRefusal, ProbeVolume};
 use crossfx_core::enhancers::{OutputFacts, ShownKind};
-use crossfx_core::messages::{DspCompat, UiToAudio};
+use crossfx_core::messages::{DspCompat, Meters, UiToAudio};
+use crossfx_core::{DeviceDirection, SpectrumFrame};
 use crossfx_ui::dialogs::output_calibration::{OcAction, OutputCalibrationView};
 
 impl App {
@@ -169,12 +169,17 @@ impl App {
         }
     }
 
+    /// Whether the window listens to what plays: the output lane's meters are looked at several
+    /// times a second then, also while no picture of them is drawn.
+    #[must_use]
+    pub fn output_calibration_listens(&self) -> bool {
+        self.output_calibration
+            .as_ref()
+            .is_some_and(Wizard::listens)
+    }
+
     /// One look at the output lane for an open window, from [`App::poll_audio`].
-    pub(crate) fn drive_output_calibration(
-        &mut self,
-        report: crossfx_core::calibration::ProbeReport,
-        now: Instant,
-    ) {
+    pub(crate) fn drive_output_calibration(&mut self, played: &Meters, now: Instant) {
         self.tend_headphone_list();
         if self.output_calibration.is_none() {
             return;
@@ -190,7 +195,14 @@ impl App {
         if let Some(context) = context {
             wizard.set_context(context);
         }
-        let mut commands = wizard.tick(report, now);
+        let mut commands = wizard.tick(played.probe, now);
+        // A lane that fell asleep leaves its last bars standing.
+        let bars = if self.state.output_active && played.active {
+            played.spectrum
+        } else {
+            SpectrumFrame::default()
+        };
+        commands.extend(wizard.listen(&bars, now));
         if changed {
             // The power or the sound mode changed under a test sound: it stops (design §4.4).
             commands.extend(wizard.interrupt());
@@ -255,13 +267,22 @@ impl App {
     /// before this version was installed, and keeps it until its audio service restarts. Only what
     /// the effect says now counts; one that is not heard is asked by the first sound.
     pub(crate) fn apo_effect_outdated(&self) -> bool {
+        self.apo_effect_knows_less_than(crossfx_core::apo::APO_BLOB_MINOR_V1_2)
+    }
+
+    /// The same for the tuning by ear, which an effect of 1.3.0 to 1.3.4 does not know: it plays
+    /// everything else of the calibration.
+    pub(crate) fn apo_tuning_outdated(&self) -> bool {
+        self.apo_effect_knows_less_than(crossfx_core::apo::APO_BLOB_MINOR_V1_3)
+    }
+
+    fn apo_effect_knows_less_than(&self, minor: u16) -> bool {
         self.audio_mode.as_ref().and_then(|mode| mode.effective)
             == Some(crossfx_core::audio_mode::Entry::Apo)
             && self.apo_status.as_ref().is_some_and(|snapshot| {
                 snapshot.fresh
-                    && snapshot.heartbeat.as_ref().is_some_and(|heartbeat| {
-                        heartbeat.known_minor < crossfx_core::apo::APO_BLOB_MINOR_V1_2
-                    })
+                    && (snapshot.heartbeat.as_ref())
+                        .is_some_and(|heartbeat| heartbeat.known_minor < minor)
             })
     }
 
@@ -384,6 +405,9 @@ impl App {
             output_rate: self.audio_status_for(DeviceDirection::Output).sample_rate,
             muted: params.mute,
             effect_outdated: self.apo_effect_outdated(),
+            tuning_outdated: self.apo_tuning_outdated(),
+            effects_off: !params.power,
+            hidden: self.window_minimised || self.sleeping,
             power_off: self.power_ends_the_lane(),
             output_busy: self.apo_plays_no_calibration(true),
             rate: self.audio_status_for(DeviceDirection::Output).sample_rate,

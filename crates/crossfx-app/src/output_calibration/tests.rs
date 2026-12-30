@@ -845,7 +845,7 @@ fn a_file_read_plays_at_once_compares_and_is_saved_with_its_name() {
             entry.clone(),
             Compare {
                 profile: true,
-                hearing: false
+                ..Compare::default()
             }
         )]
     );
@@ -929,6 +929,7 @@ fn the_pages_still_to_come_are_not_offered() {
         catalogue: true,
         subwoofer: true,
         mic_file: true,
+        tuning: true,
     };
     assert_eq!(wizard.view().offers, offers);
     for action in [

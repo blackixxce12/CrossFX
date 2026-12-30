@@ -197,6 +197,8 @@ const ZOOM_TOLERANCE: f32 = 0.01;
 /// on Linux (see the module docs), this is what keeps the loop at roughly 60 Hz instead of
 /// spinning.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How often the output lane's meters are looked at for a page that judges by the music.
+const LISTEN_INTERVAL: Duration = Duration::from_millis(100);
 
 fn main() -> eframe::Result<()> {
     // The crash-test build's clock (the driver design §4.8, T-M8a, T-C15): its timer, armed only
@@ -3400,6 +3402,9 @@ impl eframe::App for Shell<'_> {
             // Measured behind a minimised window too, whose view asks for no frames; an APO helper
             // run is polled for its finish on the tick.
             interval = interval.min(FRAME_INTERVAL);
+        } else if self.rt.app.output_calibration_listens() {
+            // The visualizer may ask for frames or not: the music is heard either way.
+            interval = interval.min(LISTEN_INTERVAL);
         }
         ctx.request_repaint_after(interval);
     }

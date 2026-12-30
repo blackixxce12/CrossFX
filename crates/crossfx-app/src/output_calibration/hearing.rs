@@ -142,7 +142,7 @@ impl Wizard {
     }
 
     /// The output's rate; 48 kHz while none is known.
-    fn hearing_rate(&self) -> f64 {
+    pub(super) fn hearing_rate(&self) -> f64 {
         match self.context.rate {
             0 => 48_000.0,
             rate => f64::from(rate),
@@ -163,7 +163,7 @@ impl Wizard {
     }
 
     /// Why no tone can be played now, in the window's words.
-    fn no_tones(&self) -> Option<String> {
+    pub(super) fn no_tones(&self) -> Option<String> {
         self.silent_note().or_else(|| {
             if self.context.muted {
                 Some(tr(SOUND_MUTED))

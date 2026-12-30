@@ -17,13 +17,16 @@
 //! * A sound ends by itself (the lane counts it); it also ends on Stop, Escape, another page, the
 //!   window closed or hidden, the power or the sound mode changed. One that has not started three
 //!   seconds after it was asked for is given up, and so is one that started and does not end
-//!   ([`SOUND_LONGEST`]); the page says that it could not be played.
+//!   ([`sound_longest`]); the page says that it could not be played.
 //! * No device's volume is written: the levels set here are the lane's own cuts.
 
+mod by_ear;
 mod catalogue;
 mod hearing;
 mod mic_file;
 mod subwoofer;
+mod sweep;
+mod tone;
 
 pub(crate) use hearing::refit_hearing;
 
@@ -61,15 +64,14 @@ pub(crate) const PHASE_ROUNDS: u8 = 5;
 /// How far the middle page's centre slider goes either way, dB: the front pair's cut.
 const CENTRE_RANGE_DB: f32 = 6.0;
 
-/// The longest a sound that started may take from its request to its end: its wait to start, the
-/// longest a sound lasts, and a second to hear of it. A net under the engine's own word: a lane
-/// that stops in the middle of a sound says nothing more, and the page would say "Playing…" for
-/// ever.
-const SOUND_LONGEST: Duration = Duration::from_millis(
-    PROBE_START_LIMIT.as_millis() as u64
-        + (crossfx_dsp::probe::LONGEST_SECONDS * 1000.0) as u64
-        + 1000,
-);
+/// The longest `sound` may take from its request to its end once it started: its wait to start, as
+/// long as it lasts, and a second to hear of it. A net under the engine's own word: a lane that
+/// stops in the middle of a sound says nothing more, and the page would say "Playing…" for ever.
+fn sound_longest(sound: ProbeSound) -> Duration {
+    PROBE_START_LIMIT
+        + Duration::from_secs_f64(crossfx_dsp::probe::longest_seconds(sound))
+        + Duration::from_secs(1)
+}
 
 /// What the window asks of the app.
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +327,13 @@ pub(crate) struct Context {
     /// APO mode with an effect of an older CrossFX still loaded: calibration and measurement do not
     /// run until Windows loads the new one, shown and refused honestly.
     pub effect_outdated: bool,
+    /// The same of the tuning by ear alone, which came later: the effect of 1.3.0 to 1.3.4 plays
+    /// everything but that.
+    pub tuning_outdated: bool,
+    /// The power is off, whatever that does to the output lane: what is a person's rests.
+    pub effects_off: bool,
+    /// The window is out of sight.
+    pub hidden: bool,
     /// The power is off and with it the output lane (Windows): no test sound plays. What is saved
     /// can still be edited.
     pub power_off: bool,
@@ -456,6 +465,10 @@ pub(crate) struct Wizard {
     mic_file: mic_file::State,
     catalogue: catalogue::State,
     subwoofer: subwoofer::State,
+    sweep: sweep::State,
+    tone: tone::State,
+    /// What the open page of the tuning by ear previews gave way to what is saved ([`by_ear`]).
+    tuning_rests: bool,
 }
 
 impl Wizard {
@@ -520,6 +533,9 @@ impl Wizard {
             mic_file: mic_file::State::default(),
             catalogue: catalogue::State::default(),
             subwoofer: subwoofer::State::default(),
+            sweep: sweep::State::default(),
+            tone: tone::State::default(),
+            tuning_rests: false,
         }
     }
 
@@ -1322,6 +1338,7 @@ impl Wizard {
         if self.page == OcPage::Hearing {
             commands.extend(self.hearing_tick(report, now));
         }
+        commands.extend(self.tuning_tick(report, now));
         commands
     }
 
@@ -1401,7 +1418,7 @@ impl Wizard {
             }
         }
         let longest = if sent.started {
-            SOUND_LONGEST
+            sound_longest(sent.sound)
         } else {
             PROBE_START_LIMIT
         };
@@ -1440,16 +1457,22 @@ impl Wizard {
             self.comparing = false;
             commands.extend(self.profile_preview());
         }
-        commands.extend(self.page_stopped());
+        let stopped = self.page_stopped();
+        commands.extend(if self.rest_tuning() {
+            vec![Command::Preview(None)]
+        } else {
+            stopped
+        });
         commands
     }
 
     /// The open page's sound was stopped, and the page stays: for a page that keeps count itself.
     fn page_stopped(&mut self) -> Vec<Command> {
-        if self.page == OcPage::Hearing {
-            self.hearing_stopped()
-        } else {
-            Vec::new()
+        match self.page {
+            OcPage::Hearing => self.hearing_stopped(),
+            OcPage::Sweep => self.sweep_stopped(),
+            OcPage::Tone => self.tone_stopped(),
+            _ => Vec::new(),
         }
     }
 
@@ -1621,6 +1644,8 @@ impl Wizard {
                 commands.extend(self.stop_measurement(false));
                 self.saved = None;
                 self.hearing = hearing::State::default();
+                self.sweep = sweep::State::default();
+                self.tone = tone::State::default();
                 self.draft = fresh_draft(&self.device, &self.port, None, &self.context.name);
                 commands.push(Command::Preview(None));
                 commands.push(Command::Remove(self.device.clone(), self.port.clone()));
@@ -1660,8 +1685,10 @@ impl Wizard {
                 }
             }
             OcAction::PlayFront => commands.extend(self.play(ProbeSound::Front, now)),
-            // Only "I did not hear it" makes a tone of the hearing check louder.
-            OcAction::Louder if self.page == OcPage::Hearing => {}
+            // Only "I did not hear it" makes a tone of the hearing check louder; the sweep has a
+            // button of its own, and the tonal balance no sound.
+            OcAction::Louder
+                if matches!(self.page, OcPage::Hearing | OcPage::Sweep | OcPage::Tone) => {}
             OcAction::Louder => {
                 if self.page == OcPage::Measure {
                     let view = self.measure_view();
@@ -1966,6 +1993,8 @@ impl Wizard {
             OcAction::MicFile(action) => commands.extend(self.mic_file_act(action, now)),
             OcAction::Catalogue(action) => commands.extend(self.catalogue_act(action, now)),
             OcAction::Subwoofer(action) => commands.extend(self.subwoofer_act(action, now)),
+            OcAction::Sweep(action) => commands.extend(self.sweep_act(action, now)),
+            OcAction::Tone(action) => commands.extend(self.tone_act(action)),
         }
         commands
     }
@@ -2029,7 +2058,9 @@ impl Wizard {
             | OcPage::Hearing
             | OcPage::MicFile
             | OcPage::Catalogue
-            | OcPage::Subwoofer => return,
+            | OcPage::Subwoofer
+            | OcPage::Sweep
+            | OcPage::Tone => return,
             OcPage::Delays => OcPage::Done,
         };
         let from_delays = self.page == OcPage::Delays;
@@ -2052,7 +2083,9 @@ impl Wizard {
             OcPage::Middle => OcPage::Sides,
             OcPage::Done if self.mono => OcPage::Sides,
             OcPage::Done => OcPage::Middle,
-            OcPage::Delays | OcPage::Measure | OcPage::Hearing => OcPage::Start,
+            OcPage::Delays | OcPage::Measure | OcPage::Hearing | OcPage::Sweep | OcPage::Tone => {
+                OcPage::Start
+            }
             OcPage::MicFile | OcPage::Subwoofer => OcPage::Measure,
             OcPage::Catalogue => OcPage::Profile,
         };
@@ -2199,6 +2232,10 @@ impl Wizard {
     fn store(&mut self, mut entry: OutputCalibration) -> Vec<Command> {
         entry.forget_replaced();
         self.hearing_follows(&mut entry);
+        // A preview's level is one question's. The channel check's draft, which is saved whole,
+        // keeps both parts of the tuning.
+        entry.tuning_preamp_db = 0.0;
+        by_ear::copy_tuning(&entry, &mut self.draft);
         if entry.is_empty() {
             self.saved = None;
             return vec![Command::Remove(self.device.clone(), self.port.clone())];
@@ -2217,6 +2254,8 @@ impl Wizard {
             over: false,
         });
         let listening = match self.listener {
+            // The sweep is for headphones, whoever was named on the channel check's page.
+            _ if self.page == OcPage::Sweep => Listening::Headphones,
             Some(Listener::SeparateSpeakers | Listener::BuiltIn) => Listening::Speakers,
             Some(Listener::Headphones) | None => Listening::Headphones,
         };
@@ -2243,7 +2282,7 @@ impl Wizard {
     /// The last step "Louder" may take (design §4.1): fewer for headphones with a leveller.
     fn last_step(&self) -> u8 {
         let listening = match self.listener {
-            Some(Listener::SeparateSpeakers | Listener::BuiltIn) => {
+            Some(Listener::SeparateSpeakers | Listener::BuiltIn) if self.page != OcPage::Sweep => {
                 crossfx_dsp::probe::Listening::Speakers
             }
             _ => crossfx_dsp::probe::Listening::Headphones,
@@ -2453,6 +2492,8 @@ impl Wizard {
             self.sub_message()
         } else if self.page == OcPage::MicFile {
             self.mic_file_message()
+        } else if matches!(self.page, OcPage::Sweep | OcPage::Tone) {
+            self.tuning_message()
         } else {
             // The calibration may have become unavailable after the check began (an effect that was
             // silent then says it is an older one): the last page says why "Save" is grey.
@@ -2554,14 +2595,19 @@ impl Wizard {
                 mic_file: self.mic_file_offered(),
                 catalogue: self.catalogue_offered(),
                 subwoofer: self.subwoofer_offered(),
+                tuning: self.tuning_offered(),
             },
             hearing_switch: self.hearing_switch(),
+            sweep_switch: self.part_switch(by_ear::Part::Sweep),
+            tone_switch: self.part_switch(by_ear::Part::Tone),
             response_switch: self.response_switch(),
             hearing_page: (self.page == OcPage::Hearing).then(|| self.hearing_view()),
             mic_file_page: (self.page == OcPage::MicFile).then(|| self.mic_file_view()),
             catalogue_page: (self.page == OcPage::Catalogue).then(|| self.catalogue_view()),
             subwoofer_page: (self.page == OcPage::Subwoofer).then(|| self.subwoofer_view()),
             profile_page: (self.page == OcPage::Profile).then(|| self.profile_view()),
+            sweep_page: (self.page == OcPage::Sweep).then(|| self.sweep_view()),
+            tone_page: (self.page == OcPage::Tone).then(|| self.tone_view()),
         }
     }
 
@@ -2751,6 +2797,7 @@ fn summary(entry: &OutputCalibration) -> Option<String> {
     }
     parts.extend(hearing::summary(entry));
     parts.extend(mic_file::summary(entry));
+    parts.extend(by_ear::summary(entry));
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 

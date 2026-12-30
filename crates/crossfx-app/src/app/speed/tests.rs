@@ -2805,7 +2805,9 @@ fn a_server_started_again_after_the_fetch_knows_the_first_answer() {
 /// that says now that it is older keeps it off, in the status and in the window.
 #[test]
 fn apo_mode_calibrates_unless_the_running_effect_is_an_older_one() {
-    use crossfx_core::apo::{APO_BLOB_MINOR_V1_1, APO_BLOB_MINOR_V1_2, ApoAckState};
+    use crossfx_core::apo::{
+        APO_BLOB_MINOR_V1_1, APO_BLOB_MINOR_V1_2, APO_BLOB_MINOR_V1_3, ApoAckState,
+    };
     let (mut app, engine, _dir, _key) = serving();
     app.audio_mode = Some(apo_resolution());
     assert!(!app.apo_effect_outdated(), "nothing is known yet");
@@ -2835,8 +2837,33 @@ fn apo_mode_calibrates_unless_the_running_effect_is_an_older_one() {
         true,
     ));
     app.poll_audio();
+    // One of 1.3.0 to 1.3.4 plays everything but the tuning by ear.
+    for (minor, fresh, outdated) in [
+        (APO_BLOB_MINOR_V1_2, true, true),
+        (APO_BLOB_MINOR_V1_2, false, false),
+        (APO_BLOB_MINOR_V1_3, true, false),
+    ] {
+        engine.feed(apo_snapshot(
+            apo_heartbeat(minor, ApoAckState::Processing),
+            fresh,
+            fresh,
+        ));
+        app.poll_audio();
+        assert_eq!(app.apo_tuning_outdated(), outdated, "{minor} {fresh}");
+        assert!(!app.apo_effect_outdated());
+    }
+    engine.feed(apo_snapshot(
+        apo_heartbeat(APO_BLOB_MINOR_V1_1, ApoAckState::Processing),
+        true,
+        true,
+    ));
+    app.poll_audio();
+    assert!(app.apo_effect_outdated() && app.apo_tuning_outdated());
     app.audio_mode = None;
-    assert!(!app.apo_effect_outdated(), "another sound mode");
+    assert!(
+        !app.apo_effect_outdated() && !app.apo_tuning_outdated(),
+        "another sound mode"
+    );
 }
 
 /// The measurement is called unavailable while the sound does not go through CrossFX: the power

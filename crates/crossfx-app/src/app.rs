@@ -1300,12 +1300,12 @@ impl App {
         // Last, so the wizard sees the lane as this poll left it: attached, processing, listed.
         let playing = self.calibration.is_some() && self.computer_is_heard(&played, &microphone);
         self.drive_calibration(now, &microphone, playing);
-        let probe = self
+        let played = self
             .engine
             .as_mut()
-            .map(|engine| engine.meters(DeviceDirection::Output).probe)
+            .map(|engine| engine.meters(DeviceDirection::Output))
             .unwrap_or_default();
-        self.drive_output_calibration(probe, now);
+        self.drive_output_calibration(&played, now);
         self.hold_microphone_as_needed();
     }
 
@@ -13851,6 +13851,71 @@ mod tests {
         assert_eq!(app.state.spectrum, voice.spectrum);
         assert_eq!(app.state.sample_rate, 16_000);
         assert_eq!(app.state.noise_floor_db, -48.0);
+    }
+
+    /// The tonal balance judges by the output lane's bars, whichever lane is in the picture, and a
+    /// lane that fell asleep is silence, whatever its last bars were. Minimised, what is saved
+    /// plays, and the page goes on once it is back.
+    #[test]
+    fn the_tonal_balance_hears_the_output_lane_whatever_is_drawn() {
+        use crossfx_ui::dialogs::output_calibration::{Listener, OcAction, ToneAction};
+        let (mut app, engine, _dir) = started_with(saved_settings(OUT));
+        app.calibration_place = Some(("dev".to_owned(), String::new()));
+        app.audio_status[lane_index(OUT)].calibration.layout =
+            crossfx_core::calibration::Layout::new(&[
+                Some(crossfx_core::calibration::Position::FrontLeft),
+                Some(crossfx_core::calibration::Position::FrontRight),
+            ]);
+        app.handle(&[UiAction::SetEditDirection(IN)]);
+        assert!(app.open_output_calibration());
+        assert!(!app.output_calibration_listens());
+        let tone = |app: &mut App, action| app.handle_output_calibration(OcAction::Tone(action));
+        tone(&mut app, ToneAction::Open);
+        tone(&mut app, ToneAction::Listen(Listener::Headphones));
+        assert!(app.output_calibration_listens());
+        let music = Meters {
+            active: true,
+            spectrum: [0.4; crossfx_core::NUM_SPECTRUM_BARS],
+            ..Meters::default()
+        };
+        engine.set_meters(OUT, music);
+        let mut now = Instant::now();
+        let mut hears = |app: &mut App, tenths: u32| {
+            for _ in 0..tenths {
+                now += std::time::Duration::from_millis(100);
+                app.poll_audio_at(now);
+            }
+            let view = app.output_calibration_view().expect("open");
+            view.tone_page.expect("its page").music
+        };
+        app.state.output_active = true;
+        assert!(hears(&mut app, 40));
+        assert_eq!(app.state.spectrum, Meters::default().spectrum, "not drawn");
+        app.state.output_active = false;
+        assert!(!hears(&mut app, 25), "its last bars still stand");
+        app.state.output_active = true;
+        assert!(hears(&mut app, 1));
+
+        let previews = |engine: &FakeEngine| -> Vec<Option<f32>> {
+            (engine.take_sent().into_iter())
+                .filter_map(|sent| match sent {
+                    UiToAudio::PreviewOutputCalibration { entry, .. } => {
+                        Some(entry.map(|entry| entry.tuning_preamp_db))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let _ = engine.take_sent();
+        tone(&mut app, ToneAction::Start);
+        let started = previews(&engine);
+        assert!(matches!(started[..], [Some(preamp)] if preamp < 0.0));
+        app.set_window_minimised(true);
+        hears(&mut app, 3);
+        assert_eq!(previews(&engine), [None]);
+        app.set_window_minimised(false);
+        hears(&mut app, 3);
+        assert_eq!(previews(&engine), started);
     }
 
     /// The microphone lane on screen with `Loud` (9 dB of makeup), the speakers at their saved
