@@ -2750,7 +2750,7 @@ fn own_pages(
     String,
     crossfx_ui::dialogs::output_calibration::OutputCalibrationView,
 )> {
-    use crossfx_ui::dialogs::output_calibration::{OcPage, mic_file, subwoofer};
+    use crossfx_ui::dialogs::output_calibration::{OcPage, mic_file, subwoofer, sweep, tone};
     let mic = format!("{} (USB)", i18n::tr("Microphone"));
     let mut pages = Vec::new();
     for (index, page) in subwoofer::fullest(&mic).into_iter().enumerate() {
@@ -2764,6 +2764,18 @@ fn own_pages(
         view.message = Some(i18n::tr(mic_file::FULL_NEEDS_FILE));
         view.mic_file_page = Some(page);
         pages.push((format!("microphone file {index}"), view));
+    }
+    for (stage, page) in sweep::every_stage() {
+        let mut view = base(OcPage::Sweep);
+        view.message = Some(i18n::tr(mic_file::FULL_NEEDS_FILE));
+        view.sweep_page = Some(page);
+        pages.push((format!("sweep {stage}"), view));
+    }
+    for (stage, page) in tone::every_stage() {
+        let mut view = base(OcPage::Tone);
+        view.message = Some(i18n::tr(mic_file::FULL_NEEDS_FILE));
+        view.tone_page = Some(page);
+        pages.push((format!("tonal balance {stage}"), view));
     }
     pages
 }
@@ -2852,13 +2864,18 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
                 mic_file: true,
                 catalogue: true,
                 subwoofer: true,
+                tuning: true,
             },
             hearing_switch: None,
             response_switch: None,
+            sweep_switch: None,
+            tone_switch: None,
             hearing_page: None,
             mic_file_page: None,
             catalogue_page: None,
             subwoofer_page: None,
+            sweep_page: None,
+            tone_page: None,
         }
     };
     let measure_base = || -> OutputCalibrationView {
@@ -2892,6 +2909,12 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
     let views = || -> Vec<(String, OutputCalibrationView)> {
         let mut start = base(OcPage::Start);
         start.notes = vec![i18n::tr(SWITCH_ROOM)];
+        // Every part saved, each with its switch.
+        let mut switches = start.clone();
+        switches.hearing_switch = Some(true);
+        switches.response_switch = Some(true);
+        switches.sweep_switch = Some(true);
+        switches.tone_switch = Some(true);
         let mut delays = base(OcPage::Delays);
         delays.delays_page = Some(DelayView {
             rows: (0..8)
@@ -3024,6 +3047,7 @@ fn every_language_fits_the_output_calibration_window_pages_including_delays_and_
         };
         let mut all = vec![
             ("start".to_owned(), start),
+            ("start with every switch".to_owned(), switches),
             ("delays".to_owned(), delays),
             ("measure setup".to_owned(), setup),
             ("measure timing".to_owned(), timing),
