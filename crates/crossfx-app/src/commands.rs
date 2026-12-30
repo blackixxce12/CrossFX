@@ -2916,15 +2916,17 @@ pub struct CalibrationStatus {
     pub hearing_active: bool,
     /// Whether the full-range response plays.
     pub response_active: bool,
-    /// Whether the tuning by ear plays: the sweep's part, the tonal balance, or both. That it does
-    /// and nothing more, as of the hearing check: it says something of the user's hearing and taste.
+    /// Whether the tuning by ear plays: the sweep's part, the tonal balance, or both; below 32 kHz
+    /// it rests, as the profile does. That it plays and nothing more, as of the hearing check: it
+    /// says something of the user's hearing and taste.
     pub tuning_active: bool,
     /// What the delays add to what is heard: max − min delay after normalisation, ms.
     pub added_latency_ms: f32,
     /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
     /// `low_rate`, `compare` or `refused`; `power_off` too when the hearing check or the tuning by
-    /// ear is what the power rests, or another part is (Windows, where it ends the lane), and
-    /// `original_sound` when that keeps the tuning by ear from playing; `effect_outdated`
+    /// ear is what the power rests, or another part is (Windows, where it ends the lane),
+    /// `original_sound` when that keeps the tuning by ear from playing, and `low_rate` when the
+    /// lane's rate does; `effect_outdated`
     /// when nothing of a saved calibration plays, or no tuning by ear beside no profile, because
     /// Windows still runs an older version of the APO mode's effect (known while sound plays:
     /// `null` once that effect has been silent for a few seconds); `null` otherwise.
@@ -2991,6 +2993,8 @@ impl CalibrationStatus {
         let spec = entry.and_then(|entry| entry.profile_spec().ok().flatten());
         let design = spec
             .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
+        // The rate is 0 until a pair is built, which says nothing of it.
+        let low_rate = rate > 0 && f64::from(rate) < crossfx_dsp::correction::LOWEST_RUNNING_RATE;
         let reason = if !profile_playing {
             // The hearing check rests with the power on both systems, as the profile does.
             let desk = playing.speakers || playing.timing || playing.room || playing.response;
@@ -2998,11 +3002,13 @@ impl CalibrationStatus {
                 && !preview
                 && entry.is_some()
                 && (((playing.hearing || playing.tuning) && !power) || (desk && lane_off));
+            let tuned = playing.tuning && !preview && entry.is_some();
             if rests {
                 Some("power_off")
+            } else if tuned && original {
+                Some("original_sound")
             } else {
-                (original && playing.tuning && !preview && entry.is_some())
-                    .then_some("original_sound")
+                (tuned && low_rate).then_some("low_rate")
             }
         } else if original {
             Some("original_sound")
@@ -3050,7 +3056,7 @@ impl CalibrationStatus {
             // The power rests the person's part and not the speakers', as in the lane.
             hearing_active: playing.hearing && parts_heard && power && entry.is_some(),
             response_active: playing.response && parts_heard && entry.is_some(),
-            tuning_active: playing.tuning && parts_heard && power && entry.is_some(),
+            tuning_active: playing.tuning && parts_heard && power && !low_rate && entry.is_some(),
             added_latency_ms: if timing_active {
                 playing.added_latency_ms
             } else {
@@ -6505,6 +6511,24 @@ mod tests {
         let original = CalibrationStatus::of(tuned, &table, true, true, 48_000);
         assert!(!original.tuning_active);
         assert_eq!(original.reason, Some("original_sound"));
+        // A headset's 16 kHz rests it too; the power and the original's sound come first, a
+        // profile has its own word, and a rate nobody knows yet is not a low one.
+        let at = |power, original, rate| {
+            let status = CalibrationStatus::of(tuned, &table, power, original, rate);
+            (status.tuning_active, status.reason)
+        };
+        assert_eq!(at(true, false, 16_000), (false, Some("low_rate")));
+        assert_eq!(at(false, false, 16_000), (false, Some("power_off")));
+        assert_eq!(at(true, true, 16_000), (false, Some("original_sound")));
+        for rate in [0, 32_000, 48_000] {
+            assert_eq!(at(true, false, rate), (true, None), "{rate}");
+        }
+        let previewed = Playing {
+            preview: true,
+            ..tuned
+        };
+        let previewed = CalibrationStatus::of(previewed, &table, true, false, 16_000);
+        assert_eq!(previewed.reason, None);
         let mut by_ear = table.clone();
         by_ear[0].sweep_on = true;
         by_ear[0].sweep_filters = vec!["PK 6213 -3.25 5".to_owned()];
