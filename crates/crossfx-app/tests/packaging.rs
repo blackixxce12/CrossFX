@@ -726,6 +726,10 @@ fn debian_copyright_gives_the_fonts_and_the_vendored_crates_the_licences_they_ca
     }
     // And CrossFX itself is still the AGPL.
     expect("crates/crossfx-dsp/src/lib.rs", "AGPL-3.0-or-later");
+    // But for the parts ported from unveil-eq, which keep their author's licence beside it.
+    for path in files_under("crates/crossfx-dsp/src/tuning") {
+        expect(&path, "AGPL-3.0-or-later and Expat");
+    }
     expect("assets/presets/Input/Broadcaster.toml", "AGPL-3.0-or-later");
     expect("debian/rules", "AGPL-3.0-or-later");
 
@@ -741,18 +745,21 @@ fn debian_copyright_gives_the_fonts_and_the_vendored_crates_the_licences_they_ca
         let licence = paragraph
             .field("License")
             .expect("a Files paragraph has a License");
-        let name = licence.lines().next().unwrap_or_default();
+        let names = licence.lines().next().unwrap_or_default();
         let inline = licence.lines().count() > 1;
-        let standalone = paragraphs.iter().any(|other| {
-            other.field("Files").is_none()
-                && other.field("License").is_some_and(|text| {
-                    text.lines().next() == Some(name) && text.lines().count() > 1
-                })
-        });
-        assert!(
-            inline || standalone,
-            "debian/copyright names {name} without its text"
-        );
+        // Files under two licences at once name both, joined by "and", and need the text of each.
+        for name in names.split(" and ") {
+            let standalone = paragraphs.iter().any(|other| {
+                other.field("Files").is_none()
+                    && other.field("License").is_some_and(|text| {
+                        text.lines().next() == Some(name) && text.lines().count() > 1
+                    })
+            });
+            assert!(
+                inline || standalone,
+                "debian/copyright names {name} without its text"
+            );
+        }
     }
 }
 
