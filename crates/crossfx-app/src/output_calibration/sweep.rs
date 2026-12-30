@@ -14,7 +14,8 @@
 //! change: a second session refines it, and a mark may lie on top of another.
 //!
 //! **How loud** is the probe's to say, in the headphones' row whoever was named elsewhere in the
-//! window. The first pass is always the quietest; only "Louder" raises it.
+//! window. The first pass after the page is opened is always the quietest; only "Louder" raises it,
+//! and what it reached stays until the page is left.
 
 use std::time::Instant;
 
