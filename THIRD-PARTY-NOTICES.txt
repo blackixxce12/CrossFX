@@ -45,7 +45,7 @@ CROSSFX_WRITE_NOTICES=1 cargo test -p crossfx-app --test third_party_notices
 
 writes it.
 
-Crates (318)
+Crates (319)
 -----------
 
   accesskit 0.25.2: MIT OR Apache-2.0
@@ -350,22 +350,23 @@ Crates (318)
   xkeysym 0.2.1: MIT OR Apache-2.0 OR Zlib
   yoke 0.8.4: Unicode-3.0
   yoke-derive 0.8.4: Unicode-3.0
-  zbus 5.19.1: MIT
-  zbus 6.9.0: MIT
-  zbus_macros 5.19.1: MIT
-  zbus_macros 6.9.0: MIT
+  zbus 5.19.2: MIT
+  zbus 6.10.0: MIT
+  zbus_macros 5.19.2: MIT
+  zbus_macros 6.11.0: MIT
   zbus_names 4.3.5: MIT
-  zbus_utils 6.2.0: MIT
+  zbus_utils 6.2.1: MIT
   zcheapstr 1.4.0: MIT
   zerocopy 0.8.66: BSD-2-Clause OR Apache-2.0 OR MIT
   zerofrom 0.1.8: Unicode-3.0
   zerofrom-derive 0.1.8: Unicode-3.0
   zmij 1.0.23: MIT
   zocket 0.2.1: MIT
-  zruntime 0.2.5: MIT
-  zvariant 5.15.1: MIT
+  zocket 0.3.0: MIT
+  zruntime 0.3.1: MIT
+  zvariant 5.15.2: MIT
   zvariant_derive 5.15.1: MIT
-  zvariant_utils 4.2.0: MIT
+  zvariant_utils 4.2.1: MIT
 
 
 ================================================================================
@@ -682,7 +683,7 @@ Crates:
   unicode-ident 1.0.27 (LICENSE-MIT)
   x11-dl 2.21.0 (LICENSE-MIT)
   zmij 1.0.23 (LICENSE-MIT)
-  zvariant_utils 4.2.0 (LICENSE)
+  zvariant_utils 4.2.1 (LICENSE)
 
 --------------------------------------------------------------------------------
 
@@ -14602,13 +14603,13 @@ Text 196 of 202
 ================================================================================
 
 Crates:
-  zbus 5.19.1 (LICENSE)
-  zbus 6.9.0 (LICENSE)
-  zbus_macros 5.19.1 (LICENSE)
-  zbus_macros 6.9.0 (LICENSE)
+  zbus 5.19.2 (LICENSE)
+  zbus 6.10.0 (LICENSE)
+  zbus_macros 5.19.2 (LICENSE)
+  zbus_macros 6.11.0 (LICENSE)
   zbus_names 4.3.5 (LICENSE)
-  zbus_utils 6.2.0 (LICENSE)
-  zvariant 5.15.1 (LICENSE)
+  zbus_utils 6.2.1 (LICENSE)
+  zvariant 5.15.2 (LICENSE)
   zvariant_derive 5.15.1 (LICENSE)
 
 --------------------------------------------------------------------------------
@@ -14965,6 +14966,7 @@ Text 201 of 202
 
 Crates:
   zocket 0.2.1 (LICENSE)
+  zocket 0.3.0 (LICENSE)
 
 --------------------------------------------------------------------------------
 
@@ -15000,7 +15002,7 @@ Text 202 of 202
 ================================================================================
 
 Crates:
-  zruntime 0.2.5 (LICENSE)
+  zruntime 0.3.1 (LICENSE)
 
 --------------------------------------------------------------------------------
 
@@ -15030,9 +15032,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 

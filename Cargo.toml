@@ -93,7 +93,7 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 # major version notify-rust 4.19 is built on, which `crates/crossfx-app/src/notify.rs` relies on to
 # send notify-rust's own encoding of its hints. ksni 0.3.8 keeps zbus 5 to itself, and no type
 # crosses between the two. The features are the app's to choose (`crates/crossfx-app/Cargo.toml`).
-zbus = { version = "6.6.0", default-features = false }
+zbus = { version = "6.10.0", default-features = false }
 
 crossbeam-channel = "0.5.17"
 # A Wayland client gets no close request from `kill`, `systemctl --user stop` or a logout hook;

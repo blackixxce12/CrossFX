@@ -32,6 +32,12 @@ The way the questions are chosen and the marks are read comes from
 [unveil-eq](https://github.com/EduardR02/unveil-eq) by EduardR02 (MIT). It was checked on made-up
 listeners on the computer, not yet with people.
 
+### Security
+- **The D-Bus library is updated (Linux).** Another program of the same user could cut CrossFX off from
+  D-Bus or make it use a lot of memory with one message
+  ([RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html),
+  [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html)).
+
 ## [1.3.4] - 2026-12-28
 
 CrossFX 1.3.4 is about one thing on Windows: with echo cancellation on, your voice no longer goes
