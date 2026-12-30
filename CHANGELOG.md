@@ -14,16 +14,16 @@ over your own music. Until you save one of them everything sounds as before.
 ### Added
 - **Sweep (headphones).** **Settings > Audio > Calibrate… > Sweep…** plays a quiet tone, or a narrow
   band of noise, that glides from 1 kHz up to 16 kHz, and down again if you want. Hold a button, or the Up or Down
-  key, while it sounds louder or quieter than before; then go through the places one by one, with each
-  one repeating while you change how strong and how wide its correction is. Cuts go down to 9 dB.
-  Raises stay at 3 dB, and narrow dips between 6.5 and 10.5 kHz, or a tone that fades away at the top,
+  key, while it sounds louder or quieter than before; then go through the places one by one: each can be
+  repeated while you change how strong and how wide its correction is. A place is turned down by 9 dB
+  or raised by 3 dB at most, and narrow dips between 6.5 and 10.5 kHz, or a tone that fades away at the top,
   are not raised at all.
 - **Tonal balance (headphones).** **Tonal balance…** asks 4 to 12 questions while your own music plays
   in any program. Each is a slider: put it where the music sounds best, or say that you hear no
   difference. Every place of a slider plays equally loud, measured on the music that plays, so that
   the louder one does not win for being louder. From the answers CrossFX works out one smooth curve.
   It is the sound you like, not the one correct sound.
-- Both come behind the headphone profile and in front of the presets. Each is switched, compared and
+- Both come behind the headphone profile and in front of the presets. Each is switched on and
   removed on its own, and nothing gets louder than before. `--status` says only that a tuning plays
   (`tuning_active`), and none of its numbers is in the log. In APO mode the effect has to be the one
   of 1.3.5: until Windows loads it, the two pages say so and the rest of the calibration plays.

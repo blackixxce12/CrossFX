@@ -85,6 +85,10 @@ be corrected from 350 Hz to 10 kHz (\(lqFull range\(rq, by at most \-6 to +3 dB)
 and a subwoofer on a device with its own LFE channel can be aligned
 (\(lqSubwoofer\(el\(rq; not over Bluetooth). Both have been checked on simulated
 rooms only.
+(1.3.5) Headphones can be tuned by ear: \(lqSweep\(el\(rq plays a quiet gliding tone,
+whose louder and quieter places are marked by holding a button, and \(lqTonal
+balance\(el\(rq asks 4 to 12 questions over the user's own music. Both play behind
+the profile, are off until saved and make nothing louder than before.
 For separate speakers the window also has manual speaker delays (0 to 20 ms
 per position, with the added latency shown) and a microphone measurement of
 relative channel level, arrival delay and five-position room bass cuts
@@ -2671,7 +2675,11 @@ for the hearing check
 .BR \-\-status ;
 in the APO mode the gains, not the answers, are also in the audio device's
 properties in Windows), and for the full\-range correction
-.BR response_on ", " response_left " and " response_right .
+.BR response_on ", " response_left " and " response_right ,
+and (1.3.5) for what was tuned by ear
+.BR sweep_on ", " sweep_filters ", " tone_on " and " tone_filters
+(filters as a profile's; never written to the log or printed by
+.BR \-\-status ).
 Each key is written only when it is set, so that nothing is written for a device
 with nothing saved and 1.1.2 and 1.1.3, which do not know the list, read the file as it
 is and keep it; keys they do not know stay in the entry when read back.

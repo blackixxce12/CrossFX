@@ -12,7 +12,7 @@
 //! **Cuts are trusted, boosts hardly.** A place that is too loud can be turned down without harm.
 //! One that is too quiet may be a cancellation in the ear, which swallows whatever is put into it,
 //! or simply the end of one's hearing: neither is raised ([`Mark::refusal`]), and what is raised is
-//! raised by 3 dB at most.
+//! raised by 3 dB at most a mark.
 //!
 //! The reading of a hold and a tap, the reaction, the first guess of a mark's depth, the refusals
 //! and the round about a mark are ported from unveil-eq by EduardR02,

@@ -542,10 +542,10 @@ computer has been restarted).
   reads its settings. Nothing of it is written to the log or shown in `--status`.
 - **Sweep (headphones).** **Sweep…** plays a quiet tone, or a narrow band of noise, that glides from
   1 kHz up to 16 kHz, at most −42 dBFS RMS and much quieter to begin with. Hold **It got louder** or
-  **It got quieter**, or the Up or Down key, while it does; then each of the places, at most 8, repeats
-  while you set how strong and how wide its correction is. A jump can also come from how the
-  headphones sit, so move them a little and listen again. Cuts go down to 9 dB and raises up to 3 dB;
-  narrow dips between 6.5 and 10.5 kHz are not raised, since that would only strain the headphones.
+  **It got quieter**, or the Up or Down key, while it does; then each of the places, at most 8, can be
+  repeated while you set how strong and how wide its correction is. A jump can also come from how the
+  headphones sit, so move them a little and listen again. A place is turned down by at most 9 dB or raised
+  by at most 3 dB; narrow dips between 6.5 and 10.5 kHz are not raised, since that would only strain the headphones.
   At the end a slider says how much of it plays with music.
 - **Tonal balance (headphones).** **Tonal balance…** asks 4 to 12 short questions while you play music
   you know, in any program. Move a slider to where it sounds best to you, or say that you hear no
@@ -553,8 +553,8 @@ computer has been restarted).
   since any other preset changes what you hear. The result is the sound you like, not the one correct
   sound, and other music may lead to another one.
 
-  Both can be compared with the sound without them, switched off and removed separately, and add to a
-  headphone profile rather than replace it. If you use both, do the sweep first. Their filters are
+  Each can be switched off and removed on its own; **Hold to compare** rests both at once. They add to
+  a headphone profile rather than replace it. If you use both, do the sweep first. Their filters are
   kept in CrossFX's settings file and, in APO mode, in the audio device's properties in Windows;
   neither the log nor `--status` shows them. The method comes from
   [unveil-eq](https://github.com/EduardR02/unveil-eq) by EduardR02 (MIT).

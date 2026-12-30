@@ -660,6 +660,12 @@ adjustment made from them (the gains, not the answers) is also written to the au
 properties in Windows, because that is where the effect reads its settings. Nothing of it is
 written to the log or shown in --status.
 
+Headphones can also be tuned by ear. "Sweep..." plays a quiet tone that glides from 1 kHz to
+16 kHz: hold a button while it sounds louder or quieter than before, and CrossFX evens out that
+place. "Tonal balance..." asks 4 to 12 questions while you play your own music, each a slider to put
+where the music sounds best to you. Both play behind the profile, are off until you save them, can
+be removed one by one and make nothing louder than before.
+
 For separate speakers the calibration window also offers manual speaker delays (0.00 to 20.00 ms
 for each position, typed in and range-checked; the farthest speaker needs no delay, the nearer
 ones are delayed to meet it, and the added latency max minus min is shown) and a microphone
@@ -1464,6 +1470,12 @@ CrossFX использовать не может. Профиль работае�
 проверка. Ответы и найденные по ним пороги хранятся только в файле настроек CrossFX. В режиме APO
 поправка (усиления, а не ответы) также записывается в свойства аудиоустройства Windows: оттуда её
 читает эффект. В журнал и в --status ничего из этого не попадает.
+
+Наушники можно настроить и на слух. «Свип…» (Sweep…) играет тихий тон, который идёт от 1 до 16 кГц:
+держите кнопку, пока он звучит громче или тише, чем раньше, и CrossFX выровняет это место.
+«Тональный баланс…» (Tonal balance…) задаёт от 4 до 12 вопросов под вашу музыку: каждый раз поставьте
+ползунок туда, где она звучит для вас лучше всего. Обе настройки работают после профиля, выключены,
+пока вы их не сохраните, убираются по отдельности и ничего не делают громче прежнего.
 
 Для отдельных колонок в окне калибровки есть ручные задержки колонок (от 0,00 до 20,00 мс для каждой
 позиции, вводятся с проверкой диапазона; дальней колонке задержка не нужна, ближние задерживаются до
