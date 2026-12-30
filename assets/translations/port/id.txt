@@ -1055,7 +1055,7 @@ countries: id
 "Start at a low volume and raise it until it is comfortable." = "Mulai dengan volume rendah, lalu naikkan sampai terasa nyaman."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Nada pelan bergerak dari rendah ke tinggi. Tahan tombol selama terdengar lebih keras atau lebih pelan dari sebelumnya, dan CrossFX meratakannya."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Lompatan pada nada bisa juga karena posisi headphone. Geser sedikit dan dengarkan lagi."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Cekungan yang dalam dan sempit tidak dinaikkan: itu hanya membebani headphone."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Cekungan sempit pada frekuensi tinggi tidak dinaikkan: itu hanya membebani headphone."
 "Noise instead of a tone" = "Derau sebagai ganti nada"
 "It got louder" = "Jadi lebih keras"
 "It got quieter" = "Jadi lebih pelan"

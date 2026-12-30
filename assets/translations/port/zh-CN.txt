@@ -1055,7 +1055,7 @@ countries: cn sg
 "Start at a low volume and raise it until it is comfortable." = "先用较小的音量，再逐渐调高到舒适为止。"
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "一个很轻的纯音从低到高移动。当它听起来比之前更响或更轻时，按住按钮，CrossFX 会把这一处调平。"
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "声音忽然变化也可能是耳机佩戴位置造成的。稍微挪动耳机再听一次。"
-"Deep, narrow dips are not raised: that would only strain the headphones." = "深而窄的凹陷不会提升：那只会让耳机吃力。"
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "高频处的窄凹陷不会提升：那只会让耳机吃力。"
 "Noise instead of a tone" = "用噪声代替纯音"
 "It got louder" = "变响了"
 "It got quieter" = "变轻了"

@@ -1055,7 +1055,7 @@ countries: vn
 "Start at a low volume and raise it until it is comfortable." = "Bắt đầu với âm lượng nhỏ rồi tăng dần đến khi dễ nghe."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Một âm nhỏ chạy từ trầm lên cao. Giữ nút trong lúc nó nghe to hơn hoặc nhỏ hơn trước, và CrossFX sẽ làm đều chỗ đó."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Âm đổi đột ngột cũng có thể do cách đeo tai nghe. Xê dịch tai nghe một chút rồi nghe lại."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Các chỗ trũng sâu và hẹp không được nâng lên: làm vậy chỉ khiến tai nghe quá tải."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Các chỗ trũng hẹp ở dải cao không được nâng lên: làm vậy chỉ khiến tai nghe quá tải."
 "Noise instead of a tone" = "Dùng tiếng ồn thay cho âm"
 "It got louder" = "Nghe to hơn"
 "It got quieter" = "Nghe nhỏ hơn"

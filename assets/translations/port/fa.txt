@@ -1056,7 +1056,7 @@ countries: ir
 "Start at a low volume and raise it until it is comfortable." = "با صدای کم شروع کنید و تا جایی که راحت باشد بلندش کنید."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "یک تن آرام از بم به زیر می‌رود. تا وقتی بلندتر یا آرام‌تر از قبل است دکمه را نگه دارید تا CrossFX آن قسمت را یکنواخت کند."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "پرش در تن ممکن است از طرز قرار گرفتن هدفون هم باشد. کمی جابه‌جایش کنید و دوباره گوش دهید."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "افت‌های عمیق و باریک بالا برده نمی‌شوند: این کار فقط به هدفون فشار می‌آورد."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "افت‌های باریک در فرکانس‌های زیاد بالا برده نمی‌شوند: این کار فقط به هدفون فشار می‌آورد."
 "Noise instead of a tone" = "نویز به جای تن"
 "It got louder" = "بلندتر شد"
 "It got quieter" = "آرام‌تر شد"

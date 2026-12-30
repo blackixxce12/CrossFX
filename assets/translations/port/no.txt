@@ -1059,7 +1059,7 @@ countries: no
 "Start at a low volume and raise it until it is comfortable." = "Start med lavt volum og skru opp til det er behagelig."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "En svak tone går fra lav til høy. Hold inne en knapp mens den høres sterkere eller svakere ut enn før, så jevner CrossFX ut det stedet."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Et hopp i tonen kan også skyldes hvordan hodetelefonene sitter. Flytt litt på dem og lytt igjen."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Dype, smale dropp heves ikke: det ville bare belaste hodetelefonene."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Smale dropp i diskanten heves ikke: det ville bare belaste hodetelefonene."
 "Noise instead of a tone" = "Sus i stedet for tone"
 "It got louder" = "Den ble sterkere"
 "It got quieter" = "Den ble svakere"

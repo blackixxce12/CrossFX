@@ -1058,7 +1058,7 @@ countries: it
 "Start at a low volume and raise it until it is comfortable." = "Parti a volume basso e alzalo finché è comodo."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Un tono debole va dai bassi agli acuti. Tieni premuto un pulsante mentre suona più forte o più piano di prima, e CrossFX livella quel punto."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Un salto nel tono può dipendere anche da come stanno le cuffie. Spostale un po' e riascolta."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "I buchi profondi e stretti non vengono alzati: servirebbe solo a sforzare le cuffie."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "I buchi stretti sugli acuti non vengono alzati: servirebbe solo a sforzare le cuffie."
 "Noise instead of a tone" = "Rumore invece del tono"
 "It got louder" = "È più forte"
 "It got quieter" = "È più piano"

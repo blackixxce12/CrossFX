@@ -1056,7 +1056,7 @@ countries: ro
 "Start at a low volume and raise it until it is comfortable." = "Începeți încet și măriți volumul până devine confortabil."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Un ton slab urcă de la grav la acut. Țineți apăsat un buton cât timp sună mai tare sau mai încet decât înainte, iar CrossFX nivelează acel loc."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Un salt în ton poate veni și din felul în care stau căștile. Mișcați-le puțin și ascultați din nou."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Golurile adânci și înguste nu sunt ridicate: asta doar ar solicita căștile."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Golurile înguste din înalte nu sunt ridicate: asta doar ar solicita căștile."
 "Noise instead of a tone" = "Zgomot în loc de ton"
 "It got louder" = "S-a auzit mai tare"
 "It got quieter" = "S-a auzit mai încet"

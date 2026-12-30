@@ -1054,7 +1054,7 @@ countries: fi
 "Start at a low volume and raise it until it is comfortable." = "Aloita hiljaa ja lisää voimakkuutta, kunnes se tuntuu mukavalta."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Hiljainen ääni nousee matalasta korkeaan. Pidä painiketta, kun se kuulostaa aiempaa kovemmalta tai hiljaisemmalta, niin CrossFX tasoittaa kohdan."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Hyppy äänessä voi johtua myös kuulokkeiden asennosta. Siirrä niitä vähän ja kuuntele uudelleen."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Syviä, kapeita kuoppia ei nosteta: se vain rasittaisi kuulokkeita."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Kapeita kuoppia korkeilla taajuuksilla ei nosteta: se vain rasittaisi kuulokkeita."
 "Noise instead of a tone" = "Kohina äänen sijaan"
 "It got louder" = "Ääni koveni"
 "It got quieter" = "Ääni hiljeni"

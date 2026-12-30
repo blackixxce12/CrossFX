@@ -1054,7 +1054,7 @@ countries: bg
 "Start at a low volume and raise it until it is comfortable." = "Започнете с ниска сила и я увеличавайте, докато стане приятно."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Тих тон минава от ниски към високи честоти. Докато звучи по-силно или по-тихо от преди, задръжте бутон и CrossFX ще изравни това място."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Скок в тона може да идва и от това как стоят слушалките. Наместете ги леко и чуйте пак."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Дълбоките тесни падове не се повдигат: това само би натоварило слушалките."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Тесните падове при високите честоти не се повдигат: това само би натоварило слушалките."
 "Noise instead of a tone" = "Шум вместо тон"
 "It got louder" = "Стана по-силно"
 "It got quieter" = "Стана по-тихо"

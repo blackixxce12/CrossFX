@@ -1056,7 +1056,7 @@ countries: EG sa
 "Start at a low volume and raise it until it is comfortable." = "ابدأ بصوت منخفض وارفعه حتى يصبح مريحًا."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "تنتقل نغمة خافتة من المنخفض إلى العالي. اضغط زرًا باستمرار ما دامت تبدو أعلى أو أخفت من قبل، وسيسوّي CrossFX ذلك الموضع."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "قد تأتي القفزة في النغمة أيضًا من وضعية السماعات. حرّكها قليلًا واستمع مجددًا."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "الانخفاضات العميقة الضيقة لا تُرفع: فذلك يُجهد السماعات فقط."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "الانخفاضات الضيقة عند الترددات العالية لا تُرفع: فذلك يُجهد السماعات فقط."
 "Noise instead of a tone" = "ضوضاء بدل النغمة"
 "It got louder" = "صارت أعلى"
 "It got quieter" = "صارت أخفت"

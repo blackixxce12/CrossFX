@@ -1054,7 +1054,7 @@ countries: th
 "Start at a low volume and raise it until it is comfortable." = "เริ่มที่เสียงเบา แล้วค่อย ๆ เพิ่มจนฟังสบาย"
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "เสียงโทนเบา ๆ จะไล่จากต่ำไปสูง กดปุ่มค้างไว้ขณะที่ได้ยินดังขึ้นหรือเบาลงกว่าก่อนหน้า แล้ว CrossFX จะปรับช่วงนั้นให้เรียบ"
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "เสียงที่กระโดดอาจมาจากการสวมหูฟังด้วย ขยับหูฟังเล็กน้อยแล้วฟังอีกครั้ง"
-"Deep, narrow dips are not raised: that would only strain the headphones." = "ช่วงที่ยุบลึกและแคบจะไม่ถูกยกขึ้น เพราะจะทำให้หูฟังทำงานหนักเปล่า ๆ"
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "ช่วงที่ยุบแคบในย่านความถี่สูงจะไม่ถูกยกขึ้น เพราะจะทำให้หูฟังทำงานหนักเปล่า ๆ"
 "Noise instead of a tone" = "ใช้เสียงซ่าแทนเสียงโทน"
 "It got louder" = "ดังขึ้นแล้ว"
 "It got quieter" = "เบาลงแล้ว"

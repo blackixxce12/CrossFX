@@ -1055,7 +1055,7 @@ countries: tr
 "Start at a low volume and raise it until it is comfortable." = "Kısık sesle başlayın ve rahat duyana kadar yükseltin."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Kısık bir ton kalından inceye doğru ilerler. Öncekinden yüksek veya alçak duyulduğu sürece bir düğmeyi basılı tutun; CrossFX o yeri dengeler."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Tondaki bir sıçrama kulaklığın duruşundan da olabilir. Biraz oynatıp yeniden dinleyin."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Derin ve dar çukurlar yükseltilmez: bu yalnızca kulaklığı zorlar."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Tizlerdeki dar çukurlar yükseltilmez: bu yalnızca kulaklığı zorlar."
 "Noise instead of a tone" = "Ton yerine gürültü"
 "It got louder" = "Daha yüksek oldu"
 "It got quieter" = "Daha alçak oldu"

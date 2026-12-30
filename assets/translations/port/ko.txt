@@ -1054,7 +1054,7 @@ countries: kr
 "Start at a low volume and raise it until it is comfortable." = "작은 볼륨으로 시작해 편안해질 때까지 올리세요."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "작은 톤이 저음에서 고음으로 올라갑니다. 앞보다 크거나 작게 들리는 동안 버튼을 누르고 있으면 CrossFX가 그 부분을 고르게 합니다."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "톤이 튀는 것은 헤드폰 착용 상태 때문일 수도 있습니다. 조금 움직인 뒤 다시 들어 보세요."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "깊고 좁은 골은 올리지 않습니다. 헤드폰에 무리만 줍니다."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "고음역의 좁은 골은 올리지 않습니다. 헤드폰에 무리만 줍니다."
 "Noise instead of a tone" = "톤 대신 노이즈"
 "It got louder" = "더 커졌어요"
 "It got quieter" = "더 작아졌어요"

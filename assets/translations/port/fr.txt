@@ -1057,7 +1057,7 @@ countries: fr
 "Start at a low volume and raise it until it is comfortable." = "Commencez à faible volume et montez jusqu'à ce que ce soit confortable."
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "Un son faible va du grave à l'aigu. Maintenez un bouton tant qu'il semble plus fort ou plus faible qu'avant, et CrossFX corrige cet endroit."
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "Un saut dans le son peut aussi venir de la position du casque. Déplacez-le un peu et réécoutez."
-"Deep, narrow dips are not raised: that would only strain the headphones." = "Les creux profonds et étroits ne sont pas relevés : cela ne ferait que forcer le casque."
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "Les creux étroits dans les aigus ne sont pas relevés : cela ne ferait que forcer le casque."
 "Noise instead of a tone" = "Du bruit au lieu d'un son"
 "It got louder" = "Plus fort qu'avant"
 "It got quieter" = "Plus faible qu'avant"

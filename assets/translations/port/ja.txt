@@ -1054,7 +1054,7 @@ countries: ja
 "Start at a low volume and raise it until it is comfortable." = "小さい音量から始め、聴きやすくなるまで上げてください。"
 "A quiet tone goes from low to high. Hold a button while it sounds louder or quieter than before, and CrossFX evens out that place." = "小さなトーンが低音から高音へ動きます。前より大きく、または小さく聞こえる間はボタンを押し続けると、CrossFX がその部分をならします。"
 "A jump in the tone can also come from how the headphones sit. Move them a little and listen again." = "音の急な変化はヘッドホンの着け方が原因のこともあります。少し位置を直して、もう一度聴いてください。"
-"Deep, narrow dips are not raised: that would only strain the headphones." = "深くて狭い落ち込みは持ち上げません。ヘッドホンに負担がかかるだけです。"
+"Narrow dips high in the treble are not raised: that would only strain the headphones." = "高い周波数の狭い落ち込みは持ち上げません。ヘッドホンに負担がかかるだけです。"
 "Noise instead of a tone" = "トーンの代わりにノイズ"
 "It got louder" = "大きくなった"
 "It got quieter" = "小さくなった"
