@@ -28,8 +28,9 @@ pub const SWEEP_ABOUT: &str = "A quiet tone goes from low to high. Hold a button
                                louder or quieter than before, and CrossFX evens out that place.";
 pub const SWEEP_SEAT: &str = "A jump in the tone can also come from how the headphones sit. Move \
                               them a little and listen again.";
-pub const SWEEP_DIPS: &str =
-    "Deep, narrow dips are not raised: that would only strain the headphones.";
+/// Before the first pass, and in the review of the place of one.
+pub const SWEEP_DIPS: &str = "Narrow dips high in the treble are not raised: that would only strain \
+                              the headphones.";
 /// Of a quieter place at the very top, which is where hearing ends rather than a dip.
 pub const SWEEP_EDGE: &str = "The tone fades away at the top here, so it is not raised.";
 pub const SWEEP_NOISE: &str = "Noise instead of a tone";
@@ -497,15 +498,15 @@ fn review(page: &mut Page<'_, '_>, view: &SweepView) {
     let place = |index: usize| tr_args(SWEEP_PLACE, &[&(index + 1).to_string(), &count]);
     page.heading(&place(picked));
     chips(page, view, picked, &place);
-    match mark.heard() {
-        SweepHeard::Louder => page.words(&tr(SWEEP_PEAK), 2.0),
-        SweepHeard::Quieter => page.words(&tr(SWEEP_DIP), 2.0),
-    }
-    if let Some(refused) = &mark.refused {
-        page.y -= layout::GAP;
-        let rect = page.row(36.0);
-        let colour = page.palette.color(FxColor::HighlightedText);
-        crate::dialogs::draw_wrapped(page.ui.painter(), refused, small_font(), colour, rect);
+    match (&mark.refused, mark.heard()) {
+        // The reason alone: nothing is done about this place.
+        (Some(refused), _) => {
+            let rect = page.row(36.0);
+            let colour = page.palette.color(FxColor::HighlightedText);
+            crate::dialogs::draw_wrapped(page.ui.painter(), refused, small_font(), colour, rect);
+        }
+        (None, SweepHeard::Louder) => page.words(&tr(SWEEP_PEAK), 2.0),
+        (None, SweepHeard::Quieter) => page.words(&tr(SWEEP_DIP), 2.0),
     }
     let (from, to) = mark.ends();
     let width = format!("{} \u{2013} {}", hz_text(from), hz_text(to));
@@ -1035,6 +1036,25 @@ mod tests {
             }
             assert_eq!(reached.contains(&OcAction::Stop), name == "playing");
         }
+    }
+
+    /// What is said of a place is what is done about it: of a refused one, only why.
+    #[test]
+    fn a_refused_place_is_not_said_to_be_turned_up() {
+        let review = |picked: usize| {
+            let page = SweepView {
+                picked,
+                ..stage("review")
+            };
+            let refused = page.marks[picked].refused.clone();
+            let (_, texts) = frame(&test_context(), &window(page), Vec::new());
+            let says = |words: &str| texts.iter().any(|(text, _)| text == words);
+            let why = refused.is_some_and(|why| says(&why));
+            (says(SWEEP_PEAK), says(SWEEP_DIP), why)
+        };
+        assert_eq!(review(0), (true, false, false));
+        assert_eq!(review(5), (false, true, false));
+        assert_eq!(review(7), (false, false, true));
     }
 
     /// With every place dropped or refused there is nothing to save, and what is saved can go.

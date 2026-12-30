@@ -60,7 +60,7 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     (
         "match refusal { Refusal::Null => SWEEP_DIPS, Refusal::Edge => SWEEP_EDGE, }",
         &[
-            "Deep, narrow dips are not raised: that would only strain the headphones.",
+            "Narrow dips high in the treble are not raised: that would only strain the headphones.",
             "The tone fades away at the top here, so it is not raised.",
         ],
     ),
