@@ -4827,6 +4827,7 @@ impl<S: System> Engine<S> {
                 ..crossfx_core::calibration::Playing::default()
             };
         }
+        calibration.tuning &= self.apo_effect_plays_tuning();
         let status = AudioStatus {
             calibration,
             processing,

@@ -35,6 +35,12 @@ pub(super) const SILENCE_LONGEST: Duration = Duration::from_millis(
         + PROBE_SILENCE_AFTER.as_millis() as u64,
 );
 
+/// [`SILENCE_LONGEST`] for `sound`: more for the sweep, which lasts longer than any other.
+pub(super) fn silence_longest(sound: ProbeSound) -> Duration {
+    let more = crossfx_dsp::probe::longest_seconds(sound) - crossfx_dsp::probe::LONGEST_SECONDS;
+    SILENCE_LONGEST + Duration::from_secs_f64(more.max(0.0))
+}
+
 /// The stream of silence the engine plays into its own sink while a test sound is asked for (module
 /// docs). Field order is drop order: the listener first.
 pub(super) struct Silence {
@@ -235,9 +241,9 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
     shared.probe_live = target.map(|(target, serial)| Live {
         target,
         serial,
-        until: now + SOUND_LONGEST,
+        until: now + SOUND_LONGEST + (silence_longest(request.sound) - SILENCE_LONGEST),
     });
-    let ends = now + SILENCE_LONGEST;
+    let ends = now + silence_longest(request.sound);
     if let Some(silence) = shared.probe_silence.as_mut() {
         silence.ends = ends;
         return;

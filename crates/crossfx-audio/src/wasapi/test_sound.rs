@@ -51,6 +51,12 @@ pub(crate) const SILENCE_LONGEST: Duration = Duration::from_millis(
         + PROBE_SILENCE_AFTER.as_millis() as u64,
 );
 
+/// [`SILENCE_LONGEST`] for `sound`: more for the sweep, which lasts longer than any other.
+pub(super) fn silence_longest(sound: ProbeSound) -> Duration {
+    let more = crossfx_dsp::probe::longest_seconds(sound) - crossfx_dsp::probe::LONGEST_SECONDS;
+    SILENCE_LONGEST + Duration::from_secs_f64(more.max(0.0))
+}
+
 /// How often the silence thread looks whether it is to stop, at the longest.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
@@ -162,7 +168,7 @@ impl<S: System> Engine<S> {
         if matches!(request.sound, ProbeSound::Tone { .. }) {
             self.tell_tone_volume(&runs_on, now);
         }
-        self.hand_probe(arm, runs_on, SILENCE_LONGEST, now);
+        self.hand_probe(arm, runs_on, silence_longest(request.sound), now);
     }
 
     /// Read the volumes a tone is heard through — of the device `runs_on`, the lane's own virtual

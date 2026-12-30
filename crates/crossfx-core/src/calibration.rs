@@ -2643,7 +2643,10 @@ tone_filters = ["LSC 45 1.5 0.7", "PK 1600 0 1.1"]
             let mut damaged = read.clone();
             damaged.sweep_filters[0] = damage.to_owned();
             assert!(damaged.sweep_part().is_err(), "{damage}");
-            assert_eq!(damaged.tuning_spec().expect("the balance").filters().len(), 1);
+            assert_eq!(
+                damaged.tuning_spec().expect("the balance").filters().len(),
+                1
+            );
         }
         let mut many = read.clone();
         many.tone_filters = vec!["PK 1000 1 1".to_owned(); MOST_TONE_FILTERS + 1];
@@ -2676,7 +2679,13 @@ tone_filters = ["LSC 45 1.5 0.7", "PK 1600 0 1.1"]
         };
         assert!((sweep.octaves() - 4.0).abs() < 0.05);
         assert!(sweep.fits(48_000.0) && !sweep.fits(32_000.0));
-        assert!(!SweepSound { high: sweep.low, ..sweep }.is_known());
+        assert!(
+            !SweepSound {
+                high: sweep.low,
+                ..sweep
+            }
+            .is_known()
+        );
     }
 
     #[test]

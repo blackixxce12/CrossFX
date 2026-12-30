@@ -5,7 +5,9 @@
 //! The output lane's control side and the render APO's watcher thread both make it here, so a
 //! device sounds the same through either.
 
-use crossfx_core::calibration::{CalibrationSpec, Layout, POSITIONS, Position, TimingSpec};
+use crossfx_core::calibration::{
+    CalibrationSpec, Layout, POSITIONS, Position, ProfileSpec, TimingSpec,
+};
 
 use crate::correction::Designed;
 use crate::room::RoomDesigned;
@@ -26,6 +28,8 @@ pub struct StageDesign {
     pub hearing: Option<SideDesigned>,
     /// The full-range response, likewise for a layout without the front pair.
     pub response: Option<SideDesigned>,
+    /// The tuning by ear, a second profile.
+    pub tuning: Option<Designed>,
     pub generation: u64,
 }
 
@@ -35,17 +39,19 @@ impl StageDesign {
     /// or room is designed. Not for the audio thread: the design takes a while, and allocates.
     #[must_use]
     pub fn next(&self, spec: CalibrationSpec, rate: Option<f64>, layout: Layout) -> Option<Self> {
-        let designed = match (spec.profile, rate) {
+        let made = |wanted: Option<ProfileSpec>, was, before: Option<Designed>| match (wanted, rate)
+        {
             // The same profile at the same rate: designed already.
             (Some(profile), Some(rate))
-                if self.spec.profile == Some(profile)
-                    && self.designed.is_some_and(|designed| designed.rate == rate) =>
+                if was == Some(profile) && before.is_some_and(|before| before.rate == rate) =>
             {
-                self.designed
+                before
             }
             (Some(profile), Some(rate)) => Some(Designed::for_rate(&profile, rate)),
             _ => None,
         };
+        let designed = made(spec.profile, self.spec.profile, self.designed);
+        let tuning = made(spec.tuning, self.spec.tuning, self.tuning);
         let delays = match (spec.timing, rate) {
             (Some(timing), Some(rate)) => delay_frames(&timing, rate, layout),
             _ => None,
@@ -81,7 +87,8 @@ impl StageDesign {
             || delays != self.delays
             || room != self.room
             || hearing != self.hearing
-            || response != self.response)
+            || response != self.response
+            || tuning != self.tuning)
             .then_some(Self {
                 spec,
                 designed,
@@ -89,6 +96,7 @@ impl StageDesign {
                 room,
                 hearing,
                 response,
+                tuning,
                 generation: self.generation + 1,
             })
     }
@@ -204,5 +212,14 @@ mod tests {
             .next(spec, Some(48e3), Layout::of_mask(0x4, 1))
             .expect("another layout");
         assert_eq!((mono.hearing, mono.response), (None, None));
+        // The tuning is designed beside the profile, and leaves its design as it was.
+        let tuned = CalibrationSpec {
+            tuning: spec.profile,
+            ..spec
+        };
+        let tuned = first.next(tuned, Some(48e3), stereo).expect("news");
+        assert_eq!(tuned.tuning, tuned.designed);
+        assert_eq!(tuned.designed, first.designed);
+        assert_eq!(tuned.next(tuned.spec, Some(48e3), stereo), None);
     }
 }

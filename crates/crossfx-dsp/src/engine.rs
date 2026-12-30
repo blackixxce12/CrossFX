@@ -37,7 +37,8 @@
 //! path: in front of the presets, so a profile evens out the headphones and the presets play on
 //! top of it, and before the power switch's bypass, where it rests at its loudness with no filter
 //! running. Without a profile it returns before touching a sample, and the chain is bit for bit
-//! what it was; at «Like the original FxSound LLC» with sound it plays nothing.
+//! what it was; at «Like the original FxSound LLC» with sound it plays nothing. The tuning by ear
+//! (1.3.5) is a second stage of the same kind right behind it, with the same rules.
 //!
 //! The balance works by side, not by index: every left-hand speaker is turned down together and
 //! every right-hand one together, the centre and the subwoofer never (audit report #44). The
@@ -191,6 +192,8 @@ pub struct Engine {
     /// The headphone profile, the first stage, in front of everything else here
     /// ([`crate::correction`]). Plays nothing, and touches no sample, until it is given a profile.
     correction: Correction,
+    /// The tuning by ear, right behind it: what somebody added to the profile over their own ears.
+    tuning: Correction,
     eq: GraphicEq,
     leveller: VolumeLeveller,
     chain: Chain,
@@ -284,6 +287,7 @@ impl Engine {
 
         let mut engine = Self {
             correction: Correction::new(f64::from(sample_rate)),
+            tuning: Correction::new(f64::from(sample_rate)),
             eq,
             leveller: VolumeLeveller::new(sample_rate),
             chain,
@@ -335,6 +339,7 @@ impl Engine {
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.correction.set_rate(f64::from(sample_rate));
+        self.tuning.set_rate(f64::from(sample_rate));
         self.eq.set_sample_rate(sample_rate);
         self.leveller.set_sample_rate(sample_rate);
         self.chain.set_sample_rate(sample_rate);
@@ -353,6 +358,7 @@ impl Engine {
         self.lfe_channel = channel;
         self.chain.set_lfe_channel(channel);
         self.correction.set_lfe_channel(channel);
+        self.tuning.set_lfe_channel(channel);
         self.refresh_sides();
     }
 
@@ -471,6 +477,8 @@ impl Engine {
         // the closed dip, or before any sound. The original's sound plays without it.
         self.correction.set_power(params.power);
         self.correction.set_original(params.compat.windows());
+        self.tuning.set_power(params.power);
+        self.tuning.set_original(params.compat.windows());
 
         // The equalizer's switch fades the GraphicEq block in or out (see the module
         // documentation); the filters stay on until it has faded out, and come back on from rest
@@ -566,6 +574,23 @@ impl Engine {
             .set_profile_designed(profile, designed, compare);
     }
 
+    /// The tuning by ear, designed ahead as the profile is ([`Self::set_profile_designed`]), and
+    /// whether "Hold to compare" rests it. The profile goes on playing either way.
+    pub fn set_tuning_designed(
+        &mut self,
+        tuning: Option<&crossfx_core::calibration::ProfileSpec>,
+        designed: Option<&crate::correction::Designed>,
+        compare: bool,
+    ) {
+        self.tuning.set_profile_designed(tuning, designed, compare);
+    }
+
+    /// The tuning's stage, to look at.
+    #[must_use]
+    pub const fn tuning(&self) -> &Correction {
+        &self.tuning
+    }
+
     /// The profile stage, to look at.
     #[must_use]
     pub const fn correction(&self) -> &Correction {
@@ -615,6 +640,7 @@ impl Engine {
         }
         self.dip.settle();
         self.correction.reset();
+        self.tuning.reset();
         self.eq.reset();
         self.leveller.reset();
         self.chain.reset();
@@ -690,6 +716,7 @@ impl Engine {
         // The headphone profile first, on every path: resting at its loudness while the power is
         // off, so the bypass is level-matched and no filter of it runs in front of the bypass.
         self.correction.process(buffer, channels);
+        self.tuning.process(buffer, channels);
         let block_runs = self.eq_block_runs();
         // The master gain and the balance, on every path: powered or not, equalizer on or off
         // (audit report R3; the module documentation has the original's version and why it is
@@ -730,6 +757,7 @@ impl Engine {
             self.reset();
             // A profile comes back over 300 ms rather than at once (design §3.2).
             self.correction.recover();
+            self.tuning.recover();
         }
     }
 
@@ -1204,13 +1232,63 @@ mod tests {
                     plain.apply(&snapshot);
                     told.apply(&snapshot);
                     told.set_profile(None, index % 2 == 0);
+                    told.set_tuning_designed(None, None, index % 2 == 0);
                     plain.process(x, channels);
                     told.process(y, channels);
                 }
                 assert_same_bits(&b, &a, &format!("{rate} Hz, {channels} channels"));
-                assert!(told.correction().is_transparent());
+                assert!(told.correction().is_transparent() && told.tuning().is_transparent());
             }
         }
+    }
+
+    /// The tuning's slider in the calibration window: a new design every 33 ms, as the effect gets
+    /// them, over a steady tone. Whatever the hand does, no sample steps further than the tone and
+    /// the crossfades themselves do, so nothing clicks.
+    #[test]
+    fn a_slider_moved_over_a_playing_tone_never_clicks() {
+        use crate::correction::Designed;
+        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+        const RATE: usize = 48_000;
+        let made = |gain_db: f32| {
+            let spec = ProfileSpec::new(
+                &[ProfileFilter {
+                    kind: FilterKind::LowShelf,
+                    fc: 150.0,
+                    gain_db,
+                    q: 0.7,
+                }],
+                // As the window asks for it: one loudness for every place of the slider.
+                -8.0,
+            )
+            .expect("in range");
+            (spec, Designed::for_rate(&spec, RATE as f64))
+        };
+        let mut engine = Engine::new(RATE as f32, 512, 1);
+        let mut params = DspParams {
+            power: true,
+            ..DspParams::default()
+        };
+        params.sanitise();
+        engine.apply(&params);
+        let mut signal: Vec<f32> = (0..2 * RATE)
+            .map(|frame| 0.3 * (std::f32::consts::TAU * 100.0 * frame as f32 / RATE as f32).sin())
+            .collect();
+        let steepest = |signal: &[f32]| {
+            (signal.windows(2)).fold(0.0_f32, |most, pair| most.max((pair[1] - pair[0]).abs()))
+        };
+        let input = steepest(&signal);
+        for (index, block) in signal.chunks_mut(RATE / 100).enumerate() {
+            if index > 20 && index % 3 == 0 {
+                // From end to end and back, in jumps no hand would make.
+                let (spec, designed) = made([-6.0, 6.0, 0.0, 6.0, -3.0][index / 3 % 5]);
+                engine.set_tuning_designed(Some(&spec), Some(&designed), false);
+            }
+            engine.process(block, 1);
+        }
+        assert!(engine.tuning().runs());
+        let output = steepest(&signal[RATE / 5..]);
+        assert!(output <= input * 1.1, "{output} against {input}");
     }
 
     /// A profile plays from the first sample of a fresh engine, and the subwoofer and the balance

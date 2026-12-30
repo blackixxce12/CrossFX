@@ -311,7 +311,10 @@ impl ApoStages {
     #[must_use]
     pub(crate) fn decode(ext: &[u8], minor: u16) -> Option<Self> {
         let tuning = (minor >= crate::apo::APO_BLOB_MINOR_V1_3)
-            .then(|| ext.get(APO_BLOB_STAGES_EXT_LEN..)?.get(..APO_BLOB_TUNING_EXT_LEN))
+            .then(|| {
+                ext.get(APO_BLOB_STAGES_EXT_LEN..)?
+                    .get(..APO_BLOB_TUNING_EXT_LEN)
+            })
             .flatten();
         let ext = ext.get(..APO_BLOB_STAGES_EXT_LEN)?;
         let word = |at: usize| -> Option<u32> {
@@ -919,7 +922,11 @@ mod tests {
             decode_probe(&bytes)
         };
         let known = sweep(135, 231, 0, 1).expect("known");
-        assert_eq!(known.listening, Listening::Headphones, "always the quiet row");
+        assert_eq!(
+            known.listening,
+            Listening::Headphones,
+            "always the quiet row"
+        );
         for (low, high, how) in [(231, 135, 0), (100, 103, 0), (0, 241, 0), (0, 24, 8)] {
             assert_eq!(sweep(low, high, how, 0), None, "{low} {high} {how}");
         }

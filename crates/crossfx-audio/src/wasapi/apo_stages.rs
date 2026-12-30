@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::apo::{
-    APO_BLOB_MINOR_V1_2, APO_PROBE_LOWEST_VOLUME_DB, ApoHeartbeat, ApoProbeArm, ApoStages,
+    APO_BLOB_MINOR_V1_2, APO_BLOB_MINOR_V1_3, APO_PROBE_LOWEST_VOLUME_DB, ApoHeartbeat,
+    ApoProbeArm, ApoStages, least_minor_for,
 };
 use crossfx_core::calibration::{
     MeasureRefusal, PROBE_START_LIMIT, ProbeArm, ProbePhase, ProbeRefusal, ProbeReport,
@@ -109,6 +110,14 @@ impl StagesLink {
 }
 
 impl<S: System> Engine<S> {
+    /// Whether the effect plays a tuning by ear, by the last it said on its target: one of 1.3.0 to
+    /// 1.3.4 plays everything but that. One never heard is believed to be this version's.
+    pub(super) fn apo_effect_plays_tuning(&self) -> bool {
+        (self.lanes.get(DeviceDirection::Output).target.as_deref())
+            .and_then(|target| self.apo_stages.heard_on(target))
+            .is_none_or(|heartbeat| heartbeat.known_minor >= APO_BLOB_MINOR_V1_3)
+    }
+
     /// The device a test sound is heard from, as what keeps it running: the virtual device of the
     /// output lane's stream, or the real one the effect runs on. `None` while there is neither.
     pub(super) fn probe_runs_on(&self) -> Option<String> {
@@ -385,7 +394,7 @@ impl<S: System> Engine<S> {
                     .heard_on(&request.target)
                     .filter(|heartbeat| apo::heartbeat_fresh(heartbeat, now_ft))
                     .filter(|heartbeat| heartbeat.mode == 0 && heartbeat.written_at >= since)
-                    .map(|heartbeat| heartbeat.known_minor >= APO_BLOB_MINOR_V1_2);
+                    .map(|heartbeat| heartbeat.known_minor >= least_minor_for(request.arm.sound));
                 match answer {
                     Some(true) => {
                         let arm = ApoProbeArm {
@@ -433,7 +442,7 @@ impl<S: System> Engine<S> {
                 let longest = if request.arm.measure {
                     super::measure::MEASURE_SILENCE_LONGEST
                 } else {
-                    super::test_sound::SILENCE_LONGEST
+                    super::test_sound::silence_longest(request.arm.sound)
                 };
                 if waited > longest || (!started && waited > PROBE_START_LIMIT + ANSWER_SLACK) {
                     log::warn!("calibration: the effect did not play the test sound to its end");

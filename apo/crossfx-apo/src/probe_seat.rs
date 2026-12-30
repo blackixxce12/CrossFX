@@ -18,6 +18,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crossfx_core::apo::ApoProbeArm;
 use crossfx_core::calibration::{Layout, Listening, Position, ProbePhase};
+use crossfx_dsp::calibrated::StageDesign;
+use crossfx_dsp::correction::Designed;
 use crossfx_dsp::probe::{self, Probe, ProbeKind};
 use crossfx_dsp::room::RoomEq;
 use crossfx_dsp::side_eq::SideEq;
@@ -137,6 +139,17 @@ impl ProbeSeat {
         self.layout = layout;
         self.lose();
         self.snapshot = ProbeSnapshot::default();
+    }
+
+    /// What the sweep is heard through: the calibration in front of the test sounds, as it plays now.
+    pub(crate) fn set_path(&mut self, design: &StageDesign) {
+        let made = |designed: &Option<Designed>| designed.as_ref().and_then(|made| made.design);
+        self.probe.set_path(
+            made(&design.designed).as_ref(),
+            made(&design.tuning)
+                .filter(|_| !design.spec.compare_tuning)
+                .as_ref(),
+        );
     }
 
     pub(crate) const fn snapshot(&self) -> ProbeSnapshot {

@@ -28,6 +28,13 @@
 //! whatever gains, listener, step or bytes a caller comes with. Its gain is the same on both sides,
 //! without Balance: it asks about the ear, and what one side is turned down by is not the ear's.
 //!
+//! **The sweep** ([`ProbeKind::Sweep`], 1.3.5) is one sine, or a sixth of an octave of noise, that
+//! glides evenly through the octaves for as long as [`sweep_seconds`] says. It keeps to the
+//! headphones' row whoever listens, starts at that row's first step, and comes up over
+//! [`SWEEP_IN_SECONDS`]. Unlike the other sounds it is heard through the headphone profile and the
+//! tuning as they stand ([`Probe::set_path`]): what they do to its frequency is a gain worked out
+//! here, which never lifts it over its cap. So a second pass tells what the first one left.
+//!
 //! The channel check's sounds join the output lane after the volume and before the speakers
 //! stage, so a swap, a polarity and a level previewed in the window apply to them as they will to
 //! music. A microphone measurement's signal is the exception (K5, design §3.4): the lane calls
@@ -41,11 +48,12 @@
 //! normalisation, a bounded loop, when the format changes.
 
 use crossfx_core::calibration::{
-    Ear, HEARING_HZ, MEASURE_LONGEST, MeasureKind, Position, ProbeSound, TIMING_GROUP, TONE_SILENT,
-    tone_fits, tone_is_known,
+    Ear, HEARING_HZ, MEASURE_LONGEST, MOST_FILTERS, MeasureKind, Position, ProbeSound, SweepSound,
+    TIMING_GROUP, TONE_SILENT, tone_fits, tone_is_known,
 };
 
 use crate::biquad::MAX_CHANNELS;
+use crate::correction::{Coeffs, Design, filters_db};
 use crate::{full_range, measure, subwoofer};
 
 /// The generator's level, dBFS RMS.
@@ -84,6 +92,163 @@ pub const TONE_EDGE_SECONDS: f64 = 0.050;
 /// room's standing waves then cannot swallow it at one place.
 pub const TONE_WARBLE: f64 = 0.05;
 pub const TONE_WARBLE_HZ: f64 = 5.0;
+
+/// How long the sweep takes over an octave, once through and going round, seconds.
+pub const SWEEP_OCTAVE_SECONDS: f64 = 6.0;
+pub const SWEEP_ROUND_OCTAVE_SECONDS: f64 = 3.0;
+/// The least one way of a round takes, and how long the sweep goes round at most: it ends by itself
+/// like every other sound.
+pub const SWEEP_ROUND_LEAST_SECONDS: f64 = 1.5;
+pub const SWEEP_ROUND_SECONDS: f64 = 60.0;
+/// The sweep's rise.
+pub const SWEEP_IN_SECONDS: f64 = 0.5;
+/// How far under its cap the sweep plays while the tuning does nothing, dB: the room a raised
+/// frequency has to be heard in as raised.
+pub const SWEEP_ROOM_DB: f64 = 6.0;
+
+/// How long one way takes, seconds.
+fn sweep_way_seconds(sweep: &SweepSound) -> f64 {
+    if sweep.round {
+        (sweep.octaves() * SWEEP_ROUND_OCTAVE_SECONDS).max(SWEEP_ROUND_LEAST_SECONDS)
+    } else {
+        sweep.octaves() * SWEEP_OCTAVE_SECONDS
+    }
+}
+
+/// How long the sweep sounds unless it is stopped, seconds.
+#[must_use]
+pub fn sweep_seconds(sweep: &SweepSound) -> f64 {
+    if sweep.round {
+        SWEEP_ROUND_SECONDS
+    } else {
+        sweep_way_seconds(sweep)
+    }
+}
+
+/// The frequency the sweep stands at `seconds` after its sound began, Hz.
+#[must_use]
+pub fn sweep_hz(sweep: &SweepSound, seconds: f64) -> f64 {
+    let ways = seconds.max(0.0) / sweep_way_seconds(sweep).max(1e-6);
+    let along = if sweep.round {
+        let phase = ways % 2.0;
+        phase.min(2.0 - phase)
+    } else {
+        ways.min(1.0)
+    };
+    let along = if sweep.falls { 1.0 - along } else { along };
+    SweepSound::hz(f64::from(sweep.low)) * (along * sweep.octaves()).exp2()
+}
+
+/// The longest `sound` can take from its arming to its end, seconds: [`LONGEST_SECONDS`] for all but
+/// the sweep. For whoever keeps the device running under it or waits for its end.
+#[must_use]
+pub fn longest_seconds(sound: ProbeSound) -> f64 {
+    match sound {
+        ProbeSound::Sweep(sweep) => MUSIC_OUT_SECONDS + SILENCE_SECONDS + sweep_seconds(&sweep),
+        _ => LONGEST_SECONDS,
+    }
+}
+
+/// The frames between two looks at the sweep's frequency.
+const GLIDE_FRAMES: u32 = 32;
+/// The sharpness of each of the two filters that make a sixth of an octave of noise.
+const GLIDE_Q: f64 = 5.6;
+
+/// What the sweep carries from sample to sample.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    phase: f64,
+    /// The phase's step a sample, and the gain now with its step.
+    step: f64,
+    gain: f64,
+    gain_step: f64,
+    /// The noise: its generator, its two filters' states and their coefficients.
+    seed: u64,
+    states: [[f64; 2]; 2],
+    g: f64,
+    level: f64,
+}
+
+impl Glide {
+    const REST: Self = Self {
+        phase: 0.0,
+        step: 0.0,
+        gain: 0.0,
+        gain_step: 0.0,
+        seed: 0x9e37_79b9_7f4a_7c15,
+        states: [[0.0; 2]; 2],
+        g: 0.0,
+        level: 0.0,
+    };
+
+    /// The sample `frame` frames into the sweep, at [`LEVEL_DBFS`] RMS before what the path does.
+    fn next(&mut self, sweep: &SweepSound, frame: u32, rate: f64, path: &Path) -> f64 {
+        use std::f64::consts::{PI, SQRT_2, TAU};
+        if frame.is_multiple_of(GLIDE_FRAMES) {
+            let hz = sweep_hz(sweep, f64::from(frame) / rate);
+            self.step = TAU * hz / rate;
+            let gain = path.gain(hz, rate);
+            if frame == 0 {
+                self.gain = gain;
+            }
+            self.gain_step = (gain - self.gain) / f64::from(GLIDE_FRAMES);
+            if sweep.noise {
+                self.g = (PI * hz / rate).tan();
+                // White noise of variance 1/3 through two equal band-passes: what is left of it is
+                // the share of the band they let through.
+                let through = PI * hz / (4.0 * GLIDE_Q);
+                self.level = (3.0 * 0.5 * rate / through).sqrt();
+            }
+        }
+        self.gain += self.gain_step;
+        let level = 10_f64.powf(LEVEL_DBFS / 20.0);
+        let sample = if sweep.noise {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            let mut x = (self.seed >> 11) as f64 / (1_u64 << 52) as f64 - 1.0;
+            let k = 1.0 / GLIDE_Q;
+            let a = 1.0 / (1.0 + self.g * (self.g + k));
+            for state in &mut self.states {
+                let band = a * (state[0] + self.g * (x - state[1]));
+                let low = state[1] + self.g * band;
+                state[0] = 2.0 * band - state[0];
+                state[1] = 2.0 * low - state[1];
+                x = k * band;
+            }
+            let most = 10_f64.powf(PEAK_DBFS / 20.0);
+            (level * self.level * x).clamp(-most, most)
+        } else {
+            self.phase = (self.phase + self.step) % TAU;
+            level * SQRT_2 * self.phase.sin()
+        };
+        sample * self.gain
+    }
+}
+
+/// What music passes through in front of the test sounds, for the sweep: the profile's filters and
+/// the tuning's.
+#[derive(Clone, Copy, Debug)]
+struct Path {
+    sections: [Coeffs; 2 * MOST_FILTERS],
+    len: usize,
+    /// What is taken off so that no frequency comes out above the cap, dB.
+    room_db: f64,
+}
+
+impl Path {
+    const NOTHING: Self = Self {
+        sections: [Coeffs::IDENTITY; 2 * MOST_FILTERS],
+        len: 0,
+        room_db: SWEEP_ROOM_DB,
+    };
+
+    /// The gain at `hz`, linear, never above 1.
+    fn gain(&self, hz: f64, rate: f64) -> f64 {
+        let db = filters_db(&self.sections[..self.len], hz, rate) - self.room_db;
+        10_f64.powf(db.min(0.0) / 20.0)
+    }
+}
 
 /// The pulses' envelope `frame` frames into a tone at `rate`, 0..=1.
 fn tone_envelope(frame: u64, rate: f64) -> f64 {
@@ -269,6 +434,8 @@ pub enum ProbeKind {
     Measure(MeasureKind),
     /// The hearing check's tone ([`ProbeSound::Tone`]), on the front channel of `ear`.
     Tone { ear: Ear, hz: u8, down: u8 },
+    /// The sweep of the tuning by ear ([`ProbeSound::Sweep`]), on the front pair.
+    Sweep(SweepSound),
 }
 
 impl ProbeKind {
@@ -285,29 +452,29 @@ impl ProbeKind {
     }
 
     /// Whether every channel plays it at the same gain, whatever Balance and the ratio of the
-    /// channels' volumes: a measurement, and a tone.
+    /// channels' volumes: a measurement, a tone, and the sweep.
     #[must_use]
     pub const fn is_level(self) -> bool {
-        self.is_measure() || self.is_tone()
+        self.is_measure() || self.is_tone() || matches!(self, Self::Sweep(_))
     }
 
     /// The cap it plays under for who listens and how often "Louder" was pressed: [`cap_db`], and
-    /// [`TONE_CAP_DB`] for a tone.
+    /// [`TONE_CAP_DB`] for a tone, and the headphones' row for the sweep.
     #[must_use]
     pub fn cap_db(self, listening: Listening, step: u8) -> f32 {
-        if self.is_tone() {
-            TONE_CAP_DB
-        } else {
-            cap_db(listening, step)
+        match self {
+            Self::Tone { .. } => TONE_CAP_DB,
+            Self::Sweep(_) => cap_db(Listening::Headphones, step),
+            _ => cap_db(listening, step),
         }
     }
 
     /// The most any gain it is armed with counts for, linear, whoever worked the gain out: a tone's
-    /// is [`TONE_CAP_DB`]; no other sound is ever louder than its generator makes it, which for a
+    /// and the sweep's is [`TONE_CAP_DB`], the headphones' highest; no other sound is ever louder than its generator makes it, which for a
     /// measurement is [`measure::SWEEP_LEVEL_DBFS`] RMS for all the channels playing it together.
     #[must_use]
     pub fn most_gain(self) -> f32 {
-        if self.is_tone() {
+        if self.is_tone() || matches!(self, Self::Sweep(_)) {
             10_f32.powf(TONE_CAP_DB / 20.0)
         } else {
             1.0
@@ -318,10 +485,10 @@ impl ProbeKind {
     /// for a low volume with.
     #[must_use]
     pub fn effect_gain_db(self, listening: Listening, step: u8, volume_db: f32) -> (f32, bool) {
-        if self.is_tone() {
-            (TONE_CAP_DB, true)
-        } else {
-            effect_gain_db(listening, step, volume_db)
+        match self {
+            Self::Tone { .. } => (TONE_CAP_DB, true),
+            Self::Sweep(_) => effect_gain_db(Listening::Headphones, step, volume_db),
+            _ => effect_gain_db(listening, step, volume_db),
         }
     }
 
@@ -331,6 +498,7 @@ impl ProbeKind {
     pub fn fits(self, rate: f64) -> bool {
         match self {
             Self::Tone { hz, .. } => tone_fits(hz, rate),
+            Self::Sweep(sweep) => sweep.fits(rate),
             Self::Measure(MeasureKind::Full { .. }) => full_range::fits(rate),
             _ => true,
         }
@@ -363,6 +531,9 @@ impl ProbeKind {
             ProbeSound::Tone { ear, hz, down } => front
                 .filter(|_| tone_is_known(hz, down))
                 .map(|_| Self::Tone { ear, hz, down }),
+            ProbeSound::Sweep(sweep) => front
+                .filter(|_| sweep.is_known())
+                .map(|_| Self::Sweep(sweep)),
             ProbeSound::Measure(kind) => match kind {
                 MeasureKind::Timing { channels } => {
                     channels.iter().any(Option::is_some)
@@ -570,6 +741,9 @@ pub struct Probe {
     longest: u32,
     /// The longest a measurement request may last ([`MEASURE_LONGEST`] in frames).
     measure_longest: u32,
+    /// Where the sweep stands, and what it is heard through ([`Self::set_path`]).
+    glide: Glide,
+    path: Path,
     /// The music's gain now, 0..=1.
     music: f64,
     /// Frames of the probe's own stop fade left, and its length: `None` while it is not stopping.
@@ -585,6 +759,7 @@ pub struct Probe {
 #[derive(Clone, Copy, Debug)]
 struct Outgoing {
     noise: Noise,
+    glide: Glide,
     kind: ProbeKind,
     /// The frame of its sound it was replaced at, counted on: a tone is worked out from it.
     frame: u32,
@@ -623,10 +798,18 @@ impl Frames {
 }
 
 /// The next sample of a sound `kind`, `frame` frames into it, without its envelope: the tone at that
-/// frame, or the noise's next.
+/// frame, the sweep's next, or the noise's.
 #[inline]
-fn source(kind: ProbeKind, noise: &mut Noise, frame: u32, rate: f64) -> f64 {
+fn source(
+    kind: ProbeKind,
+    noise: &mut Noise,
+    glide: &mut Glide,
+    path: &Path,
+    frame: u32,
+    rate: f64,
+) -> f64 {
     match kind {
+        ProbeKind::Sweep(sweep) => glide.next(&sweep, frame, rate, path),
         ProbeKind::Tone { hz, down, .. } => tone_carrier(hz, down, u64::from(frame), rate),
         _ => noise.next(),
     }
@@ -652,6 +835,8 @@ impl Probe {
             elapsed: 0,
             longest: 1,
             measure_longest: 1,
+            glide: Glide::REST,
+            path: Path::NOTHING,
             music: 1.0,
             stopping: None,
             frames: Frames::at(48_000.0),
@@ -693,6 +878,26 @@ impl Probe {
         self.positions = named;
     }
 
+    /// What music passes through in front of the test sounds as the lane plays it now, for the
+    /// sweep: the headphone profile, preamp and all, and the tuning's filters, whose own preamp is
+    /// left out, or a mark being raised would be heard as everything else sinking. Another tuning
+    /// is heard at once, in the middle of a sweep too. Real-time safe.
+    pub fn set_path(&mut self, profile: Option<&Design>, tuning: Option<&Design>) {
+        self.path.len = 0;
+        self.path.room_db = SWEEP_ROOM_DB;
+        for design in [profile, tuning].into_iter().flatten() {
+            let end = self.path.len + design.len;
+            self.path.sections[self.path.len..end].copy_from_slice(&design.sections[..design.len]);
+            self.path.len = end;
+        }
+        if let Some(profile) = profile {
+            self.path.room_db -= profile.preamp_db;
+        }
+        if let Some(tuning) = tuning {
+            self.path.room_db += (-tuning.preamp_db - SWEEP_ROOM_DB).max(0.0);
+        }
+    }
+
     /// Play `kind` with these gains per channel ([`channel_gains`]). A request under way is
     /// replaced: the music's fade is already out, and a sound that sounds fades out over 20 ms
     /// under the new request's lead (`Outgoing`).
@@ -702,6 +907,7 @@ impl Probe {
         } else {
             self.sounding().map(|(envelope, which)| Outgoing {
                 noise: self.noise,
+                glide: self.glide,
                 kind: self.kind,
                 frame: self.elapsed.saturating_sub(self.lead()),
                 gains: self.playing_at,
@@ -715,7 +921,7 @@ impl Probe {
             ProbeKind::Channel(_) | ProbeKind::Front => Band::Speaker,
             ProbeKind::Phase { .. } => Band::Phase,
             // Neither takes a sample of the noise.
-            ProbeKind::Measure(_) | ProbeKind::Tone { .. } => Band::Speaker,
+            ProbeKind::Measure(_) | ProbeKind::Tone { .. } | ProbeKind::Sweep(_) => Band::Speaker,
         };
         self.kind = kind;
         // The last word on how loud it is: no caller's gain lifts it over its cap.
@@ -732,6 +938,7 @@ impl Probe {
         let frames = f64::from(self.frames.music_out);
         self.steps = self.gains.map(|gain| f64::from(gain) / frames);
         self.noise = Noise::new(band, self.rate, self.scales[band.index()]);
+        self.glide = Glide::REST;
         self.elapsed = 0;
         self.stopping = None;
         self.stage = Stage::Playing;
@@ -823,8 +1030,14 @@ impl Probe {
             ProbeKind::Phase { .. } => {
                 (lead + 2 * self.frames.sound + self.frames.gap).min(self.longest)
             }
+            ProbeKind::Sweep(sweep) => lead.saturating_add(self.sweep_frames(&sweep)),
             _ => (lead + self.frames.sound).min(self.longest),
         }
+    }
+
+    /// The frames of the sweep's sound.
+    fn sweep_frames(&self, sweep: &SweepSound) -> u32 {
+        ((sweep_seconds(sweep) * self.rate).round() as u32).max(1)
     }
 
     /// The envelope of the sound at `elapsed` frames and which of the phase page's sounds it is
@@ -836,6 +1049,12 @@ impl Probe {
         let mut at = elapsed.checked_sub(self.lead())?;
         if self.kind.is_tone() {
             return (at < self.frames.sound).then(|| (tone_envelope(u64::from(at), self.rate), 0));
+        }
+        if let ProbeKind::Sweep(sweep) = self.kind {
+            let left = f64::from(self.sweep_frames(&sweep).checked_sub(at)?);
+            let rise = f64::from(at) / (SWEEP_IN_SECONDS * self.rate);
+            let open = rise.min(left / f64::from(self.frames.fade_out)).min(1.0);
+            return Some((0.5 - 0.5 * (std::f64::consts::PI * open).cos(), 0));
         }
         let mut which = 0;
         if at >= self.frames.sound {
@@ -864,7 +1083,7 @@ impl Probe {
     ) -> f64 {
         let on = match kind {
             ProbeKind::Channel(wanted) => channel == wanted,
-            ProbeKind::Front | ProbeKind::Phase { .. } => self
+            ProbeKind::Front | ProbeKind::Phase { .. } | ProbeKind::Sweep(_) => self
                 .front
                 .is_some_and(|(left, right)| channel == left || channel == right),
             ProbeKind::Tone { ear, .. } => self.front.is_some_and(|(left, right)| match ear {
@@ -1056,7 +1275,7 @@ impl Probe {
         let planned = self.planned();
         let out_step = 1.0 / f64::from(self.frames.music_out);
         let back_step = 1.0 / f64::from(self.frames.music_back);
-        let (lead, rate) = (self.lead(), self.rate);
+        let (lead, rate, path) = (self.lead(), self.rate, self.path);
         for frame in buffer.chunks_exact_mut(channels) {
             let mut probe = None;
             for channel in 0..channels {
@@ -1073,7 +1292,9 @@ impl Probe {
             let outgoing = self.outgoing.as_mut().map(|outgoing| {
                 outgoing.left = outgoing.left.saturating_sub(1);
                 let fade = f64::from(outgoing.left) / f64::from(self.frames.music_out);
-                let sample = source(outgoing.kind, &mut outgoing.noise, outgoing.frame, rate);
+                let (kind, frame) = (outgoing.kind, outgoing.frame);
+                let (noise, glide) = (&mut outgoing.noise, &mut outgoing.glide);
+                let sample = source(kind, noise, glide, &path, frame, rate);
                 outgoing.frame = outgoing.frame.saturating_add(1);
                 (sample * outgoing.envelope * fade, *outgoing)
             });
@@ -1092,7 +1313,8 @@ impl Probe {
                     };
                     probe = self.envelope(self.elapsed).map(|(envelope, which)| {
                         let at = self.elapsed.saturating_sub(lead);
-                        let sample = source(self.kind, &mut self.noise, at, rate);
+                        let (noise, glide) = (&mut self.noise, &mut self.glide);
+                        let sample = source(self.kind, noise, glide, &path, at, rate);
                         (sample * envelope * stop, which)
                     });
                     self.elapsed += 1;

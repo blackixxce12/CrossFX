@@ -530,6 +530,12 @@ impl DspShell {
             design.designed.as_ref(),
             spec.compare,
         );
+        self.engine.set_tuning_designed(
+            spec.tuning.as_ref(),
+            design.tuning.as_ref(),
+            spec.compare_tuning,
+        );
+        self.probe.set_path(design);
         self.hearing
             .set_designed(design.hearing.as_ref(), spec.compare_hearing);
         self.response.set_designed(design.response.as_ref(), false);

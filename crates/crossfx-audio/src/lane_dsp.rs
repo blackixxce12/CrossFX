@@ -982,6 +982,20 @@ impl OutputDsp {
                 calibration.designed.as_ref(),
                 spec.compare,
             );
+            self.engine.set_tuning_designed(
+                spec.tuning.as_ref(),
+                calibration.tuning.as_ref(),
+                spec.compare_tuning,
+            );
+            let design = |made: &Option<crossfx_dsp::correction::Designed>| {
+                made.as_ref().and_then(|made| made.design)
+            };
+            self.probe.set_path(
+                design(&calibration.designed).as_ref(),
+                design(&calibration.tuning)
+                    .filter(|_| !spec.compare_tuning)
+                    .as_ref(),
+            );
             self.hearing
                 .set_designed(calibration.hearing.as_ref(), spec.compare_hearing);
             self.response
@@ -1126,6 +1140,9 @@ impl OutputDsp {
             ProbeSound::Tone { ear, hz, down } => front
                 .filter(|_| tone_is_known(hz, down))
                 .map(|_| ProbeKind::Tone { ear, hz, down }),
+            ProbeSound::Sweep(sweep) => front
+                .filter(|_| sweep.is_known())
+                .map(|_| ProbeKind::Sweep(sweep)),
             ProbeSound::Measure(kind) => self.measure_probe_kind(kind),
         }
     }
@@ -1952,6 +1969,7 @@ impl CalibrationFeed {
             // filters pile up is refused.
             hearing: self.written.hearing.is_some(),
             response: self.written.response.is_some(),
+            tuning: (self.written.tuning).is_some_and(|tuning| tuning.design.is_some()),
             added_latency_ms,
             preview,
             compare: self.written.spec.compare,
@@ -1967,6 +1985,7 @@ impl CalibrationFeed {
             spec.preview = true;
             spec.compare = compare.profile;
             spec.compare_hearing = compare.hearing;
+            spec.compare_tuning = compare.tuning;
         }
         if let Some(next) = self.written.next(spec, self.rate, self.layout) {
             self.written = next;
