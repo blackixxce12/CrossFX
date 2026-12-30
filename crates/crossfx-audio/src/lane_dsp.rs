@@ -5006,6 +5006,213 @@ pub(crate) mod tests {
         assert!(!playing.hearing && !playing.response);
     }
 
+    /// An entry tuned by ear: the tonal balance cuts 1 kHz by 9 dB, on top of a profile.
+    fn tuned(device: &str) -> OutputCalibration {
+        let mut entry = with_profile(device);
+        entry.tone_on = true;
+        entry.tone_filters = vec!["PK 1000 -9 1".to_owned()];
+        entry
+    }
+
+    #[test]
+    fn the_lane_plays_an_entrys_tuning_and_compare_the_power_and_the_original_rest_it() {
+        let (mut with, mut without) = (wired(), wired());
+        for (wired, entry) in [
+            (&mut with, tuned("card")),
+            (&mut without, with_profile("card")),
+        ] {
+            wired.calibration.set_table(vec![entry]);
+            wired.calibration.set_place(Some(("card", "")));
+            wired.calibration.set_rate(48_000.0);
+        }
+        assert!(with.calibration.playing().tuning);
+        assert!(!without.calibration.playing().tuning);
+        fn runs(wired: &mut Wired) -> (bool, bool) {
+            let Some(dsp) = wired.lanes.output.as_output_mut() else {
+                unreachable!();
+            };
+            (dsp.engine.correction().runs(), dsp.engine.tuning().runs())
+        }
+        // What the tuning does to the tone, once every crossfade is over.
+        let mut index = 0;
+        let mut apart = |with: &mut Wired, without: &mut Wired| {
+            let mut peaks = [0.0_f32; 2];
+            for _ in 0..100 {
+                peaks = [&mut *with, &mut *without]
+                    .map(|wired| peak(&run_block(&mut wired.lanes.output, index)));
+                index += 1;
+            }
+            20.0 * (peaks[0] / peaks[1]).log10()
+        };
+        let db = apart(&mut with, &mut without);
+        assert!((db + 9.0).abs() < 0.3, "{db}");
+        assert_eq!(runs(&mut with), (true, true));
+        assert_eq!(runs(&mut without), (true, false));
+
+        // "Hold to compare" of the tuning rests it and nothing else.
+        let compare = Compare {
+            tuning: true,
+            ..Compare::default()
+        };
+        with.calibration.set_preview(Some((tuned("card"), compare)));
+        apart(&mut with, &mut without);
+        assert_eq!(runs(&mut with), (true, false));
+        // A preview's preamp is what the tuning plays at.
+        let mut previewed = tuned("card");
+        previewed.tuning_preamp_db = -6.0;
+        with.calibration
+            .set_preview(Some((previewed, Compare::default())));
+        let db = apart(&mut with, &mut without);
+        assert!((db + 15.0).abs() < 0.3, "{db}");
+        with.calibration.set_preview(None);
+
+        for wired in [&mut with, &mut without] {
+            wired.params.write(DspParams {
+                power: false,
+                ..DspParams::default()
+            });
+        }
+        apart(&mut with, &mut without);
+        assert_eq!(runs(&mut with), (false, false));
+        for wired in [&mut with, &mut without] {
+            wired.params.write(DspParams {
+                compat: DspCompat::Windows,
+                ..DspParams::default()
+            });
+        }
+        // The level each had gives way at 3 dB a second.
+        for _ in 0..4 {
+            apart(&mut with, &mut without);
+        }
+        let db = apart(&mut with, &mut without);
+        assert!(db.abs() < 1e-3, "the original's sound plays none: {db}");
+        assert_eq!(runs(&mut with), (false, false));
+    }
+
+    #[test]
+    fn without_a_tuning_the_lane_plays_to_the_bit_what_it_played() {
+        let mut off = tuned("card");
+        off.tone_on = false;
+        off.sweep_filters = vec!["PK 1000 -9 1".to_owned()];
+        let mut flat = with_profile("card");
+        flat.tone_on = true;
+        flat.tone_filters = vec!["PK 1000 0 1".to_owned()];
+        let compare = Compare {
+            tuning: true,
+            ..Compare::default()
+        };
+        for entry in [off, flat] {
+            let (mut ours, mut theirs) = (wired(), wired());
+            for (wired, entry) in [
+                (&mut ours, entry.clone()),
+                (&mut theirs, with_profile("card")),
+            ] {
+                wired.calibration.set_table(vec![entry]);
+                wired.calibration.set_place(Some(("card", "")));
+                wired.calibration.set_rate(48_000.0);
+            }
+            assert!(!ours.calibration.playing().tuning);
+            for index in 0..100 {
+                // Held to compare for a while, both of them.
+                if index == 30 || index == 60 {
+                    for (wired, entry) in
+                        [(&mut ours, &entry), (&mut theirs, &with_profile("card"))]
+                    {
+                        let preview = (index == 30).then(|| (entry.clone(), compare));
+                        wired.calibration.set_preview(preview);
+                    }
+                }
+                assert_eq!(
+                    run_block(&mut ours.lanes.output, index),
+                    run_block(&mut theirs.lanes.output, index),
+                    "block {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sweep_is_quiet_whatever_is_asked_and_heard_through_the_tuning() {
+        use crossfx_core::calibration::SweepSound;
+        let step = SweepSound::step(1_000.0);
+        let narrow = SweepSound {
+            low: step - 2,
+            high: step + 2,
+            falls: false,
+            noise: false,
+            round: true,
+        };
+        // The loudest of each side over three seconds of silence, and the phase it ends in.
+        let loudest = |entry: Option<OutputCalibration>, compare, sweep, rate: f32| {
+            let mut wired = wired();
+            wired.lanes.output.set_format(rate, 2);
+            let preview = entry.clone().map(|entry| (entry, compare));
+            wired.calibration.set_table(entry.into_iter().collect());
+            wired.calibration.set_place(Some(("card", "")));
+            wired.calibration.set_rate(f64::from(rate));
+            wired.calibration.set_preview(preview);
+            wired.params.write(DspParams {
+                balance: 0.6,
+                ..DspParams::default()
+            });
+            let Some(dsp) = wired.lanes.output.as_output_mut() else {
+                unreachable!();
+            };
+            dsp.ask_probe(ProbeArm {
+                generation: 1,
+                sound: ProbeSound::Sweep(sweep),
+                listening: Listening::Speakers,
+                step: 255,
+                asked: Instant::now(),
+                measure: false,
+            });
+            let mut peak = [0.0_f32; 2];
+            for _ in 0..300 {
+                wired.lanes.output.refresh();
+                let block = wired
+                    .lanes
+                    .output
+                    .process_bytes(&silence_block(), 2)
+                    .expect("a block");
+                for frame in block.as_chunks::<2>().0 {
+                    for (peak, sample) in peak.iter_mut().zip(frame) {
+                        *peak = peak.max(sample.abs());
+                    }
+                }
+            }
+            (peak, probe_report(&wired).phase)
+        };
+        let ceiling = 10_f32.powf(-42.0 / 20.0) * std::f32::consts::SQRT_2;
+        let mut entry = OutputCalibration::new("card", "");
+        entry.tone_on = true;
+        for (filter, compared, there) in [
+            (None, false, -6.0),
+            (Some("PK 1000 -9 1"), false, -15.0),
+            (Some("PK 1000 -9 1"), true, -6.0),
+            (Some("PK 1000 3 1"), false, -3.0),
+            (Some("PK 1000 12 1"), false, 0.0),
+        ] {
+            entry.tone_filters = filter.into_iter().map(str::to_owned).collect();
+            let compare = Compare {
+                tuning: compared,
+                ..Compare::default()
+            };
+            let ([left, right], phase) = loudest(Some(entry.clone()), compare, narrow, 48_000.0);
+            assert_eq!(phase, ProbePhase::Playing);
+            assert_eq!(left, right, "without Balance");
+            assert!(left <= ceiling * 1.0001, "{left}");
+            let db = 20.0 * (left / ceiling).log10();
+            assert!((db - there).abs() < 0.3, "{filter:?} {compared}: {db}");
+        }
+        // Up to 16 kHz: more than a 32 kHz stream carries.
+        let wide = SweepSound {
+            high: SweepSound::step(16_000.0),
+            ..narrow
+        };
+        let got = loudest(None, Compare::default(), wide, 32_000.0);
+        assert_eq!(got, ([0.0; 2], ProbePhase::Dropped));
+    }
+
     #[test]
     fn an_empty_calibration_changes_no_sample() {
         let mut plain = wired();
