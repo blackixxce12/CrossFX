@@ -30,6 +30,8 @@ pub const SWEEP_SEAT: &str = "A jump in the tone can also come from how the head
                               them a little and listen again.";
 pub const SWEEP_DIPS: &str =
     "Deep, narrow dips are not raised: that would only strain the headphones.";
+/// Of a quieter place at the very top, which is where hearing ends rather than a dip.
+pub const SWEEP_EDGE: &str = "The tone fades away at the top here, so it is not raised.";
 pub const SWEEP_NOISE: &str = "Noise instead of a tone";
 pub const SWEEP_GOT_LOUDER: &str = "It got louder";
 pub const SWEEP_GOT_QUIETER: &str = "It got quieter";
@@ -750,10 +752,11 @@ pub fn every_stage() -> Vec<(&'static str, SweepView)> {
 
 /// The words of the page and the lines it gives each, for the test over every language.
 #[cfg(test)]
-pub(super) const WORDS: [(&str, usize); 7] = [
+pub(super) const WORDS: [(&str, usize); 8] = [
     (SWEEP_ABOUT, 3),
     (SWEEP_SEAT, 2),
     (SWEEP_DIPS, 2),
+    (SWEEP_EDGE, 2),
     (SWEEP_KEYS, 2),
     (SWEEP_FULL, 1),
     (SWEEP_PEAK, 2),
